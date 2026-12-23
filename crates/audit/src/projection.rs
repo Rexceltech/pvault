@@ -1097,7 +1097,7 @@ fn normalize_projected_metal_residues(
         .filter(|&pos_1based| {
             construct_residues
                 .get(pos_1based.to_0based().as_usize())
-                .is_some_and(|&r| matches!(r, Residue::C | Residue::H))
+                .is_some_and(|&r| pvault_3d::hse::is_propagatable_metal_donor_residue(r))
         })
         .collect();
     metal_coordinated_residues.sort_unstable();

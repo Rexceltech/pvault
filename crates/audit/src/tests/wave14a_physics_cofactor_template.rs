@@ -11,7 +11,8 @@ use crate::chain_eval::{
 };
 use crate::cys_partition::{Cysteine3dPartition, Cysteine3dPartitionInput, RedoxCxxcScope};
 use crate::diagnostics::multimer::{
-    ChainCofactorAuditState, ChainCofactorEvidenceInput, emit_complex_cofactor_diagnostics,
+    ChainCofactorAuditState, ChainCofactorEvidenceInput, CofactorTemplateAuthority,
+    emit_complex_cofactor_diagnostics,
 };
 use crate::diagnostics::{
     AuditObservationCode, AuditSkippedCode, DiagnosticSink,
@@ -448,7 +449,7 @@ fn wave14a_excised_metal_strips_cofactor_hints_per_chain_and_clears_pocket_mask(
         has_excised_active_sites: !model.excised_active_sites.is_empty(),
         has_ligand_contact_disruptions: false,
         holo_overlap: TemplateHoloOverlapOutcome::None,
-        exp_pdb_authority: ExpPdbCoverageAuthority::LowResOrUnannotated,
+        template_authority: CofactorTemplateAuthority::ExperimentalNonApoOrLowRes,
     });
     assert_eq!(state, ChainCofactorAuditState::ExcisedActiveSiteConflict);
     let mut sink = DiagnosticSink::default();

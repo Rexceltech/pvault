@@ -117,8 +117,8 @@ pub use self::fold_authority::{
 };
 pub use self::holo_metal::{
     HoloCofactorMetalMaskInput, HoloCofactorMetalMasks, MAX_METAL_KNUCKLE_ANCHOR_SPAN_AA,
-    MetalLigandClass, build_holo_cofactor_metal_masks, partition_cofactor_contact_clusters,
-    partition_metal_positions_into_knuckle_spans,
+    MetalLigandClass, build_holo_cofactor_metal_masks, is_propagatable_metal_donor_residue,
+    partition_cofactor_contact_clusters, partition_metal_positions_into_knuckle_spans,
 };
 pub use self::holo_metal_sg::prune_holo_metal_component_by_sg_geometry;
 pub use self::interchain_disulfide::{

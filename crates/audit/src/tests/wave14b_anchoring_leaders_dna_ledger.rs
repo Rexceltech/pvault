@@ -158,6 +158,114 @@ fn wave14b_req1_parent_anchored_3d_prevents_mutant_pdb_self_match_and_downgrades
     assert!(!rep_wt.has_conflict_code(AuditConflictCode::ExcisedMetalOrCatalyticSite));
 }
 
+#[test]
+fn rca8_surface_mask_rebase_and_multimer_parity() {
+    use crate::chain_eval::{
+        ResolvedSignalPeptide, SurfaceEvalBounds, reconcile_rebased_expressed_sp,
+    };
+    use crate::multimer::{
+        classify_chain_conflict_compartment, classify_chain_conflict_compartment_from_summary,
+    };
+    use pvault_core::biophysics::{TopologySpanDto, TopologySpanKind};
+    use pvault_core::types::ConstructPos1;
+
+    let sp_span = TopologySpanDto {
+        kind: TopologySpanKind::SignalPeptide,
+        span: cspan(1, 22),
+        peak_score: 0.99,
+        provenance: None,
+        heptad_stutters: None,
+    };
+    let full_masks = crate::surface_and_rescue::build_surface_topology_masks_for_bounds(
+        &[sp_span],
+        Some(ConstructPos1::new(22).expect("22")),
+        100,
+        SurfaceEvalBounds::FullSubmitted,
+    );
+    assert!(
+        full_masks.excised[..22].iter().all(|&b| !b),
+        "FullSubmitted must leave uncleaved SignalPeptide span unexcised"
+    );
+    let mature_masks = crate::surface_and_rescue::build_surface_topology_masks_for_bounds(
+        &[sp_span],
+        Some(ConstructPos1::new(22).expect("22")),
+        100,
+        SurfaceEvalBounds::MaturePostSp,
+    );
+    assert!(
+        mature_masks.excised[..22].iter().all(|&b| b),
+        "MaturePostSp must excise active SignalPeptide span"
+    );
+
+    let seq = parse_res(&format!("{PELB_LEADER_22}{CANONICAL_EGFP}"));
+    let mut bio = pvault_core::biophysics::BiophysicsSummaryDto {
+        has_signal_peptide: true,
+        ..pvault_core::biophysics::BiophysicsSummaryDto::default()
+    };
+    let mut resolved = ResolvedSignalPeptide::HostIncompatibleLeader {
+        leader: ExpressionLeaderKind::PelB,
+        raw_span: cspan(1, 22),
+    };
+    let sp_ctx = crate::chain_eval::frames::ExpressedSpContext::default();
+    reconcile_rebased_expressed_sp(
+        &seq,
+        Some(&sp_ctx),
+        &[sp_span],
+        Some(ConstructPos1::new(22).expect("22")),
+        &mut bio,
+        &mut resolved,
+    );
+    assert_eq!(
+        resolved,
+        ResolvedSignalPeptide::HostIncompatibleLeader {
+            leader: ExpressionLeaderKind::PelB,
+            raw_span: cspan(1, 22),
+        },
+        "reconcile_rebased_expressed_sp must not clobber HostIncompatibleLeader to Active"
+    );
+    assert!(!bio.has_signal_peptide);
+
+    let mut ch = make_minimal_chain_dto(&seq);
+    ch.has_signal_peptide = resolved.is_sequence_intrinsic_present();
+    ch.signal_peptide_cleavage_pos = resolved.sequence_intrinsic_cleavage_pos();
+    let mut summary = ChainEvaluatedSummary::short_circuit(1, None);
+    summary.biology.signal_peptide = resolved;
+    assert_eq!(
+        classify_chain_conflict_compartment_from_summary(&summary),
+        classify_chain_conflict_compartment(&ch),
+        "HostIncompatibleLeader must maintain 1:1 summary-vs-wire compartment parity"
+    );
+}
+
+#[test]
+fn rca8_compatible_bifurcated_fusion_preserves_cargo_nglyc_sequon() {
+    let mut cargo_with_nglyc = CANONICAL_EGFP.as_bytes().to_vec();
+    cargo_with_nglyc[5] = b'N';
+    cargo_with_nglyc[6] = b'A';
+    cargo_with_nglyc[7] = b'T';
+    let cargo_str = String::from_utf8(cargo_with_nglyc).expect("utf8");
+    let mbp = super::fixtures::CANONICAL_MBP;
+    let fusion_seq = format!("{IGK_LEADER_20}{mbp}GGGGSENLYFQG{cargo_str}");
+    let cargo_offset = IGK_LEADER_20.len() + mbp.len() + "GGGGSENLYFQG".len();
+    let svc = TestVaultBuilder::new()
+        .deep_cluster("GFP_FAM", "P42212", &cargo_str, &[])
+        .build();
+    let fusion_fasta = format!(">IGK_MBP_TEV_GFP\n{fusion_seq}\n");
+    let mut q = ConstructAuditQuery::new(&fusion_fasta);
+    q.intent = ConstructCompartmentIntent::Secreted;
+    q.host = Some(ExpressionHost::Mammalian);
+    let rep = svc.audit_construct(&q).expect("bifurcated IgK-MBP-TEV");
+    let expected_nglyc_start = u16::try_from(cargo_offset + 6).expect("u16");
+    assert!(
+        rep.chains[0]
+            .nglyc_sequon_spans
+            .iter()
+            .any(|s| s.start_1based() == expected_nglyc_start),
+        "bifurcated IgK-MBP-TEV-Cargo must preserve cargo N-glyc sequon at expressed pos {expected_nglyc_start}: {:?}",
+        rep.chains[0].nglyc_sequon_spans
+    );
+}
+
 /// Req 1 (`INV-W14B-MSA-POOL-PARITY-2`): Plain WT `parent=` and bare `sequence=` (including
 /// `His6-TEV`-tagged WT cargo) select identical `AdaptiveShallow20` MSA pooling and report
 /// identical `homolog_count` and `neff`, while mutated `parent + sequence` escalates to `FullAdaptive`.
@@ -238,6 +346,48 @@ fn wave14b_req1_wt_parent_vs_sequence_msa_pool_parity_and_spine_class_key_isolat
     assert_ne!(key_unanchored, key_parented);
 }
 
+fn assert_host_incompatible_leader_report(
+    rep: &ConstructAuditReportDto,
+    label: &str,
+    expected_pos: u16,
+) {
+    assert_coherent(rep, label);
+    assert!(
+        rep.chains[0].has_signal_peptide,
+        "{label}: RCA-8 sequence-intrinsic has_signal_peptide must remain true"
+    );
+    assert_eq!(
+        rep.chains[0].signal_peptide_cleavage_pos,
+        Some(pvault_core::types::ConstructPos1::new(expected_pos).expect("pos")),
+        "{label}: RCA-8 sequence-intrinsic signal_peptide_cleavage_pos must remain preserved"
+    );
+    assert!(
+        rep.has_conflict_code(AuditConflictCode::HostExpressionIncompatibility),
+        "{label}: must emit HOST_EXPRESSION_INCOMPATIBILITY, got {:?}",
+        rep.conflicts
+    );
+    let cp = rep.chains[0]
+        .cleavage_profile
+        .as_ref()
+        .expect("cleavage_profile");
+    assert!(
+        cp.detected_tags.iter().any(|t| t.kind
+            == pvault_core::biophysics::TerminalTagKind::SignalPeptide
+            && t.span.end_1based() == expected_pos),
+        "{label}: RCA-8 detected_tags must retain SignalPeptide span: {:?}",
+        cp.detected_tags
+    );
+    assert_ne!(
+        cp.n_cleavage_mechanism,
+        CleavageMechanism::EndogenousSignalPeptidase,
+        "{label}: incompatible leader must NOT be cleaved as EndogenousSignalPeptidase"
+    );
+    assert!(cp.n_protease_site.is_none() && cp.cleavage_pos.is_none());
+    assert_eq!(cp.mature_span.map(|s| s.start_1based()), Some(1));
+    assert_ne!(rep.novelty_status, ConstructNoveltyStatus::AlreadySolved);
+    assert!(!rep.has_observation_code(AuditObservationCode::PdbAlreadySolved));
+}
+
 /// Req 2 (`INV-W14B-HOST-LEADER-NO-CLEAVE-4`): Host-incompatible canonical leaders (`IgK-GFP` in
 /// `e_coli`, `pelB-GFP` in `mammalian`) emit `HOST_EXPRESSION_INCOMPATIBILITY`, withhold SP
 /// cleavage in `cleavage_profile`, and never fire `PDB_ALREADY_SOLVED` against mature `1GFL_A`.
@@ -255,20 +405,19 @@ fn wave14b_req2_host_incompatible_canonical_leaders_withhold_cleavage_and_alread
         )])
         .build();
 
-    // Unit check on core SSOT predicate.
     assert!(ExpressionLeaderKind::IgK.is_incompatible_with_host(Some(ExpressionHost::EColi)));
     assert!(!ExpressionLeaderKind::IgK.is_incompatible_with_host(Some(ExpressionHost::Mammalian)));
     assert!(ExpressionLeaderKind::PelB.is_incompatible_with_host(Some(ExpressionHost::Mammalian)));
     assert!(!ExpressionLeaderKind::PelB.is_incompatible_with_host(Some(ExpressionHost::EColi)));
     assert!(!ExpressionLeaderKind::IgK.is_incompatible_with_host(None));
 
-    // Incompatible pairs: IgK in EColi and pelB in Mammalian.
-    for (label, leader, host) in [
-        ("IgK_in_ecoli", IGK_LEADER_20, ExpressionHost::EColi),
+    for (label, leader, host, expected_pos) in [
+        ("IgK_in_ecoli", IGK_LEADER_20, ExpressionHost::EColi, 20u16),
         (
             "pelB_in_mammalian",
             PELB_LEADER_22,
             ExpressionHost::Mammalian,
+            22u16,
         ),
     ] {
         let fasta = format!(">{label}\n{leader}{mature_gfp}\n");
@@ -276,39 +425,7 @@ fn wave14b_req2_host_incompatible_canonical_leaders_withhold_cleavage_and_alread
         q.intent = ConstructCompartmentIntent::Secreted;
         q.host = Some(host);
         let rep = svc.audit_construct(&q).expect(label);
-        assert_coherent(&rep, label);
-        assert!(
-            rep.has_conflict_code(AuditConflictCode::HostExpressionIncompatibility),
-            "{label}: must emit HOST_EXPRESSION_INCOMPATIBILITY, got {:?}",
-            rep.conflicts
-        );
-        let cp = rep.chains[0]
-            .cleavage_profile
-            .as_ref()
-            .expect("cleavage_profile");
-        assert_ne!(
-            cp.n_cleavage_mechanism,
-            CleavageMechanism::EndogenousSignalPeptidase,
-            "{label}: incompatible leader must NOT be cleaved as EndogenousSignalPeptidase"
-        );
-        assert!(
-            cp.n_protease_site.is_none(),
-            "{label}: incompatible leader must NOT emit n_protease_site cleavage"
-        );
-        assert_eq!(
-            cp.mature_span.map(|s| s.start_1based()),
-            Some(1),
-            "{label}: mature_span must retain uncleaved leader from pos 1"
-        );
-        assert_ne!(
-            rep.novelty_status,
-            ConstructNoveltyStatus::AlreadySolved,
-            "{label}: uncleaved host-incompatible preprotein must NOT fire AlreadySolved against mature 1GFL_A"
-        );
-        assert!(
-            !rep.has_observation_code(AuditObservationCode::PdbAlreadySolved),
-            "{label}: must NOT emit PDB_ALREADY_SOLVED"
-        );
+        assert_host_incompatible_leader_report(&rep, label, expected_pos);
     }
 
     // Compatible controls: IgK in Mammalian and pelB in EColi cleave normally and preserve AlreadySolved.

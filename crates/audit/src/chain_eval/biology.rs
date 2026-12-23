@@ -982,12 +982,17 @@ impl ResolvedSignalPeptide {
         }
     }
 
+    /// Returns `true` iff a cleavage-competent secretory signal peptide is active in the target
+    /// expression host (`Active` only; `false` when cleavage is withheld for host-incompatible
+    /// canonical leaders, organelle transit conflicts, or `SPase` I cleavage blocks).
     #[inline]
     #[must_use]
     pub(crate) const fn is_active(self) -> bool {
         matches!(self, Self::Active { .. })
     }
 
+    /// Returns the cleavage-active 1-based signal-peptide end coordinate (`Some` strictly for
+    /// `Active`, `None` whenever cleavage is withheld or absent).
     #[inline]
     #[must_use]
     pub(crate) const fn cleavage_pos(self) -> Option<ConstructPos1> {
@@ -997,6 +1002,46 @@ impl ResolvedSignalPeptide {
             | Self::OrganelleTransitConflict { .. }
             | Self::HostIncompatibleLeader { .. }
             | Self::CleavageBlocked { .. } => None,
+        }
+    }
+
+    /// Returns `true` iff the expressed sequence intrinsically encodes a secretory signal peptide
+    /// (`Active` or `HostIncompatibleLeader`), invariant across expression host and compartment
+    /// intent (`INV-W1-PVTOPO-TM-AUTHORITY-3`).
+    #[inline]
+    #[must_use]
+    pub(crate) const fn is_sequence_intrinsic_present(self) -> bool {
+        matches!(
+            self,
+            Self::Active { .. } | Self::HostIncompatibleLeader { .. }
+        )
+    }
+
+    /// Returns the sequence-intrinsic 1-based signal-peptide end coordinate (`Active` or
+    /// `HostIncompatibleLeader`), decoupled from host-dependent SP cleavage withholding.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn sequence_intrinsic_cleavage_pos(self) -> Option<ConstructPos1> {
+        match self {
+            Self::Active { cleavage_pos, .. } => Some(cleavage_pos),
+            Self::HostIncompatibleLeader { raw_span, .. } => Some(raw_span.end()),
+            Self::Absent | Self::OrganelleTransitConflict { .. } | Self::CleavageBlocked { .. } => {
+                None
+            }
+        }
+    }
+
+    /// Returns the fallback sequence-intrinsic signal-peptide span when no `TopologySpanKind::SignalPeptide`
+    /// span is present in `topology_spans`.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn sequence_intrinsic_span(self) -> Option<ConstructSpan1> {
+        match self {
+            Self::Active { cleavage_pos, .. } => Some(ConstructSpan1::prefix_to(cleavage_pos)),
+            Self::HostIncompatibleLeader { raw_span, .. } => Some(raw_span),
+            Self::Absent | Self::OrganelleTransitConflict { .. } | Self::CleavageBlocked { .. } => {
+                None
+            }
         }
     }
 }

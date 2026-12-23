@@ -2908,7 +2908,9 @@ pub(crate) fn build_surface_topology_masks_for_bounds(
         }
         match span.kind {
             TopologySpanKind::SignalPeptide => {
-                excised_mask[start_idx..end_idx].fill(true);
+                if bounds == SurfaceEvalBounds::MaturePostSp {
+                    excised_mask[start_idx..end_idx].fill(true);
+                }
             }
             TopologySpanKind::TransmembraneHelix => {
                 membrane_tm_mask[start_idx..end_idx].fill(true);

@@ -4873,3 +4873,221 @@ fn wave5a_req7b_non_sec_spi_bacterial_leader_skipped_and_controls() {
         "ompa_sec_spi",
     );
 }
+
+#[test]
+fn rca7_project_surface_audit_preserves_chdeym_metal_donors_and_counts_only_cys() {
+    use pvault_core::types::{ConstructPos0, ConstructPos1, ModelAtom, ModelAtomPos1, Pos0};
+
+    // Mn-SOD2-like H/H/D/H quartet plus E, Y, M, C donors and a non-donor A mutation at pos 9.
+    let construct = parse_res("HHDEYMCCAAAAAAAAAAAA");
+    let raw_positions = [1u16, 2, 3, 4, 5, 6, 7, 8, 9, 3]
+        .into_iter()
+        .map(|p| ModelAtomPos1::new(p).expect("atom pos"))
+        .collect::<Vec<_>>();
+    let raw_summary = pvault_3d::SpatialConservationSummaryDto {
+        metal_coordinated_residues: raw_positions,
+        ..pvault_3d::SpatialConservationSummaryDto::empty()
+    };
+
+    // 1. Identity projection
+    let id_proj =
+        crate::projection::AtomConstructProjection::<pvault_core::types::Construct>::identity(
+            construct.len(),
+        );
+    let surf_id = id_proj.project_surface_summary(raw_summary.clone(), &construct);
+    let expected: Vec<ConstructPos1> = [1u16, 2, 3, 4, 5, 6, 7, 8].into_iter().map(cpos).collect();
+    assert_eq!(
+        surf_id.metal_coordinated_residues, expected,
+        "identity projection must preserve all C/H/D/E/Y/M metal donors and drop non-donor A"
+    );
+    assert_eq!(
+        surf_id.metal_coordinated_cysteines_count, 2,
+        "metal_coordinated_cysteines_count must strictly count Residue::C only"
+    );
+
+    // 2. Non-identity projection (shifted by +2 in construct coordinates)
+    let shifted_construct = parse_res("GGHHDEYMCCAAAAAAAAAA");
+    let mut atom_to_construct: Vec<Option<ConstructPos0>> = vec![None; construct.len()];
+    let mut construct_to_atom: Vec<Option<Pos0<ModelAtom>>> = vec![None; shifted_construct.len()];
+    for i in 0..(construct.len() - 2) {
+        atom_to_construct[i] = ConstructPos0::try_from_usize(i + 2);
+        construct_to_atom[i + 2] = Pos0::<ModelAtom>::try_from_usize(i);
+    }
+    let shifted_proj = crate::projection::AtomConstructProjection {
+        construct_to_atom,
+        atom_to_construct,
+        is_identity: false,
+        template_gap_runs: Vec::new(),
+    };
+    let surf_shifted = shifted_proj.project_surface_summary(raw_summary, &shifted_construct);
+    let expected_shifted: Vec<ConstructPos1> =
+        [3u16, 4, 5, 6, 7, 8, 9, 10].into_iter().map(cpos).collect();
+    assert_eq!(
+        surf_shifted.metal_coordinated_residues, expected_shifted,
+        "mapped projection must preserve shifted C/H/D/E/Y/M metal donors and drop non-donor A"
+    );
+    assert_eq!(
+        surf_shifted.metal_coordinated_cysteines_count, 2,
+        "mapped projection must strictly count Residue::C only"
+    );
+}
+
+#[test]
+fn rca3_cofactor_audit_state_variants_and_niche_sizes() {
+    use crate::diagnostics::multimer::{
+        ChainCofactorAuditState, ChainCofactorEvidenceInput, CofactorTemplateAuthority,
+        emit_complex_cofactor_diagnostics,
+    };
+    use crate::structural_model::{ExpPdbCoverageAuthority, TemplateHoloOverlapOutcome};
+
+    assert_eq!(core::mem::size_of::<CofactorTemplateAuthority>(), 1);
+    assert_eq!(core::mem::size_of::<Option<CofactorTemplateAuthority>>(), 1);
+    assert_eq!(core::mem::size_of::<ChainCofactorAuditState>(), 1);
+    assert_eq!(core::mem::size_of::<Option<ChainCofactorAuditState>>(), 1);
+
+    let partial_exp_auth =
+        CofactorTemplateAuthority::from_authority_and_template(ExpPdbCoverageAuthority::None, true);
+    assert_eq!(
+        partial_exp_auth,
+        CofactorTemplateAuthority::ExperimentalNonApoOrLowRes
+    );
+    let partial_state = ChainCofactorAuditState::from_evidence(ChainCofactorEvidenceInput {
+        has_annotations: false,
+        has_excised_active_sites: false,
+        has_ligand_contact_disruptions: false,
+        holo_overlap: TemplateHoloOverlapOutcome::None,
+        template_authority: partial_exp_auth,
+    });
+    assert_eq!(
+        partial_state,
+        ChainCofactorAuditState::ExperimentalNonApoOrLowRes
+    );
+    assert!(!partial_state.has_experimental_apo_authority());
+    let partial_reason = partial_state.skipped_reason().expect("skipped reason");
+    assert!(
+        partial_reason.contains("Experimental PDB template")
+            && !partial_reason.contains("AFDB/predicted"),
+        "experimental non-apo/low-res PDB must never claim AFDB/predicted: {partial_reason}"
+    );
+
+    let pred_auth = CofactorTemplateAuthority::from_authority_and_template(
+        ExpPdbCoverageAuthority::None,
+        false,
+    );
+    assert_eq!(pred_auth, CofactorTemplateAuthority::PredictedOrNo3d);
+    let pred_state = ChainCofactorAuditState::from_evidence(ChainCofactorEvidenceInput {
+        has_annotations: false,
+        has_excised_active_sites: false,
+        has_ligand_contact_disruptions: false,
+        holo_overlap: TemplateHoloOverlapOutcome::None,
+        template_authority: pred_auth,
+    });
+    assert_eq!(pred_state, ChainCofactorAuditState::PredictedOrNo3d);
+    assert!(
+        pred_state
+            .skipped_reason()
+            .expect("predicted reason")
+            .contains("AFDB/predicted or no 3D structure")
+    );
+
+    let mut sink = crate::diagnostics::DiagnosticSink::new();
+    emit_complex_cofactor_diagnostics(&[], &[], &mut sink);
+    let emits = sink.into_emissions();
+    assert_eq!(emits.len(), 1);
+    assert!(
+        emits[0]
+            .as_skipped()
+            .expect("skipped")
+            .reason
+            .contains("AFDB/predicted or no 3D structure")
+    );
+}
+
+#[test]
+fn rca3_cofactor_skipped_wording_experimental_pdb_vs_predicted_end_to_end() {
+    use super::fixtures::{CANONICAL_EGFP, TestVaultBuilder};
+    use pvault_core::types::{CanonicalSpan0, ExperimentalResolution, TaxId};
+
+    let seq = CANONICAL_EGFP;
+    let residues = parse_res(seq);
+    let mk_chain = |acc: &str, src: StructureSource, res_a: f32, frag_len: usize| {
+        let sub_res = residues[..frag_len].to_vec();
+        let atoms = compact_bundle_atoms(&sub_res);
+        let frame = pvault_3d::nerf::AnchoredTorsionFrame::from_cartesian(&sub_res, &atoms, None)
+            .expect("frame");
+        let states_3di = pvault_3d::state3di::extract_3di_sequence(&atoms);
+        pvault_storage::p3d::P3dChainInput {
+            accession: acc.to_owned(),
+            secondary_accession: Some("P42212".to_owned()),
+            description: acc.to_owned(),
+            tax_id: TaxId::new(9606),
+            residues: sub_res,
+            span: CanonicalSpan0::from_raw(0, u16::try_from(frag_len).expect("len")).expect("span"),
+            resolution: ExperimentalResolution::from_angstroms(res_a),
+            source: src,
+            col0_quality_q: 15,
+            col1_worst_quality_q: 15,
+            states_3di,
+            state0_frame: frame,
+            variants: Vec::new(),
+            bound_cofactors: Vec::new(),
+            cofactor_contact_positions: Vec::new(),
+        }
+    };
+
+    for (label, p3d_opt, expect_exp_non_apo) in [
+        (
+            "nmr_pdb",
+            Some(mk_chain("2KQP_A", StructureSource::WwPdb, 0.0, seq.len())),
+            true,
+        ),
+        (
+            "low_res_pdb",
+            Some(mk_chain("7LOW_A", StructureSource::WwPdb, 3.80, seq.len())),
+            true,
+        ),
+        (
+            "partial_cov_exp_pdb",
+            Some(mk_chain("7PRT_A", StructureSource::WwPdb, 1.80, 100)),
+            true,
+        ),
+        (
+            "afdb_predicted",
+            Some(mk_chain(
+                "AF-P42212-F1",
+                StructureSource::AfdbSwissProt,
+                0.0,
+                seq.len(),
+            )),
+            false,
+        ),
+        ("no_3d", None, false),
+    ] {
+        let mut builder = TestVaultBuilder::new().deep_cluster("GFP_FAM", "P42212", seq, &[]);
+        if let Some(ch) = p3d_opt {
+            builder = builder.p3d_chains([ch]);
+        }
+        let svc = builder.build();
+        let rep = audit_fasta(&svc, &format!(">{label}\n{seq}\n"));
+        assert_coherent(&rep, label);
+        let skip = rep
+            .skipped
+            .iter()
+            .find(|s| s.code == AuditSkippedCode::CofactorCheckSkipped)
+            .unwrap_or_else(|| panic!("{label}: expected COFACTOR_CHECK_SKIPPED"));
+        if expect_exp_non_apo {
+            assert!(
+                skip.reason.contains("Experimental PDB template")
+                    && !skip.reason.contains("AFDB/predicted"),
+                "{label}: experimental PDB must not falsely claim AFDB/predicted: {}",
+                skip.reason
+            );
+        } else {
+            assert!(
+                skip.reason.contains("AFDB/predicted or no 3D structure"),
+                "{label}: predicted/no-3D must retain AFDB/no-3D wording: {}",
+                skip.reason
+            );
+        }
+    }
+}

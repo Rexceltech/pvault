@@ -90,7 +90,7 @@ fn wave9b_a1_a8_epistemic_ledger_cofactor_authority_host_and_partial_3d() {
     let mut sink_unver = crate::diagnostics::DiagnosticSink::new();
     emit_complex_cofactor_diagnostics(
         &[],
-        &[(1, ChainCofactorAuditState::UnverifiedOrPredicted)],
+        &[(1, ChainCofactorAuditState::PredictedOrNo3d)],
         &mut sink_unver,
     );
     let unver_skips: Vec<_> = sink_unver
@@ -103,7 +103,7 @@ fn wave9b_a1_a8_epistemic_ledger_cofactor_authority_host_and_partial_3d() {
         unver_skips[0]
             .reason
             .contains("No experimental holo-3D ligand or prosthetic metal/redox motif detected"),
-        "UnverifiedOrPredicted must use distinct unverified wording: {}",
+        "PredictedOrNo3d must use distinct unverified wording: {}",
         unver_skips[0].reason
     );
 

@@ -1280,6 +1280,77 @@ proptest! {
             }
         }
     }
+
+    /// Property Test #3c (`RCA-8`, `INV-W1-PVTOPO-TM-AUTHORITY-3`, `INV-W14B-HOST-LEADER-NO-CLEAVE-4`):
+    /// Canonical recombinant leaders (`pelB-GFP`, `IgK-GFP`) MUST preserve strictly host- and
+    /// intent-invariant `has_signal_peptide`, `signal_peptide_cleavage_pos`, and
+    /// `detected_tags` `SignalPeptide` span across `(host ∈ {None, EColi, Mammalian, Yeast}) ×
+    /// (intent ∈ {Cytosolic, Secreted, Membrane})`, while strictly withholding cleavage on
+    /// host-incompatible secreted/membrane combinations.
+    #[test]
+    fn proptest_rca8_host_and_intent_invariant_canonical_leader_topology(
+        leader_idx in 0usize..2,
+        host_idx in 0usize..4,
+        intent_idx in 0usize..3,
+    ) {
+        use pvault_core::biophysics::{CleavageMechanism, ExpressionHost, TerminalTagKind};
+        const HOSTS: [Option<ExpressionHost>; 4] = [
+            None,
+            Some(ExpressionHost::EColi),
+            Some(ExpressionHost::Mammalian),
+            Some(ExpressionHost::Yeast),
+        ];
+        const LEADERS: [(&str, u16, ExpressionHost); 2] = [
+            ("MKYLLPTAAAGLLLLAAQPAMA", 22, ExpressionHost::EColi),
+            ("METDTLLLWVLLLWVPGSTG", 20, ExpressionHost::Mammalian),
+        ];
+
+        const EGFP_CARGO: &str = concat!(
+            "MVSKGEELFTGVVPILVELDGDVNGHKFSVSGEGEGDATYGKLTLKFICTTGKLPVPWPTLVTTLTYGVQCFSRYPDHMK",
+            "QHDFFKSAMPEGYVQERTIFFKDDGNYKTRAEVKFEGDTLVNRIELKGIDFKEDGNILGHKLEYNYNSHNVYIMADKQKN",
+            "GIKVNFKIRHNIEDGSVQLADHYQQNTPIGDGPVLLPDNHYLSTQSALSKDPNEKRDHMVLLEFVTAAGITLGMDELYK"
+        );
+
+        let f = fixture();
+        let (leader_seq, expected_end, native_host) = LEADERS[leader_idx];
+        let full_seq = format!("{leader_seq}{EGFP_CARGO}");
+        let host = HOSTS[host_idx];
+        let intent = ALL_INTENTS[intent_idx];
+
+        let mut q = ConstructAuditQuery::new(&full_seq);
+        q.host = host;
+        q.intent = intent;
+        let rep = f.service.audit_construct(&q).expect("audit succeeds");
+        let ch = &rep.chains[0];
+        let cp = ch.cleavage_profile.as_ref().expect("cleavage_profile");
+
+        prop_assert!(ch.has_signal_peptide);
+        prop_assert_eq!(
+            ch.signal_peptide_cleavage_pos.map(pvault_core::types::Pos1::get),
+            Some(expected_end)
+        );
+        prop_assert!(
+            cp.detected_tags
+                .iter()
+                .any(|t| t.kind == TerminalTagKind::SignalPeptide
+                    && t.span.end_1based() == expected_end)
+        );
+        let is_host_incompatible = host.is_some_and(|h| h != native_host);
+        if is_host_incompatible
+            && matches!(
+                intent,
+                ConstructCompartmentIntent::Secreted | ConstructCompartmentIntent::Membrane
+            )
+        {
+            prop_assert_eq!(cp.mature_span.map(|s| s.start_1based()), Some(1));
+            prop_assert_ne!(
+                cp.n_cleavage_mechanism,
+                CleavageMechanism::EndogenousSignalPeptidase
+            );
+            prop_assert!(cp.n_protease_site.is_none());
+            prop_assert!(cp.cleavage_pos.is_none());
+        }
+    }
 }
 
 /// Property Test #3b (`INV-W1-PVTOPO-TM-AUTHORITY-3`):

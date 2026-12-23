@@ -13,7 +13,8 @@ use crate::chain_eval::{
     reconcile_single_construct_structural_guards_core,
 };
 use crate::diagnostics::multimer::{
-    ChainCofactorAuditState, ChainCofactorEvidenceInput, emit_complex_cofactor_diagnostics,
+    ChainCofactorAuditState, ChainCofactorEvidenceInput, CofactorTemplateAuthority,
+    emit_complex_cofactor_diagnostics,
 };
 use crate::diagnostics::{
     AuditConflictCode, AuditObservationCode, AuditSkippedCode, AuditedSlice, DiagnosticSink,
@@ -24,8 +25,7 @@ use crate::fasta_input::{RawToExpressedCoordMap, parse_audit_chains_tolerant};
 use crate::projection::AtomConstructProjection;
 use crate::structural_model::{
     ChainStructuralModel, Domain3dModality, DomainResidueMap, DomainTopologySpan,
-    ExcisedDisulfidePartnerEntry, ExpPdbCoverageAuthority, ProjectedDomain3d,
-    TemplateHoloOverlapOutcome,
+    ExcisedDisulfidePartnerEntry, ProjectedDomain3d, TemplateHoloOverlapOutcome,
 };
 use crate::surface_and_rescue::{AfdbDisorderTrack, evaluate_nmr_afdb_idp_crosscheck};
 use crate::tests::fixtures::{
@@ -209,17 +209,17 @@ proptest! {
             1 => TemplateHoloOverlapOutcome::NonOverlappingTruncated,
             _ => TemplateHoloOverlapOutcome::OverlappingVettedOut,
         };
-        let exp_pdb_authority = if high_res_apo {
-            ExpPdbCoverageAuthority::HighResApoAuthority
+        let template_authority = if high_res_apo {
+            CofactorTemplateAuthority::ExperimentalHighResApo
         } else {
-            ExpPdbCoverageAuthority::None
+            CofactorTemplateAuthority::PredictedOrNo3d
         };
         let state = ChainCofactorAuditState::from_evidence(ChainCofactorEvidenceInput {
             has_annotations,
             has_excised_active_sites: has_excised,
             has_ligand_contact_disruptions: false,
             holo_overlap,
-            exp_pdb_authority,
+            template_authority,
         });
         let expect_truncated = !has_annotations
             && !has_excised
@@ -461,7 +461,7 @@ fn wave13_a3_and_a4_holo_overlap_multimer_host_parity_and_a12_edge_cases() {
         has_excised_active_sites: false,
         has_ligand_contact_disruptions: false,
         holo_overlap: TemplateHoloOverlapOutcome::OverlappingVettedOut,
-        exp_pdb_authority: ExpPdbCoverageAuthority::HighResApoAuthority,
+        template_authority: CofactorTemplateAuthority::ExperimentalHighResApo,
     });
     assert_eq!(state_hsa, ChainCofactorAuditState::ExperimentalHighResApo);
 

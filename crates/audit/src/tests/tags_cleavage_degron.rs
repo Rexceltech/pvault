@@ -2356,6 +2356,76 @@ const CANONICAL_LEADER_MATRIX: [(
     ),
 ];
 
+fn assert_canonical_leader_matrix_cell(
+    rep: &ConstructAuditReportDto,
+    name: &str,
+    expected_kind: pvault_core::biophysics::ExpressionLeaderKind,
+    expected_end: u16,
+    host: Option<ExpressionHost>,
+    intent: ConstructCompartmentIntent,
+) {
+    let cp = rep.chains[0].cp();
+    assert_eq!(
+        cp.canonical_leader,
+        Some(expected_kind),
+        "{name} ({host:?}, {intent:?}) canonical_leader"
+    );
+    assert!(
+        rep.chains[0].has_signal_peptide,
+        "{name} ({host:?}, {intent:?}) RCA-8 sequence-intrinsic has_signal_peptide must stay true"
+    );
+    assert_eq!(
+        rep.chains[0].signal_peptide_cleavage_pos,
+        Some(cpos(expected_end)),
+        "{name} ({host:?}, {intent:?}) RCA-8 sequence-intrinsic signal_peptide_cleavage_pos must stay invariant"
+    );
+    assert!(
+        cp.detected_tags.iter().any(|t| {
+            t.kind == TerminalTagKind::SignalPeptide && t.span.end_1based() == expected_end
+        }),
+        "{name} ({host:?}, {intent:?}) RCA-8 detected_tags must retain SignalPeptide: {:?}",
+        cp.detected_tags
+    );
+    let diags = rep.all_diagnostics();
+    let is_mismatched = host.is_some_and(|h| h != expected_kind.expected_host());
+    if intent == ConstructCompartmentIntent::Cytosolic {
+        assert_has_code(
+            &diags,
+            AuditConflictCode::SignalPeptideInCytosolic,
+            &format!("{name}/{host:?}/cytosolic"),
+        );
+    }
+    if is_mismatched {
+        assert_has_code(
+            &diags,
+            AuditConflictCode::HostExpressionIncompatibility,
+            &format!("{name}/{host:?}/{intent:?} mismatch"),
+        );
+    } else {
+        assert_no_code(
+            &diags,
+            AuditConflictCode::HostExpressionIncompatibility,
+            &format!("{name}/{host:?}/{intent:?} compatible"),
+        );
+    }
+    if intent != ConstructCompartmentIntent::Cytosolic {
+        if is_mismatched {
+            assert!(
+                cp.n_protease_site.is_none() && cp.cleavage_pos.is_none(),
+                "{name} ({host:?}, {intent:?}) mismatched leader must NOT cleave (got site={:?}, pos={:?})",
+                cp.n_protease_site,
+                cp.cleavage_pos
+            );
+        } else {
+            assert_eq!(
+                cp.n_protease_site.as_deref(),
+                Some(expected_kind.cleavage_mechanism_label()),
+                "{name} ({host:?}, {intent:?}) cleavage mechanism label"
+            );
+        }
+    }
+}
+
 #[test]
 fn exhaustive_8_canonical_leaders_by_5_hosts_by_3_intents_matrix() {
     const HOSTS: [Option<ExpressionHost>; 5] = [
@@ -2375,7 +2445,7 @@ fn exhaustive_8_canonical_leaders_by_5_hosts_by_3_intents_matrix() {
         .single_seq_cluster("Clean_Fam", "CLN", CANONICAL_LEADER_MATRIX_CARGO)
         .build();
 
-    for (name, leader_seq, expected_kind, _expected_end) in CANONICAL_LEADER_MATRIX {
+    for (name, leader_seq, expected_kind, expected_end) in CANONICAL_LEADER_MATRIX {
         let fasta = format!(">{name}_cargo\n{leader_seq}{CANONICAL_LEADER_MATRIX_CARGO}\n");
         for host in HOSTS {
             for intent in INTENTS {
@@ -2385,67 +2455,14 @@ fn exhaustive_8_canonical_leaders_by_5_hosts_by_3_intents_matrix() {
                 let rep = svc
                     .audit_construct(&q)
                     .expect("audit leader x host x intent");
-                let cp = rep.chains[0].cp();
-                assert_eq!(
-                    cp.canonical_leader,
-                    Some(expected_kind),
-                    "{name} ({host:?}, {intent:?}) canonical_leader"
+                assert_canonical_leader_matrix_cell(
+                    &rep,
+                    name,
+                    expected_kind,
+                    expected_end,
+                    host,
+                    intent,
                 );
-                let diags = rep.all_diagnostics();
-                let is_mismatched = host.is_some_and(|h| h != expected_kind.expected_host());
-                if intent == ConstructCompartmentIntent::Cytosolic {
-                    assert_has_code(
-                        &diags,
-                        AuditConflictCode::SignalPeptideInCytosolic,
-                        &format!("{name}/{host:?}/cytosolic"),
-                    );
-                    if is_mismatched {
-                        assert_has_code(
-                            &diags,
-                            AuditConflictCode::HostExpressionIncompatibility,
-                            &format!("{name}/{host:?}/cytosolic mismatch"),
-                        );
-                    } else {
-                        assert_no_code(
-                            &diags,
-                            AuditConflictCode::HostExpressionIncompatibility,
-                            &format!("{name}/{host:?}/cytosolic compatible"),
-                        );
-                    }
-                } else if is_mismatched {
-                    assert_has_code(
-                        &diags,
-                        AuditConflictCode::HostExpressionIncompatibility,
-                        &format!("{name}/{host:?}/{intent:?} mismatch"),
-                    );
-                } else {
-                    assert!(rep.chains[0].has_signal_peptide);
-                    assert_no_code(
-                        &diags,
-                        AuditConflictCode::HostExpressionIncompatibility,
-                        &format!("{name}/{host:?}/{intent:?} compatible"),
-                    );
-                }
-
-                // INV-W14B-HOST-LEADER-NO-CLEAVE-4: host-incompatible canonical leaders withhold
-                // SP cleavage completely (`n_protease_site == None && cleavage_pos == None`),
-                // while compatible leaders report their canonical mechanism (Kex2/Ste13 for MFα).
-                if intent != ConstructCompartmentIntent::Cytosolic {
-                    if is_mismatched {
-                        assert!(
-                            cp.n_protease_site.is_none() && cp.cleavage_pos.is_none(),
-                            "{name} ({host:?}, {intent:?}) mismatched leader must NOT cleave (got site={:?}, pos={:?})",
-                            cp.n_protease_site,
-                            cp.cleavage_pos
-                        );
-                    } else {
-                        assert_eq!(
-                            cp.n_protease_site.as_deref(),
-                            Some(expected_kind.cleavage_mechanism_label()),
-                            "{name} ({host:?}, {intent:?}) cleavage mechanism label"
-                        );
-                    }
-                }
             }
         }
     }

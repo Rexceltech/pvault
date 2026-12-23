@@ -1151,17 +1151,17 @@ fn clear_active_sp_cleavage_state(
     }
 }
 
-/// Stage-1 host-incompatible canonical leader SSOT guard (`INV-W14B-HOST-LEADER-NO-CLEAVE-4`):
-/// under `Secreted | Membrane` intent with an explicit host incompatible with a detected canonical
-/// recombinant leader (`IgK` in `e_coli`, `pelB` in `mammalian`, `MFα` outside `yeast`, etc.),
-/// withholds SP cleavage (`ResolvedSignalPeptide::HostIncompatibleLeader`) while leaving
-/// `clamp_policy` intact so `CleavageEvalOptions::host` preserves `canonical_leader` metadata.
+/// Stage-1 host-incompatible canonical leader SSOT guard (`INV-W14B-HOST-LEADER-NO-CLEAVE-4`,
+/// `INV-W1-PVTOPO-TM-AUTHORITY-3`): under `Secreted | Membrane` intent with an explicit host
+/// incompatible with a detected canonical recombinant leader (`IgK` in `e_coli`, `pelB` in
+/// `mammalian`, `MFα` outside `yeast`, etc.), withholds SP cleavage
+/// (`ResolvedSignalPeptide::HostIncompatibleLeader`) while preserving sequence-intrinsic
+/// `topology_spans`, `signal_peptide_cleavage_pos`, `expressed_sp_ctx`, and `clamp_policy` so
+/// topology metadata and `detected_tags` remain strictly host- and intent-invariant.
 fn apply_host_incompatible_canonical_leader_guard(
     input: &SingleChainAuditInput<'_>,
     clamp_policy: PredictedSpClampPolicy,
     sp_state: &mut Stage1SpMutState<'_>,
-    topology_spans: &mut Vec<TopologySpanDto>,
-    signal_peptide_cleavage_pos: &mut Option<ConstructPos1>,
 ) {
     let Some(host) = input.query.host else {
         return;
@@ -1204,13 +1204,6 @@ fn apply_host_incompatible_canonical_leader_guard(
     };
     *sp_state.resolved_sp = ResolvedSignalPeptide::HostIncompatibleLeader { leader, raw_span };
     sp_state.bio.has_signal_peptide = false;
-    topology_spans.retain(|ts| ts.kind != TopologySpanKind::SignalPeptide);
-    *signal_peptide_cleavage_pos = None;
-    if let Some(ctx) = sp_state.expressed_sp_ctx.as_mut() {
-        ctx.origin = ExpressedSpOrigin::None;
-        ctx.cleavage_pos = None;
-        ctx.topology_span = None;
-    }
 }
 
 fn apply_organelle_transit_guard(
@@ -1540,13 +1533,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             signal_peptide_cleavage_pos,
             clamp_policy,
         );
-        apply_host_incompatible_canonical_leader_guard(
-            input,
-            *clamp_policy,
-            sp_state,
-            topology_spans,
-            signal_peptide_cleavage_pos,
-        );
+        apply_host_incompatible_canonical_leader_guard(input, *clamp_policy, sp_state);
         self.apply_spase_i_cleavage_block_guard(
             input,
             annotations,
@@ -1965,7 +1952,7 @@ enum BifurcatedDomainsState {
 impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     fn evaluate_domains_motifs_in_frame(
         input: &SingleChainAuditInput<'_>,
-        bio: &BiophysicsSummaryDto,
+        (bio, resolved_sp): (&BiophysicsSummaryDto, ResolvedSignalPeptide),
         cleavage_profile: &CleavageMatureProfileDto,
         (stage2, stage3): (&mut ChainHomologyStage2, &mut ChainStructureStage3),
         raw_membrane_n_term_topology: MembraneNTermTopology,
@@ -1976,11 +1963,17 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     ) {
         let final_pdom = std::mem::take(&mut stage3.final_pdom);
         let raw_cofactor_hints = stage2.anchor.take_raw_cofactor_hints();
+        let sp_is_active = resolved_sp.is_active();
+        let mut motif_bio = *bio;
+        motif_bio.has_signal_peptide = sp_is_active;
+        let frame_active_sp_pos = sp_is_active
+            .then_some(stage3.signal_peptide_cleavage_pos)
+            .flatten();
         Self::evaluate_chain_domains_and_motifs(
             input,
-            bio,
+            &motif_bio,
             (
-                stage3.signal_peptide_cleavage_pos,
+                frame_active_sp_pos,
                 &stage3.topology_spans,
                 cleavage_profile,
             ),
@@ -2001,12 +1994,10 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         if !stage1.frame.is_bifurcated() {
             return BifurcatedDomainsState::PendingNonFusion;
         }
-        let mut cargo_bio_for_motifs = stage1.bio;
-        cargo_bio_for_motifs.has_signal_peptide = stage1.resolved_sp.is_active();
         let (mut domains_and_linkers, mut motifs, ig_class) =
             Self::evaluate_domains_motifs_in_frame(
                 input,
-                &cargo_bio_for_motifs,
+                (&stage1.bio, stage1.resolved_sp),
                 &stage1.cargo_cleavage_profile,
                 (stage2, stage3),
                 raw_membrane_n_term_topology,
@@ -2053,7 +2044,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             }
             BifurcatedDomainsState::PendingNonFusion => Self::evaluate_domains_motifs_in_frame(
                 input,
-                &stage1.bio,
+                (&stage1.bio, stage1.resolved_sp),
                 cleavage_profile,
                 (stage2, stage3),
                 raw_membrane_n_term_topology,
@@ -2972,7 +2963,7 @@ fn reconcile_single_construct_structural_guards(
     };
     let parent_fitness_3d = stage2.parent_fitness_3d.as_deref();
     let redox_ctx = holo_propagate::SecretoryRedoxContext::from_has_signal_peptide(
-        stage1.bio.has_signal_peptide,
+        stage1.resolved_sp.is_active(),
     );
     let FitnessEvalOutcome::Scored {
         summary,
@@ -3850,6 +3841,20 @@ pub(crate) fn reconcile_rebased_expressed_sp(
     let Some(sp_ctx) = expressed_sp_ctx else {
         return;
     };
+    if matches!(
+        *resolved_sp,
+        ResolvedSignalPeptide::HostIncompatibleLeader { .. }
+            | ResolvedSignalPeptide::OrganelleTransitConflict { .. }
+            | ResolvedSignalPeptide::CleavageBlocked { .. }
+    ) {
+        bio.has_signal_peptide = false;
+        let rebased_tm = topology_spans
+            .iter()
+            .filter(|ts| ts.kind == TopologySpanKind::TransmembraneHelix)
+            .count();
+        bio.tm_helices = u8::try_from(rebased_tm).unwrap_or(u8::MAX);
+        return;
+    }
     if sp_ctx.has_signal_peptide() {
         bio.has_signal_peptide = true;
         let rebased_tm = topology_spans
@@ -3886,11 +3891,11 @@ fn sync_rebased_sp_tag_into_cleavage(
     cleavage_profile
         .detected_tags
         .retain(|t| t.kind != pvault_core::biophysics::TerminalTagKind::SignalPeptide);
-    if let ResolvedSignalPeptide::Active { cleavage_pos, .. } = resolved_sp {
+    if let Some(fallback_span) = resolved_sp.sequence_intrinsic_span() {
         let sp_span = topology_spans
             .iter()
             .find(|ts| ts.kind == TopologySpanKind::SignalPeptide)
-            .map_or_else(|| ConstructSpan1::prefix_to(cleavage_pos), |ts| ts.span);
+            .map_or(fallback_span, |ts| ts.span);
         cleavage_profile
             .detected_tags
             .push(pvault_core::biophysics::DetectedTerminalTagDto {
@@ -4325,6 +4330,11 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             self.resolve_stage3_pdom_and_topology(input, stage1, stage2, &admitted.domains);
         let topology_spans = stage1.topology_spans.clone();
         let signal_peptide_cleavage_pos = stage1.signal_peptide_cleavage_pos;
+        let active_stage3_sp_pos = stage1
+            .resolved_sp
+            .is_active()
+            .then_some(signal_peptide_cleavage_pos)
+            .flatten();
 
         // Stage 3.3: Unified `0..=N` factual 3D surface, holo-cofactor & cysteine redox.
         let unified = self.evaluate_chain_domains_surface_and_rescue(
@@ -4333,7 +4343,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 construct_slice: chain_slice,
                 spine,
                 topology_spans: &topology_spans,
-                signal_peptide_cleavage_pos,
+                signal_peptide_cleavage_pos: active_stage3_sp_pos,
                 has_signal_peptide: stage1.resolved_sp.is_active(),
                 active_mature_span: stage1.cargo_cleavage_profile.mature_span,
                 labeled_domains: &final_pdom.spans,

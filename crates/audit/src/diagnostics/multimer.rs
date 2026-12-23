@@ -225,6 +225,43 @@ fn emit_cofactor_bucket_observation(spec: CofactorBucketEmitSpec, sink: &mut Dia
     );
 }
 
+/// Closed 1-byte experimental 3D template authority for cofactor abstention classification,
+/// making illegal `ExperimentalHighResApo && !experimental` unrepresentable at compile time.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum CofactorTemplateAuthority {
+    /// Zero experimental PDB templates on the chain (AFDB/ESMFold predicted or no 3D structure).
+    #[default]
+    PredictedOrNo3d = 1,
+    /// At least one experimental PDB template is present without high-resolution apo-negative
+    /// authority (NMR, resolution `> 3.00 Å`, partial `< 70%` coverage, or ligand-occupied
+    /// without high-res apo sibling corroboration).
+    ExperimentalNonApoOrLowRes = 2,
+    /// Full-coverage (`>= 70%` mature) high-resolution (`<= 3.00 Å`) unoccupied apo experimental
+    /// crystal authority (direct or sibling-corroborated).
+    ExperimentalHighResApo = 3,
+}
+
+const _: () = assert!(core::mem::size_of::<CofactorTemplateAuthority>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<CofactorTemplateAuthority>>() == 1);
+
+impl CofactorTemplateAuthority {
+    #[inline]
+    #[must_use]
+    pub(crate) const fn from_authority_and_template(
+        exp_pdb_authority: crate::structural_model::ExpPdbCoverageAuthority,
+        has_experimental_template: bool,
+    ) -> Self {
+        if exp_pdb_authority.has_high_res_apo_authority() {
+            Self::ExperimentalHighResApo
+        } else if has_experimental_template || exp_pdb_authority.is_experimental() {
+            Self::ExperimentalNonApoOrLowRes
+        } else {
+            Self::PredictedOrNo3d
+        }
+    }
+}
+
 /// Closed 1-byte per-chain cofactor audit state replacing complex-wide bool-OR flattening
 /// (`INV-W12-COFACTOR-SSOT-1`, `INV-W9-SKIPPED-BIJECTION-2`, `INV-C6`).
 #[repr(u8)]
@@ -243,13 +280,17 @@ pub(crate) enum ChainCofactorAuditState {
     /// corroborated by an unoccupied high-res sibling PDB entry) observed 0 biological cofactors
     /// (`partial`: transient/weak reversible substrates cannot be ruled out).
     ExperimentalHighResApo = 4,
-    /// No high-resolution unoccupied experimental apo template was available (`not_evaluated`).
+    /// Experimental PDB template present without high-resolution apo-negative authority (NMR,
+    /// resolution `> 3.00 Å`, partial `< 70%` coverage, or non-cofactor/low-occupancy ligand
+    /// without high-res apo corroboration); transient or unmodeled cofactors cannot be ruled out.
+    ExperimentalNonApoOrLowRes = 5,
+    /// No experimental 3D template was available (AFDB/predicted or no 3D structure; `not_evaluated`).
     #[default]
-    UnverifiedOrPredicted = 5,
+    PredictedOrNo3d = 6,
     /// Chain emitted `LIGAND_CONTACT_DISRUPTED` on a primary-template catalytic ligand/nucleotide
     /// or `MG` pocket; suppresses contradictory `COFACTOR_CHECK_SKIPPED` so
     /// `audit_checks.cofactors_and_metals` resolves cleanly to `Observation` (`INV-C6`).
-    LigandContactDisrupted = 6,
+    LigandContactDisrupted = 7,
 }
 
 const _: () = assert!(core::mem::size_of::<ChainCofactorAuditState>() == 1);
@@ -262,7 +303,7 @@ pub(crate) struct ChainCofactorEvidenceInput {
     pub(crate) has_excised_active_sites: bool,
     pub(crate) has_ligand_contact_disruptions: bool,
     pub(crate) holo_overlap: crate::structural_model::TemplateHoloOverlapOutcome,
-    pub(crate) exp_pdb_authority: crate::structural_model::ExpPdbCoverageAuthority,
+    pub(crate) template_authority: CofactorTemplateAuthority,
 }
 
 impl ChainCofactorAuditState {
@@ -280,10 +321,14 @@ impl ChainCofactorAuditState {
             crate::structural_model::TemplateHoloOverlapOutcome::NonOverlappingTruncated
         ) {
             Self::TruncatedHoloTemplate
-        } else if inp.exp_pdb_authority.has_high_res_apo_authority() {
-            Self::ExperimentalHighResApo
         } else {
-            Self::UnverifiedOrPredicted
+            match inp.template_authority {
+                CofactorTemplateAuthority::ExperimentalHighResApo => Self::ExperimentalHighResApo,
+                CofactorTemplateAuthority::ExperimentalNonApoOrLowRes => {
+                    Self::ExperimentalNonApoOrLowRes
+                }
+                CofactorTemplateAuthority::PredictedOrNo3d => Self::PredictedOrNo3d,
+            }
         }
     }
 
@@ -306,7 +351,10 @@ impl ChainCofactorAuditState {
             Self::ExperimentalHighResApo => Some(
                 "Experimental high-resolution apo crystal template (<= 3.00 Å) observed 0 BioLiP2-filtered biological cofactors or vetted metals and no 1D cofactor motif; transient/weak reversible substrates or unmodeled ligands cannot be ruled out.",
             ),
-            Self::UnverifiedOrPredicted => Some(
+            Self::ExperimentalNonApoOrLowRes => Some(
+                "Experimental PDB template observed 0 BioLiP2-filtered biological cofactors or vetted metals and no 1D cofactor motif, but lacks high-resolution apo-negative authority (e.g., NMR, resolution > 3.00 Å, partial coverage, or non-cofactor/low-occupancy ligand without high-res apo corroboration); transient or unmodeled cofactors cannot be ruled out.",
+            ),
+            Self::PredictedOrNo3d => Some(
                 "No experimental holo-3D ligand or prosthetic metal/redox motif detected (AFDB/predicted or no 3D structure); transient NTP/Mg2+ or catalytic cofactor sites (e.g., Walker-A / nucleases) require an experimental holo structure to evaluate.",
             ),
         }
@@ -330,8 +378,7 @@ pub(crate) fn emit_complex_cofactor_diagnostics(
     match chain_states {
         [] => {
             if !has_biological
-                && let Some(reason) =
-                    ChainCofactorAuditState::UnverifiedOrPredicted.skipped_reason()
+                && let Some(reason) = ChainCofactorAuditState::PredictedOrNo3d.skipped_reason()
             {
                 sink.emit_skipped_complex(AuditSkippedCode::CofactorCheckSkipped, reason);
             }

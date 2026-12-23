@@ -533,9 +533,7 @@ pub fn finalize_dms_single_mutant_spectrum(
                 site_counts.push((site_key, 1));
             }
         }
-        let mut top_entry = entry.clone();
-        top_entry.rank = (top_single_mutants.len() + 1) as u16;
-        top_single_mutants.push(top_entry);
+        top_single_mutants.push(entry.clone());
     }
 
     FinalizedDmsSpectrum {
@@ -702,6 +700,29 @@ mod dms_scan_tests {
             mk(pos2, 'G', f32::NAN),
             mk(pos2, 'S', f32::INFINITY),
         ];
+        let spectrum = finalize_dms_single_mutant_spectrum(mixed.clone(), 16);
+        assert_eq!(
+            spectrum
+                .top_single_mutants
+                .iter()
+                .map(|e| (e.rank, e.mutation_code.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                (1, "L10A"),
+                (2, "L10V"),
+                (3, "L10I"),
+                (7, "L11D"),
+                (8, "L11E"),
+            ]
+        );
+        for entry in &spectrum.top_single_mutants {
+            assert_eq!(
+                spectrum.all_single_mutants[usize::from(entry.rank - 1)],
+                *entry,
+                "top_single_mutants entry must match all_single_mutants[rank - 1] 1:1"
+            );
+        }
+
         sort_truncate_and_rank_dms_singles(&mut mixed, 16);
         assert_eq!(mixed.len(), 5);
         assert_eq!(
@@ -732,8 +753,8 @@ mod dms_scan_tests {
                 (1, "L10A"),
                 (2, "L10V"),
                 (3, "L10I"),
-                (4, "L11D"),
-                (5, "L11E"),
+                (7, "L11D"),
+                (8, "L11E"),
             ]
         );
 

@@ -1469,6 +1469,11 @@ impl PairHopfieldScratch {
     }
 }
 
+/// Minimum calibrated double-mutant fitness in bits (`-1.0`, matching
+/// [`pvault_core::epistasis::MutationalEffectClass::NearlyNeutral`]) required for a positively
+/// epistatic mutant pair to be surfaced as compensatory (`RCA-9a`).
+const COMPENSATORY_PAIR_MIN_TOTAL_BITS: f64 = -1.0;
+
 fn best_compensatory_pair_for_edge(
     landscape: &PvvepProteinLandscape,
     i: usize,
@@ -1510,7 +1515,9 @@ fn best_compensatory_pair_for_edge(
                 continue;
             }
             let total = ai + bj + epi;
-            if !total.is_finite() {
+            if !total.is_finite()
+                || total * core::f64::consts::LOG2_E < COMPENSATORY_PAIR_MIN_TOTAL_BITS
+            {
                 continue;
             }
             #[expect(
@@ -4548,6 +4555,74 @@ mod tests {
             score_subs_on_landscape_nats(&win_landscape, &[(30 - ws, Residue::V.as_u8())])
                 .is_none(),
             "unbacked template_mismatch site on windowed Struct3dOnly landscape must abstain"
+        );
+    }
+
+    #[test]
+    fn rca9a_compensatory_pair_viability_gate_rejects_lethal_and_selects_viable() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let model = load_synthetic_pvvep08_model(tmp.path());
+        let ctx = VepDriverContext::<LocalMmapStorage>::standalone(&model, None);
+        let seq: Vec<Residue> =
+            "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVKALPDAQFEVVHSLAKWKRQQIAA"
+                .bytes()
+                .map(|b| Residue::from_ascii(b).expect("canonical"))
+                .collect();
+        let p3d = make_synthetic_p3d_with_disulfide_and_zn(&seq);
+        let target = ResolvedVepTarget {
+            label: "RCA9A".to_owned(),
+            residues: seq.clone(),
+            p3d: Some(Arc::new(p3d)),
+            primary_cluster_id: None,
+            pinned_seq_id: None,
+        };
+        let mut cache = ChainVepCache::with_p3d_and_policy(
+            None,
+            None,
+            AssemblyPartnerFilter::ExcludeCrossSpeciesPartners,
+        );
+        let mut landscape =
+            build_window_landscape(&ctx, &target, 0, seq.len(), &seq, None, &mut cache)
+                .expect("landscape");
+
+        // Clear Hopfield rank contributions and set deterministic single-mutant energies
+        // at edge (0, 1) (wt_0 = M = 10, wt_1 = K = 8).
+        landscape.fused.evo = None;
+        landscape.fused.fused_single_de_nats[0] = [-10.0; NUM_AA_CHANNELS];
+        landscape.fused.fused_single_de_nats[1] = [-10.0; NUM_AA_CHANNELS];
+        let wt0 = usize::from(landscape.wt_aa[0]);
+        let wt1 = usize::from(landscape.wt_aa[1]);
+        landscape.fused.fused_single_de_nats[0][wt0] = 0.0;
+        landscape.fused.fused_single_de_nats[1][wt1] = 0.0;
+
+        // Pair (a=0, b=0): lethal double-mutant (~-13.0 bits) despite strong +4.0 nat epistasis.
+        landscape.fused.fused_single_de_nats[0][0] = -6.5;
+        landscape.fused.fused_single_de_nats[1][0] = -6.5;
+        let mut mat_lethal_only = [0.0_f32; 400];
+        mat_lethal_only[0] = 4.0; // epi = +4.0 nats, total = -9.0 nats = -12.98 bits < -1.0
+        assert!(
+            best_compensatory_pair_for_edge(&landscape, 0, 1, 4.0, &mat_lethal_only).is_none(),
+            "lethal pair (-13.0 bits) with positive epistasis must be rejected"
+        );
+
+        // Add viable rescued pair (a=1, b=1): ai = -1.0, bj = -1.0, epi = +1.5 nats => total = -0.5 nats (~-0.72 bits >= -1.0).
+        landscape.fused.fused_single_de_nats[0][1] = -1.0;
+        landscape.fused.fused_single_de_nats[1][1] = -1.0;
+        let mut mat_mixed = mat_lethal_only;
+        mat_mixed[NUM_AA_CHANNELS + 1] = 1.5;
+        let best = best_compensatory_pair_for_edge(&landscape, 0, 1, 4.0, &mat_mixed)
+            .expect("viable compensatory pair must be selected");
+        assert_eq!((best.mut_i, best.mut_j), (1, 1));
+        assert!(best.epistatic_nats > 0.0);
+        assert!(best.total_nats * core::f64::consts::LOG2_E >= COMPENSATORY_PAIR_MIN_TOTAL_BITS);
+
+        // Viable pair with non-positive epistasis (epi <= 0.0) must still be rejected.
+        landscape.fused.fused_single_de_nats[0][2] = 1.0;
+        landscape.fused.fused_single_de_nats[1][2] = 1.0;
+        let mat_non_pos_epi = [0.0_f32; 400];
+        assert!(
+            best_compensatory_pair_for_edge(&landscape, 0, 1, 1.0, &mat_non_pos_epi).is_none(),
+            "viable pair with epi <= 0.0 must be rejected"
         );
     }
 

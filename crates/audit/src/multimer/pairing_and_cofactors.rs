@@ -446,7 +446,10 @@ pub(crate) fn classify_chain_conflict_compartment_from_summary(
     summary: &crate::ChainEvaluatedSummary,
 ) -> ChainConflictCompartment {
     let has_tm = summary.biology.topology != crate::chain_eval::ChainTopologyClass::Globular;
-    let has_sp = summary.biology.signal_peptide.is_active()
+    let has_sp = summary
+        .biology
+        .signal_peptide
+        .is_sequence_intrinsic_present()
         || matches!(
             summary.cleavage_mechanism,
             pvault_core::biophysics::CleavageMechanism::EndogenousSignalPeptidase

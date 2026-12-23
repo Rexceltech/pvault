@@ -574,8 +574,12 @@ pub fn build_holo_cofactor_metal_masks(
     }
 }
 
+/// Returns `true` iff `r` is a canonical first-shell metal/heme donor residue eligible for
+/// holo-metal propagation and 3D surface projection (`{C, H, D, E}` per Harding 2004; `{C, H, Y, M}`
+/// heme axial donors per Bowman & Bren 2008 / Poulos 2014).
 #[inline]
-const fn is_propagatable_metal_donor_residue(r: Residue) -> bool {
+#[must_use]
+pub const fn is_propagatable_metal_donor_residue(r: Residue) -> bool {
     matches!(
         r,
         Residue::C | Residue::H | Residue::D | Residue::E | Residue::Y | Residue::M

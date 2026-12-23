@@ -376,6 +376,33 @@ fn resolve_chain_epistasis_wire_fields(
     )
 }
 
+fn resolve_chain_evidence_coverage(
+    parts: &ChainViabilityBuildParts<'_>,
+    domain_count: usize,
+    surface_audit: Option<&crate::dto::ChainSurfaceAuditDto>,
+) -> EvidenceCoverageDto {
+    let structure_3d_constraint = if parts
+        .stage3
+        .structural_model
+        .domain_completeness
+        .is_severe_globular_truncation()
+    {
+        Structure3dCoverageConstraint::SevereTruncation
+    } else if surface_audit.is_some_and(|s| s.projected_domains.len() >= 2) {
+        Structure3dCoverageConstraint::MultidomainComposite
+    } else {
+        Structure3dCoverageConstraint::Unconstrained
+    };
+    EvidenceCoverageDto::from_input(ChainEvidenceCoverageInput {
+        homolog_count: parts.homolog_count,
+        neff: Some(parts.neff),
+        domain_count,
+        template_coverage_pct: surface_audit.and_then(|s| s.template_coverage_pct),
+        template_target_coverage_pct: surface_audit.and_then(|s| s.template_target_coverage_pct),
+        structure_3d_constraint,
+    })
+}
+
 fn build_initial_chain_viability_dto(
     parts: &mut ChainViabilityBuildParts<'_>,
     liability_motif_strings: Vec<String>,
@@ -408,31 +435,8 @@ fn build_initial_chain_viability_dto(
     let wire_cleavage = std::mem::take(&mut parts.cleavage_profile);
     let domains = std::mem::take(&mut parts.domains);
     let surface_audit = parts.stage3.structural_model.surface_audit.take();
-    let structure_3d_constraint = if parts
-        .stage3
-        .structural_model
-        .domain_completeness
-        .is_severe_globular_truncation()
-    {
-        Structure3dCoverageConstraint::SevereTruncation
-    } else if surface_audit
-        .as_ref()
-        .is_some_and(|s| s.projected_domains.len() >= 2)
-    {
-        Structure3dCoverageConstraint::MultidomainComposite
-    } else {
-        Structure3dCoverageConstraint::Unconstrained
-    };
-    let evidence_coverage = EvidenceCoverageDto::from_input(ChainEvidenceCoverageInput {
-        homolog_count: parts.homolog_count,
-        neff: Some(parts.neff),
-        domain_count: domains.len(),
-        template_coverage_pct: surface_audit.as_ref().and_then(|s| s.template_coverage_pct),
-        template_target_coverage_pct: surface_audit
-            .as_ref()
-            .and_then(|s| s.template_target_coverage_pct),
-        structure_3d_constraint,
-    });
+    let evidence_coverage =
+        resolve_chain_evidence_coverage(parts, domains.len(), surface_audit.as_ref());
     let construct_fitness = parts.stage2.fitness_outcome.scored().cloned();
     let (epistasis, epistasis_gating_mode, epistasis_contact_source, epistasis_contact_template) =
         resolve_chain_epistasis_wire_fields(parts, construct_fitness.as_ref());
@@ -450,8 +454,11 @@ fn build_initial_chain_viability_dto(
         msa_neff: parts.msa_neff,
         msa_source: parts.msa_source,
         homolog_count: parts.homolog_count,
-        has_signal_peptide: parts.biology.signal_peptide.is_active(),
-        signal_peptide_cleavage_pos: parts.biology.signal_peptide.cleavage_pos(),
+        has_signal_peptide: parts.biology.signal_peptide.is_sequence_intrinsic_present(),
+        signal_peptide_cleavage_pos: parts
+            .biology
+            .signal_peptide
+            .sequence_intrinsic_cleavage_pos(),
         tm_helices: bio.tm_helices,
         tm_orientation: (bio.tm_helices > 0).then(|| {
             pvault_core::biophysics::TmOrientation::from_n_term_topology(
@@ -629,7 +636,8 @@ fn classify_severe_globular_truncation(
 fn resolve_chain_cofactor_audit_state(
     parts: &ChainViabilityBuildParts<'_>,
 ) -> crate::diagnostics::multimer::ChainCofactorAuditState {
-    let excised = &parts.stage3.structural_model.excised_active_sites;
+    let model = &parts.stage3.structural_model;
+    let excised = &model.excised_active_sites;
     crate::diagnostics::multimer::ChainCofactorAuditState::from_evidence(
         crate::diagnostics::multimer::ChainCofactorEvidenceInput {
             has_annotations: parts
@@ -640,8 +648,12 @@ fn resolve_chain_cofactor_audit_state(
             has_ligand_contact_disruptions: excised
                 .iter()
                 .any(|e| e.kind.is_ligand_contact_disruption()),
-            holo_overlap: parts.stage3.structural_model.evidence.holo_overlap,
-            exp_pdb_authority: parts.stage3.structural_model.evidence.exp_pdb_authority,
+            holo_overlap: model.evidence.holo_overlap,
+            template_authority:
+                crate::diagnostics::multimer::CofactorTemplateAuthority::from_authority_and_template(
+                    model.evidence.exp_pdb_authority,
+                    model.has_experimental_pdb_template(),
+                ),
         },
     )
 }
@@ -1260,11 +1272,7 @@ fn append_chain_secreted_furin_motifs(parts: &mut ChainViabilityBuildParts<'_>) 
             stage2_aligned_query_cols: parts.stage2.anchor.aligned_query_cols(),
             detected_tags: &parts.cleavage_profile.detected_tags,
             target_core_span: parts.cleavage_profile.target_core_span,
-            sp_cleavage_pos: parts
-                .biology
-                .signal_peptide
-                .cleavage_pos()
-                .or(parts.stage3.signal_peptide_cleavage_pos),
+            sp_cleavage_pos: parts.biology.signal_peptide.cleavage_pos(),
             has_canonical_leader: parts.cleavage_profile.canonical_leader.is_some(),
         },
         &mut parts.liability_motifs,

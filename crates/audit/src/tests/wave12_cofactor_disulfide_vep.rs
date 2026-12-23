@@ -15,7 +15,8 @@ use crate::chain_eval::pvtopo::{
 use crate::chain_eval::{ExplicitFitnessGuard, FitnessAnchoringMode, FitnessViolationSeverityCap};
 use crate::diagnostics::dna::reconcile_dna_readiness_against_biological_conflicts;
 use crate::diagnostics::multimer::{
-    ChainCofactorAuditState, ChainCofactorEvidenceInput, emit_complex_cofactor_diagnostics,
+    ChainCofactorAuditState, ChainCofactorEvidenceInput, CofactorTemplateAuthority,
+    emit_complex_cofactor_diagnostics,
 };
 use crate::diagnostics::{
     AuditConflictCode, AuditObservationCode, AuditSkippedCode, DiagnosticSink,
@@ -26,7 +27,7 @@ use crate::dto::{
     CofactorProvenance, ConstructAuditReportDto,
 };
 use crate::projection::AtomConstructProjection;
-use crate::structural_model::{ExpPdbCoverageAuthority, PocketOccupancyAuthority};
+use crate::structural_model::PocketOccupancyAuthority;
 use crate::tests::fixtures::{cspan, make_minimal_chain_dto};
 use pvault_core::biophysics::ExpressionHost;
 use pvault_core::biophysics::pvtopo::{
@@ -120,7 +121,7 @@ fn wave12_chain_cofactor_audit_state_multimer_bijection_and_truncated_holo_guard
         has_excised_active_sites: false,
         has_ligand_contact_disruptions: false,
         holo_overlap: crate::structural_model::TemplateHoloOverlapOutcome::NonOverlappingTruncated,
-        exp_pdb_authority: ExpPdbCoverageAuthority::HighResApoAuthority,
+        template_authority: CofactorTemplateAuthority::ExperimentalHighResApo,
     });
     assert_eq!(
         state_trunc_holo,
@@ -134,7 +135,7 @@ fn wave12_chain_cofactor_audit_state_multimer_bijection_and_truncated_holo_guard
         has_excised_active_sites: true,
         has_ligand_contact_disruptions: false,
         holo_overlap: crate::structural_model::TemplateHoloOverlapOutcome::NonOverlappingTruncated,
-        exp_pdb_authority: ExpPdbCoverageAuthority::HighResApoAuthority,
+        template_authority: CofactorTemplateAuthority::ExperimentalHighResApo,
     });
     assert_eq!(
         state_excised,

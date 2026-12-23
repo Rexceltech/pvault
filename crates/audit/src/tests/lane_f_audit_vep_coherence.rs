@@ -213,9 +213,9 @@ fn inv_f1_truncated_pfam_label_and_novelty_decoupling() {
 
 #[test]
 fn inv_f4_cofactor_skipped_honest_wording() {
-    let reason = ChainCofactorAuditState::UnverifiedOrPredicted
+    let reason = ChainCofactorAuditState::PredictedOrNo3d
         .skipped_reason()
-        .expect("UnverifiedOrPredicted emits skipped reason");
+        .expect("PredictedOrNo3d emits skipped reason");
     assert!(
         reason.contains("experimental holo-3D ligand")
             && reason.contains("prosthetic metal/redox motif")
@@ -225,6 +225,14 @@ fn inv_f4_cofactor_skipped_honest_wording() {
     assert!(
         !reason.contains("no sequence/Pfam cofactor motif detected"),
         "stale misleading phrasing must not appear: {reason}"
+    );
+    let exp_non_apo = ChainCofactorAuditState::ExperimentalNonApoOrLowRes
+        .skipped_reason()
+        .expect("ExperimentalNonApoOrLowRes emits skipped reason");
+    assert!(
+        exp_non_apo.contains("Experimental PDB template")
+            && !exp_non_apo.contains("AFDB/predicted"),
+        "ExperimentalNonApoOrLowRes must never falsely claim AFDB/predicted: {exp_non_apo}"
     );
     assert_eq!(
         AuditSkippedCode::CofactorCheckSkipped.as_str(),

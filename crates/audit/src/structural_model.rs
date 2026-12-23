@@ -1108,6 +1108,14 @@ impl ExpPdbCoverageAuthority {
         !matches!(self, Self::None)
     }
 
+    /// Returns `true` iff this authority tier certifies an experimental PDB template
+    /// (`LowResOrUnannotated` or `HighResApoAuthority`).
+    #[inline]
+    #[must_use]
+    pub(crate) const fn is_experimental(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
     #[inline]
     #[must_use]
     pub(crate) const fn has_high_res_apo_authority(self) -> bool {
@@ -1553,6 +1561,21 @@ impl ChainStructuralModel {
     #[must_use]
     pub(crate) fn is_composite(&self) -> bool {
         self.domains.len() >= 2
+    }
+
+    /// Returns `true` iff at least one admitted 3D domain (or the primary template fallback)
+    /// originates from an experimental wwPDB structure, regardless of resolution, NMR, ligand
+    /// occupancy, or coverage fraction.
+    #[inline]
+    #[must_use]
+    pub(crate) fn has_experimental_pdb_template(&self) -> bool {
+        self.domains.iter().any(|d| d.modality.is_experimental())
+            || self.primary_template.as_ref().is_some_and(|t| {
+                t.resolved_3d
+                    .structure_source
+                    .is_some_and(pvault_core::types::StructureSource::is_experimental)
+            })
+            || self.evidence.exp_pdb_authority.is_experimental()
     }
 
     /// Resolves a 0-based construct position `q0` (e.g., an N-glycosylation sequon `Asn`) to its
