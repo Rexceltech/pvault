@@ -522,6 +522,8 @@ pub struct ChainSurfaceAuditDto {
     pub disulfide_pairs: Vec<pvault_3d::DisulfideCysPairDto>,
     #[serde(default, skip_serializing_if = "is_zero_u16")]
     pub disulfide_pairs_total_count: u16,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub disulfide_pairs_truncated: bool,
     /// Number of pairs in `disulfide_pairs_total_count` that are reversible catalytic `CXXC` /
     /// flavoprotein `CxxxxC` redox active-site pairs (not structural disulfides; `INV-W9-CYS-DISJOINT-5`).
     #[serde(default, skip_serializing_if = "is_zero_u16")]

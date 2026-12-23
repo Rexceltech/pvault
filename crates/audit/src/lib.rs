@@ -1582,6 +1582,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             tm_score: Option<f32>,
             rmsd: Option<f32>,
             fold_class: Option<pvault_3d::FoldSimilarityClass>,
+            fold_prob: Option<f32>,
         }
         let valid_indices: Vec<usize> = (0..cargo_chains.len())
             .filter(|&i| prepared[i].is_full_protein() && !cargo_chains[i].residues.is_empty())
@@ -1640,6 +1641,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                             tm_score: h.tm_score,
                             rmsd: h.superposed_rmsd_angstroms,
                             fold_class: h.fold_similarity_class,
+                            fold_prob: h.fold_probability,
                         },
                     )
                 })
@@ -1655,6 +1657,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                         hit.tm_score = bf.tm_score;
                         hit.superposed_rmsd_angstroms = bf.rmsd;
                         hit.fold_similarity_class = bf.fold_class;
+                        hit.fold_probability = bf.fold_prob;
                     }
                 }
             }

@@ -84,6 +84,39 @@ impl FoldSimilarityClass {
     }
 }
 
+/// Xu & Zhang (*Bioinformatics* 2010, 26(7):889–895) SCOP/CATH consensus same-fold phase-transition
+/// midpoint ($\text{TM}_0 = 0.50$).
+const SAME_FOLD_PROB_MIDPOINT_TM: f64 = 0.50;
+/// Logistic phase-transition steepness ($k = 16.0$; 10%→90% transition width
+/// $\Delta\text{TM} = 2\ln(9)/16 \approx 0.275$ across `[0.36, 0.64]`, matching Xu & Zhang 2010).
+const SAME_FOLD_PROB_SLOPE: f64 = 16.0;
+
+/// Estimates the posterior probability $P(F = 1 \mid \text{TM}) \in [0, 1]$ that two protein
+/// structures share the same global fold given their Zhang–Skolnick `tm_score`
+/// (`INV-3DI-RECALL-FOLD-PROB-3`).
+///
+/// Implements a smooth logistic phase-transition parameterization anchored at the
+/// **Xu & Zhang (*Bioinformatics* 2010, 26(7):889–895, DOI `10.1093/bioinformatics/btq066`)**
+/// canonical SCOP/CATH consensus fold transition midpoint $\text{TM}_0 = 0.50$ with steepness
+/// $k = 16.0$:
+/// $$P(F = 1 \mid \text{TM}) = \frac{1}{1 + \exp\bigl(-16.0 \cdot (\min(\text{TM}, 1.0) - 0.50)\bigr)}$$
+///
+/// Non-finite (`NaN`, `±Inf`) or non-positive (`<= 0.0`) inputs fail closed to `0.0`.
+#[inline]
+#[must_use]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "Posterior probability is bounded in [0.0, 1.0]; f64 -> f32 preserves full 24-bit mantissa"
+)]
+pub fn compute_same_fold_probability(tm_score: f32) -> f32 {
+    if !tm_score.is_finite() || tm_score <= 0.0 {
+        return 0.0;
+    }
+    let tm = f64::from(tm_score.min(1.0));
+    let p = 1.0 / (1.0 + (-SAME_FOLD_PROB_SLOPE * (tm - SAME_FOLD_PROB_MIDPOINT_TM)).exp());
+    (p as f32).clamp(0.0, 1.0)
+}
+
 /// Unit quaternion `[w, x, y, z]` with $\|q\|_2 = 1$, guaranteed to parameterize a proper
 /// rotation matrix $R(q) \in SO(3)$ with $\det(R) = +1$ (`16 bytes`).
 #[repr(transparent)]
@@ -1852,5 +1885,53 @@ mod tests {
             compute_ca_lddt_normalized(&chain, &chain, &collapsed, LddtInclusionRadius::default());
         assert_eq!(rep_collapsed.global_lddt, 0.0);
         assert!(rep_collapsed.per_residue_lddt.iter().all(|&s| s == 0.0));
+    }
+
+    #[test]
+    fn compute_same_fold_probability_monotonic_bounded_and_xu_zhang_anchors() {
+        // Non-finite and non-positive inputs fail closed to 0.0.
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.5, 0.0] {
+            let p = compute_same_fold_probability(bad);
+            assert_eq!(p, 0.0, "expected 0.0 for input {bad:?}, got {p}");
+        }
+
+        // Canonical Xu & Zhang (2010) anchor checkpoints.
+        let p_rand = compute_same_fold_probability(0.17);
+        assert!(
+            p_rand > 0.0 && p_rand < 0.01,
+            "P(0.17) should be ~0.0, got {p_rand}"
+        );
+        let p_mid = compute_same_fold_probability(0.50);
+        assert!(
+            (p_mid - 0.50).abs() < 1e-6,
+            "P(0.50) must equal 0.50, got {p_mid}"
+        );
+        let p_twilight = compute_same_fold_probability(0.563);
+        assert!(
+            (0.72..=0.75).contains(&p_twilight),
+            "P(0.563) should lie in [0.72, 0.75], got {p_twilight}"
+        );
+        let p_high = compute_same_fold_probability(0.80);
+        assert!(
+            p_high > 0.99 && p_high <= 1.0,
+            "P(0.80) should approach 1.0, got {p_high}"
+        );
+        let p_one = compute_same_fold_probability(1.0);
+        let p_over = compute_same_fold_probability(1.5);
+        assert_eq!(p_one.to_bits(), p_over.to_bits());
+        assert!(p_one <= 1.0);
+
+        // Dense monotonicity sweep over [0.00, 1.00].
+        let mut prev = compute_same_fold_probability(0.0);
+        for step in 1u16..=100 {
+            let tm = f32::from(step) / 100.0;
+            let cur = compute_same_fold_probability(tm);
+            assert!(cur.is_finite() && (0.0..=1.0).contains(&cur));
+            assert!(
+                cur >= prev,
+                "fold probability must be monotonically non-decreasing: P({tm})={cur} < {prev}"
+            );
+            prev = cur;
+        }
     }
 }

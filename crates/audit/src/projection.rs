@@ -989,11 +989,14 @@ impl<F> AtomConstructProjection<F> {
         };
         let (metal_coordinated_residues, metal_coordinated_cysteines_count) =
             normalize_projected_metal_residues(raw_metal_positions, construct_residues);
+        let disulfide_pairs_truncated =
+            disulfide_pairs.len() < usize::from(disulfide_pairs_total_count);
         ChainSurfaceAuditDto {
             max_sap_8a,
             folded_surface_residues_count,
             disulfide_pairs,
             disulfide_pairs_total_count,
+            disulfide_pairs_truncated,
             catalytic_cxxc_pairs_count: 0,
             interchain_disulfide_cysteines_count,
             exposed_free_cysteines,

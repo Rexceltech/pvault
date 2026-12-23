@@ -12,7 +12,10 @@ use pvault_core::search::{
 use pvault_core::types::Percentage;
 use pvault_mcp::McpServer;
 use pvault_query::colabfold::{ColabFoldEnvMode, ColabFoldSearchMode, parse_colabfold_fasta};
-use pvault_query::reader::{HomologSearchParams, MsaSubsamplingMode, Structural3DiSearchParams};
+use pvault_query::reader::{
+    HomologSearchParams, MsaSubsamplingMode, Structural3DiSearchParams,
+    Structural3DiSignificanceGate,
+};
 use pvault_query::service::{
     ColabFoldSynthesisOptions, FederatedDedupMode, Geometry3dQuery, MetadataFilterSpec, VaultGroup,
     VaultService,
@@ -78,6 +81,9 @@ fn write_3di_search_results(
         let fold_str = h
             .fold_similarity_class
             .map_or("unverified", pvault_3d::FoldSimilarityClass::as_str);
+        let pfold_str = h
+            .fold_probability
+            .map_or_else(|| "-".to_owned(), |p| format!("{p:.3}"));
         let rmsd_str = h
             .superposed_rmsd_angstroms
             .map_or_else(|| "-".to_owned(), |r| format!("{r:.2}A"));
@@ -91,7 +97,7 @@ fn write_3di_search_results(
         };
         writeln!(
             out,
-            "  chain_id={} acc={} tm={tm_str} tm_q={tm_q_str} ({fold_str}) rmsd={rmsd_str} lddt={lddt_str} {quality_str} 3di_id={}% 1d_id={}% score={} bits={:.1} eval={:.2e} span=Q:{}-{}..T:{}-{}/{} desc=\"{}\"",
+            "  chain_id={} acc={} tm={tm_str} tm_q={tm_q_str} p_fold={pfold_str} ({fold_str}) rmsd={rmsd_str} lddt={lddt_str} {quality_str} 3di_id={}% 1d_id={}% score={} bits={:.1} eval={:.2e} span=Q:{}-{}..T:{}-{}/{} desc=\"{}\"",
             h.chain_id,
             h.accession,
             h.pct_id_3di,
@@ -122,7 +128,7 @@ fn run_search_3di(
         min_pct_id: min_ids.0.get(),
         min_pct_id_3di: min_ids.1.get(),
         min_cov: args.min_cov,
-        max_e_value: args.max_eval,
+        significance_gate: Structural3DiSignificanceGate::from_user_max_e_value(args.max_eval),
         dedup_by_protein: args.dedup_by_protein,
         limit: args.limit,
     };

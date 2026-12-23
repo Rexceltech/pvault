@@ -2830,9 +2830,14 @@ fn lane_a_low_plddt_tail_masking_sap_floor_invariance_and_cys_truncation() {
     trunc.exposed_free_cysteines_total_count = 3;
     trunc.truncate_exposed_free_cysteines(1);
     assert!(trunc.exposed_free_cysteines_truncated);
+    trunc.disulfide_pairs_total_count = 4;
+    trunc.truncate_disulfide_pairs(1);
+    assert!(trunc.disulfide_pairs_truncated);
     trunc.clear_cysteine_and_surface_details();
     assert!(!trunc.exposed_free_cysteines_truncated);
+    assert!(!trunc.disulfide_pairs_truncated);
     assert_eq!(trunc.exposed_free_cysteines_total_count, 0);
+    assert_eq!(trunc.disulfide_pairs_total_count, 0);
 
     let tm_mask = vec![true; n];
     let (_, sum_tm) = super::compute_spatial_conservation_hse_sap_in::<Canonical>(&HseSapInput {

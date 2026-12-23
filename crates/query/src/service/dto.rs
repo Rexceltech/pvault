@@ -322,6 +322,8 @@ pub struct SurfaceGeometry3dDto {
     pub disulfide_pairs: Vec<pvault_3d::DisulfideCysPairDto<Canonical>>,
     #[serde(default, skip_serializing_if = "is_zero_u16")]
     pub disulfide_pairs_total_count: u16,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub disulfide_pairs_truncated: bool,
     #[serde(default, skip_serializing_if = "is_zero_u16")]
     pub interchain_disulfide_cysteines_count: u16,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -362,6 +364,7 @@ impl SurfaceGeometry3dDto {
             folded_surface_residues_count: sc.folded_surface_residues_count,
             disulfide_pairs: sc.disulfide_pairs.clone(),
             disulfide_pairs_total_count: sc.disulfide_pairs_total_count,
+            disulfide_pairs_truncated: sc.disulfide_pairs_truncated,
             interchain_disulfide_cysteines_count: sc.interchain_disulfide_cysteines_count,
             exposed_free_cysteines: sc.exposed_free_cysteines.clone(),
             exposed_free_cysteines_total_count: sc.exposed_free_cysteines_total_count,
@@ -379,6 +382,16 @@ impl SurfaceGeometry3dDto {
                 .ambiguous_cryoem_disulfide_cysteines_count,
             protected_interface_residues_count: sc.protected_interface_residues_count,
         }
+    }
+
+    /// Truncates `disulfide_pairs` to `max_len` while preserving
+    /// `disulfide_pairs_total_count` and synchronizing `disulfide_pairs_truncated`
+    /// (`INV-3DI-RECALL-DISULFIDE-TRUNC-4`).
+    #[inline]
+    pub fn truncate_disulfide_pairs(&mut self, max_len: usize) {
+        self.disulfide_pairs.truncate(max_len);
+        self.disulfide_pairs_truncated =
+            self.disulfide_pairs.len() < usize::from(self.disulfide_pairs_total_count);
     }
 
     /// Truncates `exposed_free_cysteines` to `max_len` while preserving
@@ -981,15 +994,24 @@ mod sort_wire_tests {
         sc.metal_coordinated_cysteines_count = 40;
         assert_eq!(sc.metal_coordinated_residues.len(), 40);
 
-        let sg = SurfaceGeometry3dDto::from_spatial_summary(&sc);
+        sc.disulfide_pairs_total_count = 35;
+        sc.disulfide_pairs_truncated = true;
+        let mut sg = SurfaceGeometry3dDto::from_spatial_summary(&sc);
         assert_eq!(
             sg.metal_coordinated_residues.len(),
             pvault_3d::MAX_REPORTED_CYS_AUDIT_ENTRIES
         );
         assert_eq!(sg.metal_coordinated_cysteines_count, 40);
+        assert!(sg.disulfide_pairs_truncated);
+
+        sg.disulfide_pairs_total_count = 0;
+        sg.truncate_disulfide_pairs(2);
+        assert!(!sg.disulfide_pairs_truncated);
 
         sc.clear_cysteine_and_surface_details();
         assert!(sc.metal_coordinated_residues.is_empty());
         assert_eq!(sc.metal_coordinated_cysteines_count, 0);
+        assert!(!sc.disulfide_pairs_truncated);
+        assert_eq!(sc.disulfide_pairs_total_count, 0);
     }
 }

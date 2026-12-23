@@ -647,6 +647,8 @@ pub struct SpatialConservationSummaryDto<S = Construct> {
     pub disulfide_pairs: Vec<DisulfideCysPairDto<S>>,
     #[serde(default, skip_serializing_if = "is_zero_u16")]
     pub disulfide_pairs_total_count: u16,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub disulfide_pairs_truncated: bool,
     #[serde(default, skip_serializing_if = "is_zero_u16")]
     pub interchain_disulfide_cysteines_count: u16,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -699,6 +701,7 @@ impl<S> SpatialConservationSummaryDto<S> {
             folded_surface_residues_count: 0,
             disulfide_pairs: Vec::new(),
             disulfide_pairs_total_count: 0,
+            disulfide_pairs_truncated: false,
             interchain_disulfide_cysteines_count: 0,
             exposed_free_cysteines: Vec::new(),
             exposed_free_cysteines_total_count: 0,
@@ -713,6 +716,16 @@ impl<S> SpatialConservationSummaryDto<S> {
         }
     }
 
+    /// Truncates `disulfide_pairs` to `max_len` while preserving
+    /// `disulfide_pairs_total_count` and synchronizing `disulfide_pairs_truncated`
+    /// (`INV-3DI-RECALL-DISULFIDE-TRUNC-4`).
+    #[inline]
+    pub fn truncate_disulfide_pairs(&mut self, max_len: usize) {
+        self.disulfide_pairs.truncate(max_len);
+        self.disulfide_pairs_truncated =
+            self.disulfide_pairs.len() < usize::from(self.disulfide_pairs_total_count);
+    }
+
     /// Truncates `exposed_free_cysteines` to `max_len` while preserving
     /// `exposed_free_cysteines_total_count` and synchronizing `exposed_free_cysteines_truncated`
     /// (`INV-LANE-A-3`).
@@ -724,12 +737,15 @@ impl<S> SpatialConservationSummaryDto<S> {
     }
 
     /// Clears cysteine/surface-audit detail fields (used on compact cluster inspection responses)
-    /// while keeping `exposed_free_cysteines_truncated == false` (`INV-LANE-A-3`).
+    /// while keeping `disulfide_pairs_truncated == false` and
+    /// `exposed_free_cysteines_truncated == false` (`INV-LANE-A-3`,
+    /// `INV-3DI-RECALL-DISULFIDE-TRUNC-4`).
     #[inline]
     pub fn clear_cysteine_and_surface_details(&mut self) {
         self.folded_surface_residues_count = 0;
         self.disulfide_pairs.clear();
         self.disulfide_pairs_total_count = 0;
+        self.disulfide_pairs_truncated = false;
         self.exposed_free_cysteines.clear();
         self.exposed_free_cysteines_total_count = 0;
         self.exposed_free_cysteines_truncated = false;
@@ -761,7 +777,7 @@ impl<S> SpatialConservationSummaryDto<S> {
                 })
             })
             .collect();
-        let disulfide_pairs = self
+        let disulfide_pairs: Vec<DisulfideCysPairDto<Dst>> = self
             .disulfide_pairs
             .into_iter()
             .filter_map(|d| {
@@ -810,6 +826,8 @@ impl<S> SpatialConservationSummaryDto<S> {
         let ambiguous_cryoem_disulfide_cysteines_count =
             u16::try_from(ambiguous_cryoem_disulfide_pairs.len().saturating_mul(2))
                 .unwrap_or(u16::MAX);
+        let disulfide_pairs_truncated =
+            disulfide_pairs.len() < usize::from(self.disulfide_pairs_total_count);
         let exposed_free_cysteines_truncated =
             exposed_free_cysteines.len() < usize::from(self.exposed_free_cysteines_total_count);
         SpatialConservationSummaryDto {
@@ -823,6 +841,7 @@ impl<S> SpatialConservationSummaryDto<S> {
             folded_surface_residues_count: self.folded_surface_residues_count,
             disulfide_pairs,
             disulfide_pairs_total_count: self.disulfide_pairs_total_count,
+            disulfide_pairs_truncated,
             interchain_disulfide_cysteines_count: self.interchain_disulfide_cysteines_count,
             exposed_free_cysteines,
             exposed_free_cysteines_total_count: self.exposed_free_cysteines_total_count,

@@ -627,6 +627,8 @@ fn assemble_spatial_summary_dto(
     } else {
         (0.0, 0.0)
     };
+    let disulfide_pairs_truncated =
+        cys_audit.disulfide_pairs.len() < usize::from(cys_audit.disulfide_pairs_total_count);
     let exposed_free_cysteines_truncated = cys_audit.exposed_free_cysteines.len()
         < usize::from(cys_audit.exposed_free_cysteines_total_count);
     SpatialConservationSummaryDto {
@@ -640,6 +642,7 @@ fn assemble_spatial_summary_dto(
         folded_surface_residues_count: sap_out.folded_surface_residues_count,
         disulfide_pairs: cys_audit.disulfide_pairs,
         disulfide_pairs_total_count: cys_audit.disulfide_pairs_total_count,
+        disulfide_pairs_truncated,
         interchain_disulfide_cysteines_count: cys_audit.interchain_disulfide_cysteines_count,
         exposed_free_cysteines: cys_audit.exposed_free_cysteines,
         exposed_free_cysteines_total_count: cys_audit.exposed_free_cysteines_total_count,

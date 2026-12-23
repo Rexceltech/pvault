@@ -601,6 +601,9 @@ fn format_3di_search_hit(item: &Ranked3DiHit, mask: SearchProjectionMask) -> Val
     if let Some(fc) = h.fold_similarity_class {
         obj["fold_similarity_class"] = json!(fc);
     }
+    if let Some(fp) = h.fold_probability.filter(|v| v.is_finite()) {
+        obj["fold_probability"] = json!((fp * 1000.0).round() / 1000.0);
+    }
     if let Some(p) = h.mean_plddt {
         obj["mean_plddt"] = json!(p);
     }

@@ -1201,6 +1201,7 @@ pub(crate) fn make_pdb_hit(chain_id: u32, acc: &str, len: u16) -> P3dStructuralS
         superposed_rmsd_angstroms: Some(0.5),
         lddt: Some(0.95),
         fold_similarity_class: Some(pvault_3d::FoldSimilarityClass::SameGlobalFold),
+        fold_probability: Some(0.99),
     }
 }
 

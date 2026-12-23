@@ -2006,6 +2006,7 @@ impl<S: VaultStorage> VaultService<S> {
             hit.tm_score = Some(out.tm_score);
             hit.superposed_rmsd_angstroms = Some(out.superposed_rmsd);
             hit.fold_similarity_class = Some(out.fold_class);
+            hit.fold_probability = Some(pvault_3d::compute_same_fold_probability(out.tm_score));
         }
     }
 
@@ -2885,6 +2886,7 @@ fn superpose_single_chain_hits_kabsch_tm_only(
         hit.tm_score = Some(out.tm_score);
         hit.superposed_rmsd_angstroms = Some(out.superposed_rmsd);
         hit.fold_similarity_class = Some(out.fold_class);
+        hit.fold_probability = Some(pvault_3d::compute_same_fold_probability(out.tm_score));
     }
 }
 

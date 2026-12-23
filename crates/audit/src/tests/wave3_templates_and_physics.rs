@@ -972,6 +972,7 @@ fn wave3b_req5_partial_coverage_monomer_novelty_ranks_broader_nmr_ahead_of_small
             superposed_rmsd_angstroms: None,
             lddt: None,
             fold_similarity_class: Some(pvault_3d::FoldSimilarityClass::SameGlobalFold),
+            fold_probability: Some(0.99),
         }
     };
 
@@ -1500,6 +1501,7 @@ fn wave4c_req3_rebase_structural_hit_cov_query_cigar_gaps() {
             superposed_rmsd_angstroms: None,
             lddt: None,
             fold_similarity_class: Some(pvault_3d::FoldSimilarityClass::SameGlobalFold),
+            fold_probability: Some(0.99),
         };
     let core_25_110 = ConstructSpan1::from_raw_1based(25, 110).expect("25..=110");
 

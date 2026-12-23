@@ -4,7 +4,7 @@
 use core::num::NonZeroU32;
 use pvault_3d::metrics::{
     FoldSimilarityClass, LddtInclusionRadius, compute_ca_lddt_normalized,
-    compute_kabsch_tm_score_normalized,
+    compute_kabsch_tm_score_normalized, compute_same_fold_probability,
 };
 use pvault_3d::nerf::{AnchoredTorsionFrame, BackboneResidueAtoms};
 use pvault_core::packed::{packed_5bit_byte_len, unpack_3di_5bit_into, unpack_residues_5bit_into};
@@ -43,11 +43,112 @@ use std::collections::{HashMap, HashSet};
 /// Stage-1 expanded Syncmer shortlist ceiling shared between production `search_3di` and
 /// offline `cath_s40_state3di` benchmark evaluation.
 pub const SHORTLIST_CAP: usize = 2_000;
+/// Canonical Foldseek default E-value threshold (`E <= 10.0`; van Kempen et al., 2024).
+pub const DEFAULT_3DI_MAX_E_VALUE: f64 = 10.0;
+/// Bounded 1-decade twilight E-value ceiling (`E <= 100.0`) for Stage-3 Xu & Zhang (2010)
+/// `TM >= 0.50` rescue under [`Structural3DiSignificanceGate::FoldseekDefault`]: admits genuine
+/// twilight-E-value remote folds (`E in (10.0, 100.0]`, `TM >= 0.50`) while allowing Stage 2 to
+/// reject extreme composition-bias-crushed coiled-coil/collagen/random noise (`E > 100.0`,
+/// e.g. `E = 129..407,000` single-helix artifacts) before cold Section-5 I/O.
+pub const DEFAULT_3DI_TM_RESCUE_MAX_E_VALUE: f64 = 100.0;
+/// Canonical Xu & Zhang (2010) global-fold TM-score rescue threshold (`TM >= 0.50`,
+/// `FoldSimilarityClass::SameGlobalFold`) paired with [`DEFAULT_3DI_MAX_E_VALUE`].
+pub const DEFAULT_3DI_RESCUE_MIN_TM: f32 = 0.50;
 const STAGE3_RERANK_MIN_POOL: usize = 128;
 const STAGE3_RERANK_MAX_POOL: usize = 256;
 
+/// Closed significance-gating policy for 3-stage `State3Di` structural homology search
+/// (`INV-3DI-RECALL-SIG-GATE-2`).
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub enum Structural3DiSignificanceGate {
+    /// Unfiltered retrieval (low-level library/oracle default preserving full ROC curves for
+    /// `cath_s40_state3di`, `evalue_decoy_calibration`, and internal library callers).
+    #[default]
+    Unfiltered,
+    /// Canonical Foldseek default significance gate applied across user-facing surfaces
+    /// (CLI, REST, MCP) when no explicit `max_e_value` is specified: admits a hit iff
+    /// `e_value <= DEFAULT_3DI_MAX_E_VALUE (10.0)` OR
+    /// (`e_value <= DEFAULT_3DI_TM_RESCUE_MAX_E_VALUE (100.0)` AND
+    /// `tm_score >= DEFAULT_3DI_RESCUE_MIN_TM (0.50)`).
+    /// When 3D query atoms are present, Stage 2 prefilters at `100.0` before Stage-3 Kabsch
+    /// superposition; when 3D query atoms are absent (`sequence_1d_fallback`), `tm_score` is
+    /// `None` and Stage 2 enforces `e_value <= 10.0` directly before Stage 3.
+    FoldseekDefault,
+    /// Explicit caller-specified strict Karlin–Altschul E-value ceiling (`e_value <= ev`),
+    /// enforced in Stage 2 before Stage 3 cold Section-5 I/O with no TM-score rescue override.
+    ExplicitMaxEValue(f64),
+}
+
+impl Structural3DiSignificanceGate {
+    /// Resolves an optional user-supplied `max_e_value` (CLI `--max-eval`, REST `max_e_value`)
+    /// into the canonical user-surface significance gate (`None => FoldseekDefault`,
+    /// `Some(ev) => ExplicitMaxEValue(ev)`).
+    #[inline]
+    #[must_use]
+    pub const fn from_user_max_e_value(max_e_value: Option<f64>) -> Self {
+        match max_e_value {
+            Some(ev) => Self::ExplicitMaxEValue(ev),
+            None => Self::FoldseekDefault,
+        }
+    }
+
+    /// Returns `true` when this gate rejects non-positive DP scores / imposes a significance filter.
+    #[inline]
+    #[must_use]
+    pub const fn has_cutoff(self) -> bool {
+        !matches!(self, Self::Unfiltered)
+    }
+
+    /// Returns the Stage-2 Karlin–Altschul E-value prefilter cap given whether 3D query atoms
+    /// are available for Stage-3 Kabsch superposition (`INV-3DI-RECALL-SIG-GATE-2`).
+    #[inline]
+    #[must_use]
+    pub const fn stage2_max_e_value(self, has_3d_atoms: bool) -> Option<f64> {
+        match self {
+            Self::Unfiltered => None,
+            Self::FoldseekDefault => {
+                if has_3d_atoms {
+                    Some(DEFAULT_3DI_TM_RESCUE_MAX_E_VALUE)
+                } else {
+                    Some(DEFAULT_3DI_MAX_E_VALUE)
+                }
+            }
+            Self::ExplicitMaxEValue(ev) => Some(ev),
+        }
+    }
+
+    /// Returns `true` iff a Stage-3 structural hit satisfies this significance gate.
+    #[inline]
+    #[must_use]
+    pub fn accepts_stage3_hit(self, e_value: f64, tm_score: Option<f32>) -> bool {
+        match self {
+            Self::Unfiltered => true,
+            Self::FoldseekDefault => {
+                e_value.is_finite()
+                    && (e_value <= DEFAULT_3DI_MAX_E_VALUE
+                        || (e_value <= DEFAULT_3DI_TM_RESCUE_MAX_E_VALUE
+                            && tm_score.is_some_and(|tm| {
+                                tm.is_finite() && tm >= DEFAULT_3DI_RESCUE_MIN_TM
+                            })))
+            }
+            Self::ExplicitMaxEValue(max_ev) => e_value.is_finite() && e_value <= max_ev,
+        }
+    }
+
+    /// Validates that any explicit E-value ceiling is finite and non-negative.
+    pub fn validate(self) -> anyhow::Result<()> {
+        if let Self::ExplicitMaxEValue(ev) = self {
+            anyhow::ensure!(
+                ev.is_finite() && ev >= 0.0,
+                "max_e_value must be finite and >= 0.0, got {ev}"
+            );
+        }
+        Ok(())
+    }
+}
+
 /// Cohesive parameter specification for 3-stage `State3Di` structural homology search
-/// (`INV-3DI-CHAIN-FILTER-PARITY-1`).
+/// (`INV-3DI-CHAIN-FILTER-PARITY-1`, `INV-3DI-RECALL-SIG-GATE-2`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Structural3DiSearchParams {
     /// Minimum 1D amino-acid alignment sequence identity (`0..=100`, default `0` so `< 20%` 1D remote folds survive).
@@ -56,17 +157,20 @@ pub struct Structural3DiSearchParams {
     pub min_pct_id_3di: u8,
     /// Minimum query alignment coverage percentage (`0..=100`, default `0`).
     pub min_cov: u8,
-    /// Optional maximum Karlin-Altschul E-value cutoff enforced in Stage 2 before Stage 3 cold Section 5 I/O.
-    pub max_e_value: Option<f64>,
-    /// Collapse redundant chains sharing the same canonical protein stem (keeping best `TM-score` across PDB + AFDB).
+    /// Two-stage Karlin–Altschul E-value / TM-score significance gate (`Unfiltered` on low-level
+    /// library/oracle callers; `FoldseekDefault` or `ExplicitMaxEValue` on user-facing surfaces).
+    pub significance_gate: Structural3DiSignificanceGate,
+    /// Collapse redundant chains sharing the same `(canonical_protein_key, is_experimental)` pair,
+    /// preserving at most 1 best experimental PDB and 1 best predicted model per protein.
     pub dedup_by_protein: bool,
     /// Maximum ranked structural hits returned (`>= 1`).
     pub limit: NonZeroU32,
 }
 
 impl Structural3DiSearchParams {
-    /// Constructs a default structural search parameter set with `min_pct_id_3di` and `limit`
-    /// (`min_pct_id = 0`, `min_cov = 0`, `dedup_by_protein = false`).
+    /// Constructs a low-level unfiltered structural search parameter set with `min_pct_id_3di`
+    /// and `limit` (`min_pct_id = 0`, `min_cov = 0`, `significance_gate = Unfiltered`,
+    /// `dedup_by_protein = false`).
     #[inline]
     #[must_use]
     pub const fn from_min_3di_and_limit(min_pct_id_3di: u8, limit: NonZeroU32) -> Self {
@@ -74,7 +178,7 @@ impl Structural3DiSearchParams {
             min_pct_id: 0,
             min_pct_id_3di,
             min_cov: 0,
-            max_e_value: None,
+            significance_gate: Structural3DiSignificanceGate::Unfiltered,
             dedup_by_protein: false,
             limit,
         }
@@ -97,13 +201,7 @@ impl Structural3DiSearchParams {
             "min_cov must be in 0..=100, got {}",
             self.min_cov
         );
-        if let Some(ev) = self.max_e_value {
-            anyhow::ensure!(
-                ev.is_finite() && ev >= 0.0,
-                "max_e_value must be finite and >= 0.0, got {ev}"
-            );
-        }
-        Ok(())
+        self.significance_gate.validate()
     }
 }
 
@@ -257,11 +355,12 @@ pub(super) struct SuperpositionDtoFields {
     pub(super) superposed_rmsd_angstroms: Option<f32>,
     pub(super) lddt: Option<f32>,
     pub(super) fold_similarity_class: Option<FoldSimilarityClass>,
+    pub(super) fold_probability: Option<f32>,
 }
 
 impl SuperpositionOutcome {
     #[inline]
-    pub(super) const fn to_dto_fields(self) -> SuperpositionDtoFields {
+    pub(super) fn to_dto_fields(self) -> SuperpositionDtoFields {
         match self {
             Self::Superposed {
                 tm_score,
@@ -275,6 +374,7 @@ impl SuperpositionOutcome {
                 superposed_rmsd_angstroms: Some(superposed_rmsd),
                 lddt: Some(lddt),
                 fold_similarity_class: Some(fold_class),
+                fold_probability: Some(compute_same_fold_probability(tm_score)),
             },
             Self::UnverifiedNo3d | Self::CorruptOrMissingTargetFrame => SuperpositionDtoFields {
                 tm_score: None,
@@ -282,6 +382,7 @@ impl SuperpositionOutcome {
                 superposed_rmsd_angstroms: None,
                 lddt: None,
                 fold_similarity_class: None,
+                fold_probability: None,
             },
         }
     }
@@ -658,6 +759,7 @@ struct Stage2AlignRequest<'a> {
     prep: &'a PreparedStructuralQuery<'a>,
     params: &'a Structural3DiSearchParams,
     filter_ctx: P3dSearchFilterCtx<'a>,
+    has_3d_atoms: bool,
     cap_override: Option<usize>,
 }
 
@@ -711,7 +813,7 @@ pub(crate) fn collect_stage2_3di_candidates_for_msa_aug<S: VaultStorage>(
         min_pct_id: 0,
         min_pct_id_3di: 0,
         min_cov: spec.min_query_cov_pct,
-        max_e_value: Some(spec.max_e_value),
+        significance_gate: Structural3DiSignificanceGate::ExplicitMaxEValue(spec.max_e_value),
         dedup_by_protein: true,
         limit,
     };
@@ -738,6 +840,7 @@ pub(crate) fn collect_stage2_3di_candidates_for_msa_aug<S: VaultStorage>(
             prep: &prep,
             params: &params,
             filter_ctx,
+            has_3d_atoms: false,
             cap_override: Some(spec.stage2_cap),
         },
         candidates,
@@ -1213,7 +1316,10 @@ impl<S: VaultStorage> StructureVaultSearchInternal for StructureVaultReader<S> {
         let has_positive_cutoff = params.min_pct_id > 0
             || params.min_pct_id_3di > 0
             || params.min_cov > 0
-            || params.max_e_value.is_some();
+            || params.significance_gate.has_cutoff();
+        let stage2_max_ev = params
+            .significance_gate
+            .stage2_max_e_value(req.has_3d_atoms);
         let chains = view.chains();
         let query_len_u16 = u16::try_from(prep.query_3di.len()).unwrap_or(u16::MAX);
         let db_num_seqs = view.header().num_chains.max(1);
@@ -1243,7 +1349,9 @@ impl<S: VaultStorage> StructureVaultSearchInternal for StructureVaultReader<S> {
                         return None;
                     }
                     let ka = ka_ctx.compute_stats(dp_score.0, target_len);
-                    if params.max_e_value.is_some_and(|max_ev| ka.e_value > max_ev) {
+                    if stage2_max_ev
+                        .is_some_and(|max_ev| !ka.e_value.is_finite() || ka.e_value > max_ev)
+                    {
                         return None;
                     }
                     Some((c_idx, dp_score, ka.bit_score, ka.e_value))
@@ -1265,8 +1373,8 @@ impl<S: VaultStorage> StructureVaultSearchInternal for StructureVaultReader<S> {
             params,
             filter_ctx,
             ka_ctx,
-            cap: cap_override
-                .unwrap_or_else(|| compute_stage2_trace_cap(params, prep.query_frame.is_some())),
+            stage2_max_ev,
+            cap: cap_override.unwrap_or_else(|| compute_stage2_trace_cap(params, req.has_3d_atoms)),
             has_positive_cutoff,
         };
         self.trace_stage2_ranked_candidates(&trace_ctx, scored_candidates)
@@ -1340,6 +1448,7 @@ impl<S: VaultStorage> StructureVaultSearchInternal for StructureVaultReader<S> {
                     ctx.prep.has_real_query_3di,
                     ctx.has_positive_cutoff,
                     ctx.params,
+                    ctx.stage2_max_ev,
                     entry.span_len,
                     ctx.ka_ctx,
                 ) {
@@ -1483,6 +1592,7 @@ struct Stage2TraceCtx<'a> {
     params: &'a Structural3DiSearchParams,
     filter_ctx: P3dSearchFilterCtx<'a>,
     ka_ctx: Stage2KaCtx,
+    stage2_max_ev: Option<f64>,
     cap: usize,
     has_positive_cutoff: bool,
 }
@@ -1543,6 +1653,7 @@ fn stage2_passes_cutoffs(
     has_real_query_3di: bool,
     has_positive_cutoff: bool,
     params: &Structural3DiSearchParams,
+    stage2_max_ev: Option<f64>,
     span_len: u16,
     ka_ctx: Stage2KaCtx,
 ) -> bool {
@@ -1559,9 +1670,9 @@ fn stage2_passes_cutoffs(
     } else if aln.pct_id_1d < params.min_pct_id_3di {
         return false;
     }
-    if let Some(max_ev) = params.max_e_value {
+    if let Some(max_ev) = stage2_max_ev {
         let ka = ka_ctx.compute_stats(aln.score, span_len);
-        if ka.e_value > max_ev {
+        if !ka.e_value.is_finite() || ka.e_value > max_ev {
             return false;
         }
     }
@@ -1617,6 +1728,7 @@ fn build_stage3_hit_dto(parts: Stage3HitParts) -> Option<P3dStructuralSearchHitD
         superposed_rmsd_angstroms: sup.superposed_rmsd_angstroms,
         lddt: sup.lddt,
         fold_similarity_class: sup.fold_similarity_class,
+        fold_probability: sup.fold_probability,
     })
 }
 
@@ -1627,6 +1739,13 @@ fn sort_and_dedup_stage3_hits<S: VaultStorage>(
     params: &Structural3DiSearchParams,
     filter_ctx: P3dSearchFilterCtx<'_>,
 ) {
+    // Apply Stage-3 significance gate BEFORE sorting, modality dedup, and limit truncation
+    // (`INV-3DI-RECALL-SIG-GATE-2`).
+    results.retain(|h| {
+        params
+            .significance_gate
+            .accepts_stage3_hit(h.e_value, h.tm_score)
+    });
     results.sort_unstable_by(|a, b| {
         let ka = Structural3DiRankKey::from_optional_metrics(
             a.bit_score,
@@ -1647,16 +1766,22 @@ fn sort_and_dedup_stage3_hits<S: VaultStorage>(
         ka.cmp_best_first(kb)
     });
     if params.dedup_by_protein {
+        let soa = view.soa_3d();
         let uniprot_ref = pvault_storage::metadata::global_uniprot_reference();
-        let mut seen_proteins: HashSet<String> = HashSet::with_capacity(results.len());
+        let mut seen_protein_modalities: HashSet<(String, bool)> =
+            HashSet::with_capacity(results.len());
         results.retain(|h| {
+            let c_idx = h.chain_id as usize;
             let pkey = reader.resolve_chain_protein_key(
                 view,
-                h.chain_id as usize,
+                c_idx,
                 filter_ctx.p3djoin_stem_resolver,
                 uniprot_ref.as_deref(),
             );
-            seen_proteins.insert(pkey)
+            let is_exp = soa
+                .source(c_idx)
+                .is_some_and(StructureSource::is_experimental);
+            seen_protein_modalities.insert((pkey, is_exp))
         });
     }
     results.truncate(params.limit.get() as usize);
@@ -1741,6 +1866,7 @@ impl<S: VaultStorage> StructureVaultSearchExt for StructureVaultReader<S> {
                 prep: &prep,
                 params,
                 filter_ctx,
+                has_3d_atoms: prep.query_frame.is_some(),
                 cap_override: None,
             },
             candidates,
@@ -2014,6 +2140,7 @@ impl<S: VaultStorage> StructureVaultProjectedSearchExt for StructureVaultReader<
                 prep: &prep,
                 params: &params,
                 filter_ctx,
+                has_3d_atoms: prep.query_frame.is_some() || projected_atoms.is_some(),
                 cap_override: None,
             },
             candidates,
@@ -2459,7 +2586,7 @@ mod tests {
             min_pct_id: 50,
             min_pct_id_3di: 0,
             min_cov: 50,
-            max_e_value: None,
+            significance_gate: Structural3DiSignificanceGate::Unfiltered,
             dedup_by_protein: false,
             limit: NonZeroU32::new(5).ok_or_else(|| anyhow::anyhow!("nonzero"))?,
         };
@@ -2482,8 +2609,12 @@ mod tests {
             hits_1d[0].fold_similarity_class, None,
             "No-atom BySequenceOnly must abstain from fabricating fold_similarity_class"
         );
+        assert_eq!(
+            hits_1d[0].fold_probability, None,
+            "No-atom BySequenceOnly must abstain from fabricating fold_probability"
+        );
 
-        // No-atom `BySequenceAnd3Di` also abstains cleanly from TM-score & fold_similarity_class.
+        // No-atom `BySequenceAnd3Di` also abstains cleanly from TM-score, fold_similarity_class & fold_probability.
         let mismatched_3di = vec![State3Di::Unknown; chain_res.len()];
         let hits_no_atoms = p3d.search_3di_homologs_with_params(
             P3dStructuralQueryInput::BySequenceAnd3Di {
@@ -2502,6 +2633,7 @@ mod tests {
         assert_eq!(hit.superposed_rmsd_angstroms, None);
         assert_eq!(hit.lddt, None);
         assert_eq!(hit.fold_similarity_class, None);
+        assert_eq!(hit.fold_probability, None);
         Ok(())
     }
 
@@ -2586,7 +2718,7 @@ mod tests {
             min_pct_id: 0,
             min_pct_id_3di: 0,
             min_cov: 0,
-            max_e_value: None,
+            significance_gate: Structural3DiSignificanceGate::Unfiltered,
             dedup_by_protein: false,
             limit: NonZeroU32::new(2).ok_or_else(|| anyhow::anyhow!("nonzero"))?,
         };
@@ -2898,7 +3030,7 @@ mod tests {
             min_pct_id: 0,
             min_pct_id_3di: 0,
             min_cov: 80,
-            max_e_value: None,
+            significance_gate: Structural3DiSignificanceGate::Unfiltered,
             dedup_by_protein: true,
             limit: NonZeroU32::new(10).expect("non-zero"),
         };
@@ -2913,6 +3045,7 @@ mod tests {
                 db_num_seqs: 3,
                 params: KarlinAltschulParams::for_joint_weights(1, 2),
             },
+            stage2_max_ev: None,
             cap: 10,
             has_positive_cutoff: true,
         };
@@ -3034,6 +3167,166 @@ mod tests {
         let f_none = out_none.to_dto_fields();
         assert_eq!(f_none.tm_score, None);
         assert_eq!(f_none.tm_score_query, None);
+        assert_eq!(f_none.fold_probability, None);
         Ok(())
+    }
+
+    #[test]
+    fn stage3_dedup_by_protein_preserves_best_experimental_pdb_alongside_afdb() -> anyhow::Result<()>
+    {
+        let seq_str = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVK";
+        let chain_res: Vec<Residue> = seq_str.bytes().filter_map(Residue::from_ascii).collect();
+        let (frame, states_3di) = synth_helix_frame_and_3di(&chain_res)?;
+        let mut pdb2_res = chain_res.clone();
+        pdb2_res[5] = Residue::A;
+        pdb2_res[15] = Residue::A;
+        let (pdb2_frame, pdb2_3di) = synth_helix_frame_and_3di(&pdb2_res)?;
+
+        let dir = tempfile::tempdir()?;
+        let p3d_path = dir.path().join("stage3_modality_dedup.p3d");
+        let mut writer = StructureVaultWriter::new();
+        let mk = |acc: &str,
+                  sec: Option<&str>,
+                  src: StructureSource,
+                  res: Vec<Residue>,
+                  s3di: Vec<State3Di>,
+                  fr: AnchoredTorsionFrame|
+         -> anyhow::Result<P3dChainInput> {
+            let mut ch = make_stage3_test_chain(acc, acc, res, s3di, fr)?;
+            ch.secondary_accession = sec.map(str::to_owned);
+            ch.source = src;
+            Ok(ch)
+        };
+        // Same canonical protein `Q8IXY8`: 1 AFDB self-hit + 2 experimental PDB chains.
+        writer.add_chain(mk(
+            "AF-Q8IXY8-F1",
+            Some("Q8IXY8"),
+            StructureSource::AfdbSwissProt,
+            chain_res.clone(),
+            states_3di.clone(),
+            frame.clone(),
+        )?)?;
+        writer.add_chain(mk(
+            "8J07_S",
+            Some("Q8IXY8"),
+            StructureSource::WwPdb,
+            chain_res.clone(),
+            states_3di.clone(),
+            frame.clone(),
+        )?)?;
+        writer.add_chain(mk(
+            "8J07_T",
+            Some("Q8IXY8"),
+            StructureSource::WwPdb,
+            pdb2_res,
+            pdb2_3di,
+            pdb2_frame,
+        )?)?;
+        writer.finish(&p3d_path)?;
+
+        let p3d = StructureVaultReader::open(LocalP3dMmapStorage::open(&p3d_path)?)?;
+        let params = Structural3DiSearchParams {
+            min_pct_id: 0,
+            min_pct_id_3di: 0,
+            min_cov: 0,
+            significance_gate: Structural3DiSignificanceGate::FoldseekDefault,
+            dedup_by_protein: true,
+            limit: NonZeroU32::new(10).expect("nonzero"),
+        };
+        let hits = p3d.search_3di_homologs_with_params(
+            P3dStructuralQueryInput::BySequenceAnd3Di {
+                residues: &chain_res,
+                states_3di: &states_3di,
+                query_frame: Some(&frame),
+            },
+            &params,
+            P3dSearchFilterCtx::default(),
+        )?;
+        let accs: Vec<&str> = hits.iter().map(|h| h.accession.as_str()).collect();
+        assert_eq!(
+            hits.len(),
+            2,
+            "dedup_by_protein must preserve 1 AFDB + 1 best experimental PDB while collapsing duplicate PDB chains; got {accs:?}"
+        );
+        assert!(accs.contains(&"AF-Q8IXY8-F1"));
+        assert!(accs.contains(&"8J07_S"));
+        assert!(!accs.contains(&"8J07_T"));
+        for h in &hits {
+            let tm = h.tm_score.expect("superposed tm_score");
+            assert_eq!(
+                h.fold_probability,
+                Some(compute_same_fold_probability(tm)),
+                "fold_probability must match compute_same_fold_probability(tm_score)"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn significance_gate_foldseek_default_rescue_explicit_override_and_validation() {
+        let def = Structural3DiSignificanceGate::FoldseekDefault;
+        assert!(def.has_cutoff());
+        assert_eq!(
+            def.stage2_max_e_value(true),
+            Some(DEFAULT_3DI_TM_RESCUE_MAX_E_VALUE)
+        );
+        assert_eq!(def.stage2_max_e_value(false), Some(DEFAULT_3DI_MAX_E_VALUE));
+        // E <= 10.0 passes regardless of TM-score.
+        assert!(def.accepts_stage3_hit(5.07, Some(0.563)));
+        assert!(def.accepts_stage3_hit(10.0, Some(0.20)));
+        assert!(def.accepts_stage3_hit(10.0, None));
+        // E > 10.0 with TM < 0.50 or None is dropped.
+        assert!(!def.accepts_stage3_hit(129.0, Some(0.43)));
+        assert!(!def.accepts_stage3_hit(354_103.0, Some(0.10)));
+        assert!(!def.accepts_stage3_hit(10.01, None));
+        assert!(!def.accepts_stage3_hit(f64::NAN, None));
+        assert!(!def.accepts_stage3_hit(f64::INFINITY, Some(0.49)));
+        // E in (10.0, 100.0] with TM >= 0.50 (SameGlobalFold) is rescued!
+        assert!(def.accepts_stage3_hit(25.0, Some(0.50)));
+        assert!(def.accepts_stage3_hit(85.0, Some(0.62)));
+        assert!(def.accepts_stage3_hit(100.0, Some(0.55)));
+        assert!(!def.accepts_stage3_hit(25.0, Some(f32::NAN)));
+        // Extreme E > 100.0 coiled-coil/collagen single-helix artifacts (e.g. E=245,000, TM=0.58)
+        // are rejected even if a short helix superposes at TM >= 0.50!
+        assert!(!def.accepts_stage3_hit(100.01, Some(0.58)));
+        assert!(!def.accepts_stage3_hit(245_000.0, Some(0.583)));
+        assert!(!def.accepts_stage3_hit(f64::NAN, Some(0.80)));
+
+        // ExplicitMaxEValue enforces strict E-value cap with NO TM-score rescue override.
+        let strict = Structural3DiSignificanceGate::from_user_max_e_value(Some(1e-3));
+        assert_eq!(strict.stage2_max_e_value(true), Some(1e-3));
+        assert_eq!(strict.stage2_max_e_value(false), Some(1e-3));
+        assert!(strict.accepts_stage3_hit(1e-4, Some(0.20)));
+        assert!(!strict.accepts_stage3_hit(0.5, Some(0.95)));
+        assert!(!strict.accepts_stage3_hit(f64::NAN, Some(0.99)));
+
+        // Unfiltered accepts everything.
+        let unfilt = Structural3DiSignificanceGate::Unfiltered;
+        assert!(!unfilt.has_cutoff());
+        assert_eq!(unfilt.stage2_max_e_value(true), None);
+        assert_eq!(unfilt.stage2_max_e_value(false), None);
+        assert!(unfilt.accepts_stage3_hit(1e9, None));
+
+        // Validation rejects NaN, Inf, and negative explicit cutoffs.
+        assert!(
+            Structural3DiSignificanceGate::ExplicitMaxEValue(0.0)
+                .validate()
+                .is_ok()
+        );
+        assert!(
+            Structural3DiSignificanceGate::ExplicitMaxEValue(-1.0)
+                .validate()
+                .is_err()
+        );
+        assert!(
+            Structural3DiSignificanceGate::ExplicitMaxEValue(f64::NAN)
+                .validate()
+                .is_err()
+        );
+        assert!(
+            Structural3DiSignificanceGate::ExplicitMaxEValue(f64::INFINITY)
+                .validate()
+                .is_err()
+        );
     }
 }

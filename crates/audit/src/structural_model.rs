@@ -2217,6 +2217,8 @@ fn rebase_surface_audit_positions(surf: &mut ChainSurfaceAuditDto, offset0: usiz
     surf.disulfide_pairs_total_count = surf
         .disulfide_pairs_total_count
         .saturating_sub(u16::try_from(dropped_pairs).unwrap_or(u16::MAX));
+    surf.disulfide_pairs_truncated =
+        surf.disulfide_pairs.len() < usize::from(surf.disulfide_pairs_total_count);
 
     let before_free = surf.exposed_free_cysteines.len();
     surf.exposed_free_cysteines.retain_mut(|cys| {

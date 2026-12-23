@@ -557,6 +557,7 @@ fn rank_test_hit(spec: TestHitSpec<'_>) -> super::TemplateRankKey {
         superposed_rmsd_angstroms: None,
         lddt: None,
         fold_similarity_class: Some(pvault_3d::FoldSimilarityClass::SameGlobalFold),
+        fold_probability: Some(0.99),
     };
     super::TemplateRankKey::from_structural_hit(
         &hit,
@@ -1737,6 +1738,7 @@ fn make_pass1_rank_hit(s: &Pass1HitSpec<'_>) -> pvault_storage::p3d::P3dStructur
         superposed_rmsd_angstroms: Some(1.0),
         lddt: Some(0.95),
         fold_similarity_class: Some(pvault_3d::FoldSimilarityClass::SameGlobalFold),
+        fold_probability: Some(0.99),
     }
 }
 

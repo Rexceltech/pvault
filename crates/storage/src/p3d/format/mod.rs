@@ -1113,6 +1113,11 @@ pub struct P3dStructuralSearchHitDto {
     pub lddt: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fold_similarity_class: Option<FoldSimilarityClass>,
+    /// Posterior same-fold probability $P(F = 1 \mid \text{TM}) \in [0, 1]$ anchored at the
+    /// Xu & Zhang (2010) $\text{TM}_0 = 0.50$ phase transition (`INV-3DI-RECALL-FOLD-PROB-3`);
+    /// strictly `None` whenever `tm_score` is `None` (`sequence_1d_fallback` / unverified hits).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fold_probability: Option<f32>,
 }
 
 /// Cohesive domain result returned by [`crate::service::VaultService::resolve_sequence_ensemble_3d`]

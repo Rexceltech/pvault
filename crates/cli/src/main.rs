@@ -891,7 +891,7 @@ pub(crate) struct SearchArgs {
     /// Minimum % query coverage (`0..=100`)
     #[arg(long, default_value_t = 0)]
     pub(crate) min_cov: u8,
-    /// Maximum Karlin-Altschul E-value cutoff
+    /// Maximum Karlin-Altschul E-value cutoff (defaults to Foldseek `E <= 10.0 || (E <= 100.0 && TM >= 0.50)` for `--chain-3d`; pass an explicit value to override strictly)
     #[arg(long, visible_alias = "max-e-value")]
     pub(crate) max_eval: Option<f64>,
     #[command(flatten)]
@@ -899,7 +899,7 @@ pub(crate) struct SearchArgs {
     /// Optional SQL-style 4-tier `WHERE` pre-filter expression (e.g. `"tax_id = 9606 AND plddt >= 80 AND b_factor <= 30.0"`)
     #[arg(short = 'w', long = "where")]
     pub(crate) where_clause: Option<String>,
-    /// Collapse redundant `--chain-3d` hits sharing the same canonical protein stem across PDB + AFDB
+    /// Collapse redundant `--chain-3d` hits per `(protein, modality)` keeping at most 1 best experimental PDB and 1 best predicted model per canonical protein
     #[arg(long)]
     pub(crate) dedup_by_protein: bool,
     /// Optional chain selector when `--chain-3d` is a multi-chain `.pdb`/`.cif` file or inline structure

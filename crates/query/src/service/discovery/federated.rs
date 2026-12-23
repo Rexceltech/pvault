@@ -873,7 +873,8 @@ fn merge_and_dedup_federated_3di_hits(
     let mut deduped = Vec::with_capacity(merged.len().min(cap));
     if params.dedup_by_protein {
         let uniprot_ref = pvault_storage::metadata::global_uniprot_reference();
-        let mut seen_proteins: HashSet<String> = HashSet::with_capacity(merged.len().min(cap));
+        let mut seen_protein_modalities: HashSet<(String, bool)> =
+            HashSet::with_capacity(merged.len().min(cap));
         for hit in merged {
             if deduped.len() >= cap {
                 break;
@@ -892,7 +893,8 @@ fn merge_and_dedup_federated_3di_hits(
                 seq_hash,
                 uniprot_ref.as_deref(),
             );
-            if seen_proteins.insert(pkey) {
+            let is_exp = pvault_core::types::StructureSource::is_experimental_label(&hit.source);
+            if seen_protein_modalities.insert((pkey, is_exp)) {
                 deduped.push(hit);
             }
         }
@@ -1118,5 +1120,72 @@ mod tests {
         );
         assert!(!merged.clusters[2].exact_member_match);
         assert_eq!(merged.clusters[2].cluster_id, 3);
+    }
+
+    #[test]
+    fn federated_3di_dedup_by_protein_preserves_experimental_pdb_alongside_afdb() {
+        let mk_3di = |chain_id: u32,
+                      accession: &str,
+                      secondary: Option<&str>,
+                      source: &str,
+                      bit_score: f32,
+                      tm_score: f32| P3dStructuralSearchHitDto {
+            chain_id,
+            accession: accession.to_owned(),
+            secondary_accession: secondary.map(str::to_owned),
+            description: String::new(),
+            tax_id: Some(9606),
+            span_len: 100,
+            mean_plddt: None,
+            mean_b_factor: None,
+            resolution_angstroms: None,
+            source: source.to_owned(),
+            license: "CC0-1.0".to_owned(),
+            alignment_score: 200,
+            bit_score,
+            e_value: 1e-10,
+            pct_id_1d: 100,
+            pct_id_3di: 100,
+            cov_query: 100,
+            cov_target: 100,
+            query_span: ConstructSpan1::from_raw_1based(1, 100).expect("span"),
+            target_span: pvault_core::types::ModelAtomSpan1::from_raw_1based(1, 100).expect("span"),
+            aln_len: 100,
+            matches_1d: 100,
+            mismatches_1d: 0,
+            gap_opens: 0,
+            cigar: "100M".to_owned(),
+            tm_score: Some(tm_score),
+            tm_score_query: Some(tm_score),
+            superposed_rmsd_angstroms: Some(0.2),
+            lddt: Some(0.99),
+            fold_similarity_class: Some(pvault_3d::FoldSimilarityClass::from_tm_score(tm_score)),
+            fold_probability: Some(pvault_3d::compute_same_fold_probability(tm_score)),
+        };
+        let mut params = crate::reader::Structural3DiSearchParams::from_min_3di_and_limit(
+            0,
+            NonZeroU32::new(10).expect("nz"),
+        );
+        params.dedup_by_protein = true;
+
+        let merged = merge_and_dedup_federated_3di_hits(
+            vec![
+                vec![mk_3di(
+                    1,
+                    "AF-Q9H3J6-F1",
+                    Some("Q9H3J6"),
+                    "afdb_sprot",
+                    300.0,
+                    1.0,
+                )],
+                vec![
+                    mk_3di(2, "7A5H_C", Some("Q9H3J6"), "pdb100", 295.0, 0.995),
+                    mk_3di(3, "7A5H_D", Some("Q9H3J6"), "pdb100", 280.0, 0.980),
+                ],
+            ],
+            &params,
+        );
+        let accs: Vec<&str> = merged.iter().map(|h| h.accession.as_str()).collect();
+        assert_eq!(accs, vec!["AF-Q9H3J6-F1", "7A5H_C"]);
     }
 }

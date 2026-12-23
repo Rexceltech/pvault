@@ -502,6 +502,8 @@ impl Cysteine3dPartition {
     pub(crate) fn apply_to_surface_audit(&self, surf: &mut ChainSurfaceAuditDto) {
         surf.disulfide_pairs.clone_from(&self.disulfide_pairs);
         surf.disulfide_pairs_total_count = self.disulfide_pairs_total_count;
+        surf.disulfide_pairs_truncated =
+            surf.disulfide_pairs.len() < usize::from(surf.disulfide_pairs_total_count);
         surf.catalytic_cxxc_pairs_count = self.catalytic_cxxc_pairs_count;
         surf.interchain_disulfide_cysteines_count = self.interchain_disulfide_cysteines_count;
         surf.metal_coordinated_residues
@@ -1021,5 +1023,71 @@ mod tests {
             pos(50),
             "Ideal 3.80 Å Cβ pair must strictly beat sterically compressed 2.50 Å pair"
         );
+    }
+
+    #[test]
+    fn disulfide_pairs_truncated_flag_tracks_wire_cap_on_chain_surface_audit() {
+        let mut seq = vec![Residue::A; 200];
+        let mut pairs = Vec::with_capacity(35);
+        for k in 0u16..35 {
+            let p1 = 1 + k * 5;
+            let p2 = p1 + 3;
+            seq[usize::from(p1 - 1)] = Residue::C;
+            seq[usize::from(p2 - 1)] = Residue::C;
+            pairs.push(DisulfideCysPairDto {
+                res_i_1based: ConstructPos1::new(p1).expect("nonzero"),
+                res_j_1based: ConstructPos1::new(p2).expect("nonzero"),
+                cb_distance_a: 3.8,
+                ca_distance_a: 5.3,
+            });
+        }
+        let modeled = vec![true; seq.len()];
+        let falses = vec![false; seq.len()];
+        let part_trunc = Cysteine3dPartition::partition(&Cysteine3dPartitionInput {
+            expressed_residues: &seq,
+            mature_span: ConstructSpan1::from_raw_1based(1, 200).expect("span"),
+            modeled_mask: &modeled,
+            abstained_low_res_mask: &falses,
+            metal_coordinated_positions: &[],
+            interchain_disulfide_mask: &falses,
+            raw_disulfide_pairs: &pairs,
+            ambiguous_cryoem_disulfide_pairs: &[],
+            raw_exposed_free_cys: &[],
+            redox_scope: &RedoxCxxcScope::chain_wide(RedoxCxxcPolicy::NonRedoxFold),
+        });
+        let mut surf = ChainSurfaceAuditDto::default();
+        part_trunc.apply_to_surface_audit(&mut surf);
+        assert_eq!(surf.disulfide_pairs_total_count, 35);
+        assert_eq!(
+            surf.disulfide_pairs.len(),
+            pvault_3d::MAX_REPORTED_CYS_AUDIT_ENTRIES
+        );
+        assert!(surf.disulfide_pairs_truncated);
+        let j_trunc =
+            serde_json::to_value(&surf).expect("serialize truncated ChainSurfaceAuditDto");
+        assert_eq!(
+            j_trunc["disulfide_pairs_truncated"],
+            serde_json::json!(true)
+        );
+
+        let part_small = Cysteine3dPartition::partition(&Cysteine3dPartitionInput {
+            expressed_residues: &seq,
+            mature_span: ConstructSpan1::from_raw_1based(1, 200).expect("span"),
+            modeled_mask: &modeled,
+            abstained_low_res_mask: &falses,
+            metal_coordinated_positions: &[],
+            interchain_disulfide_mask: &falses,
+            raw_disulfide_pairs: &pairs[..2],
+            ambiguous_cryoem_disulfide_pairs: &[],
+            raw_exposed_free_cys: &[],
+            redox_scope: &RedoxCxxcScope::chain_wide(RedoxCxxcPolicy::NonRedoxFold),
+        });
+        let mut surf_small = ChainSurfaceAuditDto::default();
+        part_small.apply_to_surface_audit(&mut surf_small);
+        assert_eq!(surf_small.disulfide_pairs_total_count, 2);
+        assert!(!surf_small.disulfide_pairs_truncated);
+        let j_small =
+            serde_json::to_value(&surf_small).expect("serialize untruncated ChainSurfaceAuditDto");
+        assert!(j_small.get("disulfide_pairs_truncated").is_none());
     }
 }

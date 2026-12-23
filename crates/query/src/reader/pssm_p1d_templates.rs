@@ -623,6 +623,7 @@ fn build_and_gate_pssm_hit_dto<S: VaultStorage>(
         superposed_rmsd_angstroms: sup.superposed_rmsd_angstroms,
         lddt: sup.lddt,
         fold_similarity_class: sup.fold_similarity_class,
+        fold_probability: sup.fold_probability,
     };
     if !crate::service::colabfold::passes_template_hit_gate(&dto) {
         return None;

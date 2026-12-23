@@ -160,6 +160,7 @@ impl<S> JsonSchema for SpatialConservationSummaryDto<S> {
                 "folded_surface_residues_count": { "type": "integer", "minimum": 0, "maximum": 65_535 },
                 "disulfide_pairs": { "type": "array", "items": disulfide },
                 "disulfide_pairs_total_count": { "type": "integer", "minimum": 0, "maximum": 65_535 },
+                "disulfide_pairs_truncated": { "type": "boolean" },
                 "interchain_disulfide_cysteines_count": { "type": "integer", "minimum": 0, "maximum": 65_535 },
                 "exposed_free_cysteines": { "type": "array", "items": exposed },
                 "exposed_free_cysteines_total_count": { "type": "integer", "minimum": 0, "maximum": 65_535 },

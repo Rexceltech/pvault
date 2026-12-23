@@ -422,6 +422,26 @@ fn build_mcp_3di_server_fixture(
         ))
 }
 
+fn assert_mcp_3di_modality_dedup_hits(hits: &[serde_json::Value]) {
+    // MCP locks dedup_by_protein=true by default with `(protein_key, is_experimental)` modality
+    // parity (5 raw chains -> 4 hits: AF-P00533-F1 + best PDB 2GS2_A + 7REM_A + 8ORP_A;
+    // redundant PDB chain 1M17_A collapses against 2GS2_A).
+    assert_eq!(hits.len(), 4);
+    for expected in ["AF-P00533-F1", "2GS2_A", "7REM_A", "8ORP_A"] {
+        assert!(
+            hits.iter().any(|h| h["accession"] == expected),
+            "expected {expected} in {hits:?}"
+        );
+    }
+    assert!(!hits.iter().any(|h| h["accession"] == "1M17_A"));
+    assert!(
+        hits[0]["fold_probability"]
+            .as_f64()
+            .is_some_and(|p| (0.0..=1.0).contains(&p)),
+        "superposed 3Di hit must emit finite fold_probability in [0, 1]"
+    );
+}
+
 #[test]
 fn test_mcp_3di_remote_fold_retention_cross_modality_dedup_pfam_handle_and_geometry_error_short_circuit()
 -> anyhow::Result<()> {
@@ -438,9 +458,7 @@ fn test_mcp_3di_remote_fold_retention_cross_modality_dedup_pfam_handle_and_geome
         }),
     )?;
     let hits_unfiltered = res_unfiltered["top_hits"].as_array().expect("top_hits");
-    // MCP locks dedup_by_protein=true by default (collapses 5 raw chains -> 3 unique proteins).
-    assert_eq!(hits_unfiltered.len(), 3);
-    assert!(hits_unfiltered.iter().any(|h| h["accession"] == "7REM_A"));
+    assert_mcp_3di_modality_dedup_hits(hits_unfiltered);
     assert!(
         res_unfiltered.get("matched_cluster_count").is_none(),
         "structural_3di must omit matched_cluster_count"
@@ -475,7 +493,7 @@ fn test_mcp_3di_remote_fold_retention_cross_modality_dedup_pfam_handle_and_geome
     )?;
     assert!(
         !res_min25["top_hits"].as_array().unwrap().is_empty()
-            && res_min25["top_hits"].as_array().unwrap().len() <= 3
+            && res_min25["top_hits"].as_array().unwrap().len() <= 4
     );
 
     // MCP locks dedup_by_protein=true by default (retired explicit flag fails closed).
@@ -488,10 +506,7 @@ fn test_mcp_3di_remote_fold_retention_cross_modality_dedup_pfam_handle_and_geome
             "limit": 10
         }),
     )?;
-    let dedup_hits = res_dedup["top_hits"].as_array().unwrap();
-    assert_eq!(dedup_hits.len(), 3);
-    assert!(dedup_hits.iter().any(|h| h["accession"] == "7REM_A"));
-    assert!(dedup_hits.iter().any(|h| h["accession"] == "8ORP_A"));
+    assert_mcp_3di_modality_dedup_hits(res_dedup["top_hits"].as_array().unwrap());
 
     let gap_err = server
         .call_tool(

@@ -145,6 +145,7 @@ fn boost_shared_quaternary_template_hits_promotes_shared_pdb_complex() {
         superposed_rmsd_angstroms: Some(1.0),
         lddt: Some(0.9),
         fold_similarity_class: Some(pvault_3d::FoldSimilarityClass::SameGlobalFold),
+        fold_probability: Some(0.99),
     };
 
     let mut per_chain = ChainStructuralHitCsr::with_chain_capacity(2);
@@ -195,6 +196,7 @@ fn template_hit_composite_score_rewards_modality_specific_quality() {
         superposed_rmsd_angstroms: Some(1.1),
         lddt: Some(0.92),
         fold_similarity_class: Some(pvault_3d::FoldSimilarityClass::SameGlobalFold),
+        fold_probability: Some(0.99),
     };
     let mut low_res_exp = base_exp.clone();
     low_res_exp.resolution_angstroms = Some(3.4);
@@ -411,6 +413,7 @@ fn make_cf_test_hit(
         superposed_rmsd_angstroms: Some(1.0),
         lddt: Some(0.9),
         fold_similarity_class: Some(pvault_3d::FoldSimilarityClass::SameGlobalFold),
+        fold_probability: Some(0.99),
     }
 }
 
@@ -1602,6 +1605,7 @@ fn make_rm146_dedup_hit(
         superposed_rmsd_angstroms: Some(1.0),
         lddt: Some(0.90),
         fold_similarity_class: Some(pvault_3d::FoldSimilarityClass::SameGlobalFold),
+        fold_probability: Some(0.99),
     }
 }
 

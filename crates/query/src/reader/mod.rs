@@ -74,8 +74,11 @@ pub use search::{
     CentroidLengthPolicy, ExcisedHostContainmentConfig, HomologSearchParams, TransitiveClusterHit,
     VaultSearchExt,
 };
+pub use search_3di::{
+    DEFAULT_3DI_MAX_E_VALUE, DEFAULT_3DI_RESCUE_MIN_TM, DEFAULT_3DI_TM_RESCUE_MAX_E_VALUE,
+    Structural3DiSearchParams, Structural3DiSignificanceGate, StructureVaultSearchExt,
+};
 pub(crate) use search_3di::{P3dSearchFilterCtx, resolve_canonical_3di_protein_key_from_parts};
-pub use search_3di::{Structural3DiSearchParams, StructureVaultSearchExt};
 pub(crate) use structural_msa_aug::Query3dStructureEvidence;
 pub use structural_msa_aug::{
     Query3dEvidenceSource, StructuralMsaAugConfig, StructuralMsaAugInput,

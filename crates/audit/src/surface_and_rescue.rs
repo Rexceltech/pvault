@@ -1340,6 +1340,7 @@ impl CompositeSurfaceAccumulator {
             folded_surface_residues_count: self.folded_surface_residues_count,
             disulfide_pairs: self.disulfide_pairs,
             disulfide_pairs_total_count: self.disulfide_pairs_total_count,
+            disulfide_pairs_truncated: false,
             catalytic_cxxc_pairs_count: 0,
             interchain_disulfide_cysteines_count: self.interchain_disulfide_cysteines_count,
             exposed_free_cysteines: self.exposed_free_cysteines,
@@ -1369,6 +1370,8 @@ impl CompositeSurfaceAccumulator {
             &mut dto.disulfide_pairs,
             &mut dto.exposed_free_cysteines,
         );
+        dto.disulfide_pairs_truncated =
+            dto.disulfide_pairs.len() < usize::from(dto.disulfide_pairs_total_count);
         dto
     }
 }

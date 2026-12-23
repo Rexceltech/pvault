@@ -16,6 +16,7 @@ use pvault_core::search::{CompositionBiasMode, HomologSearchPassMode, ScoringMod
 use pvault_core::types::{P3dChainId, Residue, SeqId};
 use pvault_query::reader::{
     HomologSearchParams as QueryHomologSearchParams, LookupQuery, Structural3DiSearchParams,
+    Structural3DiSignificanceGate,
 };
 use pvault_query::service::{
     FederatedDedupMode, HomologSortOrder, LookupEnrichment, MetadataFilterSpec,
@@ -203,7 +204,7 @@ fn build_3di_search_params(
         min_pct_id: params.min_pct_id.unwrap_or(0),
         min_pct_id_3di: 0,
         min_cov: params.min_cov,
-        max_e_value: None,
+        significance_gate: Structural3DiSignificanceGate::FoldseekDefault,
         dedup_by_protein: true,
         limit,
     };

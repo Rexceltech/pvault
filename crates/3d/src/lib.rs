@@ -101,7 +101,7 @@ pub use crate::membrane_slab::{
 };
 pub use crate::metrics::{
     FoldSimilarityClass, KabschTmReport, LddtInclusionRadius, LddtReport, UnitQuaternion,
-    compute_ca_lddt, compute_kabsch_tm_score,
+    compute_ca_lddt, compute_kabsch_tm_score, compute_same_fold_probability,
 };
 pub use crate::morph::MorphSeamPolicy;
 use crate::morph::{InterpolationAlpha, morph_torsion_frames_to_cartesian};
