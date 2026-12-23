@@ -142,18 +142,28 @@ fn resolve_specific_partner_p3d_chain_id(
 ) -> Result<(P3dChainId, String), GeometryCoordError> {
     let self_pdb = split_pdb_entry_and_chain(self_p3d_acc).map(|(e, _)| e);
 
-    // If partner explicitly names `<OTHER_ENTRY>_<CHAIN>`, verify same entry immediately.
+    // If partner explicitly names `<ENTRY>_<CHAIN>`, verify target belongs to the exact same PDB entry.
     if let Some((req_entry, req_chain)) = split_pdb_entry_and_chain(partner_req) {
-        if let Some(sp) = self_pdb
-            && !req_entry.eq_ignore_ascii_case(sp)
-        {
-            return Err(GeometryCoordError::IncompatiblePartnerFrame {
-                target: self_p3d_acc.to_owned(),
-                partner: partner_req.to_owned(),
-                reason: format!(
-                    "partner entry '{req_entry}' differs from target entry '{sp}' (distinct PDB coordinate frames)"
-                ),
-            });
+        match self_pdb {
+            Some(sp) if req_entry.eq_ignore_ascii_case(sp) => {}
+            Some(sp) => {
+                return Err(GeometryCoordError::IncompatiblePartnerFrame {
+                    target: self_p3d_acc.to_owned(),
+                    partner: partner_req.to_owned(),
+                    reason: format!(
+                        "partner entry '{req_entry}' differs from target entry '{sp}' (distinct PDB coordinate frames)"
+                    ),
+                });
+            }
+            None => {
+                return Err(GeometryCoordError::IncompatiblePartnerFrame {
+                    target: self_p3d_acc.to_owned(),
+                    partner: partner_req.to_owned(),
+                    reason: format!(
+                        "target '{self_p3d_acc}' does not belong to PDB entry '{req_entry}' (distinct coordinate frames)"
+                    ),
+                });
+            }
         }
         let candidates = [
             partner_req.to_owned(),

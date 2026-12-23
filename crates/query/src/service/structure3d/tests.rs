@@ -3310,7 +3310,11 @@ fn mk_rm196_test_chain(
             span: CanonicalSpan0::from_raw(0, u16::try_from(res.len()).expect("len"))
                 .expect("span"),
             resolution: ExperimentalResolution::from_hundredths(180),
-            source: StructureSource::WwPdb,
+            source: if acc == "P90009" {
+                StructureSource::AfdbSwissProt
+            } else {
+                StructureSource::WwPdb
+            },
             col0_quality_q: 36,
             col1_worst_quality_q: 44,
             states_3di,
@@ -3337,12 +3341,15 @@ fn build_rm196_multicopy_test_service(
         CHAIN_ASM_FLAG_HAS_ASSEMBLY1_META, CHAIN_ASM_FLAG_IN_ASSEMBLY1, RawChainAssemblyMeta,
         TopologyMode,
     };
-    use pvault_storage::backend::LocalMmapStorage;
-    use pvault_storage::p3d::backend::LocalP3dMmapStorage;
-    use pvault_storage::p3d::reader::StructureVaultReader;
-    use pvault_storage::p3d::writer::StructureVaultWriter;
-    use pvault_storage::reader::VaultReader;
-    use pvault_storage::writer::VaultWriter;
+    use pvault_storage::{
+        backend::LocalMmapStorage,
+        p3d::{
+            backend::LocalP3dMmapStorage, reader::StructureVaultReader,
+            writer::StructureVaultWriter,
+        },
+        reader::VaultReader,
+        writer::VaultWriter,
+    };
     use pvault_test_utils::parse_stockholm_stream;
     use std::io::Cursor;
 
@@ -3386,32 +3393,28 @@ fn build_rm196_multicopy_test_service(
         flags: CHAIN_ASM_FLAG_HAS_ASSEMBLY1_META | CHAIN_ASM_FLAG_IN_ASSEMBLY1,
         reserved: [0; 3],
     };
-    pw.add_prepared_chain(mk_rm196_test_chain(
-        "9TST_A",
-        Some("P90001"),
-        &seq_a,
-        &atoms_a,
-        Some((asm_meta, eid)),
-    ))
-    .expect("add A");
-    pw.add_prepared_chain(mk_rm196_test_chain(
-        "9TST_B",
-        Some("P90002"),
-        &seq_b,
-        &atoms_b,
-        Some((asm_meta, eid)),
-    ))
-    .expect("add B");
-    pw.add_prepared_chain(mk_rm196_test_chain(
-        "9TST_C",
-        None,
-        &seq_a,
-        &atoms_c_asu,
-        None,
-    ))
-    .expect("add C");
-    pw.add_prepared_chain(mk_rm196_test_chain("8OTH_A", None, &seq_a, &atoms_a, None))
-        .expect("add 8OTH_A");
+    for (acc, up, seq, atoms, asm) in [
+        (
+            "9TST_A",
+            Some("P90001"),
+            &seq_a,
+            &atoms_a,
+            Some((asm_meta, eid)),
+        ),
+        (
+            "9TST_B",
+            Some("P90002"),
+            &seq_b,
+            &atoms_b,
+            Some((asm_meta, eid)),
+        ),
+        ("9TST_C", None, &seq_a, &atoms_c_asu, None),
+        ("8OTH_A", None, &seq_a, &atoms_a, None),
+        ("P90009", Some("P90009"), &seq_a, &atoms_a, None),
+    ] {
+        pw.add_prepared_chain(mk_rm196_test_chain(acc, up, seq, atoms, asm))
+            .expect("add chain");
+    }
 
     let p3d_path = tmp.join("rm196.p3d");
     pw.finish(&p3d_path).expect("finish p3d");
@@ -3529,6 +3532,30 @@ fn rm196_interchain_bioassembly1_multicopy_asu_fallback_and_cross_chain_pairs() 
 }
 
 #[test]
+fn rm196_afdb_monomer_with_pdb_partner_fails_closed_incompatible_frame() {
+    use crate::service::PartnerGeometrySpec;
+    use pvault_storage::p3d::GeometryCoordError;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let svc = build_rm196_multicopy_test_service(tmp.path());
+    for afdb_sel in ["AF-P90009-F1-model_v4", "P90009"] {
+        let pdb_partner = PartnerGeometrySpec::parse(Some("9TST_B"), None)
+            .expect("spec")
+            .expect("some");
+        let err_afdb_pdb = svc
+            .measure_3d_by_accession_with_options(afdb_sel, Vec::new(), None, Some(pdb_partner))
+            .expect_err("AFDB monomer + PDB partner must fail closed");
+        assert!(
+            matches!(
+                err_afdb_pdb.downcast_ref::<GeometryCoordError>(),
+                Some(GeometryCoordError::IncompatiblePartnerFrame { .. })
+            ),
+            "expected IncompatiblePartnerFrame for {afdb_sel}, got: {err_afdb_pdb:#}"
+        );
+    }
+}
+
+#[test]
 fn rm196_live_structures_p3d_interchain_accuracy_gaps_and_latency() {
     use crate::service::PartnerGeometrySpec;
     use pvault_storage::p3d::backend::LocalP3dMmapStorage;
@@ -3638,12 +3665,15 @@ fn build_rm196_tagged_p3djoin_test_service(
         CHAIN_ASM_FLAG_HAS_ASSEMBLY1_META, CHAIN_ASM_FLAG_IN_ASSEMBLY1, RawChainAssemblyMeta,
         TopologyMode,
     };
-    use pvault_storage::backend::LocalMmapStorage;
-    use pvault_storage::p3d::backend::LocalP3dMmapStorage;
-    use pvault_storage::p3d::reader::StructureVaultReader;
-    use pvault_storage::p3d::writer::StructureVaultWriter;
-    use pvault_storage::reader::VaultReader;
-    use pvault_storage::writer::VaultWriter;
+    use pvault_storage::{
+        backend::LocalMmapStorage,
+        p3d::{
+            backend::LocalP3dMmapStorage, reader::StructureVaultReader,
+            writer::StructureVaultWriter,
+        },
+        reader::VaultReader,
+        writer::VaultWriter,
+    };
     use pvault_test_utils::parse_stockholm_stream;
     use std::io::Cursor;
 
