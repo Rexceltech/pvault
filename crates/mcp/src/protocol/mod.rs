@@ -1,4 +1,4 @@
-//! JSON-RPC 2.0 Envelopes, Niche-Optimized Domain ADTs, and 8-Tool Schema Definitions (`pvault_mcp::protocol`).
+//! JSON-RPC 2.0 Envelopes, Niche-Optimized Domain ADTs, and 9-Tool Schema Definitions (`pvault_mcp::protocol`).
 
 mod params;
 mod schema;
@@ -29,22 +29,29 @@ pub const MAX_INLINE_SEQ_CHARS: usize = 2_500;
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum McpProtocolVersion {
-    #[default]
     #[serde(rename = "2024-11-05")]
     V2024_11_05 = 1,
     #[serde(rename = "2025-03-26")]
     V2025_03_26 = 2,
+    #[default]
+    #[serde(rename = "2025-06-18")]
+    V2025_06_18 = 3,
 }
 
 const _: () = assert!(core::mem::size_of::<Option<McpProtocolVersion>>() == 1);
 
 impl McpProtocolVersion {
+    /// Negotiates the MCP protocol version: exact-matches supported versions (`2024-11-05`,
+    /// `2025-03-26`, `2025-06-18`) and returns the highest supported version (`2025-06-18`) for
+    /// omitted, unknown, or newer client protocol versions (`INV-MCP-PROTOCOL-2025-06-18-1`).
     #[inline]
     #[must_use]
     pub fn negotiate(client_version: Option<&str>) -> Self {
         match client_version.map(str::trim) {
+            Some("2024-11-05") => Self::V2024_11_05,
             Some("2025-03-26") => Self::V2025_03_26,
-            _ => Self::V2024_11_05,
+            // Exact "2025-06-18" as well as omitted, unknown, or newer versions negotiate V2025_06_18.
+            _ => Self::V2025_06_18,
         }
     }
 
@@ -54,6 +61,7 @@ impl McpProtocolVersion {
         match self {
             Self::V2024_11_05 => "2024-11-05",
             Self::V2025_03_26 => "2025-03-26",
+            Self::V2025_06_18 => "2025-06-18",
         }
     }
 }

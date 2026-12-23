@@ -4,6 +4,36 @@ use super::*;
 use serde_json::json;
 
 #[test]
+fn test_protocol_version_negotiation_and_default_2025_06_18() {
+    assert_eq!(core::mem::size_of::<Option<McpProtocolVersion>>(), 1);
+    assert_eq!(
+        McpProtocolVersion::default(),
+        McpProtocolVersion::V2025_06_18
+    );
+    assert_eq!(
+        McpProtocolVersion::negotiate(Some("2024-11-05")),
+        McpProtocolVersion::V2024_11_05
+    );
+    assert_eq!(
+        McpProtocolVersion::negotiate(Some("2025-03-26")),
+        McpProtocolVersion::V2025_03_26
+    );
+    assert_eq!(
+        McpProtocolVersion::negotiate(Some("2025-06-18")),
+        McpProtocolVersion::V2025_06_18
+    );
+    assert_eq!(
+        McpProtocolVersion::negotiate(Some("2025-11-25")),
+        McpProtocolVersion::V2025_06_18
+    );
+    assert_eq!(
+        McpProtocolVersion::negotiate(None),
+        McpProtocolVersion::V2025_06_18
+    );
+    assert_eq!(McpProtocolVersion::V2025_06_18.as_str(), "2025-06-18");
+}
+
+#[test]
 fn test_all_mcp_tools_documented_in_mcp_server_md() {
     let mcp_doc = include_str!("../../../../docs/mcp-server.md");
     let payload = list_tools_payload();

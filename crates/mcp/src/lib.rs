@@ -13,6 +13,7 @@
 
 pub mod compaction;
 pub mod handle_store;
+pub mod prompts;
 pub mod protocol;
 pub mod resources;
 pub mod tools;
@@ -27,6 +28,10 @@ pub use handle_store::{
     MAX_TOTAL_ARTIFACT_HANDLE_BYTES, MAX_TOTAL_AUDIT_HANDLE_BYTES, ResultSetEntry,
     ResultSetHandleId, ResultSetStore, StoredAuditReport, StoredTextArtifact, TextArtifactHandleId,
     TextArtifactStore,
+};
+pub use prompts::{
+    MAX_MCP_PROMPT_RESPONSE_BYTES, McpPromptId, PromptGetError, get_prompt_payload,
+    list_prompts_payload,
 };
 pub use protocol::{
     JsonRpcError, JsonRpcRequest, JsonRpcResponse, McpDispatchOutcome, McpProtocolVersion,
@@ -1056,6 +1061,30 @@ impl<S: VaultStorage> McpServer<S> {
         }
     }
 
+    fn handle_prompts_get(id: Value, params: &Value) -> anyhow::Result<String> {
+        let payload = match get_prompt_payload(params) {
+            Ok(p) => p,
+            Err(e) => return Self::jsonrpc_err(id, -32602, e.to_string()),
+        };
+        let frame = serde_json::to_string(&JsonRpcResponse {
+            jsonrpc: "2.0".to_string(),
+            id: id.clone(),
+            result: Some(payload),
+            error: None,
+        })?;
+        if frame.len() >= MAX_MCP_PROMPT_RESPONSE_BYTES {
+            return Self::jsonrpc_err(
+                id,
+                -32602,
+                format!(
+                    "Invalid params: rendered prompt response ({} B) exceeds {MAX_MCP_PROMPT_RESPONSE_BYTES} B wire budget; shorten argument values",
+                    frame.len()
+                ),
+            );
+        }
+        Ok(frame)
+    }
+
     /// Dispatches a JSON-RPC 2.0 request, enforcing `< MAX_MCP_RESPONSE_BYTES` (`16384 B`) on `tools/call`
     /// and `< MAX_MCP_TOOLS_LIST_BYTES` (`16384 B`) on static `tools/list` schema discovery.
     pub fn handle_jsonrpc(&mut self, req: JsonRpcRequest) -> anyhow::Result<String> {
@@ -1077,11 +1106,13 @@ impl<S: VaultStorage> McpServer<S> {
                         "protocolVersion": negotiated.as_str(),
                         "serverInfo": {
                             "name": "pvault-mcp",
+                            "title": "RexCelTech pvault",
                             "version": env!("CARGO_PKG_VERSION"),
                         },
                         "capabilities": {
                             "tools": {},
-                            "resources": {}
+                            "resources": {},
+                            "prompts": {}
                         },
                         "instructions": MCP_INITIALIZE_INSTRUCTIONS
                     }),
@@ -1104,6 +1135,12 @@ impl<S: VaultStorage> McpServer<S> {
                 MAX_MCP_RESPONSE_BYTES,
             ),
             "resources/read" => self.handle_resources_read(req.id, &req.params),
+            "prompts/list" => Self::jsonrpc_ok(
+                req.id,
+                list_prompts_payload(),
+                MAX_MCP_PROMPT_RESPONSE_BYTES,
+            ),
+            "prompts/get" => Self::handle_prompts_get(req.id, &req.params),
             other => Self::jsonrpc_err(req.id, -32601, format!("Unsupported MCP method: {other}")),
         }
     }
@@ -1241,10 +1278,121 @@ mod tests {
     }
 
     #[test]
+    fn initialize_negotiates_2025_06_18_and_exposes_title_and_prompts_capability()
+    -> anyhow::Result<()> {
+        let (_tmp, mut server) = build_minimal_test_server()?;
+        let cases = [
+            (Some("2024-11-05"), "2024-11-05"),
+            (Some("2025-03-26"), "2025-03-26"),
+            (Some("2025-06-18"), "2025-06-18"),
+            (Some(" 2025-06-18 "), "2025-06-18"),
+            (Some("2025-11-25"), "2025-06-18"),
+            (Some("1999-01-01"), "2025-06-18"),
+            (None, "2025-06-18"),
+        ];
+        for (req_ver, expected_ver) in cases {
+            let params = match req_ver {
+                Some(v) => json!({ "protocolVersion": v }),
+                None => json!({}),
+            };
+            let resp_str = server.handle_jsonrpc(JsonRpcRequest {
+                jsonrpc: "2.0".to_string(),
+                id: json!(1),
+                method: "initialize".to_string(),
+                params,
+            })?;
+            assert!(
+                resp_str.len() < 2_048,
+                "initialize frame should stay compact (< 2 KiB), got {} B",
+                resp_str.len()
+            );
+            let parsed: Value = serde_json::from_str(&resp_str)?;
+            assert_eq!(parsed["result"]["protocolVersion"], json!(expected_ver));
+            assert_eq!(parsed["result"]["serverInfo"]["name"], json!("pvault-mcp"));
+            assert_eq!(
+                parsed["result"]["serverInfo"]["title"],
+                json!("RexCelTech pvault")
+            );
+            assert_eq!(parsed["result"]["capabilities"]["tools"], json!({}));
+            assert_eq!(parsed["result"]["capabilities"]["resources"], json!({}));
+            assert_eq!(parsed["result"]["capabilities"]["prompts"], json!({}));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn prompts_list_and_get_enforce_4k_budget_and_fail_closed_errors() -> anyhow::Result<()> {
+        let (_tmp, mut server) = build_minimal_test_server()?;
+
+        let list_raw = server.handle_jsonrpc(JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: json!(10),
+            method: "prompts/list".to_string(),
+            params: json!({}),
+        })?;
+        assert!(list_raw.len() < MAX_MCP_PROMPT_RESPONSE_BYTES);
+        let list_val: Value = serde_json::from_str(&list_raw)?;
+        assert_eq!(
+            list_val["result"]["prompts"].as_array().map(Vec::len),
+            Some(4)
+        );
+
+        let get_raw = server.handle_jsonrpc(JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: json!(11),
+            method: "prompts/get".to_string(),
+            params: json!({
+                "name": "audit-construct",
+                "arguments": {
+                    "sequence_or_accession": "P04637",
+                    "intent": "cytosolic",
+                    "host": "e_coli"
+                }
+            }),
+        })?;
+        assert!(get_raw.len() < MAX_MCP_PROMPT_RESPONSE_BYTES);
+        let get_val: Value = serde_json::from_str(&get_raw)?;
+        assert_eq!(get_val["result"]["messages"][0]["role"], json!("user"));
+
+        // Unknown prompt -> -32602
+        let err_raw = server.handle_jsonrpc(JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: json!(12),
+            method: "prompts/get".to_string(),
+            params: json!({ "name": "does-not-exist" }),
+        })?;
+        let err_val: Value = serde_json::from_str(&err_raw)?;
+        assert_eq!(err_val["error"]["code"], json!(-32602));
+
+        // JSON-escape amplification (2,048 quotes -> 4,096+ escaped bytes) fails closed with -32602
+        let quote_bomb = "\"".repeat(2_048);
+        let bomb_raw = server.handle_jsonrpc(JsonRpcRequest {
+            jsonrpc: "2.0".to_string(),
+            id: json!(13),
+            method: "prompts/get".to_string(),
+            params: json!({
+                "name": "audit-construct",
+                "arguments": { "sequence_or_accession": quote_bomb }
+            }),
+        })?;
+        assert!(bomb_raw.len() < MAX_MCP_PROMPT_RESPONSE_BYTES);
+        let bomb_val: Value = serde_json::from_str(&bomb_raw)?;
+        assert_eq!(bomb_val["error"]["code"], json!(-32602));
+        Ok(())
+    }
+
+    #[test]
     fn handle_jsonrpc_rejects_oversized_req_id_uniformly_across_methods() -> anyhow::Result<()> {
         let (_tmp, mut server) = build_minimal_test_server()?;
         let huge_id = Value::String("x".repeat(600));
-        for method in ["ping", "initialize", "tools/list", "tools/call"] {
+        for method in [
+            "ping",
+            "initialize",
+            "tools/list",
+            "tools/call",
+            "prompts/list",
+            "prompts/get",
+        ] {
             let resp_str = server.handle_jsonrpc(JsonRpcRequest {
                 jsonrpc: "2.0".to_string(),
                 id: huge_id.clone(),
