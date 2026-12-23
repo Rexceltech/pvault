@@ -22,4 +22,4 @@ Welcome to the `pvault` user and developer documentation. This directory provide
 5. [**`pvault-VEP` Model Card (`pvvep-model-card.md`)**](pvvep-model-card.md)
    - Self-supervised dual-tower Potts + Hopfield architecture, zero-parameter Bayesian Product-of-Experts fusion, unified substitution and indel scoring, ProteinGym v1.3 & post-2024/2025 blind holdout results, `SHA-256` checksums, and `CC-BY-NC-4.0` licensing.
 6. [**`pvault-Topo` Model Card (`pvtopo-model-card.md`)**](pvtopo-model-card.md)
-   - Commercial-permissive (`CC-BY-4.0`) `<30%`-ID homology-quarantined 5-fold tri-modal Global FiLM ConvNeXt + 23-state Latent-CS semi-Markov `D_min = 15` CRF topology & signal/transit peptide predictor (`PVTOPO04`), `blind20` UniProt & DeepTMHMM benchmarks, `SHA-256` checksums, and usage.
+   - `<30%`-ID homology-quarantined 5-fold tri-modal Global FiLM ConvNeXt + 23-state Latent-CS semi-Markov `D_min = 15` CRF topology & signal/transit peptide predictor (`PVTOPO04`) trained on commercial-clean experimental corpora, `blind20` UniProt & DeepTMHMM benchmarks, `SHA-256` checksums, and `CC-BY-NC-4.0` licensing.

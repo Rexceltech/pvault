@@ -5,8 +5,8 @@
 `pvault` is a pure-Rust, zero-copy referential compression, indexing, structural homology, and CPU-native neural variant-effect/topology engine for massive protein sequence clusters (`.pvault`) and 3D macromolecular conformational ensembles (`.p3d`).
 
 - **Hosted Workbench, REST API & Remote MCP**: Try the hosted instance backed by pre-indexed UniRef30, Pfam, Swiss-Prot, and 3D structure corpora at **[pvault.rexceltech.com](https://pvault.rexceltech.com)**.
-- **Official Pre-Trained Model Weights**: Download zero-copy pure-CPU `pvault-VEP` (`21.28 MiB`, `CC-BY-NC-4.0`) and `PVTOPO04` (`9.41 MiB`, commercial-permissive `CC-BY-4.0`) binaries from **[huggingface.co/Rexceltech/pvault-models](https://huggingface.co/Rexceltech/pvault-models)**.
-- **Licensing**: Source code is open source under **`AGPL-3.0-or-later`** ([`LICENSE`](LICENSE)); official `PVTOPO04` topology weights are commercial-permissive **`CC-BY-4.0`**, while official `pvault-VEP` (`*.pvvep`) weights are **`CC-BY-NC-4.0`** ([`LICENSE-MODEL.md`](LICENSE-MODEL.md)). Commercial dual licensing for both code and `pvault-VEP` weights is available from RexCelTech — contact **[support@rexceltech.com](mailto:support@rexceltech.com)**.
+- **Official Pre-Trained Model Weights**: Download zero-copy pure-CPU `pvault-VEP` (`21.28 MiB`) and `PVTOPO04` (`9.41 MiB`) binaries (`CC-BY-NC-4.0`, commercial dual licensing available) from **[huggingface.co/Rexceltech/pvault-models](https://huggingface.co/Rexceltech/pvault-models)**.
+- **Licensing**: Source code is open source under **`AGPL-3.0-or-later`** ([`LICENSE`](LICENSE)); official pre-trained model weights (`*.pvvep`, `*.pvtopo`) are **`CC-BY-NC-4.0`** ([`LICENSE-MODEL.md`](LICENSE-MODEL.md)). Commercial dual licensing for code and official model weights is available from RexCelTech — contact **[support@rexceltech.com](mailto:support@rexceltech.com)**.
 
 ---
 
@@ -16,7 +16,7 @@
 - **Orthogonal 3D Structure Vaults (`.p3d` v6 `PVAULT32`)**: Compresses backbone kinematics via periodic rigid-body anchors (`ANCHOR_STRIDE = 25`) and closed-loop NeRF v2 torsion/bond-angle residuals (`< 0.02 Å` backbone RMSD), paired with precomputed `State3Di-v2` structural states, `PV3DCOF2` heavy-atom cofactor contacts, `PV3DGAP1` missing-density spans, and `PV3DASM2` biological assembly transforms.
 - **Pure-CPU Zero-Copy Neural Biophysics (`pvault-VEP` + `PVTOPO04`)**:
   - **[`pvault-VEP`](docs/pvvep-model-card.md)** (`21.28 MiB`, memory-safe pure Rust, AVX2/NEON/WASM): Strictly self-supervised Factorized Dual-Tower Potts + Global Hopfield VEP combining orthogonal 3D structure and MSA evolutionary towers via zero-parameter Bayesian Product-of-Experts fusion with unified substitution and indel scoring across ProteinGym v1.3 (`0.498` DMS Subs, `0.462` `3D-only` / `0.691` Stability, `0.447` DMS Indels / `0.775` NDCG, `0.905` Clinical Subs, `0.872` standalone / `0.888` vault Clinical Indels) and Post-2025 ClinVar Indels (`0.9241`) on CPU with zero GPU or Python runtime.
-  - **[`PVTOPO04`](docs/pvtopo-model-card.md)** (`9.41 MiB`, `CC-BY-4.0`, 5-fold Global FiLM ConvNeXt + 23-state Latent-CS semi-Markov `D_min = 15 aa` CRF, `<30%`-ID Smith–Waterman homology quarantined): Tri-modal signal/transit peptide (`0.984` `1D` / `0.975` `1D+MSA+3D` `Sec/SPI` MCC, `0.864` `mTP` MCC, `0.00%` non-plant `cTP` FPR), α-TM (`0.940` hybrid / `0.925` neural segment F1, `85.9%` strict / `92.8%` loop orientation accuracy), and β-barrel OMP (`0.908` MCC at `0.00%` FPR) predictor running in `~19.7 ms` (`4.3 ms` 1-fold) on 1 CPU core.
+  - **[`PVTOPO04`](docs/pvtopo-model-card.md)** (`9.41 MiB`, `CC-BY-NC-4.0`, 5-fold Global FiLM ConvNeXt + 23-state Latent-CS semi-Markov `D_min = 15 aa` CRF, `<30%`-ID Smith–Waterman homology quarantined): Tri-modal signal/transit peptide (`0.984` `1D` / `0.975` `1D+MSA+3D` `Sec/SPI` MCC, `0.864` `mTP` MCC, `0.00%` non-plant `cTP` FPR), α-TM (`0.940` hybrid / `0.925` neural segment F1, `85.9%` strict / `92.8%` loop orientation accuracy), and β-barrel OMP (`0.908` MCC at `0.00%` FPR) predictor running in `~19.7 ms` (`4.3 ms` 1-fold) on 1 CPU core.
 - **Sub-Millisecond & Streaming Queries**:
   - Declarative 4-tier SQL-style `WHERE` query engine (`FROM ... WHERE ... GROUP BY cluster ORDER BY ... LIMIT ... SELECT ...`) across metadata, biophysics, terminus intactness, PROSITE/ELM motifs, and 3D constellations.
   - Two-stage context-free Open Syncmer (`k = 7, s = 2, t = 2`) + SWAR Gotoh affine-gap DP homology search with Karlin-Altschul statistics and local compositional bias correction.
@@ -30,7 +30,7 @@
 
 ## 60-Second Quick Start (Prebuilt Binary + Official Weights)
 
-Download a prebuilt binary for Linux (`x86_64` or `aarch64` static `musl`) or macOS Apple Silicon (`aarch64-apple-darwin`) from [GitHub Releases](https://github.com/Rexceltech/pvault/releases) and pull the official `pvault-VEP` (`CC-BY-NC-4.0`) + `PVTOPO04` (`CC-BY-4.0`) weights from Hugging Face:
+Download a prebuilt binary for Linux (`x86_64` or `aarch64` static `musl`) or macOS Apple Silicon (`aarch64-apple-darwin`) from [GitHub Releases](https://github.com/Rexceltech/pvault/releases) and pull the official `pvault-VEP` + `PVTOPO04` (`CC-BY-NC-4.0`) weights from Hugging Face:
 
 ```bash
 # 1. Download prebuilt binary (Linux x86_64-unknown-linux-musl, Linux aarch64-unknown-linux-musl, or macOS aarch64-apple-darwin)
@@ -146,7 +146,7 @@ Detailed guides and walkthroughs are located in [`docs/`](docs/README.md):
 - [**MCP Server & Agent Setup**](docs/mcp-server.md) — Configuring `pvault serve-mcp` in Claude Desktop, Cursor, or Gemini CLI and chaining handles across the 8 consolidated MCP tools.
 - [**Container Architecture & Binary Formats**](docs/architecture.md) — Overview of the `.pvault` (`PVAULT31`), `.p3d` v6 (`PVAULT32`), `.pdom` (`PVDOM23`), `tax.pvtax` (`PVTAX10`), and `.p3djoin` (`P3DJOIN2` v10) zero-copy `mmap` section layouts.
 - [**`pvault-VEP` Model Card**](docs/pvvep-model-card.md) — Self-supervised dual-tower Potts + Hopfield architecture, zero-parameter Bayesian Product-of-Experts fusion, unified substitution and indel scoring, ProteinGym v1.3 & post-2025 blind holdout results, `SHA-256` checksums, and `CC-BY-NC-4.0` licensing.
-- [**`pvault-Topo` (`PVTOPO04`) Model Card**](docs/pvtopo-model-card.md) — Commercial-permissive (`CC-BY-4.0`) homology-quarantined 5-fold Global FiLM ConvNeXt + 23-state Latent-CS semi-Markov `D_min = 15` CRF topology & signal peptide predictor, `blind20` benchmarks, and `SHA-256` checksums.
+- [**`pvault-Topo` (`PVTOPO04`) Model Card**](docs/pvtopo-model-card.md) — Homology-quarantined 5-fold Global FiLM ConvNeXt + 23-state Latent-CS semi-Markov `D_min = 15` CRF topology & signal peptide predictor trained on commercial-clean experimental data, `blind20` benchmarks, `SHA-256` checksums, and `CC-BY-NC-4.0` licensing.
 
 ---
 
@@ -155,11 +155,10 @@ Detailed guides and walkthroughs are located in [`docs/`](docs/README.md):
 | Component | Open License | Commercial Dual License |
 | :--- | :--- | :--- |
 | **`pvault` Source Code** (`crates/`, `scripts/`) | [`AGPL-3.0-or-later`](LICENSE) | Available via [support@rexceltech.com](mailto:support@rexceltech.com) |
-| **Official `PVTOPO04` Weights** (`pvtopo04_*.pvtopo`) | [`CC-BY-4.0`](LICENSE-MODEL.md) | Commercial-permissive (attribution only) |
-| **Official `pvault-VEP` Weights** (`*.pvvep`, `*.pt`) | [`CC-BY-NC-4.0`](LICENSE-MODEL.md) | Available via [support@rexceltech.com](mailto:support@rexceltech.com) |
+| **Official Pre-Trained Model Weights** (`*.pvvep`, `*.pvtopo`, `*.pt`) | [`CC-BY-NC-4.0`](LICENSE-MODEL.md) | Available via [support@rexceltech.com](mailto:support@rexceltech.com) |
 
 - **Source Code (`AGPL-3.0-or-later`)**: `pvault` is free software licensed under the **GNU Affero General Public License v3.0 or later** — see [`LICENSE`](LICENSE) and [`NOTICE.md`](NOTICE.md).
-- **Official Pre-Trained Model Weights**: Official `PVTOPO04` topology weights are released under **`CC-BY-4.0`** (commercial-permissive); official `pvault-VEP` (`*.pvvep`) weights are licensed under [`LICENSE-MODEL.md`](LICENSE-MODEL.md) (`CC-BY-NC-4.0` for academic/non-commercial use; weights trained by third parties using the open-source training scripts on their own data belong to whoever trained them).
+- **Official Pre-Trained Model Weights (`CC-BY-NC-4.0`)**: Official `pvault-VEP` (`*.pvvep`) and `pvault-Topo` (`*.pvtopo`) pre-trained weights are licensed under [`LICENSE-MODEL.md`](LICENSE-MODEL.md) (`CC-BY-NC-4.0` for academic/non-commercial use; weights trained by third parties using the open-source training scripts on their own data belong to whoever trained them).
 - **Commercial Dual Licensing**: Commercial licenses covering proprietary software, closed-source SaaS platforms, or commercial R&D use of both `pvault` source code and official pre-trained model weights are available from RexCelTech — contact **[support@rexceltech.com](mailto:support@rexceltech.com)**.
 
 ---

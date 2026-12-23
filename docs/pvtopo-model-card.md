@@ -1,6 +1,6 @@
 # `pvault-Topo` (`PVTOPO04`) Model Card
 
-`PVTOPO04` (`A1V2`, 5-fold ensemble) is a compact (`~9.4 MiB`), pure-CPU **Tri-Modal Transmembrane Topology & Signal Peptide Predictor** integrated natively into `pvault` (`pvault audit`) and released under the commercial-permissive **`CC-BY-4.0`** license.
+`PVTOPO04` (`A1V2`, 5-fold ensemble) is a compact (`~9.4 MiB`), pure-CPU **Tri-Modal Transmembrane Topology & Signal Peptide Predictor** integrated natively into `pvault` (`pvault audit`), trained exclusively on commercial-permissive experimental corpora and released under **`CC-BY-NC-4.0`** with commercial dual licensing available.
 
 From a single deterministic pass, it predicts per-residue calibrated posteriors, exact graph-disjoint 8-class posteriors, and constrained **semi-Markov (minimum `15 aa` transmembrane helix duration)** 23-state Latent Region Sub-State CRF Viterbi topology paths collapsed to 13 canonical biological states spanning:
 
@@ -16,7 +16,7 @@ All inference runs in `#![forbid(unsafe_code)]` pure Rust over zero-copy `mmap`-
 
 | Artifact | Size | Ensemble | Precision | SHA-256 | License |
 | :--- | ---: | :---: | :---: | :--- | :--- |
-| **`pvtopo04_5fold.pvtopo`** | `9,871,936 B` (`9.41 MiB`) | 5-fold | `f32` | `ebf3388ca248c4ab2d75350327c0710302543dd843a25e6b6aecf56d4c7ad72c` | [`CC-BY-4.0`](../LICENSE-MODEL.md) |
+| **`pvtopo04_5fold.pvtopo`** | `9,871,936 B` (`9.41 MiB`) | 5-fold | `f32` | `ebf3388ca248c4ab2d75350327c0710302543dd843a25e6b6aecf56d4c7ad72c` | [`CC-BY-NC-4.0`](../LICENSE-MODEL.md) |
 
 - **Download (Hugging Face, ungated):** <https://huggingface.co/Rexceltech/pvault-models/resolve/main/pvtopo04_5fold.pvtopo>
 
@@ -46,7 +46,7 @@ All inference runs in `#![forbid(unsafe_code)]` pure Rust over zero-copy `mmap`-
 - **AI-Assisted Development Disclosure:** Much of the architectural iteration, quarantine auditing, implementation, and evaluation work was driven by AI-assisted and agentic engineering workflows under human direction; all training and inference code is deterministic and open for inspection in this repository.
 - **Licensing:**
   - `pvault` source code (`crates/`, `scripts/`): **`AGPL-3.0-or-later`** ([`LICENSE`](../LICENSE)).
-  - Official pre-trained **`PVTOPO04`** weights (`pvtopo04_*.pvtopo`): **`CC-BY-4.0`** (commercial-permissive, attribution required; see [`LICENSE-MODEL.md`](../LICENSE-MODEL.md)).
+  - Official pre-trained **`PVTOPO04`** weights (`pvtopo04_*.pvtopo`): **`CC-BY-NC-4.0`** (non-commercial academic research and public benchmarking; commercial dual licensing available from RexCelTech via `support@rexceltech.com` — see [`LICENSE-MODEL.md`](../LICENSE-MODEL.md)).
 
 ---
 
@@ -80,7 +80,7 @@ Evaluated strictly on the `<30%`-ID quarantined deterministic 20% external holdo
 ## 5. Usage
 
 ```bash
-# Download official PVTOPO04 weights (CC-BY-4.0) and verify SHA-256
+# Download official PVTOPO04 weights (CC-BY-NC-4.0) and verify SHA-256
 mkdir -p models
 curl -fL -o models/pvtopo04_5fold.pvtopo \
   https://huggingface.co/Rexceltech/pvault-models/resolve/main/pvtopo04_5fold.pvtopo
