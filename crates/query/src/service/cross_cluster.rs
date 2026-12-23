@@ -628,25 +628,273 @@ fn select_stratified_cross_cluster_reps(
     chosen
 }
 
-fn find_best_rep_for_member(
+/// Closed identity-frame discriminator preventing cross-frame `%ID` comparisons when assigning
+/// cluster members to representative leaves (`E59` R1 Axis 3).
+#[derive(Copy, Clone, Debug)]
+enum MemberIdentityHint {
+    /// Identity to the originating query sequence (used for decoded `pool.rows`).
+    QueryFrame(u8),
+    /// Identity to the owning `.pvault` cluster centroid (used for non-decoded `RawSeqEntry` members).
+    CentroidFrame(u8),
+}
+
+/// Flat CSR grouping of representative leaf indices (`<= 256`) by ascending `cluster_id`.
+struct ClusterRepGroups {
+    /// `(raw_cluster_id, start_in_leaves, end_in_leaves)` sorted strictly by `raw_cluster_id`.
+    clusters: Vec<(u32, usize, usize)>,
+    /// Flat leaf indices (`0..k`) ordered by `raw_cluster_id`.
+    leaf_indices: Vec<usize>,
+}
+
+impl ClusterRepGroups {
+    fn from_rep_rows(rep_rows: &[&DecodedQueryRow]) -> Self {
+        let mut pairs: Vec<(u32, usize)> = rep_rows
+            .iter()
+            .enumerate()
+            .map(|(leaf_idx, row)| (row.cluster_id.get(), leaf_idx))
+            .collect();
+        pairs.sort_unstable();
+        let mut clusters = Vec::new();
+        let mut leaf_indices = Vec::with_capacity(pairs.len());
+        let mut i = 0usize;
+        while i < pairs.len() {
+            let cid = pairs[i].0;
+            let start = leaf_indices.len();
+            while i < pairs.len() && pairs[i].0 == cid {
+                leaf_indices.push(pairs[i].1);
+                i += 1;
+            }
+            clusters.push((cid, start, leaf_indices.len()));
+        }
+        Self {
+            clusters,
+            leaf_indices,
+        }
+    }
+
+    fn reps_for_cluster(&self, raw_cid: u32) -> Option<&[usize]> {
+        let pos = self
+            .clusters
+            .binary_search_by_key(&raw_cid, |&(cid, _, _)| cid)
+            .ok()?;
+        let (_, start, end) = self.clusters[pos];
+        Some(&self.leaf_indices[start..end])
+    }
+}
+
+fn find_best_rep_among(
     rep_rows: &[&DecodedQueryRow],
-    cluster_id: u32,
+    candidate_leaves: &[usize],
     tax_id: Option<TaxId>,
-    pct_id_hint: u8,
+    hint: MemberIdentityHint,
 ) -> Option<usize> {
-    let mut best_idx: Option<usize> = None;
-    let mut best_rank: (u8, u8, u8) = (0, 0, 0);
-    for (idx, rep) in rep_rows.iter().enumerate() {
-        let same_cluster = u8::from(rep.cluster_id.get() == cluster_id);
+    let mut best_leaf: Option<usize> = None;
+    let mut best_rank: (u8, u8) = (0, 0);
+    for &leaf_idx in candidate_leaves {
+        let rep = rep_rows[leaf_idx];
         let same_tax = u8::from(tax_id.is_some() && rep.tax_id == tax_id);
-        let prox = 100u8.saturating_sub(rep.query_pct_id.abs_diff(pct_id_hint));
-        let rank = (same_cluster, same_tax, prox);
-        if best_idx.is_none() || rank > best_rank {
-            best_idx = Some(idx);
+        let prox = match hint {
+            MemberIdentityHint::QueryFrame(q_id) => {
+                100u8.saturating_sub(rep.query_pct_id.abs_diff(q_id))
+            }
+            MemberIdentityHint::CentroidFrame(c_id) => {
+                100u8.saturating_sub(rep.pct_id_to_centroid.abs_diff(c_id))
+            }
+        };
+        let rank = (same_tax, prox);
+        if best_leaf.is_none() || rank > best_rank {
+            best_leaf = Some(leaf_idx);
             best_rank = rank;
         }
     }
-    best_idx
+    best_leaf
+}
+
+fn assign_decoded_rows_flat(
+    pool: &ProjectedMemberPool,
+    rep_rows: &[&DecodedQueryRow],
+    groups: &ClusterRepGroups,
+    leaf_counts: &mut [u32],
+) -> (Vec<(u16, u32)>, HashSet<u32>) {
+    let mut decoded_pairs: Vec<(u16, u32)> = Vec::with_capacity(pool.rows.len());
+    let mut decoded_sids: HashSet<u32> = HashSet::with_capacity(pool.rows.len());
+    let all_leaves: Vec<usize> = (0..rep_rows.len()).collect();
+
+    for (leaf_idx, rep) in rep_rows.iter().enumerate() {
+        let sid = rep.seq_id.get();
+        if decoded_sids.insert(sid) {
+            decoded_pairs.push((u16::try_from(leaf_idx).unwrap_or(0), sid));
+            leaf_counts[leaf_idx] = leaf_counts[leaf_idx].saturating_add(1);
+        }
+    }
+    for row in &pool.rows {
+        let sid = row.seq_id.get();
+        if !decoded_sids.insert(sid) {
+            continue;
+        }
+        let candidates = groups
+            .reps_for_cluster(row.cluster_id.get())
+            .unwrap_or(&all_leaves);
+        if let Some(leaf_idx) = find_best_rep_among(
+            rep_rows,
+            candidates,
+            row.tax_id,
+            MemberIdentityHint::QueryFrame(row.query_pct_id),
+        ) {
+            decoded_pairs.push((u16::try_from(leaf_idx).unwrap_or(0), sid));
+            leaf_counts[leaf_idx] = leaf_counts[leaf_idx].saturating_add(1);
+        }
+    }
+    (decoded_pairs, decoded_sids)
+}
+
+fn count_represented_non_decoded_cardinality<S: VaultStorage>(
+    svc: &VaultService<S>,
+    groups: &ClusterRepGroups,
+    cand_bm: &RoaringBitmap,
+    decoded_sids: &HashSet<u32>,
+) -> u32 {
+    let reader = svc.reader();
+    let mut extra: u64 = 0;
+    for &(raw_cid, _, _) in &groups.clusters {
+        let Some(cid) = ClusterId::new(raw_cid) else {
+            continue;
+        };
+        let Some(meta) = reader.cluster_meta(cid) else {
+            continue;
+        };
+        let range = meta.seq_id_range();
+        let total_in_cluster = cand_bm.range_cardinality(range.clone());
+        let decoded_in_cluster = decoded_sids
+            .iter()
+            .filter(|&&sid| sid >= range.start && sid < range.end)
+            .count() as u64;
+        extra = extra.saturating_add(total_in_cluster.saturating_sub(decoded_in_cluster));
+    }
+    u32::try_from((decoded_sids.len() as u64).saturating_add(extra)).unwrap_or(u32::MAX)
+}
+
+fn collect_multi_rep_non_decoded_assignments<S: VaultStorage>(
+    svc: &VaultService<S>,
+    rep_rows: &[&DecodedQueryRow],
+    groups: &ClusterRepGroups,
+    cand_bm: &RoaringBitmap,
+    decoded_sids: &HashSet<u32>,
+    leaf_counts: &mut [u32],
+) -> Vec<(u16, u32)> {
+    let reader = svc.reader();
+    let meta_idx = reader.metadata();
+    let mut tax_cache = SeqTaxRankCache::default();
+    let mut multi_rep_pairs: Vec<(u16, u32)> = Vec::new();
+
+    for &(raw_cid, start, end) in &groups.clusters {
+        let Some(cid) = ClusterId::new(raw_cid) else {
+            continue;
+        };
+        let Some(meta) = reader.cluster_meta(cid) else {
+            continue;
+        };
+        let reps = &groups.leaf_indices[start..end];
+        let range = meta.seq_id_range();
+        if reps.len() == 1 {
+            // O(1) count for single-rep clusters without scanning seq_entry or taxonomy.
+            let total_in_cluster = cand_bm.range_cardinality(range.clone());
+            let decoded_in_cluster = decoded_sids
+                .iter()
+                .filter(|&&sid| sid >= range.start && sid < range.end)
+                .count() as u64;
+            let extra = u32::try_from(total_in_cluster.saturating_sub(decoded_in_cluster))
+                .unwrap_or(u32::MAX);
+            leaf_counts[reps[0]] = leaf_counts[reps[0]].saturating_add(extra);
+            continue;
+        }
+        for raw_sid in cand_bm.range(range) {
+            if decoded_sids.contains(&raw_sid) {
+                continue;
+            }
+            let sid = SeqId::new(raw_sid);
+            let tax_id = sid.and_then(|s| meta_idx.seq_tax_id_cached(s, &mut tax_cache));
+            let centroid_pct_id = sid
+                .and_then(|s| reader.seq_entry(s))
+                .map_or(50, |e| e.pct_id_to_centroid);
+            if let Some(leaf_idx) = find_best_rep_among(
+                rep_rows,
+                reps,
+                tax_id,
+                MemberIdentityHint::CentroidFrame(centroid_pct_id),
+            ) {
+                multi_rep_pairs.push((u16::try_from(leaf_idx).unwrap_or(0), raw_sid));
+                leaf_counts[leaf_idx] = leaf_counts[leaf_idx].saturating_add(1);
+            }
+        }
+    }
+    multi_rep_pairs
+}
+
+fn scatter_partition_csr<S: VaultStorage>(
+    svc: &VaultService<S>,
+    groups: &ClusterRepGroups,
+    decoded_pairs: &[(u16, u32)],
+    multi_rep_pairs: &[(u16, u32)],
+    single_rep_scatter: Option<(&RoaringBitmap, &HashSet<u32>)>,
+    leaf_counts: &[u32],
+) -> LeafMemberPartition {
+    let k = leaf_counts.len();
+    let mut init_offsets = Vec::with_capacity(k + 1);
+    let mut running = 0usize;
+    init_offsets.push(0u32);
+    for &cnt in leaf_counts {
+        running = running.saturating_add(cnt as usize);
+        init_offsets.push(u32::try_from(running).unwrap_or(u32::MAX));
+    }
+    let mut init_seq_ids = vec![0u32; running];
+    let mut cursors: Vec<usize> = init_offsets[..k].iter().map(|&o| o as usize).collect();
+
+    for &(leaf_u16, sid) in decoded_pairs.iter().chain(multi_rep_pairs.iter()) {
+        let leaf = usize::from(leaf_u16);
+        let pos = cursors[leaf];
+        if pos < init_seq_ids.len() {
+            init_seq_ids[pos] = sid;
+            cursors[leaf] = pos + 1;
+        }
+    }
+    if let Some((cand_bm, decoded_sids)) = single_rep_scatter {
+        let reader = svc.reader();
+        for &(raw_cid, start, end) in &groups.clusters {
+            if end - start != 1 {
+                continue;
+            }
+            let Some(cid) = ClusterId::new(raw_cid) else {
+                continue;
+            };
+            let Some(meta) = reader.cluster_meta(cid) else {
+                continue;
+            };
+            let leaf = groups.leaf_indices[start];
+            let end_limit = init_offsets[leaf + 1] as usize;
+            for raw_sid in cand_bm.range(meta.seq_id_range()) {
+                if decoded_sids.contains(&raw_sid) {
+                    continue;
+                }
+                let pos = cursors[leaf];
+                if pos < end_limit {
+                    init_seq_ids[pos] = raw_sid;
+                    cursors[leaf] = pos + 1;
+                }
+            }
+        }
+    }
+    for leaf in 0..k {
+        let s = init_offsets[leaf] as usize;
+        let e = init_offsets[leaf + 1] as usize;
+        init_seq_ids[s..e].sort_unstable();
+    }
+
+    LeafMemberPartition {
+        bio_rep_count: k,
+        init_offsets,
+        init_seq_ids,
+    }
 }
 
 fn build_cross_cluster_leaf_partition<S: VaultStorage>(
@@ -655,81 +903,52 @@ fn build_cross_cluster_leaf_partition<S: VaultStorage>(
     rep_indices: &[usize],
     candidate_seqs: Option<&RoaringBitmap>,
     sdp_active: bool,
-) -> LeafMemberPartition {
+    materialize_non_decoded: bool,
+) -> (LeafMemberPartition, u32) {
     let k = rep_indices.len();
     let rep_rows: Vec<&DecodedQueryRow> = rep_indices.iter().map(|&i| &pool.rows[i]).collect();
-    let mut buckets: Vec<Vec<u32>> = vec![Vec::new(); k];
-    let mut assigned: HashSet<u32> = HashSet::with_capacity(pool.rows.len());
+    let groups = ClusterRepGroups::from_rep_rows(&rep_rows);
+    let mut leaf_counts = vec![0u32; k];
 
-    // 1. Seed each representative with its own SeqId.
-    for (leaf_idx, rep) in rep_rows.iter().enumerate() {
-        buckets[leaf_idx].push(rep.seq_id.get());
-        assigned.insert(rep.seq_id.get());
-    }
+    // 1–2. Assign all SDP-verified decoded members (<= 2,048 rows) in query frame.
+    let (decoded_pairs, decoded_sids) =
+        assign_decoded_rows_flat(pool, &rep_rows, &groups, &mut leaf_counts);
 
-    // 2. Assign every other SDP-verified decoded member to its closest representative.
-    for row in &pool.rows {
-        if !assigned.insert(row.seq_id.get()) {
-            continue;
-        }
-        if let Some(leaf_idx) = find_best_rep_for_member(
-            &rep_rows,
-            row.cluster_id.get(),
-            row.tax_id,
-            row.query_pct_id,
-        ) {
-            buckets[leaf_idx].push(row.seq_id.get());
-        }
-    }
-
-    // 3. When SDP rules are NOT active, assign remaining non-decoded `candidate_seqs` belonging
-    //    to any represented cluster into that cluster's closest leaf so `clade_bitmap(root)`
-    //    preserves full handle cardinality without leaking unverified sequences under SDP rules.
-    if !sdp_active && let Some(cand_bm) = candidate_seqs {
-        let reader = svc.reader();
-        let meta_idx = reader.metadata();
-        let mut tax_cache = SeqTaxRankCache::default();
-        let represented_clusters: HashSet<u32> =
-            rep_rows.iter().map(|r| r.cluster_id.get()).collect();
-        for raw_cid in represented_clusters {
-            let Some(cid) = ClusterId::new(raw_cid) else {
-                continue;
-            };
-            let Some(meta) = reader.cluster_meta(cid) else {
-                continue;
-            };
-            for raw_sid in cand_bm.range(meta.seq_id_range()) {
-                if !assigned.insert(raw_sid) {
-                    continue;
-                }
-                let sid = SeqId::new(raw_sid);
-                let tax_id = sid.and_then(|s| meta_idx.seq_tax_id_cached(s, &mut tax_cache));
-                let pct_hint = sid
-                    .and_then(|s| reader.seq_entry(s))
-                    .map_or(50, |e| e.pct_id_to_centroid);
-                if let Some(leaf_idx) =
-                    find_best_rep_for_member(&rep_rows, raw_cid, tax_id, pct_hint)
-                {
-                    buckets[leaf_idx].push(raw_sid);
-                }
+    // 3. For non-SDP handles, either compute exact total cardinality in O(clusters) when
+    //    `slice_subclade == false`, or perform flat 2-pass CSR assignment with bounded `decoded_sids`.
+    let (multi_rep_pairs, single_rep_scatter, total_represented) =
+        if !sdp_active && let Some(cand_bm) = candidate_seqs {
+            if materialize_non_decoded {
+                let pairs = collect_multi_rep_non_decoded_assignments(
+                    svc,
+                    &rep_rows,
+                    &groups,
+                    cand_bm,
+                    &decoded_sids,
+                    &mut leaf_counts,
+                );
+                let total: u32 = leaf_counts.iter().copied().fold(0u32, u32::saturating_add);
+                (pairs, Some((cand_bm, &decoded_sids)), total)
+            } else {
+                let total =
+                    count_represented_non_decoded_cardinality(svc, &groups, cand_bm, &decoded_sids);
+                (Vec::new(), None, total)
             }
-        }
-    }
+        } else {
+            let total: u32 = leaf_counts.iter().copied().fold(0u32, u32::saturating_add);
+            (Vec::new(), None, total)
+        };
 
-    let mut init_offsets = Vec::with_capacity(k + 1);
-    let mut init_seq_ids = Vec::with_capacity(assigned.len());
-    init_offsets.push(0);
-    for mut bucket in buckets {
-        bucket.sort_unstable();
-        init_seq_ids.extend_from_slice(&bucket);
-        init_offsets.push(u32::try_from(init_seq_ids.len()).unwrap_or(u32::MAX));
-    }
-
-    LeafMemberPartition {
-        bio_rep_count: k,
-        init_offsets,
-        init_seq_ids,
-    }
+    // 4. Flat prefix-sum CSR allocation & direct scatter (zero jagged Vec<Vec<u32>>).
+    let partition = scatter_partition_csr(
+        svc,
+        &groups,
+        &decoded_pairs,
+        &multi_rep_pairs,
+        single_rep_scatter,
+        &leaf_counts,
+    );
+    (partition, total_represented)
 }
 
 #[expect(
@@ -903,7 +1122,7 @@ fn resolve_cross_cluster_clade_and_asr(
         Some(model) => Some(tree.reconstruct_ancestral_node(target_node, model)?),
         None => None,
     };
-    Ok((Some(bm), asr_out))
+    Ok((opts.slice_subclade.then_some(bm), asr_out))
 }
 
 impl<S: VaultStorage> VaultService<S> {
@@ -955,14 +1174,14 @@ impl<S: VaultStorage> VaultService<S> {
 
         let max_bio = opts.max_leaves.as_usize().saturating_sub(1).max(1);
         let rep_indices = select_stratified_cross_cluster_reps(&pool.rows, max_bio);
-        let partition = build_cross_cluster_leaf_partition(
+        let (partition, total_represented) = build_cross_cluster_leaf_partition(
             self,
             &pool,
             &rep_indices,
             ctx.candidate_seqs,
             !opts.sdp_constraints.is_empty(),
+            opts.slice_subclade,
         );
-        let total_represented = u32::try_from(partition.init_seq_ids.len()).unwrap_or(u32::MAX);
         let (leaf_nodes, aligned_matrix) = build_cross_cluster_leaf_nodes_and_matrix(
             self,
             ctx.query_residues,
@@ -1394,6 +1613,83 @@ mod tests {
             },
         )?;
         assert!(msa_100.slab.len() > msa_90.slab.len());
+        Ok(())
+    }
+
+    #[test]
+    fn test_e59_non_decoded_assignment_uses_centroid_frame_and_skips_when_not_slicing()
+    -> anyhow::Result<()> {
+        let (_tmp, svc) = build_cross_cluster_test_service()?;
+        let (_, _, cand_bm) = svc
+            .resolve_cross_cluster_search_context(E59_TEST_QUERY, &MetadataFilterSpec::default())?;
+
+        // Construct a synthetic 2-leaf pool from Cluster 0 where:
+        // - Leaf 0 (CL0_CENT, seq_id=0): high query_pct_id=99, LOW pct_id_to_centroid=40
+        // - Leaf 1 (CL0_M1,   seq_id=1): low  query_pct_id=30, HIGH pct_id_to_centroid=98
+        // Non-decoded Cluster 0 member CL0_M2 (seq_id=2) has real pct_id_to_centroid ~98 in vault:
+        // under CentroidFrame matching it MUST land in Leaf 1 (NOT Leaf 0 despite Leaf 0's query_pct_id=99)!
+        let pool = ProjectedMemberPool {
+            rows: vec![
+                DecodedQueryRow {
+                    seq_id: SeqId::new(0).expect("s0"),
+                    cluster_id: ClusterId::ZERO,
+                    tax_id: None,
+                    query_pct_id: 99,
+                    cov_to_query: 100,
+                    pct_id_to_centroid: 40,
+                    cov_to_centroid: 100,
+                    seq_len: 60,
+                    is_centroid: true,
+                    row_offset: 0,
+                },
+                DecodedQueryRow {
+                    seq_id: SeqId::new(1).expect("s1"),
+                    cluster_id: ClusterId::ZERO,
+                    tax_id: None,
+                    query_pct_id: 30,
+                    cov_to_query: 100,
+                    pct_id_to_centroid: 98,
+                    cov_to_centroid: 100,
+                    seq_len: 60,
+                    is_centroid: false,
+                    row_offset: 1,
+                },
+            ],
+            flat_matrix: vec![0u8; 120],
+            sdp_dropped_count: 0,
+        };
+        let rep_indices = [0usize, 1usize];
+
+        // 1. When materialize_non_decoded = true (slice_subclade = true):
+        //    CL0_M2 (seq_id=2) is materialized into Leaf 1 (closest pct_id_to_centroid=98).
+        let (part_slice, total_slice) = build_cross_cluster_leaf_partition(
+            &svc,
+            &pool,
+            &rep_indices,
+            Some(&cand_bm),
+            false,
+            true,
+        );
+        assert_eq!(total_slice, 3);
+        let leaf0_sids = &part_slice.init_seq_ids
+            [part_slice.init_offsets[0] as usize..part_slice.init_offsets[1] as usize];
+        let leaf1_sids = &part_slice.init_seq_ids
+            [part_slice.init_offsets[1] as usize..part_slice.init_offsets[2] as usize];
+        assert_eq!(leaf0_sids, &[0]);
+        assert_eq!(leaf1_sids, &[1, 2]);
+
+        // 2. When materialize_non_decoded = false (slice_subclade = false):
+        //    total_represented is still exact (3), while init_seq_ids holds ONLY decoded rows (2).
+        let (part_noslice, total_noslice) = build_cross_cluster_leaf_partition(
+            &svc,
+            &pool,
+            &rep_indices,
+            Some(&cand_bm),
+            false,
+            false,
+        );
+        assert_eq!(total_noslice, 3);
+        assert_eq!(part_noslice.init_seq_ids.len(), 2);
         Ok(())
     }
 }
