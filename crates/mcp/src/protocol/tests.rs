@@ -154,10 +154,14 @@ fn assert_tool_schema_invariants(name: &str, props: &serde_json::Map<String, Val
         assert!(props.contains_key("cluster"));
         assert!(props.contains_key("mutations"));
         assert!(props.contains_key("translate_dna"));
+        assert!(props.contains_key("observed_mass_da"));
+        assert!(props.contains_key("digest_protease"));
         assert!(!props.contains_key("construct_seq"));
         assert!(!props.contains_key("fasta_query"));
         assert!(!props.contains_key("dna_input_mode"));
         assert!(!props.contains_key("include_rescue"));
+        assert!(!props.contains_key("mass_basis"));
+        assert!(!props.contains_key("tolerance_da"));
     }
     if name == "pvault_optimize_construct" {
         assert_eq!(props.len(), 6);
@@ -221,8 +225,8 @@ fn test_transport_scoped_tools_list_budgets_and_annotations() {
         "HTTP MCP tools/list must not advertise retired PROSS/SERp rescue: {http_str}"
     );
     assert_eq!(
-        stdio_param_count, 54,
-        "stdio tools/list must advertise exactly 54 params"
+        stdio_param_count, 56,
+        "stdio tools/list must advertise exactly 56 params"
     );
 
     let mut http_param_count = 0usize;
@@ -238,8 +242,8 @@ fn test_transport_scoped_tools_list_budgets_and_annotations() {
         );
     }
     assert_eq!(
-        http_param_count, 48,
-        "HTTP tools/list must advertise exactly 48 params"
+        http_param_count, 50,
+        "HTTP tools/list must advertise exactly 50 params"
     );
 }
 

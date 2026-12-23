@@ -342,6 +342,9 @@ pub fn validate_audit_request_stage0(query: &ConstructAuditQuery<'_>) -> anyhow:
             }
         }
     }
+    if let Some(ref ms_q) = query.mass_spec {
+        ms_q.validate_stage0()?;
+    }
     Ok(())
 }
 

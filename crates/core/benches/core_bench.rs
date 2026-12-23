@@ -685,6 +685,44 @@ fn bench_biophysics(c: &mut Criterion) {
         b.iter(|| black_box(max_hydropathy_window_19(black_box(&fix.centroid_residues))));
     });
 
+    group.bench_function("mass_spec_proteoform_and_digest_500aa", |b| {
+        use pvault_core::biophysics::{
+            DigestProteaseKind, ElementalFormula, MassBasis, MassSpecAnalysisRequest,
+            NativeMsCofactorBindingSpec, NativeMsCofactorKind, analyze_mass_spec_residues,
+        };
+        let pattern = b"MGSSHHHHHHSSGLVPRGSHMQIFVKTLTGKTITLEVEPSDTIENVKAKIQDKEGIPPDQQRLIFAGKQLEDGRTLSDYNIQKESTLHLVLRLRGGACDE";
+        let mut seq_500 = Vec::with_capacity(500);
+        for i in 0..500 {
+            if let Some(r) = Residue::from_ascii(pattern[i % pattern.len()]) {
+                seq_500.push(r);
+            }
+        }
+        let obs_mass = ElementalFormula::from_residues(&seq_500)
+            .expect("500aa formula")
+            .average_mass_da()
+            + 178.1418;
+        let req = MassSpecAnalysisRequest {
+            observed_mass_da: Some(obs_mass),
+            mass_basis: MassBasis::Average,
+            oligomer_copies: Some(2),
+            cofactors: vec![NativeMsCofactorBindingSpec {
+                kind: NativeMsCofactorKind::Zn,
+                copies_per_monomer: 1,
+            }],
+            digest_protease: Some(DigestProteaseKind::Trypsin),
+            missed_cleavages: 1,
+            target_positions_1based: vec![20, 150, 320],
+            variants: vec!["v1=I23L".to_owned(), "v2=K26Q".to_owned()],
+            ..Default::default()
+        };
+        b.iter(|| {
+            black_box(
+                analyze_mass_spec_residues(black_box(&seq_500), black_box(&req))
+                    .expect("500aa mass spec"),
+            )
+        });
+    });
+
     register_raw_seq_biophys_mixed_bench(&mut group);
     register_coiled_coil_benches(&mut group);
     register_terminal_biophysics_benches(&mut group);

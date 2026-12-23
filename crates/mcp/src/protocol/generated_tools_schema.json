@@ -335,6 +335,19 @@
             "minItems": 1,
             "type": "array"
           },
+          "digest_protease": {
+            "description": "Protease for LC-MS digest & blind-spot audit.",
+            "enum": [
+              "trypsin",
+              "lys_c",
+              "chymotrypsin",
+              "glu_c",
+              "asp_n",
+              "arg_c",
+              "cn_br"
+            ],
+            "type": "string"
+          },
           "emit_dna": {
             "description": "Emit codon-optimized DNA & QC.",
             "type": "boolean"
@@ -370,6 +383,10 @@
             "maxItems": 128,
             "minItems": 1,
             "type": "array"
+          },
+          "observed_mass_da": {
+            "description": "Observed intact mass (Da) for proteoform matching.",
+            "type": "number"
           },
           "output_path": {
             "description": "Export JSON report path.",

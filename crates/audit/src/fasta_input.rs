@@ -2421,5 +2421,8 @@ pub(super) fn finalize_normalized_report(
         if let Some(ref mut dna_report) = report.dna {
             crate::dna::compact_dna_report_for_summary(dna_report);
         }
+        if let Some(ref mut ms_report) = report.mass_spec {
+            crate::mass_spec::compact_mass_spec_report_for_summary(ms_report);
+        }
     }
 }

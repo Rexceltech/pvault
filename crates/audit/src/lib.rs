@@ -15,6 +15,7 @@ mod domak_3d;
 mod dto;
 mod fasta_input;
 mod linkers_orthologs;
+pub mod mass_spec;
 mod multimer;
 mod parent_input;
 mod projection;
@@ -63,6 +64,10 @@ pub use dto::{
 pub use fasta_input::{
     ChainDnaTranslationRecord, MAX_AUDIT_CHAINS, TolerantParsedChains, parse_audit_chains_tolerant,
     parse_audit_chains_tolerant_with_dna,
+};
+pub use mass_spec::{
+    ChainMassSpecReportDto, ConstructMassSpecQuery, ConstructMassSpecReportDto,
+    compact_mass_spec_report_for_summary,
 };
 pub use parent_input::ParentInputKind;
 pub use pvault_core::biophysics::ConstructCompartmentIntent;
@@ -2110,6 +2115,7 @@ pub(crate) struct ChainEvaluatedSummary {
     pub(crate) cleavage_mechanism: pvault_core::biophysics::CleavageMechanism,
     pub(crate) primary_template_source: Option<pvault_core::types::StructureSource>,
     pub(crate) primary_template_accession: Option<String>,
+    pub(crate) primary_template_p3d_chain_id: Option<pvault_core::types::P3dChainId>,
     pub(crate) severe_globular_truncation: SevereGlobularTruncationSummary,
     pub(crate) has_excised_active_site_or_disulfide: bool,
     pub(crate) novelty_reconcile: ChainNoveltyReconcileState,
@@ -2163,6 +2169,7 @@ impl ChainEvaluatedSummary {
             cleavage_mechanism: self.cleavage_mechanism,
             primary_template_source: self.primary_template_source,
             primary_template_accession: self.primary_template_accession.clone(),
+            primary_template_p3d_chain_id: self.primary_template_p3d_chain_id,
             severe_globular_truncation: self.severe_globular_truncation,
             has_excised_active_site_or_disulfide: self.has_excised_active_site_or_disulfide,
             novelty_reconcile: self.novelty_reconcile,
@@ -2194,6 +2201,7 @@ impl ChainEvaluatedSummary {
             cleavage_mechanism: pvault_core::biophysics::CleavageMechanism::None,
             primary_template_source: None,
             primary_template_accession: None,
+            primary_template_p3d_chain_id: None,
             severe_globular_truncation: SevereGlobularTruncationSummary::None,
             has_excised_active_site_or_disulfide: false,
             novelty_reconcile: ChainNoveltyReconcileState::default(),
@@ -2608,18 +2616,10 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             &mut novelty_eval,
             &mut raw_sink,
         );
-        // INV-W8-9: Keep `chains[i].buffer_audit` strictly per-chain (preserving chain `active_pi`
-        // and `net_charge_ph74`) while clearing `in_precipitation_zone = false` on canonical
-        // members of a safe multi-chain covalent component so individual chains never contradict
-        // their governing `complex_buffer_audit`.
-        for &rep_idx in &complex_eval.buffer_eval.safe_covalent_member_rep_indices {
-            if let Some(ch) = chains.get_mut(rep_idx)
-                && ch.identical_to_chain_id.is_none()
-                && let Some(ref mut buf) = ch.buffer_audit
-            {
-                buf.in_precipitation_zone = false;
-            }
-        }
+        clear_safe_covalent_member_precipitation_flags(
+            &mut chains,
+            &complex_eval.buffer_eval.safe_covalent_member_rep_indices,
+        );
 
         let batch_dms = self.finalize_optional_primary_batch_and_dms(
             input,
@@ -2629,27 +2629,18 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             chains.first(),
             primary_vep_handoff.as_mut(),
         )?;
-        let (
-            template_caveats,
-            any_experimental_cofactor_authority,
-            apo_predicted_cofactor_authority,
-        ) = collect_report_template_caveats_and_cofactor_authority(&chain_summaries);
+        let assembly = NormalizedReportAssembly::from_eval_stages(
+            input,
+            self.structure_vault().map(std::sync::Arc::as_ref),
+            novelty_eval,
+            complex_eval,
+            (chains, &chain_summaries, raw_sink),
+        );
         Ok(finalize_diagnostics_and_assemble_report(
             input,
             self.topo_model(),
             batch_dms,
-            NormalizedReportAssembly {
-                novelty_eval,
-                pairing_eval: complex_eval.pairing_eval,
-                cofactors: complex_eval.cofactors,
-                complex_buffer_audit: complex_eval.buffer_eval.complex_buffer_audit,
-                covalent_complex_components: complex_eval.buffer_eval.covalent_complex_components,
-                chains,
-                raw_sink,
-                template_caveats,
-                any_experimental_cofactor_authority,
-                apo_predicted_cofactor_authority,
-            },
+            assembly,
         ))
     }
 
@@ -3295,6 +3286,7 @@ struct NormalizedReportAssembly {
     template_caveats: Vec<audit_ledger::TemplateCaveatKind>,
     any_experimental_cofactor_authority: bool,
     apo_predicted_cofactor_authority: audit_ledger::ApoPredictedCofactorAuthority,
+    mass_spec_report: Option<ConstructMassSpecReportDto>,
 }
 
 fn ensure_single_chain_for_batch_or_dms(
@@ -3366,6 +3358,64 @@ fn collect_report_template_caveats_and_cofactor_authority(
         any_experimental_cofactor_authority,
         apo_predicted_cofactor_authority,
     )
+}
+
+/// INV-W8-9: Keep `chains[i].buffer_audit` strictly per-chain (preserving chain `active_pi` and
+/// `net_charge_ph74`) while clearing `in_precipitation_zone = false` on canonical members of a
+/// safe multi-chain covalent component so individual chains never contradict `complex_buffer_audit`.
+fn clear_safe_covalent_member_precipitation_flags(
+    chains: &mut [ChainViabilityDto],
+    safe_rep_indices: &[usize],
+) {
+    for &rep_idx in safe_rep_indices {
+        if let Some(ch) = chains.get_mut(rep_idx)
+            && ch.identical_to_chain_id.is_none()
+            && let Some(ref mut buf) = ch.buffer_audit
+        {
+            buf.in_precipitation_zone = false;
+        }
+    }
+}
+
+impl NormalizedReportAssembly {
+    fn from_eval_stages(
+        input: &AuditCoreRequest<'_>,
+        p3d_reader: Option<&pvault_storage::p3d::StructureVaultReader>,
+        novelty_eval: multimer::PdbNoveltyEvaluation,
+        complex_eval: ComplexEvalOutcome,
+        chain_outputs: (
+            Vec<ChainViabilityDto>,
+            &[ChainEvaluatedSummary],
+            DiagnosticSink,
+        ),
+    ) -> Self {
+        let (chains, chain_summaries, raw_sink) = chain_outputs;
+        let (
+            template_caveats,
+            any_experimental_cofactor_authority,
+            apo_predicted_cofactor_authority,
+        ) = collect_report_template_caveats_and_cofactor_authority(chain_summaries);
+        let mass_spec_report = mass_spec::build_construct_mass_spec_report(
+            input.query,
+            input.prepared,
+            &chains,
+            chain_summaries,
+            p3d_reader,
+        );
+        Self {
+            novelty_eval,
+            pairing_eval: complex_eval.pairing_eval,
+            cofactors: complex_eval.cofactors,
+            complex_buffer_audit: complex_eval.buffer_eval.complex_buffer_audit,
+            covalent_complex_components: complex_eval.buffer_eval.covalent_complex_components,
+            chains,
+            raw_sink,
+            template_caveats,
+            any_experimental_cofactor_authority,
+            apo_predicted_cofactor_authority,
+            mass_spec_report,
+        }
+    }
 }
 
 fn finalize_diagnostics_and_assemble_report(
@@ -3533,6 +3583,7 @@ fn assemble_and_finalize_audit_report(
         batch_leaderboard: batch_dms.batch_leaderboard,
         dms_window: batch_dms.dms_window,
         dna: dna_report,
+        mass_spec: parts.mass_spec_report,
         ..Default::default()
     };
     audit_ledger::finalize_epistemic_ledger(

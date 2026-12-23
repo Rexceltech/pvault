@@ -5392,6 +5392,7 @@ fn make_req5_summary(
         cleavage_mechanism: CleavageMechanism::None,
         primary_template_source: None,
         primary_template_accession: None,
+        primary_template_p3d_chain_id: None,
         severe_globular_truncation: crate::SevereGlobularTruncationSummary::None,
         has_excised_active_site_or_disulfide: false,
         novelty_reconcile: crate::ChainNoveltyReconcileState::default(),

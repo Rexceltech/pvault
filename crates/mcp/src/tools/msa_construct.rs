@@ -5,7 +5,8 @@ use super::construct_wire::{
     MAX_MCP_EVIDENCE_INLINE_BYTES, McpAuditInlineResponse, McpAuditInlineTrimConfig,
     apply_default_mcp_inline_trim, build_executive_summary_under_budget,
     compact_dna_edits_for_inline_budget, compact_dna_report_for_inline_budget,
-    maybe_register_audit_handle, report_has_evidence_terms, serialize_normalized_audit_json,
+    compact_mass_spec_report_for_inline_budget, maybe_register_audit_handle,
+    report_has_evidence_terms, serialize_normalized_audit_json,
     strip_evidence_terms_for_inline_budget, strip_exact_mass_for_inline_budget,
     write_atomic_audit_report_file,
 };
@@ -563,6 +564,7 @@ impl<S: VaultStorage> McpServer<S> {
         let selector = parse_audit_request_selector(cid_opt, fam_opt)?;
         let intent = params.resolve_intent()?;
         let host = params.resolve_host()?;
+        let mass_spec = params.resolve_mass_spec_query()?;
         let dna_input_mode = params.resolve_dna_input_mode();
         let transl_table = pvault_core::dna::DnaTranslTable::from_requested_host(host);
         let validated_batch_seqs = params.validate_construct_seqs()?;
@@ -629,6 +631,7 @@ impl<S: VaultStorage> McpServer<S> {
             dna_input_mode,
             emit_dna: pvault_audit::DnaEmitMode::from_bool(params.emit_dna),
             avoid_enzymes: None,
+            mass_spec,
         };
         let report = run_resolved_construct_audit(&target, &audit_query, parsed_chains_opt)?;
         let resolved_cid = report.resolved_top_level_cluster_id(target.cluster_pin.cluster_id());
@@ -1181,6 +1184,27 @@ fn try_stage1_and_stage2_inline_compaction(
             return Ok(Some(ConstructAuditWirePayload::InlineDnaBounded(
                 compact_val,
             )));
+        }
+    }
+
+    // Stage-2m (`INV-MS-MCP-BUDGET-4`, `INV-5.1`): compact bulky mass-spec peptide lists &
+    // proteoform matches strictly on Buffer 2 after lossless `canonical_raw` spill, setting
+    // `mass_spec_resource_uri` strictly when `spill.report_handle.is_some()`.
+    if compacted.report.mass_spec.is_some() {
+        let raw_uri = spill
+            .report_handle
+            .map(|h| format!("pvault://audit/@{h}/raw?offset=0"));
+        if compact_mass_spec_report_for_inline_budget(&mut compacted.report, raw_uri) {
+            let (ms_val, _) = serialize_normalized_audit_json(&compacted)?;
+            if wrap_lossless_tool_call_response(
+                req_id.clone(),
+                ms_val.clone(),
+                MAX_MCP_CONSTRUCT_AUDIT_BYTES,
+            )?
+            .is_some()
+            {
+                return Ok(Some(ConstructAuditWirePayload::Inline(ms_val)));
+            }
         }
     }
 

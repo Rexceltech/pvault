@@ -28,15 +28,22 @@ pub const ATOMIC_MONO_C_DA: f64 = 12.000_000_0;
 pub const ATOMIC_MONO_H_DA: f64 = 1.007_825_032_23;
 pub const ATOMIC_MONO_N_DA: f64 = 14.003_074_004_43;
 pub const ATOMIC_MONO_O_DA: f64 = 15.994_914_619_57;
+/// Monoisotopic Phosphorus ($^{31}\text{P}$, 100% natural abundance, AME2020 / IUPAC 2021).
+pub const ATOMIC_MONO_P_DA: f64 = 30.973_761_998_42;
 pub const ATOMIC_MONO_S_DA: f64 = 31.972_071_174_4;
 /// Most abundant Selenium isotope ($^{80}\text{Se}$, 49.61%, Unimod / `ExPASy` convention).
 pub const ATOMIC_MONO_SE_DA: f64 = 79.916_521_8;
+
+/// CODATA 2018 / 2022 exact proton mass (`m_p = m(1H) - m_e`) in Daltons for positive-ion
+/// ESI/MALDI `[M + zH]^(z+)` `m/z` calculations (`INV-MS-PROTEOFORM-3`).
+pub const PROTON_MASS_DA: f64 = 1.007_276_466_621;
 
 /// IUPAC / `ExPASy` `ProtParam` conventional standard average atomic weights in Daltons.
 pub const ATOMIC_AVG_C_DA: f64 = 12.011;
 pub const ATOMIC_AVG_H_DA: f64 = 1.007_94;
 pub const ATOMIC_AVG_N_DA: f64 = 14.006_7;
 pub const ATOMIC_AVG_O_DA: f64 = 15.999_4;
+pub const ATOMIC_AVG_P_DA: f64 = 30.973_762;
 pub const ATOMIC_AVG_S_DA: f64 = 32.06;
 pub const ATOMIC_AVG_SE_DA: f64 = 78.971;
 
@@ -77,6 +84,25 @@ const CANONICAL_RESIDUE_ATOMS: [[u32; 5]; 20] = [
 const SEC_RESIDUE_ATOMS: [u32; 6] = [3, 5, 1, 1, 0, 1];
 /// Dehydrated Pyrrolysine (`O`) stoichiometry: `C12H19N3O2`.
 const PYL_RESIDUE_ATOMS: [u32; 6] = [12, 19, 3, 2, 0, 0];
+
+/// Returns the exact dehydrated elemental counts `[C, H, N, O, S, Se]` for an unambiguous amino
+/// acid (`A..=Y`, `U`, `O`), returning `None` fail-closed for ambiguous codes (`B/Z/J/X`)
+/// (`INV-EXACT-MASS-HILL-1`, `INV-MS-PROTEOFORM-1`).
+#[inline]
+#[must_use]
+pub(super) const fn residue_dehydrated_atoms(res: Residue) -> Option<[u32; 6]> {
+    let idx = res.as_usize();
+    if idx < 20 {
+        let a = CANONICAL_RESIDUE_ATOMS[idx];
+        Some([a[0], a[1], a[2], a[3], a[4], 0])
+    } else if matches!(res, Residue::U) {
+        Some(SEC_RESIDUE_ATOMS)
+    } else if matches!(res, Residue::O) {
+        Some(PYL_RESIDUE_ATOMS)
+    } else {
+        None
+    }
+}
 
 /// Compile-time exact IUPAC/ExPASy average residue mass (`f64`, Daltons) from `[C, H, N, O, S, Se]`
 /// stoichiometry (`INV-W7-6` single source of truth).

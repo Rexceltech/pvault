@@ -686,6 +686,22 @@ fn build_chain_novelty_reconcile_state(
     }
 }
 
+fn resolve_primary_template_p3d_chain_id(
+    parts: &ChainViabilityBuildParts<'_>,
+) -> Option<pvault_core::types::P3dChainId> {
+    parts
+        .stage3
+        .structural_model
+        .primary_template
+        .as_ref()
+        .and_then(|p3d| match p3d.resolved_3d.source {
+            pvault_storage::p3d::EnsembleResolutionSource::LinkedStructureVault { chain_id } => {
+                Some(chain_id)
+            }
+            pvault_storage::p3d::EnsembleResolutionSource::InlineStructure => None,
+        })
+}
+
 fn build_chain_evaluated_summary(
     parts: &ChainViabilityBuildParts<'_>,
     mature_residues: Option<&[Residue]>,
@@ -695,6 +711,7 @@ fn build_chain_evaluated_summary(
     let (primary_template_source, primary_template_accession) = surf.map_or((None, None), |s| {
         (s.template_source, s.template_accession.clone())
     });
+    let primary_template_p3d_chain_id = resolve_primary_template_p3d_chain_id(parts);
     let seq_len = parts.input.expressed_chain.residues.len();
     let cargo_span_opt = parts
         .cleavage_profile
@@ -753,6 +770,7 @@ fn build_chain_evaluated_summary(
         cleavage_mechanism: parts.cleavage_profile.n_cleavage_mechanism,
         primary_template_source,
         primary_template_accession,
+        primary_template_p3d_chain_id,
         severe_globular_truncation,
         has_excised_active_site_or_disulfide: has_excised_active_sites
             || !parts

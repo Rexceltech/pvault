@@ -87,30 +87,44 @@ impl McpTargetId {
 /// Returns a concise actionable migration hint when a caller passes a retired/legacy MCP key
 /// rejected by `#[serde(deny_unknown_fields)]` (`INV-MCP-LEAN-OPINIONATED-SURFACE-1`).
 #[must_use]
-pub fn retired_mcp_field_hint(tool_name: &str, field: &str) -> Option<&'static str> {
-    match (tool_name, field) {
-        ("pvault_evaluate_construct", "construct_seq" | "fasta_query" | "fasta" | "query") => {
-            Some("use 'sequence' instead")
-        }
-        ("pvault_evaluate_construct", "cluster_id" | "family_name") => {
+fn retired_evaluate_construct_field_hint(field: &str) -> Option<&'static str> {
+    match field {
+        "construct_seq" | "fasta_query" | "fasta" | "query" => Some("use 'sequence' instead"),
+        "cluster_id" | "family_name" => {
             Some("use 'cluster' instead (accepts integer cluster_id or family name)")
         }
-        ("pvault_evaluate_construct", "dna_input_mode") => Some(
+        "dna_input_mode" => Some(
             "use 'translate_dna: true' for strict frame1 CDS translation (or CLI/REST for longest_orf)",
         ),
-        ("pvault_evaluate_construct", "include_rescue") => Some(
+        "include_rescue" => Some(
             "removed across all surfaces; use factual surface_audit, dms_window, and batch ranking instead",
         ),
-        ("pvault_evaluate_construct", "parent_chain") => Some(
+        "parent_chain" => Some(
             "trimmed from MCP; encode chain as '<path>#<chain>' or '@s_<16-hex>#<chain>' in 'parent', or use CLI/REST",
         ),
-        (
-            "pvault_evaluate_construct",
-            "where" | "detail" | "include_curves" | "max_active_cols" | "top_k"
-            | "pairing_strategy" | "avoid_enzymes",
-        ) => Some(
+        "where" | "detail" | "include_curves" | "max_active_cols" | "top_k"
+        | "pairing_strategy" | "avoid_enzymes" => Some(
             "trimmed from MCP (uses tuned defaults); use CLI 'pvault audit' or REST POST /api/v1/construct/audit for full flags",
         ),
+        "mass_basis"
+        | "tolerance_da"
+        | "tolerance_ppm"
+        | "missed_cleavages"
+        | "carbamidomethyl_cys"
+        | "oligomer_copies"
+        | "cofactors" => Some(
+            "trimmed from MCP (uses tuned defaults alongside observed_mass_da/digest_protease); use CLI 'pvault ms', REST POST /api/v1/biophysics/mass-spec, or REST POST /api/v1/construct/audit for full mass-spec tuning",
+        ),
+        _ => None,
+    }
+}
+
+#[must_use]
+pub fn retired_mcp_field_hint(tool_name: &str, field: &str) -> Option<&'static str> {
+    if tool_name == "pvault_evaluate_construct" {
+        return retired_evaluate_construct_field_hint(field);
+    }
+    match (tool_name, field) {
         ("pvault_materialize_msa", "handle_id_or_cluster_id" | "fasta_query") => Some(
             "use 'target' instead (accepts @h_xxxx handle, cluster_id, family, or FASTA/':' chains)",
         ),
@@ -767,7 +781,7 @@ impl InspectClusterParams {
     }
 }
 
-/// Typed parameters for `pvault_evaluate_construct` (13 HTTP params; +`output_path` on `stdio`).
+/// Typed parameters for `pvault_evaluate_construct` (15 HTTP params; +`output_path` on `stdio`).
 #[derive(Clone, Debug, Default, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
@@ -830,6 +844,18 @@ pub struct EvaluateConstructParams {
     )]
     pub translate_dna: bool,
     #[serde(default)]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(description = "Observed intact mass (Da) for proteoform matching.")
+    )]
+    pub observed_mass_da: Option<f64>,
+    #[serde(default)]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(description = "Protease for LC-MS digest & blind-spot audit.")
+    )]
+    pub digest_protease: Option<pvault_core::biophysics::DigestProteaseKind>,
+    #[serde(default)]
     #[cfg_attr(feature = "schema", schemars(description = "Export JSON report path."))]
     pub output_path: Option<String>,
 }
@@ -854,6 +880,23 @@ impl EvaluateConstructParams {
     pub fn resolve_host(&self) -> anyhow::Result<Option<pvault_core::biophysics::ExpressionHost>> {
         pvault_core::biophysics::ExpressionHost::parse_strict(self.host.as_deref())
             .map_err(|e| anyhow::anyhow!("{e}"))
+    }
+
+    /// Builds an optional [`pvault_audit::ConstructMassSpecQuery`] when `observed_mass_da` or
+    /// `digest_protease` is explicitly supplied (`None` -> `0 B` wire overhead).
+    pub fn resolve_mass_spec_query(
+        &self,
+    ) -> anyhow::Result<Option<pvault_audit::ConstructMassSpecQuery>> {
+        if self.observed_mass_da.is_none() && self.digest_protease.is_none() {
+            return Ok(None);
+        }
+        let q = pvault_audit::ConstructMassSpecQuery {
+            observed_mass_da: self.observed_mass_da,
+            digest_protease: self.digest_protease,
+            ..pvault_audit::ConstructMassSpecQuery::default()
+        };
+        q.validate_stage0()?;
+        Ok(Some(q))
     }
 
     /// Maps `translate_dna` bool onto [`pvault_core::dna::DnaInputMode`]

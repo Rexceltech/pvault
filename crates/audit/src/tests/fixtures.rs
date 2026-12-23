@@ -290,6 +290,7 @@ pub(super) fn summary_from_test_chain(chain: &ChainViabilityDto) -> crate::Chain
         cleavage_mechanism,
         primary_template_source,
         primary_template_accession,
+        primary_template_p3d_chain_id: None,
         severe_globular_truncation: crate::SevereGlobularTruncationSummary::None,
         has_excised_active_site_or_disulfide: false,
         novelty_reconcile: crate::ChainNoveltyReconcileState::default(),

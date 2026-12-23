@@ -301,6 +301,8 @@ pub(crate) struct McpAuditExecutiveSummaryResponse {
     #[serde(skip_serializing_if = "is_zero_usize")]
     pub(crate) omitted_dms_count: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) mass_spec_summary: Option<McpMassSpecExecutiveSummaryDto>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) report_handle: Option<AuditReportHandleId>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) report_path: Option<String>,
@@ -309,6 +311,76 @@ pub(crate) struct McpAuditExecutiveSummaryResponse {
     pub(crate) report_bytes: usize,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) drill_down: BTreeMap<String, String>,
+}
+
+/// Compact per-chain LC-MS & proteolytic digest rollup retained inside
+/// [`McpAuditExecutiveSummaryResponse`] when `report.mass_spec.is_some()` (`INV-MS-MCP-BUDGET-4`).
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub(crate) struct McpMassSpecChainSummaryDto {
+    pub(crate) chain_id: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) top_proteoform_match: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) top_delta_da: Option<f64>,
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    pub(crate) proteoform_match_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) digest_protease: Option<pvault_core::biophysics::DigestProteaseKind>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) observable_coverage_pct: Option<f32>,
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    pub(crate) blind_spot_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) top_recommended_protease: Option<pvault_core::biophysics::DigestProteaseKind>,
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    pub(crate) isobaric_variant_count: usize,
+}
+
+/// Executive Summary mass-spec rollup (`0 B` when `report.mass_spec.is_none()`).
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub(crate) struct McpMassSpecExecutiveSummaryDto {
+    pub(crate) chains: Vec<McpMassSpecChainSummaryDto>,
+}
+
+fn build_mass_spec_executive_summary(
+    report: &ConstructAuditReportDto,
+) -> Option<McpMassSpecExecutiveSummaryDto> {
+    let ms = report.mass_spec.as_ref()?;
+    let mut chains = Vec::with_capacity(ms.chains.len());
+    for ch in &ms.chains {
+        let Some(ref analysis) = ch.analysis else {
+            continue;
+        };
+        let top_match = analysis.proteoform_matches.first();
+        let dig = analysis.digest.as_ref();
+        let isobaric_variant_count = dig.map_or(0, |d| {
+            d.variant_diffs
+                .iter()
+                .filter(|v| {
+                    v.resolution_class
+                        != pvault_core::biophysics::VariantMsResolutionClass::Resolvable
+                })
+                .count()
+        });
+        chains.push(McpMassSpecChainSummaryDto {
+            chain_id: ch.chain_id,
+            top_proteoform_match: top_match.map(|m| m.variant_code.clone()),
+            top_delta_da: top_match.map(|m| m.delta_da),
+            proteoform_match_count: analysis.proteoform_matches.len(),
+            digest_protease: dig.map(|d| d.protease),
+            observable_coverage_pct: dig.map(|d| d.observable_coverage_pct),
+            blind_spot_count: dig.map_or(0, |d| d.blind_spot_spans.len()),
+            top_recommended_protease: dig
+                .and_then(|d| d.recommended_proteases.first())
+                .map(|r| r.protease),
+            isobaric_variant_count,
+        });
+    }
+    if chains.is_empty() {
+        None
+    } else {
+        Some(McpMassSpecExecutiveSummaryDto { chains })
+    }
 }
 
 /// Bounded spill artifacts attached to an executive summary response.
@@ -650,6 +722,14 @@ fn trim_one_executive_summary_entry(summary: &mut McpAuditExecutiveSummaryRespon
             return true;
         }
     }
+    if let Some(ref mut ms_sum) = summary.mass_spec_summary {
+        if ms_sum.chains.len() > 1 {
+            ms_sum.chains.pop();
+            return true;
+        }
+        summary.mass_spec_summary = None;
+        return true;
+    }
     if let Some(ref mut dms) = summary.dms_window {
         if dms.top_single_mutants.pop().is_some() {
             summary.omitted_dms_count = summary.omitted_dms_count.saturating_add(1);
@@ -736,6 +816,7 @@ pub(crate) fn build_executive_summary_under_budget(
         leaderboard_truncation_mode,
         dms_window: report.dms_window.clone(),
         omitted_dms_count: 0,
+        mass_spec_summary: build_mass_spec_executive_summary(report),
         report_handle: spill.report_handle,
         report_path: spill.report_path,
         download_url: spill.download_url,
@@ -981,6 +1062,43 @@ pub(crate) fn compact_dna_edits_for_inline_budget(
         dna_sec.dna_resource_uri = dna_resource_uri;
     }
     removed
+}
+
+/// Buffer-2 mass-spec compaction (`INV-MS-MCP-BUDGET-4`): caps `proteoform_matches <= 8` and
+/// strips raw `peptides[]` while setting `mass_spec_resource_uri` strictly when a handle exists
+/// (`None` under `AuditHandlePolicy::Disabled`). Returns `true` if any payload bytes were trimmed.
+pub(crate) fn compact_mass_spec_report_for_inline_budget(
+    report: &mut ConstructAuditReportDto,
+    raw_resource_uri: Option<String>,
+) -> bool {
+    let Some(ref mut ms_sec) = report.mass_spec else {
+        return false;
+    };
+    let mut trimmed = false;
+    for ch in &mut ms_sec.chains {
+        let Some(ref mut analysis) = ch.analysis else {
+            continue;
+        };
+        if analysis.proteoform_matches.len()
+            > pvault_core::biophysics::MAX_PROTEOFORM_MATCHES_MCP_INLINE
+        {
+            analysis
+                .proteoform_matches
+                .truncate(pvault_core::biophysics::MAX_PROTEOFORM_MATCHES_MCP_INLINE);
+            trimmed = true;
+        }
+        if let Some(ref mut dig) = analysis.digest
+            && !dig.peptides.is_empty()
+        {
+            dig.peptides.clear();
+            dig.peptides_truncated = true;
+            trimmed = true;
+        }
+    }
+    if trimmed {
+        ms_sec.mass_spec_resource_uri = raw_resource_uri;
+    }
+    trimmed
 }
 
 /// Stage-2b DNA compaction (`INV-DNA-MCP-BUDGET-5`): spills bulky raw DNA strings alongside
@@ -2118,6 +2236,7 @@ mod tests {
             leaderboard_truncation_mode: mode,
             dms_window: None,
             omitted_dms_count: 0,
+            mass_spec_summary: None,
             report_handle: None,
             report_path: None,
             download_url: None,

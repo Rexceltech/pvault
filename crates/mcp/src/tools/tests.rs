@@ -67,6 +67,8 @@ const EXPECTED_TOOL_SCHEMAS: &[(&str, &[&str])] = &[
             "include_epistasis",
             "emit_dna",
             "translate_dna",
+            "observed_mass_da",
+            "digest_protease",
             "output_path",
         ],
     ),
@@ -4006,5 +4008,182 @@ fn test_e59_mcp_end_to_end_multi_cluster_handle_continuity_and_max_id() -> anyho
             .is_err()
         );
     }
+    Ok(())
+}
+
+fn make_synthetic_mass_spec_audit_report(
+    ubq: &str,
+) -> anyhow::Result<pvault_audit::ConstructAuditReportDto> {
+    use pvault_audit::{
+        AuditChecksLedgerDto, AuditScope, ChainMassSpecReportDto, ChainViabilityDto,
+        ConstructAuditReportDto, ConstructCompartmentIntent, ConstructMassSpecReportDto,
+        ConstructNoveltyStatus, EvidenceCoverageDto,
+    };
+    use pvault_core::biophysics::{
+        DigestProteaseKind, MassSpecAnalysisRequest, MassSpecSequenceFrame, analyze_mass_spec,
+    };
+
+    let ms = analyze_mass_spec(&MassSpecAnalysisRequest {
+        sequence: ubq.to_owned(),
+        observed_mass_da: Some(8564.84),
+        digest_protease: Some(DigestProteaseKind::Trypsin),
+        ..Default::default()
+    })?;
+    Ok(ConstructAuditReportDto {
+        vault: None,
+        audit_scope: AuditScope::default(),
+        novelty_status: ConstructNoveltyStatus::NovelMonomer,
+        intent: ConstructCompartmentIntent::Cytosolic,
+        host: None,
+        compartment_conflict: false,
+        compartment_summary: String::new(),
+        detected_conflicts: 0,
+        partial_checks: 0,
+        not_evaluated_checks: 0,
+        observation_count: 0,
+        skipped_count: 0,
+        audit_checks: AuditChecksLedgerDto::default(),
+        evidence_coverage: EvidenceCoverageDto::default(),
+        template_caveats: Vec::new(),
+        operon_pair_count: 0,
+        paired_species_count: 0,
+        complex_buffer_audit: None,
+        covalent_complex_components: Vec::new(),
+        cofactors: Vec::new(),
+        shared_pdb_assemblies: Vec::new(),
+        conflicts: Vec::new(),
+        observations: Vec::new(),
+        skipped: Vec::new(),
+        chains: vec![ChainViabilityDto::new_stub(
+            1,
+            None,
+            "ubq".to_owned(),
+            ubq.len(),
+            EvidenceCoverageDto::default(),
+        )],
+        batch_leaderboard_meta: None,
+        batch_leaderboard: None,
+        dms_window: None,
+        dna: None,
+        mass_spec: Some(ConstructMassSpecReportDto {
+            chains: vec![ChainMassSpecReportDto {
+                chain_id: 1,
+                header: "ubq".to_owned(),
+                intact_frame: MassSpecSequenceFrame::Expressed,
+                digest_frame: Some(MassSpecSequenceFrame::Expressed),
+                intact_frame_note: None,
+                oligomer_source: None,
+                analysis: Some(ms),
+                skipped_reason: None,
+            }],
+            mass_spec_resource_uri: None,
+        }),
+    })
+}
+
+#[test]
+fn test_evaluate_construct_mass_spec_opt_in_compaction_and_hints() -> anyhow::Result<()> {
+    use crate::compaction::MAX_MCP_AUDIT_SUMMARY_BYTES;
+    use crate::handle_store::{AuditHandlePolicy, AuditReportStore};
+    use crate::tools::construct_wire::{
+        AuditSpillPointers, AuditSummaryReason, build_executive_summary_under_budget,
+        compact_mass_spec_report_for_inline_budget, maybe_register_audit_handle,
+    };
+    use pvault_core::biophysics::DigestProteaseKind;
+    use serde_json::json;
+    use std::sync::Arc;
+
+    for key in [
+        "mass_basis",
+        "tolerance_da",
+        "tolerance_ppm",
+        "missed_cleavages",
+        "carbamidomethyl_cys",
+        "oligomer_copies",
+        "cofactors",
+    ] {
+        let hint = crate::protocol::retired_mcp_field_hint("pvault_evaluate_construct", key);
+        assert!(
+            hint.is_some_and(|h| h.contains("/api/v1/biophysics/mass-spec")),
+            "missing REST migration hint for retired MCP key '{key}'"
+        );
+    }
+
+    let ubq = "MQIFVKTLTGKTITLEVEPSDTIENVKAKIQDKEGIPPDQQRLIFAGKQLEDGRTLSDYNIQKESTLHLVLRLRGG";
+    let base_report = make_synthetic_mass_spec_audit_report(ubq)?;
+
+    let mut no_ms_report = base_report.clone();
+    no_ms_report.mass_spec = None;
+    assert!(!serde_json::to_string(&no_ms_report)?.contains("mass_spec"));
+
+    let mut store = AuditReportStore::new();
+    let raw_json: Arc<str> = Arc::from(serde_json::to_string(&base_report)?);
+    let disabled_handle = maybe_register_audit_handle(
+        AuditHandlePolicy::Disabled,
+        &mut store,
+        &base_report,
+        None,
+        Arc::clone(&raw_json),
+    );
+    assert!(disabled_handle.is_none());
+    let mut compacted_disabled = base_report.clone();
+    compact_mass_spec_report_for_inline_budget(
+        &mut compacted_disabled,
+        disabled_handle.map(|h| format!("pvault://audit/@{h}/raw?offset=0")),
+    );
+    assert!(
+        compacted_disabled
+            .mass_spec
+            .as_ref()
+            .expect("mass_spec")
+            .mass_spec_resource_uri
+            .is_none()
+    );
+
+    let enabled_handle = maybe_register_audit_handle(
+        AuditHandlePolicy::Enabled,
+        &mut store,
+        &base_report,
+        None,
+        raw_json,
+    );
+    assert!(enabled_handle.is_some());
+    let mut compacted_enabled = base_report.clone();
+    compact_mass_spec_report_for_inline_budget(
+        &mut compacted_enabled,
+        enabled_handle.map(|h| format!("pvault://audit/@{h}/raw?offset=0")),
+    );
+    assert!(
+        compacted_enabled
+            .mass_spec
+            .as_ref()
+            .expect("mass_spec")
+            .mass_spec_resource_uri
+            .as_deref()
+            .is_some_and(|u| u.starts_with("pvault://audit/@a_"))
+    );
+
+    let exec = build_executive_summary_under_budget(
+        &base_report,
+        None,
+        AuditSummaryReason::PayloadExceededBudget,
+        AuditSpillPointers {
+            report_handle: enabled_handle,
+            report_path: None,
+            download_url: None,
+            report_bytes: 24_000,
+        },
+        &json!(1),
+    )?;
+    assert!(exec["mass_spec_summary"].is_object());
+    assert!(serde_json::to_string(&exec)?.len() <= MAX_MCP_AUDIT_SUMMARY_BYTES);
+
+    let params: crate::protocol::EvaluateConstructParams = serde_json::from_value(json!({
+        "sequence": ubq,
+        "observed_mass_da": 8564.84,
+        "digest_protease": "trypsin"
+    }))?;
+    assert_eq!(params.observed_mass_da, Some(8564.84));
+    assert_eq!(params.digest_protease, Some(DigestProteaseKind::Trypsin));
     Ok(())
 }

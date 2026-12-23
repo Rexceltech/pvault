@@ -305,4 +305,20 @@ pvault optimize-construct \
   --format table
 ```
 
+### `pvault ms`
+
+Offline exact intact-mass proteoform matching, positive-ion ESI `m/z` charge-state ladders, Fernández de la Mora (2000) Native-MS holo-complex stoichiometry (`1..=12` oligomers + canonical cofactors `ZN`, `MG`, `CA`, `FES`, `SF4`, `HEM`, `NAD`, `FAD`, `FMN`, `ATP`, `GDP`), deterministic 7-protease proteolytic digestion (`trypsin`, `lys_c`, `chymotrypsin`, `glu_c`, `asp_n`, `arg_c`, `cn_br` with `-48.0034 Da` homoserine lactone), LC-MS blind-spot auditing with alternate-protease recommendations, and cleavage-aware variant-panel diagnostic peptide diffs (`I↔L`, `K↔Q`, `N↔D`/`Q↔E`). Also available opt-in on `pvault audit --observed-mass <DA> --digest <PROTEASE>`.
+
+```bash
+pvault ms \
+  --seq MGSSHHHHHHSSGLVPRGSHMQIFVKTLTGKTITLEVEPSDTIENVKAK \
+  --observed-mass 5571.2 \
+  --digest trypsin \
+  --missed-cleavages 1 \
+  --oligomer 2 \
+  --cofactors ZN \
+  --mutations "v1=I23L,v2=K26Q" \
+  --format json
+```
+
 For ingestion and training subcommands (`ingest`, `ingest-taxonomy`, `ingest-3d`, `merge-3d`, `train-3di`, `extract-topo-train`, `extract-vep-train`, `extract-vep-targets`, and `extract-gemme34-sidecar`), see [**Ingestion & Dataset Setup (`ingestion.md`)**](ingestion.md).

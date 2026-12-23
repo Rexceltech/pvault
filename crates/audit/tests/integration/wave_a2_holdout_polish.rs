@@ -558,6 +558,7 @@ fn build_audit_query<'a>(fasta_or_seq: &'a str, vault_name: &'a str) -> Construc
         dna_input_mode: pvault_core::dna::DnaInputMode::Off,
         emit_dna: pvault_audit::DnaEmitMode::Off,
         avoid_enzymes: None,
+        mass_spec: None,
     }
 }
 

@@ -6,6 +6,7 @@ mod ingest;
 mod ingest_3d;
 mod ingest_preflight;
 mod inspect;
+mod ms;
 mod optimize_construct;
 pub(crate) mod query;
 mod score_dms;
@@ -20,6 +21,9 @@ pub(crate) use self::audit::cmd_audit;
 pub(crate) use self::ingest::{cmd_ingest, cmd_ingest_taxonomy, cmd_refresh_pdom};
 pub(crate) use self::ingest_3d::{cmd_export_pdb, cmd_ingest_3d, cmd_merge_3d, cmd_train_3di};
 pub(crate) use self::inspect::cmd_inspect;
+pub(crate) use self::ms::cmd_ms;
+#[cfg(test)]
+pub(crate) use self::ms::evaluate_ms_args;
 pub(crate) use self::optimize_construct::cmd_optimize_construct;
 pub(crate) use self::query::cmd_query;
 pub(crate) use self::score_dms::cmd_score_dms;

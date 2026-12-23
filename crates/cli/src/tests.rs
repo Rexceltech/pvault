@@ -404,7 +404,7 @@ fn test_all_cli_subcommands_documented_in_oss_docs() {
             "CLI subcommand '{name}' is missing from both pvault/docs/cli-guide.md and pvault/docs/ingestion.md (INV-DOC-SURFACE-SYNC-5)"
         );
     }
-    assert_eq!(count, 24, "Expected 24 canonical pvault CLI subcommands");
+    assert_eq!(count, 25, "Expected 25 canonical pvault CLI subcommands");
 
     let topo_parsed = Cli::try_parse_from([
         "pvault",
@@ -1205,6 +1205,73 @@ fn test_cli_query_single_vault_ranked_all_stamps_vault_for_select_vault() -> any
                 .is_some_and(|l| l.ends_with("\tsprot")),
             "TSV `{stmt}` must end with \\tsprot, got:\n{tsv_text}"
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn test_cli_ms_subcommand_and_audit_mass_spec_flags() -> anyhow::Result<()> {
+    let ubq = "MQIFVKTLTGKTITLEVEPSDTIENVKAKIQDKEGIPPDQQRLIFAGKQLEDGRTLSDYNIQKESTLHLVLRLRGG";
+    let parsed = Cli::try_parse_from([
+        "pvault",
+        "ms",
+        "--seq",
+        ubq,
+        "--observed-mass",
+        "8564.84",
+        "--digest",
+        "trypsin",
+        "--oligomer",
+        "2",
+        "--cofactors",
+        "zn:1",
+        "--mutations",
+        "V1=I3L",
+        "--format",
+        "json",
+    ])?;
+    let Commands::Ms(ms_args) = parsed.command else {
+        panic!("expected Commands::Ms");
+    };
+    let report = crate::commands::evaluate_ms_args(&ms_args)?;
+    assert_eq!(report.seq_len, 76);
+    assert!(!report.proteoform_matches.is_empty());
+    let digest = report.digest.expect("digest");
+    assert_eq!(
+        digest.protease,
+        pvault_core::biophysics::DigestProteaseKind::Trypsin
+    );
+    assert_eq!(
+        digest.variant_diffs[0].resolution_class,
+        pvault_core::biophysics::VariantMsResolutionClass::IsobaricExact
+    );
+
+    // Ambiguous residue must fail closed
+    let bad = Cli::try_parse_from(["pvault", "ms", "--seq", "MKVLXAA"])?;
+    let Commands::Ms(bad_args) = bad.command else {
+        panic!("expected Commands::Ms");
+    };
+    assert!(crate::commands::evaluate_ms_args(&bad_args).is_err());
+
+    // Opt-in audit flags parse cleanly
+    let audit_cli = Cli::try_parse_from([
+        "pvault",
+        "audit",
+        "--vault",
+        "test.pvault",
+        "--construct-seq",
+        ubq,
+        "--observed-mass",
+        "8564.84",
+        "--digest",
+        "cn_br",
+    ])?;
+    match audit_cli.command {
+        Commands::Audit(a) => {
+            assert_eq!(a.observed_mass, Some(8564.84));
+            assert_eq!(a.digest.as_deref(), Some("cn_br"));
+        }
+        other => panic!("expected Commands::Audit, got {other:?}"),
     }
     Ok(())
 }

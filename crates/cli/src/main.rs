@@ -7,7 +7,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use commands::{
     cmd_asr, cmd_audit, cmd_export_pdb, cmd_extract_gemme34_sidecar, cmd_extract_topo_train,
     cmd_extract_vep_targets, cmd_extract_vep_train, cmd_ingest, cmd_ingest_3d, cmd_ingest_taxonomy,
-    cmd_inspect, cmd_lookup, cmd_merge_3d, cmd_msa, cmd_optimize_construct, cmd_query,
+    cmd_inspect, cmd_lookup, cmd_merge_3d, cmd_ms, cmd_msa, cmd_optimize_construct, cmd_query,
     cmd_refresh_pdom, cmd_score_dms, cmd_score_variants, cmd_train_3di,
 };
 use commands_search::{cmd_colabfold, cmd_measure_3d, cmd_search, cmd_serve_mcp};
@@ -749,6 +749,12 @@ pub(crate) struct AuditArgs {
     /// Optional output path to write a gene-synthesis order-ready `.csv` file atomically (implies `--emit-dna`)
     #[arg(long)]
     pub(crate) emit_dna_csv: Option<PathBuf>,
+    /// Optional observed intact mass in Daltons for opt-in `E30` proteoform matching (`0 B` overhead when omitted)
+    #[arg(long = "observed-mass")]
+    pub(crate) observed_mass: Option<f64>,
+    /// Optional analytical protease for opt-in `E31` LC-MS digest & blind-spot audit (`trypsin`, `lys_c`, `chymotrypsin`, `glu_c`, `asp_n`, `arg_c`, `cn_br`)
+    #[arg(long)]
+    pub(crate) digest: Option<String>,
     /// Explicitly disable fail-closed `PVVEP08` neural VEP model loading (env: `PVAULT_ALLOW_NO_VEP=1`)
     #[arg(long)]
     pub(crate) allow_no_vep: bool,
@@ -1840,6 +1846,8 @@ enum Commands {
     /// Propose epistatically optimal multi-mutant constructs under `PVVEP08` Potts + Hopfield couplings with functional site locking and developability cross-checks
     #[command(name = "optimize-construct", visible_alias = "optimize_construct")]
     OptimizeConstruct(OptimizeConstructArgs),
+    /// Offline `E30`/`E31` exact intact-mass proteoform matcher, ESI `m/z` ladder, Native-MS holo stoichiometry, multi-protease digest, blind-spot audit & variant peptide diff
+    Ms(MsArgs),
 }
 
 fn main() -> anyhow::Result<()> {
@@ -1895,7 +1903,67 @@ fn main() -> anyhow::Result<()> {
         Commands::ScoreDms(ref args) => cmd_score_dms(args, model_overrides),
         Commands::ScoreVariants(ref args) => cmd_score_variants(args, model_overrides),
         Commands::OptimizeConstruct(ref args) => cmd_optimize_construct(args, model_overrides),
+        Commands::Ms(ref args) => cmd_ms(args),
     }
+}
+
+/// CLI arguments for offline `pvault ms` (`E30` + `E31` LC-MS proteoform & proteolytic digest analysis).
+#[derive(Args, Debug)]
+pub(crate) struct MsArgs {
+    /// Unambiguous IUPAC amino-acid sequence (or single-record FASTA; alternative to `--fasta` / stdin)
+    #[arg(long)]
+    pub(crate) seq: Option<String>,
+    /// Path to a single-record FASTA file (alternative to `--seq` / stdin)
+    #[arg(long)]
+    pub(crate) fasta: Option<PathBuf>,
+    /// Observed intact mass in Daltons for inverse proteoform matching (`E30`)
+    #[arg(long = "observed-mass")]
+    pub(crate) observed_mass: Option<f64>,
+    /// Mass calculation basis (`average` or `monoisotopic`; default `average`)
+    #[arg(long = "mass-basis", default_value = "average")]
+    pub(crate) mass_basis: String,
+    /// Absolute matching tolerance in Daltons (`0 < tol <= 1000`; mutually exclusive with `--tolerance-ppm`)
+    #[arg(long = "tolerance-da")]
+    pub(crate) tolerance_da: Option<f64>,
+    /// Relative matching tolerance in ppm (`0 < ppm <= 50000`; mutually exclusive with `--tolerance-da`)
+    #[arg(long = "tolerance-ppm")]
+    pub(crate) tolerance_ppm: Option<f64>,
+    /// Maximum oxidized disulfide bonds (`<= cys_count / 2`; defaults to `cys_count / 2`)
+    #[arg(long = "max-disulfides")]
+    pub(crate) max_disulfides: Option<u16>,
+    /// Explicit N-terminal His-tag override for Geoghegan (1999) gluconoylation (`true`/`false`; auto-detected when omitted)
+    #[arg(long = "his-tag")]
+    pub(crate) his_tag: Option<bool>,
+    /// Oligomer stoichiometry (`1..=12`, default `1`) for Native-MS holo complex table
+    #[arg(long)]
+    pub(crate) oligomer: Option<u8>,
+    /// Bound cofactors per monomer (`ZN`, `MG`, `CA`, `FES`, `SF4`, `HEM`, `NAD`, `FAD`, `FMN`, `ATP`, `GDP`; optional `:N` count)
+    #[arg(long, value_delimiter = ',')]
+    pub(crate) cofactors: Vec<String>,
+    /// Analytical protease for `E31` digest, blind-spot audit & variant diff (`trypsin`, `lys_c`, `chymotrypsin`, `glu_c`, `asp_n`, `arg_c`, `cn_br`)
+    #[arg(long)]
+    pub(crate) digest: Option<String>,
+    /// Missed cleavages (`0..=2`, default `0`)
+    #[arg(long = "missed-cleavages", default_value_t = 0)]
+    pub(crate) missed_cleavages: u8,
+    /// Disable Cys carbamidomethylation (`+57.0215 Da` CAM is enabled by default)
+    #[arg(long = "no-cam")]
+    pub(crate) no_cam: bool,
+    /// Minimum detectable bottom-up LC-MS peptide length in aa (default `5`)
+    #[arg(long = "detectable-min", default_value_t = 5)]
+    pub(crate) detectable_min: u16,
+    /// Maximum detectable bottom-up LC-MS peptide length in aa (default `40`)
+    #[arg(long = "detectable-max", default_value_t = 40)]
+    pub(crate) detectable_max: u16,
+    /// Comma-separated 1-based target residue positions to audit for LC-MS blind spots
+    #[arg(long, value_delimiter = ',')]
+    pub(crate) sites: Vec<u16>,
+    /// Comma-separated variant specs (`V1=S100R`, `V2=A42V:K89E`, `V3=del54-56`, or `label:SEQUENCE`) for diagnostic peptide diff
+    #[arg(long, value_delimiter = ',')]
+    pub(crate) mutations: Vec<String>,
+    /// Output format (`text` or `json`; default `text`)
+    #[arg(long, default_value = "text")]
+    pub(crate) format: String,
 }
 
 #[cfg(test)]

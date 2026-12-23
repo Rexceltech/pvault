@@ -1691,6 +1691,10 @@ pub struct ConstructAuditReportDto {
     /// (`None` / `0 B` on default protein audits when `dna_input_mode == Off && !emit_dna`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dna: Option<crate::dna::ConstructDnaReportDto>,
+    /// Optional LC-MS intact-mass proteoform matching, native-MS stoichiometry, and proteolytic
+    /// digest section (`None` / `0 B` on default audits when `query.mass_spec.is_none()`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mass_spec: Option<crate::mass_spec::ConstructMassSpecReportDto>,
 }
 
 impl ConstructAuditReportDto {
@@ -1904,6 +1908,9 @@ pub struct ConstructAuditQuery<'a> {
     pub emit_dna: DnaEmitMode,
     /// Optional list of restriction enzyme names or `4..=12 bp` ACGT motifs to avoid when `emit_dna.is_enabled()`.
     pub avoid_enzymes: Option<&'a [String]>,
+    /// Opt-in LC-MS intact-mass matching, native-MS stoichiometry & proteolytic digest query
+    /// (`None` by default -> `0` compute & `0 B` wire overhead; `INV-MS-AUDIT-FRAME-AND-ZERO-OVERHEAD-3`).
+    pub mass_spec: Option<crate::mass_spec::ConstructMassSpecQuery>,
 }
 
 impl core::fmt::Debug for ConstructAuditQuery<'_> {
@@ -2276,7 +2283,16 @@ impl<'a> ConstructAuditQuery<'a> {
             dna_input_mode: ConstructAuditDefaults::DNA_INPUT_MODE,
             emit_dna: DnaEmitMode::from_bool(ConstructAuditDefaults::EMIT_DNA),
             avoid_enzymes: None,
+            mass_spec: None,
         }
+    }
+
+    /// Attaches opt-in LC-MS intact-mass / proteolytic digest query parameters.
+    #[inline]
+    #[must_use]
+    pub fn with_mass_spec(mut self, mass_spec: crate::mass_spec::ConstructMassSpecQuery) -> Self {
+        self.mass_spec = Some(mass_spec);
+        self
     }
 
     /// Sets the coding-DNA input translation policy (`Off`, `LongestOrf`, or `Frame1`).

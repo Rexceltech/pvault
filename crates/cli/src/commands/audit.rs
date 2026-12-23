@@ -130,6 +130,31 @@ fn resolve_cli_audit_parent_and_chain(
     Ok((Some(parent_cow), merged.map(str::to_owned)))
 }
 
+fn resolve_cli_audit_mass_spec(
+    args: &crate::AuditArgs,
+) -> anyhow::Result<Option<pvault_audit::ConstructMassSpecQuery>> {
+    if args.observed_mass.is_none() && args.digest.is_none() {
+        return Ok(None);
+    }
+    let digest_protease = match args.digest.as_deref() {
+        Some(raw) => Some(
+            pvault_core::biophysics::DigestProteaseKind::parse(raw).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Unknown --digest protease '{raw}'; supported: trypsin, lys_c, chymotrypsin, glu_c, asp_n, arg_c, cn_br"
+                )
+            })?,
+        ),
+        None => None,
+    };
+    let q = pvault_audit::ConstructMassSpecQuery {
+        observed_mass_da: args.observed_mass,
+        digest_protease,
+        ..pvault_audit::ConstructMassSpecQuery::default()
+    };
+    q.validate_stage0()?;
+    Ok(Some(q))
+}
+
 pub(super) fn build_cli_audit_report_and_json(
     args: &crate::AuditArgs,
     overrides: CliModelOverrides<'_>,
@@ -197,6 +222,7 @@ pub(super) fn build_cli_audit_report_and_json(
     );
     let emit_dna = args.emit_dna || args.emit_dna_gb.is_some() || args.emit_dna_csv.is_some();
     let dna_detail_plan = resolve_cli_dna_export_detail_plan(args, detail, include_curves);
+    let mass_spec = resolve_cli_audit_mass_spec(args)?;
     let mut audit_report = service.audit_construct(&ConstructAuditQuery {
         fasta_or_seq: effective_fasta,
         vault_name: sanitized_vault.as_deref(),
@@ -221,6 +247,7 @@ pub(super) fn build_cli_audit_report_and_json(
         dna_input_mode: args.dna_input_mode.into(),
         emit_dna: pvault_audit::DnaEmitMode::from_bool(emit_dna),
         avoid_enzymes: args.avoid_enzymes.as_deref(),
+        mass_spec,
     })?;
 
     write_optional_cli_dna_exports(args, &audit_report)?;
@@ -1486,6 +1513,8 @@ mod tests {
             avoid_enzymes: None,
             emit_dna_gb: None,
             emit_dna_csv: None,
+            observed_mass: None,
+            digest: None,
             allow_no_vep: true,
             allow_no_topo: true,
             output_opts: crate::AuditOutputArgs {

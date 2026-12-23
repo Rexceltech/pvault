@@ -187,6 +187,7 @@ fn base_audit_query<'a>(
         dna_input_mode: pvault_core::dna::DnaInputMode::Off,
         emit_dna: pvault_audit::DnaEmitMode::Off,
         avoid_enzymes: None,
+        mass_spec: None,
     }
 }
 
