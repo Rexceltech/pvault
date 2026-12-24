@@ -255,56 +255,73 @@ def subsample_shallow_msa(
     inv_n = 1.0 / float(n_depth)
 
     active_indices = np.flatnonzero(has_msa_col)
-    for idx_raw in active_indices:
-        t = int(idx_raw)
-        g = float(msa_f32[t, 20])
-        if not math.isfinite(g):
-            g = 0.0
-        g = min(max(g, 0.0), 1.0)
+    m = int(active_indices.size)
+    if m == 0:
+        return out_msa, out_conf
 
-        p_raw = np.maximum(msa_f32[t, :20].astype(np.float64, copy=False), 0.0)
-        p_raw = np.where(np.isfinite(p_raw), p_raw, 0.0)
-        p_sum = float(p_raw.sum())
+    msa_act = msa_f32[active_indices].astype(np.float64, copy=False)
+    g_raw = msa_act[:, 20]
+    g = np.clip(np.where(np.isfinite(g_raw), g_raw, 0.0), 0.0, 1.0)
 
-        probs_21 = np.zeros((21,), dtype=np.float64)
-        if p_sum > 0.0 and g < 1.0:
-            probs_21[:20] = (1.0 - g) * (p_raw / p_sum)
-            probs_21[20] = g
-        else:
-            probs_21[20] = 1.0
+    p_raw = msa_act[:, :20]
+    p_clean = np.where(np.isfinite(p_raw) & (p_raw > 0.0), p_raw, 0.0)
+    p_sum = p_clean.sum(axis=1)
 
-        # Renormalize strictly to 1.0 for NumPy multinomial numerical safety.
-        total_p = float(probs_21.sum())
-        if total_p > 0.0:
-            probs_21 /= total_p
-        else:
-            probs_21[20] = 1.0
+    probs_21 = np.zeros((m, 21), dtype=np.float64)
+    has_aa = (p_sum > 0.0) & (g < 1.0)
+    if bool(np.any(has_aa)):
+        probs_21[has_aa, :20] = (1.0 - g[has_aa, None]) * (
+            p_clean[has_aa] / p_sum[has_aa, None]
+        )
+        probs_21[has_aa, 20] = g[has_aa]
+    probs_21[~has_aa, 20] = 1.0
 
-        draws = rng.multinomial(n_homologs, probs_21)
-        q_aa = int(aa_u8[t])
-        if 0 <= q_aa < 20:
-            draws[q_aa] += 1
-        else:
-            draws[20] += 1
+    row_tot = probs_21.sum(axis=1)
+    good_tot = row_tot > 0.0
+    probs_21[good_tot] /= row_tot[good_tot, None]
+    probs_21[~good_tot, :20] = 0.0
+    probs_21[~good_tot, 20] = 1.0
 
-        gap_count = int(draws[20])
-        non_gap = int(n_depth - gap_count)
-        gap_frac = float(gap_count) * inv_n
-        if non_gap > 0:
-            freqs = draws[:20].astype(np.float64) / float(non_gap)
-            nz = freqs > 0.0
-            ent_bits = -float(np.sum(freqs[nz] * np.log2(freqs[nz])))
-            norm_ent = min(max(ent_bits / _LOG2_20, 0.0), 1.0)
-            out_msa[t, :20] = freqs.astype(np.float32)
-            out_msa[t, 20] = np.float32(gap_frac)
-            out_msa[t, 21] = np.float32(norm_ent)
-        else:
-            # Exact all-gap fallback matching summarize_pvtopo_flat_msa.
-            out_msa[t, :20] = 0.0
-            out_msa[t, 20] = 1.0
-            out_msa[t, 21] = 1.0
-        out_conf[t] = depth_conf
+    # Vectorized exact Multinomial(n_homologs, probs_21) sampling.
+    draws = np.zeros((m, 21), dtype=np.int32)
+    row_ids = np.arange(m, dtype=np.intp)
+    if n_homologs <= 16:
+        cdf = np.cumsum(probs_21, axis=1)
+        cdf[:, 20] = 1.0
+        u = rng.random((m, n_homologs))
+        cats = np.sum(u[:, :, None] > cdf[:, None, :], axis=2)
+        for k in range(n_homologs):
+            draws[row_ids, cats[:, k]] += 1
+    else:
+        for row_i in range(m):
+            draws[row_i] = rng.multinomial(n_homologs, probs_21[row_i])
 
+    # Anchor query residue once (aa_u8 < 20 as AA; aa_u8 == 20 unknown X as gap).
+    q_aa = aa_u8[active_indices].astype(np.intp, copy=False)
+    q_col = np.where((q_aa >= 0) & (q_aa < 20), q_aa, 20)
+    draws[row_ids, q_col] += 1
+
+    gap_count = draws[:, 20]
+    non_gap = n_depth - gap_count
+    gap_frac = gap_count.astype(np.float64) * inv_n
+
+    res_msa = np.zeros((m, MSA_PROFILE_CHANNELS), dtype=np.float32)
+    has_ng = non_gap > 0
+    if bool(np.any(has_ng)):
+        freqs = draws[has_ng, :20].astype(np.float64) / non_gap[has_ng, None].astype(np.float64)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            log_f = np.where(freqs > 0.0, np.log2(freqs), 0.0)
+        ent_bits = -np.sum(freqs * log_f, axis=1)
+        norm_ent = np.clip(ent_bits / _LOG2_20, 0.0, 1.0)
+        res_msa[has_ng, :20] = freqs.astype(np.float32)
+        res_msa[has_ng, 20] = gap_frac[has_ng].astype(np.float32)
+        res_msa[has_ng, 21] = norm_ent.astype(np.float32)
+    if bool(np.any(~has_ng)):
+        res_msa[~has_ng, 20] = 1.0
+        res_msa[~has_ng, 21] = 1.0
+
+    out_msa[active_indices] = res_msa
+    out_conf[active_indices] = depth_conf
     return out_msa, out_conf
 
 

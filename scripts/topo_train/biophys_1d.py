@@ -35,9 +35,15 @@ Peer-reviewed references:
 from __future__ import annotations
 
 import math
+from typing import Any
 
 import numpy as np
 import numpy.typing as npt
+
+try:
+    from scipy.signal import lfilter as _scipy_lfilter  # type: ignore[import-untyped]
+except ImportError:  # pragma: no cover - pure-NumPy fallback when scipy is absent
+    _scipy_lfilter = None
 
 from .constants import (
     BIOPHYS_1D_CHANNELS,
@@ -430,39 +436,58 @@ def _compute_bidirectional_charge_emas(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Bias-corrected causal & anti-causal O(L) charge EMAs at tau=40 and tau=120 in [-1, 1]."""
     n = int(charge.size)
-    q_list = charge.tolist()
+    if n == 0:
+        empty = np.empty(0, dtype=np.float64)
+        return empty, empty, empty, empty
     g40 = _EMA_GAMMA_40
     g120 = _EMA_GAMMA_120
 
+    if _scipy_lfilter is not None:
+        lfilter_fn: Any = _scipy_lfilter
+        steps = np.arange(1, n + 1, dtype=np.float64)
+        d40 = (1.0 - np.power(g40, steps)) / (1.0 - g40)
+        d120 = (1.0 - np.power(g120, steps)) / (1.0 - g120)
+        q_rev = charge[::-1]
+        fwd40_arr = np.asarray(lfilter_fn([1.0], [1.0, -g40], charge), dtype=np.float64) / d40
+        bwd40_arr = (
+            np.asarray(lfilter_fn([1.0], [1.0, -g40], q_rev), dtype=np.float64) / d40
+        )[::-1]
+        fwd120_arr = np.asarray(lfilter_fn([1.0], [1.0, -g120], charge), dtype=np.float64) / d120
+        bwd120_arr = (
+            np.asarray(lfilter_fn([1.0], [1.0, -g120], q_rev), dtype=np.float64) / d120
+        )[::-1]
+        return fwd40_arr, bwd40_arr, fwd120_arr, bwd120_arr
+
+    q_list = charge.tolist()
     fwd40 = [0.0] * n
     fwd120 = [0.0] * n
     n40 = 0.0
-    d40 = 0.0
+    d40_s = 0.0
     n120 = 0.0
-    d120 = 0.0
+    d120_s = 0.0
     for i in range(n):
         qi = q_list[i]
         n40 = g40 * n40 + qi
-        d40 = g40 * d40 + 1.0
-        fwd40[i] = n40 / d40
+        d40_s = g40 * d40_s + 1.0
+        fwd40[i] = n40 / d40_s
         n120 = g120 * n120 + qi
-        d120 = g120 * d120 + 1.0
-        fwd120[i] = n120 / d120
+        d120_s = g120 * d120_s + 1.0
+        fwd120[i] = n120 / d120_s
 
     bwd40 = [0.0] * n
     bwd120 = [0.0] * n
     n40 = 0.0
-    d40 = 0.0
+    d40_s = 0.0
     n120 = 0.0
-    d120 = 0.0
+    d120_s = 0.0
     for i in range(n - 1, -1, -1):
         qi = q_list[i]
         n40 = g40 * n40 + qi
-        d40 = g40 * d40 + 1.0
-        bwd40[i] = n40 / d40
+        d40_s = g40 * d40_s + 1.0
+        bwd40[i] = n40 / d40_s
         n120 = g120 * n120 + qi
-        d120 = g120 * d120 + 1.0
-        bwd120[i] = n120 / d120
+        d120_s = g120 * d120_s + 1.0
+        bwd120[i] = n120 / d120_s
 
     return (
         np.asarray(fwd40, dtype=np.float64),
@@ -539,92 +564,98 @@ def _compute_v5_trafficking_motif_channels(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Computes PVTOPO05 channels 18..22 (ER retention, PTS1/PTS2, NLS/NES, GPI-anchor, SPase-I +1 Pro)."""
     n = int(aa.size)
-    aa_list = [int(x) for x in aa.tolist()]
 
     # Ch 18: C-term ER retention ([KH]DEL$ = 1.0, KKXX$ / KXKXX$ = 0.75)
     er_ret = np.zeros(n, dtype=np.float64)
     if n >= 4:
-        if (
-            aa_list[n - 4] in (AA_K, AA_H)
-            and aa_list[n - 3] == AA_D
-            and aa_list[n - 2] == AA_E
-            and aa_list[n - 1] == AA_L
-        ):
+        a_m4 = int(aa[n - 4])
+        a_m3 = int(aa[n - 3])
+        if a_m4 in (AA_K, AA_H) and a_m3 == AA_D and int(aa[n - 2]) == AA_E and int(aa[n - 1]) == AA_L:
             er_ret[n - 4 : n] = 1.0
-        if aa_list[n - 4] == AA_K and aa_list[n - 3] == AA_K:
+        if a_m4 == AA_K and a_m3 == AA_K:
             er_ret[n - 4 : n] = np.maximum(er_ret[n - 4 : n], 0.75)
-    if n >= 5 and aa_list[n - 5] == AA_K and aa_list[n - 3] == AA_K:
+    if n >= 5 and int(aa[n - 5]) == AA_K and int(aa[n - 3]) == AA_K:
         er_ret[n - 5 : n] = np.maximum(er_ret[n - 5 : n], 0.75)
 
     # Ch 19: Peroxisomal PTS1 ([SAC][KRH][LM]$ = 1.0) + N-term PTS2 ([RK][LVIQ]x{5}[HQ][LAF] = 0.75)
     pts = np.zeros(n, dtype=np.float64)
     if (
         n >= 3
-        and bool(_PTS1_M3_MASK[aa_list[n - 3]])
-        and bool(_PTS1_M2_MASK[aa_list[n - 2]])
-        and bool(_PTS1_M1_MASK[aa_list[n - 1]])
+        and bool(_PTS1_M3_MASK[int(aa[n - 3])])
+        and bool(_PTS1_M2_MASK[int(aa[n - 2])])
+        and bool(_PTS1_M1_MASK[int(aa[n - 1])])
     ):
         pts[n - 3 : n] = 1.0
     pts2_limit = min(n, 45) - 8
-    for i in range(max(0, pts2_limit)):
-        if (
-            bool(_PTS2_P0_MASK[aa_list[i]])
-            and bool(_PTS2_P1_MASK[aa_list[i + 1]])
-            and bool(_PTS2_P7_MASK[aa_list[i + 7]])
-            and bool(_PTS2_P8_MASK[aa_list[i + 8]])
-        ):
-            pts[i : i + 9] = np.maximum(pts[i : i + 9], 0.75)
+    if pts2_limit > 0:
+        pts2_hits = (
+            _PTS2_P0_MASK[aa[:pts2_limit]]
+            & _PTS2_P1_MASK[aa[1 : pts2_limit + 1]]
+            & _PTS2_P7_MASK[aa[7 : pts2_limit + 7]]
+            & _PTS2_P8_MASK[aa[8 : pts2_limit + 8]]
+        )
+        for idx_hit in np.flatnonzero(pts2_hits):
+            ii = int(idx_hit)
+            pts[ii : ii + 9] = np.maximum(pts[ii : ii + 9], 0.75)
 
     # Ch 20: Signed mono/bipartite cNLS (+1.0 / +0.75) minus CRM1 leucine-rich NES (-0.75) in [-1, 1]
     nls = np.zeros(n, dtype=np.float64)
     nes = np.zeros(n, dtype=np.float64)
     basic_flags = _BASIC_KR_MASK[aa]
     if n >= 4:
-        for i in range(n - 3):
-            b0 = bool(basic_flags[i])
-            b1 = bool(basic_flags[i + 1])
-            b2 = bool(basic_flags[i + 2])
-            b3 = bool(basic_flags[i + 3])
-            # Monopartite cNLS: K[KR]x[KR] or [KR]{4}
-            if (aa_list[i] == AA_K and b1 and b3) or (b0 and b1 and b2 and b3):
-                nls[i : i + 4] = 1.0
-            # Bipartite cNLS: [KR]{2} x{10..12} (>=3 [KR] in 5 aa)
-            if b0 and b1:
+        b0 = basic_flags[:-3]
+        b1 = basic_flags[1:-2]
+        b2 = basic_flags[2:-1]
+        b3 = basic_flags[3:]
+        # Monopartite cNLS: K[KR]x[KR] or [KR]{4}
+        mono_hits = ((aa[:-3] == AA_K) & b1 & b3) | (b0 & b1 & b2 & b3)
+        for idx_hit in np.flatnonzero(mono_hits):
+            ii = int(idx_hit)
+            nls[ii : ii + 4] = 1.0
+        # Bipartite cNLS: [KR]{2} x{10..12} (>=3 [KR] in 5 aa)
+        if n >= 17:
+            pair_kr = basic_flags[:-1] & basic_flags[1:]
+            if bool(np.any(pair_kr)):
+                cs_kr = np.empty(n + 1, dtype=np.intp)
+                cs_kr[0] = 0
+                np.cumsum(basic_flags, out=cs_kr[1:])
                 for spacer in (10, 11, 12):
-                    tail_s = i + 2 + spacer
-                    tail_e = tail_s + 5
-                    if tail_e <= n:
-                        kr_cnt = (
-                            int(basic_flags[tail_s])
-                            + int(basic_flags[tail_s + 1])
-                            + int(basic_flags[tail_s + 2])
-                            + int(basic_flags[tail_s + 3])
-                            + int(basic_flags[tail_s + 4])
-                        )
-                        if kr_cnt >= 3:
-                            nls[i:tail_e] = np.maximum(nls[i:tail_e], 0.75)
+                    span_len = 7 + spacer
+                    count_i = n - span_len + 1
+                    if count_i <= 0:
+                        continue
+                    bi_tail_s = np.arange(count_i, dtype=np.intp) + (2 + spacer)
+                    bi_hits = pair_kr[:count_i] & ((cs_kr[bi_tail_s + 5] - cs_kr[bi_tail_s]) >= 3)
+                    for idx_hit in np.flatnonzero(bi_hits):
+                        ii = int(idx_hit)
+                        nls[ii : ii + span_len] = np.maximum(nls[ii : ii + span_len], 0.75)
 
-    hydro_flags = _NES_HYDRO_MASK[aa]
     if n >= 9:
-        for i in range(n - 8):
-            if not bool(hydro_flags[i]):
-                continue
-            for d1 in (3, 4):
-                p2 = i + d1
-                if p2 >= n or not bool(hydro_flags[p2]):
+        hydro_flags = _NES_HYDRO_MASK[aa]
+        is_leu = (aa == AA_L).astype(np.int8)
+        for d1 in (3, 4):
+            for d2 in (3, 4):
+                span = d1 + d2 + 2
+                m = n - span
+                if m <= 0:
                     continue
-                for d2 in (3, 4):
-                    p3 = p2 + d2
-                    p4 = p3 + 2
-                    if p4 < n and bool(hydro_flags[p3]) and bool(hydro_flags[p4]):
-                        leu_cnt = (
-                            int(aa_list[i] == AA_L)
-                            + int(aa_list[p2] == AA_L)
-                            + int(aa_list[p3] == AA_L)
-                            + int(aa_list[p4] == AA_L)
-                        )
-                        if leu_cnt >= 2:
-                            nes[i : p4 + 1] = np.maximum(nes[i : p4 + 1], 0.75)
+                h_ok = (
+                    hydro_flags[:m]
+                    & hydro_flags[d1 : d1 + m]
+                    & hydro_flags[d1 + d2 : d1 + d2 + m]
+                    & hydro_flags[span : span + m]
+                )
+                if bool(np.any(h_ok)):
+                    hits = np.flatnonzero(h_ok)
+                    leu_cnt = (
+                        is_leu[hits]
+                        + is_leu[hits + d1]
+                        + is_leu[hits + d1 + d2]
+                        + is_leu[hits + span]
+                    )
+                    for idx_hit in hits[leu_cnt >= 2]:
+                        ii = int(idx_hit)
+                        nes[ii : ii + span + 1] = np.maximum(nes[ii : ii + span + 1], 0.75)
     nls_nes = np.clip(nls - nes, -1.0, 1.0)
 
     # Ch 21: C-term GPI-anchor omega-site + hydrophobic C-tail (active strictly on C-term 35 aa, n >= 20)
@@ -639,13 +670,15 @@ def _compute_v5_trafficking_motif_channels(
             if tail_score > 0.0:
                 gpi[tail_s:n] = 0.5 * tail_score
                 omega_lo = max(0, n - 35)
-                for w in range(omega_lo, tail_s):
-                    if (
-                        bool(_GPI_OMEGA_MASK[aa_list[w]])
-                        and w + 2 < n
-                        and bool(_GPI_OMEGA_P2_MASK[aa_list[w + 2]])
-                    ):
-                        gpi[w] = max(gpi[w], tail_score)
+                omega_hi = min(tail_s, n - 2)
+                if omega_hi > omega_lo:
+                    om_mask = _GPI_OMEGA_MASK[aa[omega_lo:omega_hi]] & _GPI_OMEGA_P2_MASK[
+                        aa[omega_lo + 2 : omega_hi + 2]
+                    ]
+                    if bool(np.any(om_mask)):
+                        gpi[omega_lo:omega_hi] = np.where(
+                            om_mask, np.maximum(gpi[omega_lo:omega_hi], tail_score), gpi[omega_lo:omega_hi]
+                        )
 
     # Ch 22: SPase-I +1 Proline blocker (seq[t+1] == 'P')
     pro_p1 = np.zeros(n, dtype=np.float64)
@@ -797,28 +830,24 @@ def compute_pssm_profile_features(
     n_valid19 = cs_valid[hi19] - cs_valid[lo19]
     hessa_active = valid & (n_valid19 >= 10)
     if bool(np.any(hessa_active)):
-        # exp_hessa[j, k] = expected mcal at window offset k for valid column j (0 for invalid).
-        exp_hessa = p_hat @ _HESSA_DG_19_AA20.T  # [n, 19] float64
+        # exp_pad[j + 9, k] = expected mcal at window offset k for valid column j (0 on padding/invalid).
+        exp_pad = np.zeros((n + 18, 19), dtype=np.float64)
+        exp_pad[9 : n + 9] = p_hat @ _HESSA_DG_19_AA20.T
+        dg_sum = np.zeros(n, dtype=np.float64)
+        dg_sin = np.zeros(n, dtype=np.float64)
+        dg_cos = np.zeros(n, dtype=np.float64)
+        for k in range(19):
+            vk = exp_pad[k : k + n, k]
+            dg_sum += vk
+            dg_sin += vk * HESSA_SIN_100_19[k]
+            dg_cos += vk * HESSA_COS_100_19[k]
+        scale = 19.0 / n_valid19[hessa_active].astype(np.float64)
+        dg_mcal = (
+            dg_sum[hessa_active]
+            + HESSA_C0 * np.hypot(dg_sin[hessa_active], dg_cos[hessa_active])
+        ) * scale + HESSA_LEN_CORR_19_MCAL
         dg_out = np.zeros(n, dtype=np.float64)
-        for t in np.flatnonzero(hessa_active):
-            ti = int(t)
-            a = int(lo19[ti])
-            b = int(hi19[ti])
-            nv = int(n_valid19[ti])
-            k_start = a - (ti - 9)
-            dg_sum = 0.0
-            dg_sin = 0.0
-            dg_cos = 0.0
-            for j in range(a, b):
-                if valid[j]:
-                    k = k_start + (j - a)
-                    v = float(exp_hessa[j, k])
-                    dg_sum += v
-                    dg_sin += v * float(HESSA_SIN_100_19[k])
-                    dg_cos += v * float(HESSA_COS_100_19[k])
-            scale = 19.0 / float(nv)
-            dg_mcal = (dg_sum + HESSA_C0 * math.hypot(dg_sin, dg_cos)) * scale + HESSA_LEN_CORR_19_MCAL
-            dg_out[ti] = math.tanh(-(dg_mcal * 1.0e-3) / 5.0)
+        dg_out[hessa_active] = np.tanh(-(dg_mcal * 1.0e-3) / 5.0)
         out[:, 0] = dg_out.astype(np.float32)
 
     # Channel 1: Parity-balanced PSSM-alternating beta-moment (W=9, center valid && n_even >= 2 && n_odd >= 2).

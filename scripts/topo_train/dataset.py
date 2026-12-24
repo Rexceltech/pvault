@@ -939,6 +939,7 @@ class TopoShardCorpus:
         self.grammar = CrfGrammar.from_manifest_dict(manifest["crf_grammar"])
         self.shards: list[MmapTopoShard] = []
         self.refs: list[ProteinIndexRef] = []
+        self._biophys_cache: dict[tuple[int, int, bool], npt.NDArray[np.float32]] = {}
 
         try:
             for s_entry in manifest["shards"]:
@@ -1002,9 +1003,27 @@ class TopoShardCorpus:
             raise
 
     def close(self) -> None:
+        self._biophys_cache.clear()
         for shard in self.shards:
             shard.close()
         self.shards.clear()
+
+    def get_cached_biophys_1d(
+        self,
+        ref: ProteinIndexRef,
+        aa_u8: npt.NDArray[np.uint8],
+        *,
+        include_v5_motifs: bool,
+    ) -> npt.NDArray[np.float32]:
+        """Lazily caches deterministic 1D biophysical features for unmodified shard sequences."""
+        key = (ref.shard_idx, ref.rec_idx, include_v5_motifs)
+        cached = self._biophys_cache.get(key)
+        if cached is not None:
+            return cached
+        arr = compute_biophys_1d_features(aa_u8, include_v5_motifs=include_v5_motifs)
+        arr.setflags(write=False)
+        self._biophys_cache[key] = arr
+        return arr
 
     def __enter__(self) -> TopoShardCorpus:
         return self
@@ -1427,9 +1446,14 @@ def build_protein_sample_with_targets(
 
     # 6. Optional 18-ch or 23-ch deterministic pure-Rust-portable 1D biophysical channels at tail
     if slice_biophys is not None:
-        feats[:, slice_biophys] = compute_biophys_1d_features(
-            aa_u8, include_v5_motifs=feature_cfg.use_v5_motifs
-        )
+        if aa_u8 is aa_v:
+            feats[:, slice_biophys] = corpus.get_cached_biophys_1d(
+                ref, aa_u8, include_v5_motifs=feature_cfg.use_v5_motifs
+            )
+        else:
+            feats[:, slice_biophys] = compute_biophys_1d_features(
+                aa_u8, include_v5_motifs=feature_cfg.use_v5_motifs
+            )
 
     has_topo_crf = (
         raw_sample.v5_supervision_flags & int(V5SupervisionFlags.HAS_TOPOLOGY_CRF_LABEL)
