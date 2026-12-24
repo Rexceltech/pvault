@@ -1819,15 +1819,27 @@ class PartialLabelCrf(nn.Module):
         trans_exp = trans_f[e2b[:, None], e2b[None, :]].contiguous()
         return emit_exp, start_exp, end_exp, trans_exp, allowed_exp
 
-    def _run_partition(self, emit_t: Tensor, lengths: Tensor, allowed_t: Tensor) -> Tensor:
+    def _run_partition(
+        self,
+        emit_t: Tensor,
+        lengths: Tensor,
+        allowed_t: Tensor,
+        *,
+        inv_t: float = 1.0,
+        detach_potentials: bool = False,
+    ) -> Tensor:
         t_max = emit_t.shape[0]
         if t_max == 0:
             raise ValueError("CRF cannot evaluate 0-length sequences")
         if int(lengths.min().item()) <= 0 or int(lengths.max().item()) > t_max:
             raise ValueError(f"Invalid CRF sequence lengths for T={t_max}")
         emit_exp, start_exp, end_exp, trans_exp, allowed_exp = self._expand_potentials(
-            emit_t, allowed_t
+            emit_t, allowed_t, inv_t=inv_t
         )
+        if detach_potentials:
+            start_exp = start_exp.detach()
+            end_exp = end_exp.detach()
+            trans_exp = trans_exp.detach()
         out = _CrfLogPartitionFn.apply(
             emit_exp,
             start_exp,
@@ -1846,15 +1858,22 @@ class PartialLabelCrf(nn.Module):
         emissions: Tensor,
         lengths: Tensor,
         *,
+        temperature: float = 1.0,
         lineage_tax6: Tensor | None = None,
+        detach_potentials: bool = False,
     ) -> Tensor:
-        """Exact unconstrained log Z(x) in fp32 for emissions [B, T, S]."""
+        """Exact unconstrained log Z_T(x) in fp32 for emissions [B, T, S]."""
+        inv_t = 1.0 / _require_positive_temperature(temperature)
         with torch.amp.autocast(device_type=emissions.device.type, enabled=False):
             emit_t = emissions.to(torch.float32).transpose(0, 1).contiguous()
             bias = self.resolve_start_bias(emit_t.shape[1], emit_t.device, lineage_tax6)
+            if detach_potentials and bias is not None:
+                bias = bias.detach()
             emit_t = _apply_start_bias_t0(emit_t, bias)
             allowed_t = torch.ones_like(emit_t, dtype=torch.bool)
-            return self._run_partition(emit_t, lengths, allowed_t)
+            return self._run_partition(
+                emit_t, lengths, allowed_t, inv_t=inv_t, detach_potentials=detach_potentials
+            )
 
     def log_partition_allowed(
         self,
@@ -2047,6 +2066,128 @@ class PartialLabelCrf(nn.Module):
             min_tm_duration_aa=self.min_tm_duration_aa,
             start_bias=bias,
         )
+
+    def class_log_posteriors(
+        self,
+        emissions: Tensor,
+        lengths: Tensor,
+        *,
+        temperature: float = 1.0,
+        lineage_tax6: Tensor | None = None,
+        detach_potentials: bool = False,
+    ) -> tuple[Tensor, Tensor]:
+        """Differentiable exact sequence-level log P(class | x) [B, 8] and reachability mask [B, 8].
+
+        Uses exact per-class constrained CRF log-partitions via `_CrfLogPartitionFn` so sequence
+        class probabilities are 100% length-invariant (zero +log(L) bias) and fully differentiable.
+        """
+        inv_t = 1.0 / _require_positive_temperature(temperature)
+        with torch.amp.autocast(device_type=emissions.device.type, enabled=False):
+            emit_t = emissions.to(torch.float32).transpose(0, 1).contiguous()
+            t_max, batch_size, _ = emit_t.shape
+            if t_max == 0:
+                raise ValueError("CRF cannot compute class log posteriors on 0-length sequences")
+            dev = emit_t.device
+            bias = self.resolve_start_bias(batch_size, dev, lineage_tax6)
+            if detach_potentials and bias is not None:
+                bias = bias.detach()
+            emit_eff = _apply_start_bias_t0(emit_t, bias) * inv_t
+
+            start_f = (
+                self.start_scores.to(torch.float32) * inv_t
+                if not detach_potentials
+                else (self.start_scores.detach().to(torch.float32) * inv_t)
+            )
+            end_f = (
+                self.end_scores.to(torch.float32) * inv_t
+                if not detach_potentials
+                else (self.end_scores.detach().to(torch.float32) * inv_t)
+            )
+            trans_f = (
+                self.transitions.to(torch.float32) * inv_t
+                if not detach_potentials
+                else (self.transitions.detach().to(torch.float32) * inv_t)
+            )
+
+            lengths_dev = lengths.to(device=dev, dtype=torch.long)
+            neg_inf = torch.tensor(-1.0e9, dtype=torch.float32, device=dev)
+            log_z_cols: list[Tensor] = []
+            valid_cols: list[Tensor] = []
+
+            for cls in TopoProteinClass:
+                e2b, s_m, e_m, t_m = _build_class_automaton_spec(
+                    self.grammar, self.min_tm_duration_aa, cls
+                )
+                e2b_d = e2b.to(dev)
+                s_m_d = s_m.to(dev)
+                e_m_d = e_m.to(dev)
+                t_m_d = t_m.to(dev)
+                emit_c = emit_eff.index_select(2, e2b_d).contiguous()
+                start_c = start_f.index_select(0, e2b_d)
+                end_c = end_f.index_select(0, e2b_d)
+                trans_c = trans_f[e2b_d[:, None], e2b_d[None, :]].contiguous()
+                ones_c = torch.ones_like(emit_c, dtype=torch.bool)
+
+                # Check reachability cleanly (e.g., AlphaTM is unreachable when seq_len < min_tm_duration_aa).
+                with torch.no_grad():
+                    _, end_any_c, _, _ = _crf_forward_dp_script(
+                        emit_c.detach(),
+                        start_c.detach(),
+                        end_c.detach(),
+                        trans_c.detach(),
+                        lengths_dev,
+                        ones_c,
+                        s_m_d,
+                        e_m_d,
+                        t_m_d,
+                    )
+                valid_cols.append(end_any_c)
+                if bool(end_any_c.all().item()):
+                    lz_c = cast(
+                        Tensor,
+                        _CrfLogPartitionFn.apply(
+                            emit_c,
+                            start_c,
+                            end_c,
+                            trans_c,
+                            lengths_dev,
+                            ones_c,
+                            s_m_d,
+                            e_m_d,
+                            t_m_d,
+                        ),
+                    )
+                    log_z_cols.append(lz_c)
+                elif bool(end_any_c.any().item()):
+                    idx_ok = torch.nonzero(end_any_c, as_tuple=False).squeeze(-1)
+                    lz_sub = cast(
+                        Tensor,
+                        _CrfLogPartitionFn.apply(
+                            emit_c[:, idx_ok, :].contiguous(),
+                            start_c,
+                            end_c,
+                            trans_c,
+                            lengths_dev[idx_ok],
+                            ones_c[:, idx_ok, :].contiguous(),
+                            s_m_d,
+                            e_m_d,
+                            t_m_d,
+                        ),
+                    )
+                    lz_full = neg_inf.expand(batch_size).clone()
+                    lz_full.index_copy_(0, idx_ok, lz_sub)
+                    log_z_cols.append(lz_full)
+                else:
+                    log_z_cols.append(neg_inf.expand(batch_size))
+
+            log_z_mat = torch.stack(log_z_cols, dim=-1)  # [B, 8]
+            valid_mat = torch.stack(valid_cols, dim=-1)  # [B, 8]
+            if not bool(valid_mat.any(dim=-1).all().item()):
+                raise ValueError("No legal CRF class reachable during class_log_posteriors")
+            masked_lz = torch.where(valid_mat, log_z_mat, neg_inf)
+            log_denom = torch.logsumexp(masked_lz, dim=-1, keepdim=True)
+            log_probs = torch.where(valid_mat, log_z_mat - log_denom, neg_inf)
+            return log_probs, valid_mat
 
     def weighted_loss(
         self,

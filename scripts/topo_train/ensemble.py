@@ -887,8 +887,11 @@ def fit_ensemble_temperature_on_averaged_logits(
     """
     if not fold_models:
         raise ValueError("fold_models must be non-empty")
-    if not cal_refs:
-        raise ValueError("cal_refs must be non-empty")
+    topo_cal_refs = [r for r in cal_refs if r.has_topology_crf]
+    if not topo_cal_refs:
+        raise ValueError(
+            "cal_refs contains zero topology-labeled CRF rows (HAS_TOPOLOGY_CRF_LABEL == 1)"
+        )
     for m in fold_models:
         m.eval()
 
@@ -898,8 +901,8 @@ def fit_ensemble_temperature_on_averaged_logits(
     d_min = avg_crf.min_tm_duration_aa
     inv_k = 1.0 / float(len(fold_models))
 
-    n_prot = len(cal_refs)
-    total_res = sum(r.seq_len for r in cal_refs)
+    n_prot = len(topo_cal_refs)
+    total_res = sum(r.seq_len for r in topo_cal_refs)
     emit_slab = np.empty((total_res, num_states), dtype=np.float32)
     mask_slab = np.empty((total_res,), dtype=np.uint16)
     nll_mask_slab = np.empty((total_res,), dtype=np.int32)
@@ -907,7 +910,9 @@ def fit_ensemble_temperature_on_averaged_logits(
     seq_lens = np.empty((n_prot,), dtype=np.int32)
     cal_tax6 = np.empty((n_prot,), dtype=np.int64)
 
-    batches = make_eval_batches(cal_refs, max_tokens_per_batch=max_tokens_per_batch, max_batch_size=32)
+    batches = make_eval_batches(
+        topo_cal_refs, max_tokens_per_batch=max_tokens_per_batch, max_batch_size=32
+    )
     prot_cursor = 0
     res_cursor = 0
     res_offsets[0] = 0
@@ -1158,6 +1163,7 @@ def _decode_adversarial_fold(
     regime: ModalityRegime,
     feature_cfg: FeatureConfig = DEFAULT_FEATURE_CONFIG,
     mask_aa: int = 30,
+    use_state18_decode: bool = False,
 ) -> list[EvaluatedSample]:
     model.eval()
     batches = make_eval_batches(glob_refs, max_tokens_per_batch=16384, max_batch_size=32)
@@ -1173,9 +1179,14 @@ def _decode_adversarial_fold(
             min_tm_duration_aa=model.min_tm_duration_aa,
         )
         emissions = model.emit(batch.features, batch.lengths).to(torch.float32)
-        paths = model.crf.viterbi_decode_canon13(
-            emissions, batch.lengths, lineage_tax6=batch.lineage_tax6
-        )
+        if use_state18_decode and model.use_latent_cs_crf:
+            paths, _, _, _ = model.crf.posterior_viterbi_decode_state18(
+                emissions, batch.lengths, lineage_tax6=batch.lineage_tax6
+            )
+        else:
+            paths = model.crf.viterbi_decode_canon13(
+                emissions, batch.lengths, lineage_tax6=batch.lineage_tax6
+            )
         for ref, path in zip(batch.refs, paths, strict=True):
             aa_u8, lmask, _, _, _ = corpus.slice_protein_views(ref)
             samples.append(
@@ -1232,6 +1243,11 @@ def evaluate_5fold_oof(
     ref_dilations: tuple[int, ...] | None = None
     ref_min_tm_duration_aa: int | None = None
     ref_multiscale_stem: bool | None = None
+    ref_use_tax_crf_bias: bool | None = None
+    ref_use_loc10_head: bool | None = None
+    ref_bigru_hidden: int | None = None
+    ref_loc_head_bottleneck: int | None = None
+    ref_use_state18_decode: bool | None = None
     seen_folds: set[int] = set()
 
     for expected_fold, ckpt_path in enumerate(fold_checkpoints):
@@ -1248,6 +1264,9 @@ def evaluate_5fold_oof(
             raise ValueError(f"Duplicate val_fold={ckpt_fold} in fold checkpoints")
         seen_folds.add(ckpt_fold)
         ckpt_feature_cfg = infer_feature_config_from_checkpoint(raw)
+        ckpt_use_state18 = bool(
+            raw.get("use_state18_decode", model.use_loc10_head and model.crf.grammar.is_latent23)
+        )
         if ref_grammar is None:
             ref_arch = model.arch
             ref_grammar = model.crf.grammar
@@ -1256,6 +1275,11 @@ def evaluate_5fold_oof(
             ref_dilations = model.dilations
             ref_min_tm_duration_aa = model.min_tm_duration_aa
             ref_multiscale_stem = model.use_multiscale_stem
+            ref_use_tax_crf_bias = model.use_tax_crf_bias
+            ref_use_loc10_head = model.use_loc10_head
+            ref_bigru_hidden = model.bigru_hidden
+            ref_loc_head_bottleneck = model.loc_head_bottleneck
+            ref_use_state18_decode = ckpt_use_state18
         else:
             if model.arch is not ref_arch:
                 raise ValueError(f"Fold {expected_fold} arch {model.arch} disagrees with fold 0 {ref_arch}")
@@ -1281,6 +1305,28 @@ def evaluate_5fold_oof(
             if model.use_multiscale_stem != ref_multiscale_stem:
                 raise ValueError(
                     f"Fold {expected_fold} use_multiscale_stem disagrees with fold 0"
+                )
+            if model.use_tax_crf_bias != ref_use_tax_crf_bias:
+                raise ValueError(
+                    f"Fold {expected_fold} use_tax_crf_bias disagrees with fold 0"
+                )
+            if model.use_loc10_head != ref_use_loc10_head:
+                raise ValueError(
+                    f"Fold {expected_fold} use_loc10_head disagrees with fold 0"
+                )
+            if model.bigru_hidden != ref_bigru_hidden:
+                raise ValueError(
+                    f"Fold {expected_fold} bigru_hidden {model.bigru_hidden} "
+                    f"disagrees with fold 0 {ref_bigru_hidden}"
+                )
+            if model.loc_head_bottleneck != ref_loc_head_bottleneck:
+                raise ValueError(
+                    f"Fold {expected_fold} loc_head_bottleneck {model.loc_head_bottleneck} "
+                    f"disagrees with fold 0 {ref_loc_head_bottleneck}"
+                )
+            if ckpt_use_state18 != ref_use_state18_decode:
+                raise ValueError(
+                    f"Fold {expected_fold} use_state18_decode disagrees with fold 0"
                 )
         fold_models.append(model)
         fold_meta.append(
@@ -1363,7 +1409,7 @@ def evaluate_5fold_oof(
             memassoc4_temperatures_f32: list[list[float]] = []
             loc10_cal_by_regime: dict[str, Loc10MemAssocCalibrationRegimeDict] = {}
             untouched_loc10_cal_by_regime: dict[str, Loc10MemAssocCalibrationRegimeDict] = {}
-            use_state18 = ref_grammar.is_latent23 and fold_models[0].use_loc10_head
+            use_state18 = bool(ref_use_state18_decode) and ref_grammar.is_latent23
 
             for regime in ModalityRegime:
                 t_reg = time.perf_counter()
@@ -1468,6 +1514,7 @@ def evaluate_5fold_oof(
                         regime=ModalityRegime.SEQ_1D_MSA_3D,
                         feature_cfg=ref_feature_cfg,
                         mask_slab_channels=True,
+                        use_state18_decode=use_state18,
                     )
                     pooled_no_slab.extend(ns_samples)
                 diagnostic_no_slab_ch = evaluate_stratified(pooled_no_slab, eval_grammar)
@@ -1490,6 +1537,7 @@ def evaluate_5fold_oof(
                         regime=regime,
                         feature_cfg=ref_feature_cfg,
                         mask_aa=30,
+                        use_state18_decode=use_state18,
                     )
                     pooled_masked.extend(m_samples)
                     m_metrics = evaluate_predictions(m_samples, eval_grammar)

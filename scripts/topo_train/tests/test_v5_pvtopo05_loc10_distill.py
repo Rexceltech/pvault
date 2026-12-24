@@ -14,6 +14,7 @@ import torch
 
 from topo_train.augment import (
     RawProteinSample,
+    apply_mature_core_crop,
     apply_nterm_3d_jitter_or_dropout,
     apply_synthetic_chimera,
 )
@@ -73,15 +74,20 @@ from topo_train.dataset import (
 from topo_train.distill import (
     FoldExclusionFilter,
     build_student_1d_or_shallow_msa_batch,
+    compute_distill_batch_loss,
     generate_fold_oof_teacher_targets,
+    load_holdout_fasta_sequences,
     train_distilled_student_fold,
 )
 from topo_train.ensemble import (
     CachedFoldLocLogits,
+    fit_ensemble_temperature_on_averaged_logits,
     fit_loc10_memassoc_temperatures_on_oof,
 )
+from topo_train.evaluate import evaluate_checkpoint_full, load_checkpoint
 from topo_train.export_pvtopo import export_pvtopo_from_models
 from topo_train.models import (
+    DilatedConvBackbone,
     Loc10HeadOutput,
     compute_loc10_memassoc_loss,
     compute_loc10_motif_spans,
@@ -938,6 +944,215 @@ class TestV5Pvtopo05Loc10AndDistill(unittest.TestCase):
             self.assertEqual(raw[offsets["loc_head_bottleneck"][0]], 24)
             self.assertEqual(raw[offsets["weight_dtype"][0]], 0)
             self.assertEqual(raw[offsets["reserved"][0] : 512], b"\x00" * 48)
+
+    def test_round1_review_regressions_crop_jitter_crf_distill_eval_cal(self) -> None:
+        rng = np.random.default_rng(2026)
+
+        # 1. apply_mature_core_crop: never crops LOC10-only rows; clears LOC10/MemAssoc4 on cropped Globular
+        loc_only_sample = RawProteinSample(
+            aa_u8=rng.integers(0, 20, size=100, dtype=np.uint8),
+            label_mask_u16=np.zeros((100,), dtype=np.uint16),
+            col_flags_u8=np.zeros((100,), dtype=np.uint8),
+            msa_f32=np.zeros((100, MSA_PROFILE_CHANNELS), dtype=np.float32),
+            s3d_f32=np.zeros((100, 6), dtype=np.float32),
+            n_eff=0.0,
+            cleavage_pos=0,
+            presence_flags=0,
+            primary_class=int(TopoProteinClass.GLOBULAR),
+            loc10_mask=1 << int(SubcellularCompartment.NUCLEUS),
+            mem_assoc4_mask=1 << int(MembraneAssociationKind.SOLUBLE),
+            v5_supervision_flags=int(
+                V5SupervisionFlags.HAS_LOC10_LABEL | V5SupervisionFlags.HAS_MEM_ASSOC4_LABEL
+            ),
+        )
+        uncropped = apply_mature_core_crop(loc_only_sample, rng, min_len=40)
+        self.assertEqual(uncropped.aa_u8.size, 100)
+        self.assertEqual(uncropped.loc10_mask, loc_only_sample.loc10_mask)
+
+        glob_loc_sample = RawProteinSample(
+            aa_u8=rng.integers(0, 20, size=120, dtype=np.uint8),
+            label_mask_u16=np.full((120,), 1 << int(CrfState.INSIDE), dtype=np.uint16),
+            col_flags_u8=np.zeros((120,), dtype=np.uint8),
+            msa_f32=np.zeros((120, MSA_PROFILE_CHANNELS), dtype=np.float32),
+            s3d_f32=np.zeros((120, 6), dtype=np.float32),
+            n_eff=0.0,
+            cleavage_pos=0,
+            presence_flags=0,
+            primary_class=int(TopoProteinClass.GLOBULAR),
+            loc10_mask=1 << int(SubcellularCompartment.ER),
+            mem_assoc4_mask=1 << int(MembraneAssociationKind.SOLUBLE),
+            v5_supervision_flags=int(
+                V5SupervisionFlags.HAS_TOPOLOGY_CRF_LABEL
+                | V5SupervisionFlags.HAS_LOC10_LABEL
+                | V5SupervisionFlags.HAS_MEM_ASSOC4_LABEL
+            ),
+        )
+        cropped_glob = apply_mature_core_crop(glob_loc_sample, rng, min_len=40)
+        self.assertLess(cropped_glob.aa_u8.size, 120)
+        self.assertEqual(cropped_glob.loc10_mask, 0)
+        self.assertEqual(cropped_glob.mem_assoc4_mask, 0)
+        self.assertEqual(
+            cropped_glob.v5_supervision_flags & int(V5SupervisionFlags.HAS_LOC10_LABEL), 0
+        )
+
+        # 2. apply_nterm_3d_jitter_or_dropout never writes into already-masked (s3d[:, 5] == 0) residues
+        s3d_masked = np.full((60, 6), 0.8, dtype=np.float32)
+        s3d_masked[:, 5] = 1.0
+        s3d_masked[:25, :] = 0.0  # already zeroed by apply_nterm_3d_prefix_mask
+        has_3d_orig = np.ones((60,), dtype=np.bool_)
+        for trial in range(10):
+            work = s3d_masked.copy()
+            apply_nterm_3d_jitter_or_dropout(
+                work, has_3d_orig, np.random.default_rng(100 + trial), min_width=1, max_width=45
+            )
+            np.testing.assert_array_equal(work[:25, :], np.zeros((25, 6), dtype=np.float32))
+
+        # 3. Exact CRF-consistent distillation: zero double-counting & exact class_log_posteriors parity
+        model = _make_seeded_v5(606, self.grammar23)
+        feats = torch.randn((2, 30, FEATURE_DIM_V5), dtype=torch.float32)
+        lens = torch.tensor([30, 12], dtype=torch.int64)
+        tax6 = torch.tensor(
+            [int(LineageTax6.EUK_NON_PLASTID), int(LineageTax6.BAC_GRAM_NEG)], dtype=torch.int64
+        )
+        emit_fixed = model.emit(feats, lens).detach().requires_grad_(True)
+        with torch.no_grad():
+            q23_exact, _ = model.crf.marginal_posteriors(
+                emit_fixed, lens, temperature=1.25, lineage_tax6=tax6
+            )
+            p_cls8_ref = model.crf.class_posteriors(
+                emit_fixed, lens, temperature=1.25, lineage_tax6=tax6
+            )
+        log_p_cls8, valid_cls8 = model.crf.class_log_posteriors(
+            emit_fixed, lens, temperature=1.25, lineage_tax6=tax6, detach_potentials=True
+        )
+        p_cls8_got = torch.where(valid_cls8, torch.exp(log_p_cls8), torch.zeros_like(log_p_cls8))
+        self.assertLess(float(torch.max(torch.abs(p_cls8_got - p_cls8_ref)).item()), 1.0e-5)
+
+        # Stationary-point test: when student emissions == teacher emissions, d(loss_crf_marg)/d(emit) == 0!
+        lz = model.crf.log_partition(
+            emit_fixed, lens, temperature=1.25, lineage_tax6=tax6, detach_potentials=True
+        )
+        loss_stat = ((lz - (q23_exact * (emit_fixed / 1.25)).sum(dim=(1, 2))) / lens.float()).mean()
+        (grad_emit,) = torch.autograd.grad(loss_stat, emit_fixed)
+        self.assertLess(float(torch.max(torch.abs(grad_emit)).item()), 1.0e-5)
+
+        # Verify compute_distill_batch_loss runs cleanly with soft_state23 and preserves 3D stem weights
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            fasta_p = tmp / "blind_holdout.fa"
+            fasta_p.write_text(">HOLD1\nMKVTWYRQDFGHNPACSTEVWYRQDFGHNPACSTEVW\n", encoding="utf-8")
+            h_seqs = load_holdout_fasta_sequences([fasta_p])
+            self.assertEqual(len(h_seqs), 1)
+            self.assertEqual(int(h_seqs[0].size), 37)
+
+            specs = [
+                {
+                    "acc": f"R1_{i}",
+                    "seq_len": 32,
+                    "seq_hash64": 60_000 + i,
+                    "cluster_id": 6_000 + i,
+                    "cv_fold": 0 if i < 3 else 1,
+                    "primary_class": int(TopoProteinClass.GLOBULAR),
+                    "lineage_tax6": int(LineageTax6.EUK_PLASTID),
+                    "loc10_mask": 1 << int(SubcellularCompartment.CYTOPLASM),
+                    "mem_assoc4_mask": 1 << int(MembraneAssociationKind.SOLUBLE),
+                    "v5_supervision_flags": int(
+                        (V5SupervisionFlags.HAS_TOPOLOGY_CRF_LABEL if i % 2 == 0 else 0)
+                        | V5SupervisionFlags.HAS_LOC10_LABEL
+                        | V5SupervisionFlags.HAS_MEM_ASSOC4_LABEL
+                    ),
+                }
+                for i in range(6)
+            ]
+            s_dir = tmp / "s4_mixed"
+            _write_synthetic_shard_dir(
+                s_dir,
+                specs,
+                format_magic=PVTSHD_V4_MAGIC,
+                format_version=PVTSHD_V4_VERSION,
+                struct3d_channels=STRUCT_3D_CHANNELS_V4,
+            )
+            ckpt_p = tmp / "f0.pt"
+            _save_v5_ckpt(ckpt_p, model, val_fold=0)
+
+            # evaluate_checkpoint_full reports use_state18_decode & loc10_regimes across all 4 regimes
+            eval_rep = evaluate_checkpoint_full(
+                ckpt_p,
+                s_dir,
+                val_fold=0,
+                threads=1,
+                eval_int8=False,
+                verify_sha256=True,
+                recompute_transitive_folds=False,
+                run_fold0_probes=False,
+            )
+            self.assertTrue(eval_rep["use_state18_decode"])
+            self.assertIsNotNone(eval_rep["loc10_regimes"])
+            assert eval_rep["loc10_regimes"] is not None
+            self.assertEqual(len(eval_rep["loc10_regimes"]), 4)
+
+            # fit_ensemble_temperature_on_averaged_logits cleanly filters out LOC10-only rows
+            with TopoShardCorpus(s_dir, verify_sha256=True) as cal_c:
+                cal_fit = fit_ensemble_temperature_on_averaged_logits(
+                    [model],
+                    cal_c,
+                    cal_c.refs,
+                    regime=ModalityRegime.SEQ_1D_ONLY,
+                    feature_cfg=V5_FEATURE_CONFIG,
+                )
+                self.assertTrue(0.5 <= cal_fit.temperature <= 4.0)
+
+            # Pure 3D-free distillation preserves 3D stem weights bit-for-bit!
+            assert isinstance(model.backbone, DilatedConvBackbone)
+            assert model.backbone.stem_k3 is not None and model.backbone.stem_k9 is not None
+            orig_k3_3d = model.backbone.stem_k3.weight.detach()[:, SLICE_3D_V5, :].clone()
+            orig_k9_3d = model.backbone.stem_k9.weight.detach()[:, SLICE_3D_V5, :].clone()
+            excl = FoldExclusionFilter.from_refs_and_sequences(0, [], h_seqs)
+            npz_p = tmp / "t_f0.npz"
+            cache, rec = generate_fold_oof_teacher_targets(
+                teacher_ckpt_path=ckpt_p,
+                unlabelled_shards_dir=s_dir,
+                out_npz_path=npz_p,
+                fold_idx=0,
+                exclusion_filter=excl,
+                holdout_sources=[str(fasta_p)],
+                num_holdout_sequences=len(h_seqs),
+                threads=1,
+            )
+            self.assertEqual(rec["num_holdout_sequences"], 1)
+            d_b = build_student_1d_or_shallow_msa_batch(
+                cache, [0, 1], feature_cfg=V5_FEATURE_CONFIG, rng=np.random.default_rng(1)
+            )
+            loss_d, stats_d = compute_distill_batch_loss(model, d_b)
+            self.assertTrue(bool(torch.isfinite(loss_d).item()))
+            self.assertIn("loss_crf_marg", stats_d)
+
+            dist_out = train_distilled_student_fold(
+                teacher_ckpt_path=ckpt_p,
+                distill_npz_path=npz_p,
+                out_dir=tmp / "stu_out",
+                fold_idx=0,
+                epochs=2,
+                lr=1.0e-3,
+                batch_size=3,
+                threads=1,
+            )
+            self.assertTrue(dist_out["preserved_3d_stem_weights"])
+            stu_model, _ = load_checkpoint(Path(dist_out["student_checkpoint"]))
+            assert isinstance(stu_model.backbone, DilatedConvBackbone)
+            assert stu_model.backbone.stem_k3 is not None and stu_model.backbone.stem_k9 is not None
+            torch.testing.assert_close(
+                stu_model.backbone.stem_k3.weight.detach()[:, SLICE_3D_V5, :],
+                orig_k3_3d,
+                rtol=0.0,
+                atol=0.0,
+            )
+            torch.testing.assert_close(
+                stu_model.backbone.stem_k9.weight.detach()[:, SLICE_3D_V5, :],
+                orig_k9_3d,
+                rtol=0.0,
+                atol=0.0,
+            )
 
 
 if __name__ == "__main__":

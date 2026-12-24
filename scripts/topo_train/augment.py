@@ -420,6 +420,9 @@ def apply_mature_core_crop(
     seq_len = int(sample.aa_u8.shape[0])
     if seq_len < max(60, min_len):
         return sample
+    # Never crop LOC10-only rows (placeholder GLOBULAR class, label_mask_u16 == 0).
+    if (sample.v5_supervision_flags & int(V5SupervisionFlags.HAS_TOPOLOGY_CRF_LABEL)) == 0:
+        return sample
 
     is_sorting_precursor = sample.primary_class in _SORTING_PRIMARY_CLASSES
     if (
@@ -527,11 +530,10 @@ def apply_mature_core_crop(
         | int(PresenceFlags.HAS_EXACT_CLEAVAGE)
         | int(PresenceFlags.HAS_GOLD269_CLEAVAGE)
     )
-    cleared_v5_flags = (
-        sample.v5_supervision_flags
-        & ~(int(V5SupervisionFlags.HAS_LOC10_LABEL) | int(V5SupervisionFlags.HAS_MEM_ASSOC4_LABEL))
-        if is_sorting_precursor
-        else sample.v5_supervision_flags
+    # Trimming either terminus may slice off N-term (SP/mTP/cTP/PTS2) or C-term (KDEL/KKXX/PTS1/GPI)
+    # targeting motifs or TM stalks, so always clear LOC10/MemAssoc4 supervision on any cropped sample.
+    cleared_v5_flags = sample.v5_supervision_flags & ~(
+        int(V5SupervisionFlags.HAS_LOC10_LABEL) | int(V5SupervisionFlags.HAS_MEM_ASSOC4_LABEL)
     )
     cropped = RawProteinSample(
         aa_u8=sample.aa_u8[start:end].copy(),
@@ -543,8 +545,8 @@ def apply_mature_core_crop(
         cleavage_pos=0,
         presence_flags=cleared_flags,
         primary_class=new_primary_class,
-        loc10_mask=0 if is_sorting_precursor else sample.loc10_mask,
-        mem_assoc4_mask=0 if is_sorting_precursor else sample.mem_assoc4_mask,
+        loc10_mask=0,
+        mem_assoc4_mask=0,
         v5_supervision_flags=cleared_v5_flags,
         is_synthetic_chimera=sample.is_synthetic_chimera,
     )
@@ -898,7 +900,9 @@ def apply_nterm_3d_jitter_or_dropout(
         s3d_out[:width, :] = 0.0
         return 0, width, True
 
-    active = has_3d_bool[:width]
+    # Respect already-masked/zeroed residues (s3d_out[:, 5] == has_3d_col > 0.5) so jitter never
+    # writes non-zero values back into residues dropped by apply_nterm_3d_prefix_mask (LUPI safety).
+    active = has_3d_bool[:width] & (s3d_out[:width, 5] > 0.5)
     if bool(np.any(active)):
         idx = np.flatnonzero(active)
         hse_noise = rng.normal(0.0, 0.08, size=idx.size).astype(np.float32)

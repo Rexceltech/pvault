@@ -1364,7 +1364,7 @@ def build_protein_sample_with_targets(
         if nterm_3d_jitter and dropout_cfg is not None and rng is not None:
             s_i, e_i, dropped_j = apply_nterm_3d_jitter_or_dropout(
                 feats[:, slice_3d],
-                has_3d_bool,
+                has_3d_bool & (~s3d_dropped_at),
                 rng,
                 min_width=dropout_cfg.nterm_3d_jitter_min,
                 max_width=dropout_cfg.nterm_3d_jitter_max,
