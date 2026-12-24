@@ -1,18 +1,22 @@
-//! Exact `fp32` 23-State Latent Region Sub-State & Duration-Tied Semi-Markov Linear-Chain CRF
-//! Viterbi, Calibrated Forward-Backward Marginals (Collapsed to 13 Canonical States), & Exact
-//! Graph-Disjoint 8-Class Sequence Posteriors (`pvault_core::biophysics::pvtopo::crf`,
-//! `INV-TOPO-RUST-INFERENCE-1`, `INV-TOPO-V4-CLEAVAGE-AUX-4`, `INV-TOPO-V4-SEMIMARKOV-DMIN-AND-MTP-7`).
+//! Exact `fp32` 23-State Latent Region Sub-State & Gauge-Invariant 18-State `*_CS` Semi-Markov
+//! Linear-Chain CRF Viterbi, Calibrated Forward-Backward Marginals, & Exact Graph-Disjoint
+//! 8-Class Sequence Posteriors (`pvault_core::biophysics::pvtopo::crf`,
+//! `INV-TOPO-V5-STATE18-CS-DECODE-4`).
 
 use super::format::PvTopoGrammar;
 use super::types::{
-    CrfState, LATENT23_TO_CANON13, LatentCrfState, MembraneCrossingOrientation,
-    PVTOPO_MAX_MIN_TM_DURATION_AA, PVTOPO_NUM_CRF_STATES, PVTOPO_NUM_LATENT_CRF_STATES,
-    PVTOPO_VERSION_V4, PvTopoError, PvTopoSortingSignal, PvTopoSpan, TopoProteinClass,
+    CrfState, LATENT23_TO_STATE18, LatentCrfState, MembraneCrossingOrientation,
+    PVTOPO_ALL_VALID_CRF_MASK, PVTOPO_MAX_MIN_TM_DURATION_AA, PVTOPO_NUM_CRF_STATES,
+    PVTOPO_NUM_CS_STATES, PVTOPO_NUM_LATENT_CRF_STATES, PVTOPO_NUM_STATE18_STATES,
+    PVTOPO_VERSION_V5, PvTopoError, PvTopoSortingSignal, PvTopoSpan, STATE18_CS_INDICES,
+    STATE18_TO_CANON13, State18, TemperatureTableKind, TopoProteinClass,
 };
 use crate::simd::blis_gemm::exp_neg_f32;
 
 const S_LATENT: usize = PVTOPO_NUM_LATENT_CRF_STATES;
+const S_STATE18: usize = PVTOPO_NUM_STATE18_STATES;
 const S_CANON: usize = PVTOPO_NUM_CRF_STATES;
+const S_CS: usize = PVTOPO_NUM_CS_STATES;
 const NUM_CLASSES: usize = 8;
 const ALPHA_IN_TO_OUT: usize = LatentCrfState::AlphaTmInToOut as usize;
 const ALPHA_OUT_TO_IN: usize = LatentCrfState::AlphaTmOutToIn as usize;
@@ -22,21 +26,62 @@ const MAX_D: usize = PVTOPO_MAX_MIN_TM_DURATION_AA as usize;
 
 /// Maximum expanded semi-Markov state count (`23 + 2 * (32 - 1) = 85`).
 pub(crate) const MAX_EXP_STATES: usize = S_LATENT + 2 * (MAX_D - 1);
-/// Maximum states across any class-constrained product automaton (`AlphaTm`: `17 + 2 * 32 + 2 = 83 <= 85`).
 const MAX_CLASS_STATES: usize = MAX_EXP_STATES;
-/// Maximum directed edges in any expanded 23-state or product automaton (`23*23 + 2*32 + 64 = 657`).
 const MAX_EDGES: usize = S_LATENT * S_LATENT + 2 * MAX_D + 64;
 
 const NEG_INF_F32: f32 = -1.0e30_f32;
 const EXP_SUM_FLOOR: f32 = 1.0e-38_f32;
 const POSTERIOR_LOG_FLOOR_F32: f32 = 1.0e-30_f32;
-const CANON13_LEGAL_START_MASK: u16 = 8191;
-const CANON13_LEGAL_END_MASK: u16 = 7695;
-const CANON13_NEXT_STATE_MASKS: [u16; S_CANON] = [
-    513, 1026, 2052, 4104, 3094, 34, 66, 1667, 1795, 514, 1025, 2056, 4100,
+
+const fn s18_bit(s: State18) -> u32 {
+    1u32 << (s as u32)
+}
+
+/// Canonical 18-state semi-Markov legal start mask (`bits 0..12`; `*_CS` forbidden).
+const STATE18_LEGAL_START_MASK: u32 = PVTOPO_ALL_VALID_CRF_MASK as u32;
+/// Canonical 18-state semi-Markov legal end mask (mature non-sorting states only).
+const STATE18_LEGAL_END_MASK: u32 = s18_bit(State18::Inside)
+    | s18_bit(State18::Outside)
+    | s18_bit(State18::OmpPeriplasm)
+    | s18_bit(State18::OmpOutside)
+    | s18_bit(State18::AlphaTmInToOut)
+    | s18_bit(State18::AlphaTmOutToIn)
+    | s18_bit(State18::BetaOmpInToOut)
+    | s18_bit(State18::BetaOmpOutToIn);
+
+/// Canonical 18-state semi-Markov transition bitmasks matching `constants.py::STATE18_NEXT_STATE_MASKS`.
+const STATE18_NEXT_STATE_MASKS: [u32; S_STATE18] = [
+    s18_bit(State18::Inside) | s18_bit(State18::AlphaTmInToOut),
+    s18_bit(State18::Outside) | s18_bit(State18::AlphaTmOutToIn),
+    s18_bit(State18::OmpPeriplasm) | s18_bit(State18::BetaOmpInToOut),
+    s18_bit(State18::OmpOutside) | s18_bit(State18::BetaOmpOutToIn),
+    s18_bit(State18::SecSpiBody) | s18_bit(State18::SecSpiCs),
+    s18_bit(State18::SecSpiiBody) | s18_bit(State18::SecSpiiCs),
+    s18_bit(State18::TatBody) | s18_bit(State18::TatCs),
+    s18_bit(State18::MtpBody) | s18_bit(State18::MtpCs),
+    s18_bit(State18::CtpBody) | s18_bit(State18::CtpCs),
+    s18_bit(State18::AlphaTmInToOut) | s18_bit(State18::Outside),
+    s18_bit(State18::AlphaTmOutToIn) | s18_bit(State18::Inside),
+    s18_bit(State18::BetaOmpInToOut) | s18_bit(State18::OmpOutside),
+    s18_bit(State18::BetaOmpOutToIn) | s18_bit(State18::OmpPeriplasm),
+    s18_bit(State18::Outside)
+        | s18_bit(State18::OmpPeriplasm)
+        | s18_bit(State18::AlphaTmOutToIn)
+        | s18_bit(State18::BetaOmpInToOut),
+    s18_bit(State18::Outside),
+    s18_bit(State18::Outside),
+    s18_bit(State18::Inside)
+        | s18_bit(State18::Outside)
+        | s18_bit(State18::AlphaTmInToOut)
+        | s18_bit(State18::AlphaTmOutToIn),
+    s18_bit(State18::Inside)
+        | s18_bit(State18::Outside)
+        | s18_bit(State18::AlphaTmInToOut)
+        | s18_bit(State18::AlphaTmOutToIn),
 ];
-const CANON13_ALPHA_IN_TO_OUT: usize = CrfState::AlphaTmInToOut as usize;
-const CANON13_ALPHA_OUT_TO_IN: usize = CrfState::AlphaTmOutToIn as usize;
+
+const STATE18_ALPHA_IN_TO_OUT: usize = State18::AlphaTmInToOut as usize;
+const STATE18_ALPHA_OUT_TO_IN: usize = State18::AlphaTmOutToIn as usize;
 
 /// Borrowed 23-state linear-chain CRF potential parameters `(start, end, transitions)`.
 #[derive(Copy, Clone, Debug)]
@@ -92,7 +137,7 @@ pub struct CrfScratch {
 
 /// Stack-allocated sparse CSR representation of an expanded CRF or class-constrained product
 /// automaton (`num_states <= MAX_CLASS_STATES`, zero heap allocation).
-struct SparseAutomaton {
+pub(crate) struct SparseAutomaton {
     num_states: usize,
     base_of: [u8; MAX_CLASS_STATES],
     start_allowed: [bool; MAX_CLASS_STATES],
@@ -165,6 +210,44 @@ impl SparseAutomaton {
     }
 }
 
+/// Pre-built stack-allocated automata hoisted once outside the `K`-member ensemble loop.
+pub(crate) struct HoistedCrfAutomata {
+    expanded: SparseAutomaton,
+    sec_spi: SparseAutomaton,
+    sec_spii: SparseAutomaton,
+    tat: SparseAutomaton,
+    mtp: SparseAutomaton,
+    ctp: SparseAutomaton,
+    alpha_tm: SparseAutomaton,
+    beta_omp: SparseAutomaton,
+}
+
+impl HoistedCrfAutomata {
+    /// Builds the expanded 23-state semi-Markov automaton and all 7 non-globular class product
+    /// automata once for `(grammar, min_tm_duration_aa)` (`0` heap allocations).
+    pub(crate) fn build(
+        grammar: &PvTopoGrammar,
+        min_tm_duration_aa: usize,
+    ) -> Result<Self, PvTopoError> {
+        if !grammar.is_canonical_subgraph() {
+            return Err(PvTopoError::InvalidGrammarMask(
+                "PVTOPO05 requires a graph-disjoint subgraph of PvTopoGrammar::CANONICAL",
+            ));
+        }
+        let d = validate_min_tm_duration(min_tm_duration_aa)?;
+        Ok(Self {
+            expanded: build_expanded_crf_automaton(grammar, d)?,
+            sec_spi: build_subset_automaton(grammar, &[8, 9, 10, 11, 1, 2], 8),
+            sec_spii: build_subset_automaton(grammar, &[12, 13, 14, 1], 12),
+            tat: build_subset_automaton(grammar, &[15, 16, 17, 18, 1], 15),
+            mtp: build_subset_automaton(grammar, &[19, 20, 0, 1], 19),
+            ctp: build_subset_automaton(grammar, &[21, 22, 0, 1], 21),
+            alpha_tm: build_alpha_tm_product_automaton(grammar, d),
+            beta_omp: build_beta_omp_product_automaton(grammar),
+        })
+    }
+}
+
 fn validate_min_tm_duration(min_tm_duration_aa: usize) -> Result<usize, PvTopoError> {
     if min_tm_duration_aa == 0 || min_tm_duration_aa > MAX_D {
         #[expect(
@@ -173,7 +256,7 @@ fn validate_min_tm_duration(min_tm_duration_aa: usize) -> Result<usize, PvTopoEr
         )]
         let reported = min_tm_duration_aa.min(usize::from(u8::MAX)) as u8;
         return Err(PvTopoError::InvalidMinTmDuration {
-            version: PVTOPO_VERSION_V4,
+            version: PVTOPO_VERSION_V5,
             value: reported,
         });
     }
@@ -191,122 +274,47 @@ fn to_state_u8(idx: usize) -> u8 {
     }
 }
 
-/// Builds the exact duration-tied expanded semi-Markov CRF automaton (`E = 23 + 2 * (D - 1)`).
-fn build_expanded_crf_automaton(
-    grammar: &PvTopoGrammar,
+/// Shared duration-tied semi-Markov automaton builder for both 23-state latent and 18-state
+/// Posterior-Viterbi grammars (`E = num_base + 2 * (D - 1)`).
+struct SemiMarkovGrammarSpec<'a> {
+    num_base: usize,
+    alpha_in: usize,
+    alpha_out: usize,
+    start_mask: u32,
+    end_mask: u32,
+    next_masks: &'a [u32],
+}
+
+fn build_expanded_semimarkov_automaton(
+    spec: &SemiMarkovGrammarSpec<'_>,
     min_tm_duration_aa: usize,
 ) -> Result<SparseAutomaton, PvTopoError> {
     let d = validate_min_tm_duration(min_tm_duration_aa)?;
-    let num_states = S_LATENT + 2 * (d - 1);
+    let n_base = spec.num_base;
+    let num_states = n_base + 2 * (d - 1);
     let mut base_of = [0u8; MAX_CLASS_STATES];
     let mut start_allowed = [false; MAX_CLASS_STATES];
     let mut end_allowed = [false; MAX_CLASS_STATES];
 
-    for i in 0..S_LATENT {
+    for i in 0..n_base {
         base_of[i] = to_state_u8(i);
-        start_allowed[i] = grammar.start_allowed(i);
-        let is_expanded_tm = d >= 2 && (i == ALPHA_IN_TO_OUT || i == ALPHA_OUT_TO_IN);
-        end_allowed[i] = !is_expanded_tm && grammar.end_allowed(i);
+        start_allowed[i] = ((spec.start_mask >> i) & 1) != 0;
+        let is_expanded_tm = d >= 2 && (i == spec.alpha_in || i == spec.alpha_out);
+        end_allowed[i] = !is_expanded_tm && (((spec.end_mask >> i) & 1) != 0);
     }
 
-    let in_chain_start = S_LATENT;
-    let out_chain_start = S_LATENT + (d - 1);
+    let in_chain_start = n_base;
+    let out_chain_start = n_base + (d - 1);
     if d >= 2 {
         for step in 1..d {
             let idx_in = in_chain_start + (step - 1);
-            base_of[idx_in] = to_state_u8(ALPHA_IN_TO_OUT);
-            end_allowed[idx_in] = (step == d - 1) && grammar.end_allowed(ALPHA_IN_TO_OUT);
+            base_of[idx_in] = to_state_u8(spec.alpha_in);
+            end_allowed[idx_in] = (step == d - 1) && (((spec.end_mask >> spec.alpha_in) & 1) != 0);
 
             let idx_out = out_chain_start + (step - 1);
-            base_of[idx_out] = to_state_u8(ALPHA_OUT_TO_IN);
-            end_allowed[idx_out] = (step == d - 1) && grammar.end_allowed(ALPHA_OUT_TO_IN);
-        }
-    }
-
-    let mut edges = [(0u8, 0u8); MAX_EDGES];
-    let mut n_edges = 0usize;
-    let mut push_edge = |u: usize, v: usize| {
-        edges[n_edges] = (to_state_u8(u), to_state_u8(v));
-        n_edges += 1;
-    };
-
-    for u in 0..S_LATENT {
-        if d >= 2 && (u == ALPHA_IN_TO_OUT || u == ALPHA_OUT_TO_IN) {
-            continue;
-        }
-        for v in 0..S_LATENT {
-            if grammar.trans_allowed(u, v) {
-                push_edge(u, v);
-            }
-        }
-    }
-
-    if d >= 2 {
-        for (tm_base, chain_start) in [
-            (ALPHA_IN_TO_OUT, in_chain_start),
-            (ALPHA_OUT_TO_IN, out_chain_start),
-        ] {
-            let tm_end = chain_start + (d - 2);
-            if grammar.trans_allowed(tm_base, tm_base) {
-                push_edge(tm_base, chain_start);
-                for k in 0..(d - 2) {
-                    push_edge(chain_start + k, chain_start + k + 1);
-                }
-                push_edge(tm_end, tm_end);
-            }
-            for v in 0..S_LATENT {
-                if v != tm_base && grammar.trans_allowed(tm_base, v) {
-                    push_edge(tm_end, v);
-                }
-            }
-        }
-    }
-
-    Ok(SparseAutomaton::from_edge_list(
-        num_states,
-        base_of,
-        start_allowed,
-        end_allowed,
-        &edges[..n_edges],
-    ))
-}
-
-/// Surjectively collapses a 23-state [`LatentCrfState`] path onto canonical 13-state [`CrfState`].
-#[must_use]
-pub fn collapse_latent_path_to_canon13(path: &[LatentCrfState]) -> Vec<CrfState> {
-    path.iter().map(|&s| s.to_canon13()).collect()
-}
-
-fn build_expanded_canon13_automaton(
-    min_tm_duration_aa: usize,
-) -> Result<SparseAutomaton, PvTopoError> {
-    let d = validate_min_tm_duration(min_tm_duration_aa)?;
-    let num_states = S_CANON + 2 * (d - 1);
-    let mut base_of = [0u8; MAX_CLASS_STATES];
-    let mut start_allowed = [false; MAX_CLASS_STATES];
-    let mut end_allowed = [false; MAX_CLASS_STATES];
-
-    for i in 0..S_CANON {
-        base_of[i] = to_state_u8(i);
-        start_allowed[i] = ((CANON13_LEGAL_START_MASK >> i) & 1) != 0;
-        let is_expanded_tm =
-            d >= 2 && (i == CANON13_ALPHA_IN_TO_OUT || i == CANON13_ALPHA_OUT_TO_IN);
-        end_allowed[i] = !is_expanded_tm && (((CANON13_LEGAL_END_MASK >> i) & 1) != 0);
-    }
-
-    let in_chain_start = S_CANON;
-    let out_chain_start = S_CANON + (d - 1);
-    if d >= 2 {
-        for step in 1..d {
-            let idx_in = in_chain_start + (step - 1);
-            base_of[idx_in] = to_state_u8(CANON13_ALPHA_IN_TO_OUT);
-            end_allowed[idx_in] =
-                (step == d - 1) && (((CANON13_LEGAL_END_MASK >> CANON13_ALPHA_IN_TO_OUT) & 1) != 0);
-
-            let idx_out = out_chain_start + (step - 1);
-            base_of[idx_out] = to_state_u8(CANON13_ALPHA_OUT_TO_IN);
+            base_of[idx_out] = to_state_u8(spec.alpha_out);
             end_allowed[idx_out] =
-                (step == d - 1) && (((CANON13_LEGAL_END_MASK >> CANON13_ALPHA_OUT_TO_IN) & 1) != 0);
+                (step == d - 1) && (((spec.end_mask >> spec.alpha_out) & 1) != 0);
         }
     }
 
@@ -317,11 +325,11 @@ fn build_expanded_canon13_automaton(
         n_edges += 1;
     };
 
-    for (u, &mask) in CANON13_NEXT_STATE_MASKS.iter().enumerate() {
-        if d >= 2 && (u == CANON13_ALPHA_IN_TO_OUT || u == CANON13_ALPHA_OUT_TO_IN) {
+    for (u, &mask) in spec.next_masks.iter().enumerate() {
+        if d >= 2 && (u == spec.alpha_in || u == spec.alpha_out) {
             continue;
         }
-        for v in 0..S_CANON {
+        for v in 0..n_base {
             if ((mask >> v) & 1) != 0 {
                 push_edge(u, v);
             }
@@ -330,11 +338,11 @@ fn build_expanded_canon13_automaton(
 
     if d >= 2 {
         for (tm_base, chain_start) in [
-            (CANON13_ALPHA_IN_TO_OUT, in_chain_start),
-            (CANON13_ALPHA_OUT_TO_IN, out_chain_start),
+            (spec.alpha_in, in_chain_start),
+            (spec.alpha_out, out_chain_start),
         ] {
             let tm_end = chain_start + (d - 2);
-            let mask = CANON13_NEXT_STATE_MASKS[tm_base];
+            let mask = spec.next_masks[tm_base];
             if ((mask >> tm_base) & 1) != 0 {
                 push_edge(tm_base, chain_start);
                 for k in 0..(d - 2) {
@@ -342,7 +350,7 @@ fn build_expanded_canon13_automaton(
                 }
                 push_edge(tm_end, tm_end);
             }
-            for v in 0..S_CANON {
+            for v in 0..n_base {
                 if v != tm_base && ((mask >> v) & 1) != 0 {
                     push_edge(tm_end, v);
                 }
@@ -359,19 +367,83 @@ fn build_expanded_canon13_automaton(
     ))
 }
 
-/// Gauge-invariant Minimum-Bayes-Risk (`SignalP` 6.0-style) Posterior-Viterbi decoder over the
-/// canonical 13-state semi-Markov `D_min` grammar using `ln(max(p, 1e-30))` scores.
-pub fn crf_posterior_viterbi_canon13(
-    posteriors_13: &[[f32; S_CANON]],
+fn build_expanded_crf_automaton(
+    grammar: &PvTopoGrammar,
+    min_tm_duration_aa: usize,
+) -> Result<SparseAutomaton, PvTopoError> {
+    build_expanded_semimarkov_automaton(
+        &SemiMarkovGrammarSpec {
+            num_base: S_LATENT,
+            alpha_in: ALPHA_IN_TO_OUT,
+            alpha_out: ALPHA_OUT_TO_IN,
+            start_mask: grammar.legal_start_mask,
+            end_mask: grammar.legal_end_mask,
+            next_masks: &grammar.next_state_masks,
+        },
+        min_tm_duration_aa,
+    )
+}
+
+fn build_expanded_state18_automaton(
+    min_tm_duration_aa: usize,
+) -> Result<SparseAutomaton, PvTopoError> {
+    build_expanded_semimarkov_automaton(
+        &SemiMarkovGrammarSpec {
+            num_base: S_STATE18,
+            alpha_in: STATE18_ALPHA_IN_TO_OUT,
+            alpha_out: STATE18_ALPHA_OUT_TO_IN,
+            start_mask: STATE18_LEGAL_START_MASK,
+            end_mask: STATE18_LEGAL_END_MASK,
+            next_masks: &STATE18_NEXT_STATE_MASKS,
+        },
+        min_tm_duration_aa,
+    )
+}
+
+/// Surjectively collapses a 23-state [`LatentCrfState`] path onto canonical 13-state [`CrfState`].
+#[must_use]
+pub fn collapse_latent_path_to_canon13(path: &[LatentCrfState]) -> Vec<CrfState> {
+    path.iter().map(|&s| s.to_canon13()).collect()
+}
+
+/// Surjectively collapses a gauge-invariant 18-state [`State18`] path onto canonical 13-state [`CrfState`].
+#[must_use]
+pub fn collapse_state18_path_to_canon13(path: &[State18]) -> Vec<CrfState> {
+    path.iter().map(|&s| s.to_canon13()).collect()
+}
+
+/// Re-collapses `[L, 18]` posteriors onto canonical `[L, 13]` (`*_Body + *_CS -> *`) plus separate
+/// `[L, 5]` pinned `*_CS` posteriors (`INV-TOPO-V5-STATE18-CS-DECODE-4`).
+#[must_use]
+pub fn collapse_state18_marginals_to_canon13(
+    post18: &[[f32; S_STATE18]],
+) -> (Vec<[f32; S_CANON]>, Vec<[f32; S_CS]>) {
+    let mut c13 = vec![[0.0_f32; S_CANON]; post18.len()];
+    let mut cs5 = vec![[0.0_f32; S_CS]; post18.len()];
+    for ((dst13, dst5), src18) in c13.iter_mut().zip(&mut cs5).zip(post18) {
+        for (s18_idx, &p) in src18.iter().enumerate() {
+            dst13[STATE18_TO_CANON13[s18_idx].index()] += p;
+        }
+        for (cs_k, &s18_idx) in STATE18_CS_INDICES.iter().enumerate() {
+            dst5[cs_k] = src18[s18_idx];
+        }
+    }
+    (c13, cs5)
+}
+
+/// Gauge-invariant 18-state `*_CS`-preserving semi-Markov Posterior-Viterbi decoder returning
+/// `(canon13_path, state18_path)` (`INV-TOPO-V5-STATE18-CS-DECODE-4`).
+pub fn crf_posterior_viterbi_state18(
+    posteriors_18: &[[f32; S_STATE18]],
     min_tm_duration_aa: usize,
     scratch: &mut CrfScratch,
-) -> Result<Vec<CrfState>, PvTopoError> {
-    let seq_len = posteriors_13.len();
+) -> Result<(Vec<CrfState>, Vec<State18>), PvTopoError> {
+    let seq_len = posteriors_18.len();
     if seq_len == 0 {
         return Err(PvTopoError::EmptySequence);
     }
 
-    let auto = build_expanded_canon13_automaton(min_tm_duration_aa)?;
+    let auto = build_expanded_state18_automaton(min_tm_duration_aa)?;
     let n_st = auto.num_states;
     scratch.backpointers.clear();
     scratch.backpointers.resize(seq_len * n_st, 0u8);
@@ -382,24 +454,35 @@ pub fn crf_posterior_viterbi_canon13(
         if auto.start_allowed[e] {
             let b = usize::from(auto.base_of[e]);
             valid[e] = true;
-            score[e] = posteriors_13[0][b].max(POSTERIOR_LOG_FLOOR_F32).ln();
+            score[e] = posteriors_18[0][b].max(POSTERIOR_LOG_FLOOR_F32).ln();
         }
     }
 
-    for (t, post_t) in posteriors_13.iter().enumerate().skip(1) {
+    for (t, post_t) in posteriors_18.iter().enumerate().skip(1) {
         let mut next_valid = [false; MAX_CLASS_STATES];
         let mut next_score = [NEG_INF_F32; MAX_CLASS_STATES];
         let bp_row = &mut scratch.backpointers[t * n_st..(t + 1) * n_st];
+        let mut log_p = [0.0_f32; S_STATE18];
+        for s in 0..S_STATE18 {
+            log_p[s] = post_t[s].max(POSTERIOR_LOG_FLOOR_F32).ln();
+        }
 
         for v in 0..n_st {
-            let bv = usize::from(auto.base_of[v]);
-            let e_v = post_t[bv].max(POSTERIOR_LOG_FLOOR_F32).ln();
+            let e_v = log_p[usize::from(auto.base_of[v])];
+            let inc = auto.incoming(v);
+            if inc.len() == 1 {
+                let u = usize::from(inc[0]);
+                if valid[u] {
+                    next_valid[v] = true;
+                    next_score[v] = score[u] + e_v;
+                    bp_row[v] = inc[0];
+                }
+                continue;
+            }
             let mut best = NEG_INF_F32;
             let mut best_u = 0u8;
             let mut any = false;
-            let s0 = usize::from(auto.in_offsets[v]);
-            let s1 = usize::from(auto.in_offsets[v + 1]);
-            for &u_u8 in &auto.in_src[s0..s1] {
+            for &u_u8 in inc {
                 let u = usize::from(u_u8);
                 if valid[u] {
                     let cand = score[u] + e_v;
@@ -433,15 +516,17 @@ pub fn crf_posterior_viterbi_canon13(
         return Err(PvTopoError::NoLegalCrfPath);
     };
 
-    let mut path = vec![CrfState::Inside; seq_len];
+    let mut path18 = vec![State18::Inside; seq_len];
+    let mut path13 = vec![CrfState::Inside; seq_len];
     for t in (0..seq_len).rev() {
-        let base = auto.base_of[curr];
-        path[t] = CrfState::from_u8(base).ok_or(PvTopoError::NoLegalCrfPath)?;
+        let s18 = State18::from_u8(auto.base_of[curr]).ok_or(PvTopoError::NoLegalCrfPath)?;
+        path18[t] = s18;
+        path13[t] = s18.to_canon13();
         if t > 0 {
             curr = usize::from(scratch.backpointers[t * n_st + curr]);
         }
     }
-    Ok(path)
+    Ok((path13, path18))
 }
 
 /// Exact unscaled 23-state first-order (`D = 1`) Viterbi decoding.
@@ -458,19 +543,35 @@ pub fn crf_viterbi_decode(
     )
 }
 
-/// Exact unscaled duration-tied 23-state semi-Markov CRF Viterbi decoding strictly enforcing
-/// `(legal_start_mask, legal_end_mask, next_state_masks, min_tm_duration_aa)`.
+/// Exact unscaled duration-tied 23-state semi-Markov CRF Viterbi decoding.
 pub fn crf_viterbi_decode_lattice(
     emissions: &[[f32; S_LATENT]],
     lattice: &CrfLattice<'_>,
     scratch: &mut CrfScratch,
 ) -> Result<Vec<LatentCrfState>, PvTopoError> {
-    let seq_len = emissions.len();
-    if seq_len == 0 {
+    if emissions.is_empty() {
         return Err(PvTopoError::EmptySequence);
     }
-
     let auto = build_expanded_crf_automaton(lattice.grammar, lattice.min_tm_duration_aa)?;
+    crf_viterbi_decode_with_auto(emissions, lattice.potentials, &auto, scratch)
+}
+
+pub(crate) fn crf_viterbi_decode_hoisted(
+    emissions: &[[f32; S_LATENT]],
+    potentials: CrfPotentials<'_>,
+    hoisted: &HoistedCrfAutomata,
+    scratch: &mut CrfScratch,
+) -> Result<Vec<LatentCrfState>, PvTopoError> {
+    crf_viterbi_decode_with_auto(emissions, potentials, &hoisted.expanded, scratch)
+}
+
+fn crf_viterbi_decode_with_auto(
+    emissions: &[[f32; S_LATENT]],
+    potentials: CrfPotentials<'_>,
+    auto: &SparseAutomaton,
+    scratch: &mut CrfScratch,
+) -> Result<Vec<LatentCrfState>, PvTopoError> {
+    let seq_len = emissions.len();
     let n_st = auto.num_states;
     scratch.backpointers.clear();
     scratch.backpointers.resize(seq_len * n_st, 0u8);
@@ -481,7 +582,7 @@ pub fn crf_viterbi_decode_lattice(
         if auto.start_allowed[e] {
             let b = usize::from(auto.base_of[e]);
             valid[e] = true;
-            score[e] = lattice.potentials.start[b] + emissions[0][b];
+            score[e] = potentials.start[b] + emissions[0][b];
         }
     }
 
@@ -499,7 +600,7 @@ pub fn crf_viterbi_decode_lattice(
                 if valid[u] {
                     let bu = usize::from(auto.base_of[u]);
                     next_valid[v] = true;
-                    next_score[v] = score[u] + lattice.potentials.transitions[bu][bv] + e_v;
+                    next_score[v] = score[u] + potentials.transitions[bu][bv] + e_v;
                     bp_row[v] = inc[0];
                 }
                 continue;
@@ -511,7 +612,7 @@ pub fn crf_viterbi_decode_lattice(
                 let u = usize::from(u_u8);
                 if valid[u] {
                     let bu = usize::from(auto.base_of[u]);
-                    let cand = score[u] + lattice.potentials.transitions[bu][bv] + e_v;
+                    let cand = score[u] + potentials.transitions[bu][bv] + e_v;
                     if !any || cand > best_val {
                         best_val = cand;
                         best_u = u_u8;
@@ -533,7 +634,7 @@ pub fn crf_viterbi_decode_lattice(
     for e in 0..n_st {
         if valid[e] && auto.end_allowed[e] {
             let b = usize::from(auto.base_of[e]);
-            let cand = score[e] + lattice.potentials.end[b];
+            let cand = score[e] + potentials.end[b];
             if !any_end || cand > best_end_score {
                 best_end_score = cand;
                 best_end_state = e;
@@ -590,7 +691,9 @@ impl ScaledPotentials {
     ) -> Result<Self, PvTopoError> {
         if !temperature.is_finite() || temperature <= 0.0 {
             return Err(PvTopoError::InvalidTemperature {
+                table: TemperatureTableKind::Crf,
                 regime_idx: 0,
+                class_idx: 0,
                 value: temperature,
             });
         }
@@ -689,15 +792,16 @@ fn crf_forward_pass_expanded(
     Ok(lse_slice(&cand[..n_end]))
 }
 
-/// Collapses expanded 23-state Forward-Backward joint posteriors directly onto the canonical
-/// 13-state [`CrfState`] probability simplex matching `collapse_marginals_to_canon13`.
-fn collapse_joint_posterior_row_to_canon13(
+/// Accumulates expanded 23-state Forward-Backward joint posteriors directly onto the gauge-invariant
+/// 18-state [`State18`] simplex (`INV-TOPO-V5-STATE18-CS-DECODE-4`).
+fn accumulate_joint_posterior_row_to_state18(
     alpha_row: &[f32],
     alpha_v: &[u8],
     beta_row: &[f32],
     beta_v: &[bool],
     auto: &SparseAutomaton,
-) -> [f32; S_CANON] {
+    dst_row: &mut [f32; S_STATE18],
+) {
     let n_st = auto.num_states;
     let mut joint = [NEG_INF_F32; MAX_CLASS_STATES];
     let mut st_v = [false; MAX_CLASS_STATES];
@@ -714,7 +818,6 @@ fn collapse_joint_posterior_row_to_canon13(
             any_st = true;
         }
     }
-    let mut out = [0.0_f32; S_CANON];
     if any_st {
         let mut weights = [0.0_f32; MAX_CLASS_STATES];
         let mut w_sum = 0.0_f32;
@@ -728,49 +831,38 @@ fn collapse_joint_posterior_row_to_canon13(
         let inv_sum = 1.0_f32 / w_sum.max(EXP_SUM_FLOOR);
         for e in 0..n_st {
             if st_v[e] {
-                let canon_idx = LATENT23_TO_CANON13[usize::from(auto.base_of[e])].index();
-                out[canon_idx] += weights[e] * inv_sum;
+                let s18_idx = LATENT23_TO_STATE18[usize::from(auto.base_of[e])].index();
+                dst_row[s18_idx] += weights[e] * inv_sum;
             }
         }
     }
-    out
 }
 
-/// Exact temperature-scaled first-order (`D = 1`) 23-state Forward-Backward returning collapsed
-/// canonical `[L * 13]` marginals and `log_z`.
-pub fn crf_forward_backward(
+/// Zero-allocation hoisted Forward-Backward accumulating gauge-invariant `[L, 18]` posteriors
+/// into `post18_acc` and returning `log_z`.
+pub(crate) fn crf_forward_backward_state18_accumulate_hoisted(
     emissions: &[[f32; S_LATENT]],
     potentials: CrfPotentials<'_>,
-    grammar: &PvTopoGrammar,
+    hoisted: &HoistedCrfAutomata,
     temperature: f32,
     scratch: &mut CrfScratch,
-) -> Result<(Vec<[f32; S_CANON]>, f32), PvTopoError> {
-    crf_forward_backward_lattice(
-        emissions,
-        &CrfLattice::first_order(potentials, grammar),
-        temperature,
-        scratch,
-    )
+    post18_acc: &mut [[f32; S_STATE18]],
+) -> Result<f32, PvTopoError> {
+    let scaled = ScaledPotentials::from_potentials(potentials, temperature)?;
+    crf_fb_state18_accumulate_with_auto(emissions, &scaled, &hoisted.expanded, scratch, post18_acc)
 }
 
-/// Exact temperature-scaled duration-tied 23-state semi-Markov Forward-Backward returning
-/// collapsed canonical `[L * 13]` marginals and `log_z`. Scales ALL potentials uniformly by `1.0 / T`.
-pub fn crf_forward_backward_lattice(
+fn crf_fb_state18_accumulate_with_auto(
     emissions: &[[f32; S_LATENT]],
-    lattice: &CrfLattice<'_>,
-    temperature: f32,
+    scaled: &ScaledPotentials,
+    auto: &SparseAutomaton,
     scratch: &mut CrfScratch,
-) -> Result<(Vec<[f32; S_CANON]>, f32), PvTopoError> {
+    post18_acc: &mut [[f32; S_STATE18]],
+) -> Result<f32, PvTopoError> {
     let seq_len = emissions.len();
-    if seq_len == 0 {
-        return Err(PvTopoError::EmptySequence);
-    }
-    let scaled = ScaledPotentials::from_potentials(lattice.potentials, temperature)?;
-    let auto = build_expanded_crf_automaton(lattice.grammar, lattice.min_tm_duration_aa)?;
     let n_st = auto.num_states;
-    let log_z = crf_forward_pass_expanded(emissions, &scaled, &auto, scratch)?;
+    let log_z = crf_forward_pass_expanded(emissions, scaled, auto, scratch)?;
 
-    let mut posteriors = vec![[0.0_f32; S_CANON]; seq_len];
     let mut beta_next = [0.0_f32; MAX_CLASS_STATES];
     let mut beta_next_v = [false; MAX_CLASS_STATES];
     let mut cand = [0.0_f32; MAX_CLASS_STATES];
@@ -825,18 +917,69 @@ pub fn crf_forward_backward_lattice(
         }
 
         let row_off = t * n_st;
-        posteriors[t] = collapse_joint_posterior_row_to_canon13(
+        accumulate_joint_posterior_row_to_state18(
             &scratch.alpha[row_off..row_off + n_st],
             &scratch.alpha_valid[row_off..row_off + n_st],
             &beta_cur[..n_st],
             &beta_cur_v[..n_st],
-            &auto,
+            auto,
+            &mut post18_acc[t],
         );
         beta_next = beta_cur;
         beta_next_v = beta_cur_v;
     }
 
-    Ok((posteriors, log_z))
+    Ok(log_z)
+}
+
+/// Exact temperature-scaled duration-tied 23-state semi-Markov Forward-Backward returning
+/// gauge-invariant `[L, 18]` (`*_CS`-preserving) marginals and `log_z`.
+pub fn crf_forward_backward_state18_lattice(
+    emissions: &[[f32; S_LATENT]],
+    lattice: &CrfLattice<'_>,
+    temperature: f32,
+    scratch: &mut CrfScratch,
+) -> Result<(Vec<[f32; S_STATE18]>, f32), PvTopoError> {
+    if emissions.is_empty() {
+        return Err(PvTopoError::EmptySequence);
+    }
+    let scaled = ScaledPotentials::from_potentials(lattice.potentials, temperature)?;
+    let auto = build_expanded_crf_automaton(lattice.grammar, lattice.min_tm_duration_aa)?;
+    let mut post18 = vec![[0.0_f32; S_STATE18]; emissions.len()];
+    let log_z =
+        crf_fb_state18_accumulate_with_auto(emissions, &scaled, &auto, scratch, &mut post18)?;
+    Ok((post18, log_z))
+}
+
+/// Exact temperature-scaled first-order (`D = 1`) 23-state Forward-Backward returning collapsed
+/// canonical `[L, 13]` marginals and `log_z`.
+pub fn crf_forward_backward(
+    emissions: &[[f32; S_LATENT]],
+    potentials: CrfPotentials<'_>,
+    grammar: &PvTopoGrammar,
+    temperature: f32,
+    scratch: &mut CrfScratch,
+) -> Result<(Vec<[f32; S_CANON]>, f32), PvTopoError> {
+    crf_forward_backward_lattice(
+        emissions,
+        &CrfLattice::first_order(potentials, grammar),
+        temperature,
+        scratch,
+    )
+}
+
+/// Exact temperature-scaled duration-tied 23-state semi-Markov Forward-Backward returning
+/// collapsed canonical `[L, 13]` marginals and `log_z`.
+pub fn crf_forward_backward_lattice(
+    emissions: &[[f32; S_LATENT]],
+    lattice: &CrfLattice<'_>,
+    temperature: f32,
+    scratch: &mut CrfScratch,
+) -> Result<(Vec<[f32; S_CANON]>, f32), PvTopoError> {
+    let (post18, log_z) =
+        crf_forward_backward_state18_lattice(emissions, lattice, temperature, scratch)?;
+    let (c13, _) = collapse_state18_marginals_to_canon13(&post18);
+    Ok((c13, log_z))
 }
 
 /// Stack-only forward log-partition over an arbitrary small `SparseAutomaton` (`O(1)` memory).
@@ -979,11 +1122,6 @@ fn build_subset_automaton(
 }
 
 fn build_alpha_tm_product_automaton(grammar: &PvTopoGrammar, d: usize) -> SparseAutomaton {
-    // Exact mirror of crf.py::_build_class_automaton_spec for 23-state AlphaTm:
-    // 0..17: pre_alpha_bases = [0, 1, 8, 9, ..., 22]
-    // 17..17+d: tm_a steps (base = 4)
-    // 17+d..17+2*d: tm_b steps (base = 5)
-    // 17+2*d: post0 (base = 0), 18+2*d: post1 (base = 1)
     const PRE_BASES: [usize; 17] = [
         0, 1, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22,
     ];
@@ -1064,10 +1202,6 @@ fn build_alpha_tm_product_automaton(grammar: &PvTopoGrammar, d: usize) -> Sparse
 }
 
 fn build_beta_omp_product_automaton(grammar: &PvTopoGrammar) -> SparseAutomaton {
-    // Exact mirror of crf.py::_build_class_automaton_spec for 23-state BetaOmp:
-    // 0..6: pre_beta_bases = [2, 3, 8, 9, 10, 11]
-    // 6: beta_a (6), 7: beta_b (7)
-    // 8: post_peri (2), 9: post_out (3)
     const PRE_BASES: [usize; 6] = [2, 3, 8, 9, 10, 11];
     const N_PRE: usize = PRE_BASES.len();
     const LOC_B_IN: usize = N_PRE;
@@ -1126,28 +1260,14 @@ fn build_beta_omp_product_automaton(grammar: &PvTopoGrammar) -> SparseAutomaton 
     SparseAutomaton::from_edge_list(NUM, base_of, start_allowed, end_allowed, &edges[..n_edges])
 }
 
-/// Computes exact per-class constrained forward log-partitions `log Z_class[0..8]` (indexed by
-/// [`TopoProteinClass`] discriminant `0..8`) using zero-heap stack-allocated forward vectors.
-///
-/// Fails closed with [`PvTopoError::InvalidGrammarMask`] if `grammar` is not a graph-disjoint
-/// subgraph of [`PvTopoGrammar::CANONICAL`], guaranteeing `LSE(log Z_c) == log Z_all`.
-pub fn crf_class_log_partitions(
+fn class_log_partitions_with_hoisted(
     emissions: &[[f32; S_LATENT]],
-    lattice: &CrfLattice<'_>,
+    potentials: CrfPotentials<'_>,
+    grammar: &PvTopoGrammar,
+    hoisted: &HoistedCrfAutomata,
     temperature: f32,
 ) -> Result<([f32; NUM_CLASSES], [bool; NUM_CLASSES]), PvTopoError> {
-    if emissions.is_empty() {
-        return Err(PvTopoError::EmptySequence);
-    }
-    if !lattice.grammar.is_canonical_subgraph() {
-        return Err(PvTopoError::InvalidGrammarMask(
-            "crf_class_posteriors requires a graph-disjoint subgraph of PvTopoGrammar::CANONICAL",
-        ));
-    }
-    let d = validate_min_tm_duration(lattice.min_tm_duration_aa)?;
-    let scaled = ScaledPotentials::from_potentials(lattice.potentials, temperature)?;
-    let g = lattice.grammar;
-
+    let scaled = ScaledPotentials::from_potentials(potentials, temperature)?;
     let mut log_z = [NEG_INF_F32; NUM_CLASSES];
     let mut valid = [false; NUM_CLASSES];
 
@@ -1160,55 +1280,35 @@ pub fn crf_class_log_partitions(
 
     store(
         TopoProteinClass::Globular,
-        compute_globular_log_z(emissions, &scaled, g),
+        compute_globular_log_z(emissions, &scaled, grammar),
     );
     store(
         TopoProteinClass::SecSpi,
-        forward_log_partition_stack(
-            emissions,
-            &scaled,
-            &build_subset_automaton(g, &[8, 9, 10, 11, 1, 2], 8),
-        ),
+        forward_log_partition_stack(emissions, &scaled, &hoisted.sec_spi),
     );
     store(
         TopoProteinClass::SecSpii,
-        forward_log_partition_stack(
-            emissions,
-            &scaled,
-            &build_subset_automaton(g, &[12, 13, 14, 1], 12),
-        ),
+        forward_log_partition_stack(emissions, &scaled, &hoisted.sec_spii),
     );
     store(
         TopoProteinClass::Tat,
-        forward_log_partition_stack(
-            emissions,
-            &scaled,
-            &build_subset_automaton(g, &[15, 16, 17, 18, 1], 15),
-        ),
+        forward_log_partition_stack(emissions, &scaled, &hoisted.tat),
     );
     store(
         TopoProteinClass::Mtp,
-        forward_log_partition_stack(
-            emissions,
-            &scaled,
-            &build_subset_automaton(g, &[19, 20, 0, 1], 19),
-        ),
+        forward_log_partition_stack(emissions, &scaled, &hoisted.mtp),
     );
     store(
         TopoProteinClass::Ctp,
-        forward_log_partition_stack(
-            emissions,
-            &scaled,
-            &build_subset_automaton(g, &[21, 22, 0, 1], 21),
-        ),
+        forward_log_partition_stack(emissions, &scaled, &hoisted.ctp),
     );
     store(
         TopoProteinClass::AlphaTm,
-        forward_log_partition_stack(emissions, &scaled, &build_alpha_tm_product_automaton(g, d)),
+        forward_log_partition_stack(emissions, &scaled, &hoisted.alpha_tm),
     );
     store(
         TopoProteinClass::BetaOmp,
-        forward_log_partition_stack(emissions, &scaled, &build_beta_omp_product_automaton(g)),
+        forward_log_partition_stack(emissions, &scaled, &hoisted.beta_omp),
     );
 
     if !valid.iter().any(|&v| v) {
@@ -1217,15 +1317,10 @@ pub fn crf_class_log_partitions(
     Ok((log_z, valid))
 }
 
-/// Computes exact calibrated sequence-level class posteriors
-/// `P(class | x) = exp(log Z_class(x) - log Z_all(x))` across all 8 [`TopoProteinClass`] variants
-/// (`sum == 1.0`, zero heap allocation, fails closed on non-canonical grammars).
-pub fn crf_class_posteriors(
-    emissions: &[[f32; S_LATENT]],
-    lattice: &CrfLattice<'_>,
-    temperature: f32,
+fn normalize_class_log_partitions(
+    log_z: [f32; NUM_CLASSES],
+    valid: [bool; NUM_CLASSES],
 ) -> Result<[f32; NUM_CLASSES], PvTopoError> {
-    let (log_z, valid) = crf_class_log_partitions(emissions, lattice, temperature)?;
     let mut max_v = NEG_INF_F32;
     let mut any = false;
     for c in 0..NUM_CLASSES {
@@ -1256,7 +1351,49 @@ pub fn crf_class_posteriors(
     Ok(probs)
 }
 
-/// Extracts contiguous 1-based closed membrane spans from a decoded canonical CRF state path.
+pub(crate) fn crf_class_posteriors_hoisted(
+    emissions: &[[f32; S_LATENT]],
+    potentials: CrfPotentials<'_>,
+    grammar: &PvTopoGrammar,
+    hoisted: &HoistedCrfAutomata,
+    temperature: f32,
+) -> Result<[f32; NUM_CLASSES], PvTopoError> {
+    let (log_z, valid) =
+        class_log_partitions_with_hoisted(emissions, potentials, grammar, hoisted, temperature)?;
+    normalize_class_log_partitions(log_z, valid)
+}
+
+/// Computes exact per-class constrained forward log-partitions `log Z_class[0..8]` (indexed by
+/// [`TopoProteinClass`] discriminant `0..8`) using zero-heap stack-allocated forward vectors.
+pub fn crf_class_log_partitions(
+    emissions: &[[f32; S_LATENT]],
+    lattice: &CrfLattice<'_>,
+    temperature: f32,
+) -> Result<([f32; NUM_CLASSES], [bool; NUM_CLASSES]), PvTopoError> {
+    if emissions.is_empty() {
+        return Err(PvTopoError::EmptySequence);
+    }
+    let hoisted = HoistedCrfAutomata::build(lattice.grammar, lattice.min_tm_duration_aa)?;
+    class_log_partitions_with_hoisted(
+        emissions,
+        lattice.potentials,
+        lattice.grammar,
+        &hoisted,
+        temperature,
+    )
+}
+
+/// Computes exact calibrated sequence-level class posteriors
+/// `P(class | x) = exp(log Z_class(x) - log Z_all(x))` across all 8 [`TopoProteinClass`] variants.
+pub fn crf_class_posteriors(
+    emissions: &[[f32; S_LATENT]],
+    lattice: &CrfLattice<'_>,
+    temperature: f32,
+) -> Result<[f32; NUM_CLASSES], PvTopoError> {
+    let (log_z, valid) = crf_class_log_partitions(emissions, lattice, temperature)?;
+    normalize_class_log_partitions(log_z, valid)
+}
+
 fn extract_membrane_spans<F>(path: &[CrfState], extract_orient: F) -> Vec<PvTopoSpan>
 where
     F: Fn(CrfState) -> Option<MembraneCrossingOrientation>,

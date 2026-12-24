@@ -669,7 +669,7 @@ fn rm168_cli_audit_mutations_and_mutations_file() {
 }
 
 fn write_test_cli_synthetic_models(dir: &std::path::Path) -> (PathBuf, PathBuf) {
-    use pvault_core::biophysics::pvtopo::build_synthetic_pvtopo04_buf;
+    use pvault_core::biophysics::pvtopo::build_synthetic_pvtopo05_buf;
     use pvault_core::biophysics::pvvep::{SyntheticPvvep08Spec, build_synthetic_pvvep08_buf};
     use pvault_query::service::{CANONICAL_TOPO_MODEL_FILENAME, CANONICAL_VEP_MODEL_FILENAME};
 
@@ -680,7 +680,7 @@ fn write_test_cli_synthetic_models(dir: &std::path::Path) -> (PathBuf, PathBuf) 
     std::fs::write(&vep_path, vep_buf.as_bytes()).expect("write synthetic pvvep08");
     let topo_path = models_dir.join(CANONICAL_TOPO_MODEL_FILENAME);
     let topo_buf =
-        build_synthetic_pvtopo04_buf(1, 32, 1, &[1], [1.0; 4]).expect("build synthetic pvtopo04");
+        build_synthetic_pvtopo05_buf(1, 32, 1, &[1], [1.0; 4]).expect("build synthetic pvtopo05");
     std::fs::write(&topo_path, topo_buf.as_bytes()).expect("write synthetic pvtopo04");
     (vep_path, topo_path)
 }
@@ -846,7 +846,7 @@ fn rm176_cli_audit_disabled_flag_and_canonical_dual_models_load() {
     ));
     assert!(matches!(
         svc_loaded.topo_status(),
-        TopoRuntimeStatus::Loaded(d) if d.format == "PVTOPO04"
+        TopoRuntimeStatus::Loaded(d) if d.format == "PVTOPO05"
     ));
     let ov = svc_loaded.vault_overview();
     assert!(

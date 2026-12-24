@@ -3263,7 +3263,7 @@ mod tests {
             "3-member vault cluster must populate 22-ch Ekeberg MSA columns for PVTOPO01"
         );
         let topo_buf =
-            pvault_core::biophysics::pvtopo::build_synthetic_pvtopo04_buf(1, 32, 1, &[1], [1.0; 4])
+            pvault_core::biophysics::pvtopo::build_synthetic_pvtopo05_buf(1, 32, 1, &[1], [1.0; 4])
                 .expect("synthetic pvtopo");
         let topo_path = dir.path().join("tiny.pvtopo");
         std::fs::write(&topo_path, topo_buf.as_bytes()).expect("write topo");

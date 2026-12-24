@@ -380,7 +380,7 @@ impl MappedPvTopoModel {
         TopoModelDescriptor {
             filename: self.filename.clone(),
             file_bytes: self.file_bytes,
-            format: "PVTOPO04".to_owned(),
+            format: "PVTOPO05".to_owned(),
             version: cfg.format_version,
             arch: cfg.arch_id.as_str().to_owned(),
             input_dim: u16::try_from(cfg.input_dim).unwrap_or(u16::MAX),
@@ -1382,13 +1382,13 @@ pub fn extract_pvtopo_afdb_3d_features<S: VaultStorage>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pvault_core::biophysics::pvtopo::build_synthetic_pvtopo04_buf;
+    use pvault_core::biophysics::pvtopo::build_synthetic_pvtopo05_buf;
 
     fn write_synthetic_pvtopo(path: &Path) {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).expect("create parent dirs");
         }
-        let buf = build_synthetic_pvtopo04_buf(2, 32, 2, &[1, 2], [1.0; 4])
+        let buf = build_synthetic_pvtopo05_buf(2, 32, 2, &[1, 2], [1.0; 4])
             .expect("build synthetic pvtopo");
         std::fs::write(path, buf.as_bytes()).expect("write synthetic pvtopo");
     }
@@ -1487,8 +1487,8 @@ mod tests {
         assert_eq!(model.source_path(), probes[1].as_path());
         assert!(loaded.status.is_loaded());
         let desc = loaded.status.descriptor().expect("descriptor");
-        assert_eq!(desc.format, "PVTOPO04");
-        assert_eq!(desc.arch, "A1V2");
+        assert_eq!(desc.format, "PVTOPO05");
+        assert_eq!(desc.arch, "A1V2Loc10");
         assert_eq!(desc.num_members, 2);
         assert_eq!(desc.num_states, 23);
 

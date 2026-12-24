@@ -1429,16 +1429,21 @@ fn bench_pv3dcof2(c: &mut Criterion) {
 fn bench_pvtopo_a1(c: &mut Criterion) {
     use pvault_core::biophysics::pvtopo::{
         LineageTax6, PVTOPO_MSA_CHANNELS, PVTOPO_STRUCT_3D_CHANNELS, PvTopo3dInput, PvTopoInput,
-        PvTopoMsaInput, PvTopoScratch, build_synthetic_pvtopo04_buf, infer_pvtopo,
+        PvTopoMsaInput, PvTopoScratch, SyntheticPvTopo05Spec, build_synthetic_pvtopo05_from_spec,
+        infer_pvtopo,
     };
 
     let mut group = c.benchmark_group("pvtopo_a1");
     let dilations = [1u16, 2, 4, 8, 16, 32];
-    let temps = [0.9728_f32, 0.9528, 0.8674, 0.8638];
-    let buf_k1 = build_synthetic_pvtopo04_buf(1, 128, 6, &dilations, temps)
-        .expect("build synthetic K=1 PVTOPO04");
-    let buf_k5 = build_synthetic_pvtopo04_buf(5, 128, 6, &dilations, temps)
-        .expect("build synthetic K=5 PVTOPO04");
+    let temps = [1.1356_f32, 1.1536, 1.1536, 1.1598];
+    let mut spec_k1 = SyntheticPvTopo05Spec::canonical(1, 128, 6, &dilations, temps);
+    spec_k1.loc_head_bottleneck = 64;
+    let mut spec_k5 = SyntheticPvTopo05Spec::canonical(5, 128, 6, &dilations, temps);
+    spec_k5.loc_head_bottleneck = 64;
+    let buf_k1 =
+        build_synthetic_pvtopo05_from_spec(&spec_k1).expect("build synthetic K=1 PVTOPO05");
+    let buf_k5 =
+        build_synthetic_pvtopo05_from_spec(&spec_k5).expect("build synthetic K=5 PVTOPO05");
     let view_k1 = buf_k1.as_view().expect("view K=1");
     let view_k5 = buf_k5.as_view().expect("view K=5");
 

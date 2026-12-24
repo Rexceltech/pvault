@@ -652,11 +652,11 @@ pub(super) fn write_tiny_pvvep07_model(
 pub(super) fn write_tiny_pvtopo01_model(
     dir: &std::path::Path,
 ) -> Arc<pvault_query::service::MappedPvTopoModel> {
-    use pvault_core::biophysics::pvtopo::build_synthetic_pvtopo04_buf;
+    use pvault_core::biophysics::pvtopo::build_synthetic_pvtopo05_buf;
     let models_dir = dir.join("models");
     std::fs::create_dir_all(&models_dir).expect("mkdir models");
     let buf =
-        build_synthetic_pvtopo04_buf(1, 32, 1, &[1], [1.0; 4]).expect("build synthetic pvtopo04");
+        build_synthetic_pvtopo05_buf(1, 32, 1, &[1], [1.0; 4]).expect("build synthetic pvtopo05");
     let path = models_dir.join(pvault_query::service::CANONICAL_TOPO_MODEL_FILENAME);
     std::fs::write(&path, buf.as_bytes()).expect("write synthetic pvtopo04");
     Arc::new(
