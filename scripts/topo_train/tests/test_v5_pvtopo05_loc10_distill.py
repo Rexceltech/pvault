@@ -1252,6 +1252,59 @@ class TestV5Pvtopo05Loc10AndDistill(unittest.TestCase):
         is_ex_lc, _ = excl.is_excluded(dummy_ref, low_cplx)
         self.assertFalse(is_ex_lc)
 
+        # (d) Realistic Swiss-Prot AA frequency 3,144-aa HTT_HUMAN-scale holdout:
+        #     unrelated 400-aa and 800-aa chains must experience ~0% false exclusion!
+        sprot_freqs = np.asarray(
+            [
+                0.0825,  # A
+                0.0138,  # C
+                0.0546,  # D
+                0.0672,  # E
+                0.0386,  # F
+                0.0707,  # G
+                0.0227,  # H
+                0.0591,  # I
+                0.0580,  # K
+                0.0965,  # L
+                0.0241,  # M
+                0.0406,  # N
+                0.0474,  # P
+                0.0393,  # Q
+                0.0553,  # R
+                0.0664,  # S
+                0.0535,  # T
+                0.0686,  # V
+                0.0110,  # W
+                0.0292,  # Y
+            ],
+            dtype=np.float64,
+        )
+        sprot_freqs /= sprot_freqs.sum()
+        rng_htt = np.random.default_rng(42858)
+        htt_mock = rng_htt.choice(20, size=3144, p=sprot_freqs).astype(np.uint8)
+        excl_htt = FoldExclusionFilter.from_refs_and_sequences(0, [], [htt_mock])
+        fp_400 = sum(
+            1
+            for _ in range(50)
+            if excl_htt.is_excluded(
+                dummy_ref, rng_htt.choice(20, size=400, p=sprot_freqs).astype(np.uint8)
+            )[0]
+        )
+        fp_800 = sum(
+            1
+            for _ in range(50)
+            if excl_htt.is_excluded(
+                dummy_ref, rng_htt.choice(20, size=800, p=sprot_freqs).astype(np.uint8)
+            )[0]
+        )
+        self.assertLessEqual(fp_400, 1, f"Excessive false exclusion on L=400 vs 3144-aa: {fp_400}/50")
+        self.assertLessEqual(fp_800, 1, f"Excessive false exclusion on L=800 vs 3144-aa: {fp_800}/50")
+        # True 45%-ID ortholog of a 200-aa segment of HTT_HUMAN MUST still be excluded!
+        htt_orth = htt_mock[500:700].copy()
+        for pos in range(0, 200, 10):
+            htt_orth[pos : pos + 5] = rng_htt.choice(20, size=5, p=sprot_freqs).astype(np.uint8)
+        self.assertTrue(excl_htt.is_excluded(dummy_ref, htt_orth)[0])
+
 
 if __name__ == "__main__":
     unittest.main()

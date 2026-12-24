@@ -86,10 +86,51 @@ _AA_CHAR_TO_U8: dict[str, int] = {ch: idx for idx, ch in enumerate(_AA_ORDER)}
 _HYDROPHOBIC_RUN_AA = frozenset({AA_L, AA_I, AA_V, AA_A, AA_F, AA_M})
 _NTERM_HOMOLOGY_WINDOW_AA = 70
 _KMER_LEN = 5
-_KMER4_LEN = 4
-_NTERM_SHARED_KMER_CUTOFF = 3
-_FULL_SHARED_5MER_CUTOFF = 3
-_FULL_SHARED_4MER_CUTOFF = 8
+_SPACED_SEED_SPAN = 6  # PatternHunter weight-5 spaced seed 110111 (offsets 0,1,3,4,5)
+_SPACED_SEED_TAG = 1 << 22  # Disjoint bit namespace from 20^5 = 3_200_000 (< 2^22)
+_DIAG_BAND_FULL = 16
+_DIAG_WINDOW_FULL = 160
+_DIAG_BAND_NTERM = 8
+_NTERM_MIN_ALIGNED_AA = 15
+_FULL_MIN_ALIGNED_AA = 20
+_MIN_HOMOLOG_IDENTITY = 0.30
+_KA_UNGAPPED_LAMBDA = 0.318
+_KA_UNGAPPED_K = 0.134
+_KA_GAPPED_LAMBDA = 0.267
+_KA_GAPPED_K = 0.041
+_HOMOLOG_EVALUE_CUTOFF = 1.0e-3
+_BANDED_SW_HALF_WIDTH = 8
+_BANDED_SW_GAP_OPEN = 11
+_BANDED_SW_GAP_EXT = 1
+
+# Canonical NCBI BLOSUM62 matrix in ACDEFGHIKLMNPQRSTVWY order (20 x 20 int16).
+_BLOSUM62: npt.NDArray[np.int16] = np.asarray(
+    [
+        [4, 0, -2, -1, -2, 0, -2, -1, -1, -1, -1, -2, -1, -1, -1, 1, 0, 0, -3, -2],  # A
+        [0, 9, -3, -4, -2, -3, -3, -1, -3, -1, -1, -3, -3, -3, -3, -1, -1, -1, -2, -2],  # C
+        [-2, -3, 6, 2, -3, -1, -1, -3, -1, -4, -3, 1, -1, 0, -2, 0, -1, -3, -4, -3],  # D
+        [-1, -4, 2, 5, -3, -2, 0, -3, 1, -3, -2, 0, -1, 2, 0, 0, -1, -2, -3, -2],  # E
+        [-2, -2, -3, -3, 6, -3, -1, 0, -3, 0, 0, -3, -4, -3, -3, -2, -2, -1, 1, 3],  # F
+        [0, -3, -1, -2, -3, 6, -2, -4, -2, -4, -3, 0, -2, -2, -2, 0, -2, -3, -2, -3],  # G
+        [-2, -3, -1, 0, -1, -2, 8, -3, -1, -3, -2, 1, -2, 0, 0, -1, -2, -3, -2, 2],  # H
+        [-1, -1, -3, -3, 0, -4, -3, 4, -3, 2, 1, -3, -3, -3, -3, -2, -1, 3, -3, -1],  # I
+        [-1, -3, -1, 1, -3, -2, -1, -3, 5, -2, -1, 0, -1, 1, 2, 0, -1, -2, -3, -2],  # K
+        [-1, -1, -4, -3, 0, -4, -3, 2, -2, 4, 2, -3, -3, -2, -2, -2, -1, 1, -2, -1],  # L
+        [-1, -1, -3, -2, 0, -3, -2, 1, -1, 2, 5, -2, -2, 0, -1, -1, -1, 1, -1, -1],  # M
+        [-2, -3, 1, 0, -3, 0, 1, -3, 0, -3, -2, 6, -2, 0, 0, 1, 0, -3, -4, -2],  # N
+        [-1, -3, -1, -1, -4, -2, -2, -3, -1, -3, -2, -2, 7, -1, -2, -1, -1, -2, -4, -3],  # P
+        [-1, -3, 0, 2, -3, -2, 0, -3, 1, -2, 0, 0, -1, 5, 1, 0, -1, -2, -2, -1],  # Q
+        [-1, -3, -2, 0, -3, -2, 0, -3, 2, -2, -1, 0, -2, 1, 5, -1, -1, -3, -3, -2],  # R
+        [1, -1, 0, 0, -2, 0, -1, -2, 0, -2, -1, 1, -1, 0, -1, 4, 1, -2, -3, -2],  # S
+        [0, -1, -1, -1, -2, -2, -2, -1, -1, -1, -1, 0, -1, -1, -1, 1, 5, 0, -2, -2],  # T
+        [0, -1, -3, -2, -1, -3, -3, 3, -2, 1, 1, -3, -2, -2, -3, -2, 0, 4, -3, -1],  # V
+        [-3, -2, -4, -3, 1, -2, -2, -3, -3, -2, -1, -4, -4, -2, -3, -3, -2, -3, 11, 2],  # W
+        [-2, -2, -3, -2, 3, -3, 2, -1, -2, -1, -1, -2, -3, -1, -2, -2, -2, -1, 2, 7],  # Y
+    ],
+    dtype=np.int16,
+)
+_BLOSUM62_EXT: npt.NDArray[np.int16] = np.full((21, 21), -1, dtype=np.int16)
+_BLOSUM62_EXT[:20, :20] = _BLOSUM62
 
 
 def load_holdout_fasta_sequences(fasta_paths: Sequence[Path]) -> list[npt.NDArray[np.uint8]]:
@@ -128,56 +169,299 @@ def load_holdout_fasta_sequences(fasta_paths: Sequence[Path]) -> list[npt.NDArra
     return seqs
 
 
-def extract_high_complexity_kmers(
-    aa_u8: npt.NDArray[np.uint8],
-    *,
-    k: int,
-    max_len: int | None = None,
-) -> frozenset[int]:
-    """Extracts high-complexity k-mer integer codes filtering hydrophobic-only & homopolymer runs."""
-    seq = aa_u8[:max_len] if max_len is not None else aa_u8
-    n = int(seq.size)
-    if n < k:
-        return frozenset()
-    vals = [int(x) for x in seq.tolist()]
-    kmers: set[int] = set()
-    for i in range(n - k + 1):
-        w = vals[i : i + k]
-        # Filter non-canonical X, homopolymers, and pure hydrophobic {L,I,V,A,F,M} h-region runs.
-        if any(a >= 20 for a in w):
-            continue
-        if len(set(w)) <= 1:
-            continue
-        if all(a in _HYDROPHOBIC_RUN_AA for a in w):
-            continue
-        code = 0
-        for a in w:
-            code = code * 20 + a
-        kmers.add(code)
-    return frozenset(kmers)
-
-
 def extract_high_complexity_5mers(
     aa_u8: npt.NDArray[np.uint8],
     *,
     max_len: int | None = None,
 ) -> frozenset[int]:
-    """Extracts high-complexity 5-mer integer codes filtering hydrophobic-only & homopolymer runs."""
-    return extract_high_complexity_kmers(aa_u8, k=_KMER_LEN, max_len=max_len)
+    """Extracts high-complexity 5-mer integer codes filtering hydrophobic-only & low-complexity runs."""
+    seq = aa_u8[:max_len] if max_len is not None else aa_u8
+    n = int(seq.size)
+    if n < _KMER_LEN:
+        return frozenset()
+    vals = [int(x) for x in seq.tolist()]
+    kmers: set[int] = set()
+    for i in range(n - _KMER_LEN + 1):
+        w = vals[i : i + _KMER_LEN]
+        if any(a >= 20 for a in w):
+            continue
+        if len(set(w)) <= 2:
+            continue
+        if all(a in _HYDROPHOBIC_RUN_AA for a in w):
+            continue
+        kmers.add((((w[0] * 20 + w[1]) * 20 + w[2]) * 20 + w[3]) * 20 + w[4])
+    return frozenset(kmers)
+
+
+def _extract_positioned_weight5_seeds(
+    aa_u8: npt.NDArray[np.uint8],
+    *,
+    max_len: int | None = None,
+) -> list[tuple[int, int]]:
+    """Extracts (seed_code, pos) pairs for contiguous 11111 + spaced 110111 high-complexity weight-5 seeds."""
+    seq = aa_u8[:max_len] if max_len is not None else aa_u8
+    n = int(seq.size)
+    if n < _KMER_LEN:
+        return []
+    vals = [int(x) for x in seq.tolist()]
+    seeds: list[tuple[int, int]] = []
+    hydro = _HYDROPHOBIC_RUN_AA
+
+    for i in range(n - _KMER_LEN + 1):
+        a0, a1, a2, a3, a4 = vals[i], vals[i + 1], vals[i + 2], vals[i + 3], vals[i + 4]
+        if (
+            a0 < 20
+            and a1 < 20
+            and a2 < 20
+            and a3 < 20
+            and a4 < 20
+            and len({a0, a1, a2, a3, a4}) >= 3
+            and not (a0 in hydro and a1 in hydro and a2 in hydro and a3 in hydro and a4 in hydro)
+        ):
+            code = (((a0 * 20 + a1) * 20 + a2) * 20 + a3) * 20 + a4
+            seeds.append((code, i))
+        if i + _SPACED_SEED_SPAN <= n:
+            b3, b4, b5 = vals[i + 3], vals[i + 4], vals[i + 5]
+            if (
+                a0 < 20
+                and a1 < 20
+                and b3 < 20
+                and b4 < 20
+                and b5 < 20
+                and len({a0, a1, b3, b4, b5}) >= 3
+                and not (
+                    a0 in hydro and a1 in hydro and b3 in hydro and b4 in hydro and b5 in hydro
+                )
+            ):
+                scode = _SPACED_SEED_TAG | ((((a0 * 20 + a1) * 20 + b3) * 20 + b4) * 20 + b5)
+                seeds.append((scode, i))
+    return seeds
+
+
+def _ungapped_diag_best_local(
+    q_seq: npt.NDArray[np.uint8],
+    t_seq: npt.NDArray[np.uint8],
+    diag: int,
+) -> tuple[int, int, int]:
+    """Exact O(L) Kadane local BLOSUM62 max-scoring ungapped segment along diagonal diag = pos_q - pos_t."""
+    lq = int(q_seq.size)
+    lt = int(t_seq.size)
+    q_start = max(0, diag)
+    t_start = max(0, -diag)
+    span = min(lq - q_start, lt - t_start)
+    if span <= 0:
+        return 0, 0, 0
+    q_sl = q_seq[q_start : q_start + span]
+    t_sl = t_seq[t_start : t_start + span]
+    scores = _BLOSUM62_EXT[q_sl, t_sl]
+    eq = (q_sl == t_sl) & (q_sl < 20)
+
+    best_sc = 0
+    best_len = 0
+    best_id = 0
+    cur_sc = 0
+    cur_len = 0
+    cur_id = 0
+    for sc_v, eq_v in zip(scores.tolist(), eq.tolist(), strict=True):
+        if cur_sc + sc_v <= 0:
+            cur_sc = 0
+            cur_len = 0
+            cur_id = 0
+            continue
+        cur_sc += sc_v
+        cur_len += 1
+        if eq_v:
+            cur_id += 1
+        if cur_sc > best_sc:
+            best_sc = cur_sc
+            best_len = cur_len
+            best_id = cur_id
+    return best_sc, best_len, best_id
+
+
+def _banded_sw_local_verify(
+    q_seq: npt.NDArray[np.uint8],
+    t_seq: npt.NDArray[np.uint8],
+    diag: int,
+    anchor_q: int,
+    *,
+    min_aligned_aa: int,
+    min_score: float,
+    band_half: int = _BANDED_SW_HALF_WIDTH,
+) -> bool:
+    """Banded local affine-gap (-11/-1) BLOSUM62 Smith-Waterman verification around (diag, anchor_q)."""
+    lq = int(q_seq.size)
+    lt = int(t_seq.size)
+    q_lo = max(0, anchor_q - 100)
+    q_hi = min(lq, anchor_q + 140)
+    t_center = anchor_q - diag
+    t_lo = max(0, t_center - 100 - band_half)
+    t_hi = min(lt, t_center + 140 + band_half)
+    sub_q = q_seq[q_lo:q_hi]
+    sub_t = t_seq[t_lo:t_hi]
+    nq = int(sub_q.size)
+    nt = int(sub_t.size)
+    if nq < min_aligned_aa or nt < min_aligned_aa:
+        return False
+
+    # Local diagonal offset inside the cropped sub-window.
+    local_diag = (q_lo - t_lo) - diag
+    sub_mat = _BLOSUM62_EXT[sub_q[:, None], sub_t[None, :]]  # [nq, nt]
+    eq_mat = (sub_q[:, None] == sub_t[None, :]) & (sub_q[:, None] < 20)
+
+    gap_open = _BANDED_SW_GAP_OPEN
+    gap_ext = _BANDED_SW_GAP_EXT
+    neg = -1_000_000
+
+    h_prev = [0] * (nt + 1)
+    e_prev = [neg] * (nt + 1)
+    len_prev = [0] * (nt + 1)
+    id_prev = [0] * (nt + 1)
+
+    for i in range(1, nq + 1):
+        j_center = i + local_diag
+        j_lo = max(1, j_center - band_half)
+        j_hi = min(nt, j_center + band_half)
+        if j_lo > j_hi:
+            h_prev = [0] * (nt + 1)
+            e_prev = [neg] * (nt + 1)
+            len_prev = [0] * (nt + 1)
+            id_prev = [0] * (nt + 1)
+            continue
+
+        h_cur = [0] * (nt + 1)
+        e_cur = [neg] * (nt + 1)
+        len_cur = [0] * (nt + 1)
+        id_cur = [0] * (nt + 1)
+        f_val = neg
+        f_len = 0
+        f_id = 0
+        row_sub = sub_mat[i - 1].tolist()
+        row_eq = eq_mat[i - 1].tolist()
+
+        for j in range(j_lo, j_hi + 1):
+            # Vertical gap (insertion in query)
+            e_open = h_prev[j] - gap_open
+            e_ext = e_prev[j] - gap_ext
+            if e_open >= e_ext:
+                e_val = e_open
+                e_len = len_prev[j] + 1
+                e_id = id_prev[j]
+            else:
+                e_val = e_ext
+                e_len = len_prev[j] + 1
+                e_id = id_prev[j]
+            e_cur[j] = e_val
+
+            # Horizontal gap (deletion in query)
+            f_open = h_cur[j - 1] - gap_open
+            f_ext = f_val - gap_ext
+            if f_open >= f_ext:
+                f_val = f_open
+                f_len = len_cur[j - 1] + 1
+                f_id = id_cur[j - 1]
+            else:
+                f_val = f_ext
+                f_len = f_len + 1
+
+            diag_val = h_prev[j - 1] + row_sub[j - 1]
+            diag_len = len_prev[j - 1] + 1
+            diag_id = id_prev[j - 1] + (1 if row_eq[j - 1] else 0)
+
+            best = 0
+            b_len = 0
+            b_id = 0
+            if diag_val > best:
+                best, b_len, b_id = diag_val, diag_len, diag_id
+            if e_val > best:
+                best, b_len, b_id = e_val, e_len, e_id
+            if f_val > best:
+                best, b_len, b_id = f_val, f_len, f_id
+
+            h_cur[j] = best
+            len_cur[j] = b_len
+            id_cur[j] = b_id
+            if (
+                best >= min_score
+                and b_len >= min_aligned_aa
+                and (float(b_id) / float(b_len)) >= _MIN_HOMOLOG_IDENTITY
+            ):
+                return True
+
+        h_prev = h_cur
+        e_prev = e_cur
+        len_prev = len_cur
+        id_prev = id_cur
+    return False
+
+
+def _verify_candidate_homology(
+    q_seq: npt.NDArray[np.uint8],
+    t_seq: npt.NDArray[np.uint8],
+    diag: int,
+    anchor_q: int,
+    *,
+    is_nterm: bool,
+) -> bool:
+    """Verifies a diagonal-clustered candidate via exact Karlin-Altschul BLOSUM62 + >= 30%-ID."""
+    lq = int(q_seq.size)
+    lt = int(t_seq.size)
+    min_len = _NTERM_MIN_ALIGNED_AA if is_nterm else _FULL_MIN_ALIGNED_AA
+    if lq < min_len or lt < min_len:
+        return False
+
+    # Exact Karlin-Altschul score threshold for E <= 1e-3 (clamped safely at >= 42 / >= 45).
+    search_space = float(max(1, lq * lt))
+    ungapped_thresh = max(
+        42.0 if is_nterm else 45.0,
+        math.log(max(1.0, (_KA_UNGAPPED_K * search_space) / _HOMOLOG_EVALUE_CUTOFF))
+        / _KA_UNGAPPED_LAMBDA,
+    )
+    gapped_thresh = max(
+        42.0 if is_nterm else 48.0,
+        math.log(max(1.0, (_KA_GAPPED_K * search_space) / _HOMOLOG_EVALUE_CUTOFF))
+        / _KA_GAPPED_LAMBDA,
+    )
+
+    # 1. Fast ungapped BLOSUM62 verification along diag (and ±1 shift for 1-aa indels).
+    for d_off in (0, -1, 1):
+        sc, aln_len, n_id = _ungapped_diag_best_local(q_seq, t_seq, diag + d_off)
+        if (
+            sc >= ungapped_thresh
+            and aln_len >= min_len
+            and (float(n_id) / float(aln_len)) >= _MIN_HOMOLOG_IDENTITY
+        ):
+            return True
+
+    # 2. Fallback exact banded affine-gap (-11/-1) BLOSUM62 Smith-Waterman around (diag, anchor_q).
+    return _banded_sw_local_verify(
+        q_seq,
+        t_seq,
+        diag,
+        anchor_q,
+        min_aligned_aa=min_len,
+        min_score=gapped_thresh,
+    )
 
 
 @dataclass(frozen=True, slots=True)
 class FoldExclusionFilter:
-    """Fail-closed homolog & identifier exclusion index for Fold-f OOF distillation."""
+    """Fail-closed homolog & identifier exclusion index for Fold-f OOF distillation.
+
+    Uses position-tagged high-complexity weight-5 seeds (11111 + 110111) with BLAST-style
+    two-hit diagonal clustering and exact Karlin-Altschul BLOSUM62 (E <= 1e-3, >= 30%-ID)
+    local verification — achieving ~0% false exclusion against 3,144-aa HTT_HUMAN while
+    excluding >= 30%-ID orthologs, embedded domains, and N-term 70-aa homologs.
+    """
 
     fold_idx: int
     excluded_seq_hashes: frozenset[int]
     excluded_cluster_keys: frozenset[tuple[int, int]]
     excluded_u30_cids: frozenset[int]
     excluded_sprot_cids: frozenset[int]
-    nterm_kmer_to_seq_ids: dict[int, tuple[int, ...]]
-    full_kmer_to_seq_ids: dict[int, tuple[int, ...]]
-    full_4mer_to_seq_ids: dict[int, tuple[int, ...]]
+    excluded_sequences: tuple[npt.NDArray[np.uint8], ...]
+    nterm_seed_postings: dict[int, tuple[int, ...]]  # packed (sid << 16) | pos
+    full_seed_postings: dict[int, tuple[int, ...]]  # packed (sid << 16) | pos
 
     @classmethod
     def from_refs_and_sequences(
@@ -196,19 +480,16 @@ class FoldExclusionFilter:
         u30_cids = {r.u30_cid for r in excluded_refs if r.u30_cid is not None} | set(extra_u30_cids)
         sp_cids = {r.sprot_cid for r in excluded_refs if r.sprot_cid is not None} | set(extra_sprot_cids)
 
+        stored_seqs = tuple(np.ascontiguousarray(s, dtype=np.uint8) for s in excluded_sequences)
         nterm_inv: dict[int, list[int]] = {}
-        full5_inv: dict[int, list[int]] = {}
-        full4_inv: dict[int, list[int]] = {}
-        for sid, seq in enumerate(excluded_sequences):
-            nk = extract_high_complexity_5mers(seq, max_len=_NTERM_HOMOLOGY_WINDOW_AA)
-            for k in nk:
-                nterm_inv.setdefault(k, []).append(sid)
-            fk5 = extract_high_complexity_5mers(seq, max_len=None)
-            for k in fk5:
-                full5_inv.setdefault(k, []).append(sid)
-            fk4 = extract_high_complexity_kmers(seq, k=_KMER4_LEN, max_len=None)
-            for k in fk4:
-                full4_inv.setdefault(k, []).append(sid)
+        full_inv: dict[int, list[int]] = {}
+        for sid, seq in enumerate(stored_seqs):
+            sid_shift = sid << 16
+            for code, pos in _extract_positioned_weight5_seeds(seq, max_len=_NTERM_HOMOLOGY_WINDOW_AA):
+                nterm_inv.setdefault(code, []).append(sid_shift | (pos & 0xFFFF))
+            for code, pos in _extract_positioned_weight5_seeds(seq, max_len=None):
+                if pos < 65536:
+                    full_inv.setdefault(code, []).append(sid_shift | pos)
 
         return cls(
             fold_idx=fold_idx,
@@ -216,9 +497,9 @@ class FoldExclusionFilter:
             excluded_cluster_keys=frozenset(cluster_keys),
             excluded_u30_cids=frozenset(u30_cids),
             excluded_sprot_cids=frozenset(sp_cids),
-            nterm_kmer_to_seq_ids={k: tuple(v) for k, v in nterm_inv.items()},
-            full_kmer_to_seq_ids={k: tuple(v) for k, v in full5_inv.items()},
-            full_4mer_to_seq_ids={k: tuple(v) for k, v in full4_inv.items()},
+            excluded_sequences=stored_seqs,
+            nterm_seed_postings={k: tuple(v) for k, v in nterm_inv.items()},
+            full_seed_postings={k: tuple(v) for k, v in full_inv.items()},
         )
 
     def is_excluded(
@@ -226,13 +507,7 @@ class FoldExclusionFilter:
         ref: ProteinIndexRef,
         aa_u8: npt.NDArray[np.uint8] | None = None,
     ) -> tuple[bool, str]:
-        """Returns (excluded, reason) if ref or its sequence overlaps Fold-f validation or holdout.
-
-        Full-length homology uses conservative high-complexity seed counts (>= 3 shared 5-mers OR
-        >= 8 shared 4-mers), avoiding the p^5 Jaccard under-sensitivity trap so both 40-85%-ID
-        orthologs and 100%-ID embedded domains inside multi-domain chimeras are excluded while
-        keeping unrelated random false-exclusion < 3e-5 and admitting low-complexity hydrophobic runs.
-        """
+        """Returns (excluded, reason) if ref or its sequence overlaps Fold-f validation or holdout."""
         if ref.seq_hash64 in self.excluded_seq_hashes:
             return True, "seq_hash64"
         if ref.cluster_key in self.excluded_cluster_keys:
@@ -241,42 +516,62 @@ class FoldExclusionFilter:
             return True, "u30_cid"
         if ref.sprot_cid is not None and ref.sprot_cid in self.excluded_sprot_cids:
             return True, "sprot_cid"
-        if aa_u8 is not None and (
-            self.nterm_kmer_to_seq_ids or self.full_kmer_to_seq_ids or self.full_4mer_to_seq_ids
-        ):
-            nk = extract_high_complexity_5mers(aa_u8, max_len=_NTERM_HOMOLOGY_WINDOW_AA)
-            if nk and self.nterm_kmer_to_seq_ids:
-                hits_n: dict[int, int] = {}
-                for k in nk:
-                    sids = self.nterm_kmer_to_seq_ids.get(k)
-                    if sids is not None:
-                        for sid in sids:
-                            cnt = hits_n.get(sid, 0) + 1
-                            if cnt >= _NTERM_SHARED_KMER_CUTOFF:
-                                return True, "nterm_70aa_homology"
-                            hits_n[sid] = cnt
-            fk5 = extract_high_complexity_5mers(aa_u8, max_len=None)
-            if fk5 and self.full_kmer_to_seq_ids:
-                hits_f5: dict[int, int] = {}
-                for k in fk5:
-                    sids = self.full_kmer_to_seq_ids.get(k)
-                    if sids is not None:
-                        for sid in sids:
-                            cnt = hits_f5.get(sid, 0) + 1
-                            if cnt >= _FULL_SHARED_5MER_CUTOFF:
-                                return True, "full_length_5mer_homology"
-                            hits_f5[sid] = cnt
-            fk4 = extract_high_complexity_kmers(aa_u8, k=_KMER4_LEN, max_len=None)
-            if fk4 and self.full_4mer_to_seq_ids:
-                hits_f4: dict[int, int] = {}
-                for k in fk4:
-                    sids = self.full_4mer_to_seq_ids.get(k)
-                    if sids is not None:
-                        for sid in sids:
-                            cnt = hits_f4.get(sid, 0) + 1
-                            if cnt >= _FULL_SHARED_4MER_CUTOFF:
-                                return True, "full_length_4mer_homology"
-                            hits_f4[sid] = cnt
+        if aa_u8 is None or not self.excluded_sequences:
+            return False, ""
+
+        q_arr = np.ascontiguousarray(aa_u8, dtype=np.uint8)
+
+        # 1. N-term 70-aa two-hit diagonal clustering + exact BLOSUM62 verification.
+        if self.nterm_seed_postings:
+            q_n = q_arr[:_NTERM_HOMOLOGY_WINDOW_AA]
+            last_n: dict[int, tuple[int, int]] = {}
+            checked_n: set[tuple[int, int]] = set()
+            for code, pos_q in _extract_positioned_weight5_seeds(q_n):
+                postings = self.nterm_seed_postings.get(code)
+                if postings is None:
+                    continue
+                for packed in postings:
+                    sid = packed >> 16
+                    pos_t = packed & 0xFFFF
+                    diag = pos_q - pos_t
+                    prev = last_n.get(sid)
+                    if prev is not None:
+                        prev_q, prev_d = prev
+                        if (pos_q - prev_q) >= 1 and abs(diag - prev_d) <= _DIAG_BAND_NTERM:
+                            ck = (sid, diag // 4)
+                            if ck not in checked_n:
+                                checked_n.add(ck)
+                                t_n = self.excluded_sequences[sid][:_NTERM_HOMOLOGY_WINDOW_AA]
+                                if _verify_candidate_homology(q_n, t_n, diag, pos_q, is_nterm=True):
+                                    return True, "nterm_70aa_homology"
+                    last_n[sid] = (pos_q, diag)
+
+        # 2. Full-length two-hit diagonal clustering + exact Karlin-Altschul BLOSUM62 verification.
+        if self.full_seed_postings:
+            last_f: dict[int, tuple[int, int]] = {}
+            checked_f: set[tuple[int, int]] = set()
+            for code, pos_q in _extract_positioned_weight5_seeds(q_arr):
+                postings = self.full_seed_postings.get(code)
+                if postings is None:
+                    continue
+                for packed in postings:
+                    sid = packed >> 16
+                    pos_t = packed & 0xFFFF
+                    diag = pos_q - pos_t
+                    prev = last_f.get(sid)
+                    if prev is not None:
+                        prev_q, prev_d = prev
+                        dq = pos_q - prev_q
+                        if 1 <= dq <= _DIAG_WINDOW_FULL and abs(diag - prev_d) <= _DIAG_BAND_FULL:
+                            ck = (sid, diag // 8)
+                            if ck not in checked_f:
+                                checked_f.add(ck)
+                                t_full = self.excluded_sequences[sid]
+                                if _verify_candidate_homology(
+                                    q_arr, t_full, diag, pos_q, is_nterm=False
+                                ):
+                                    return True, "full_length_homology"
+                    last_f[sid] = (pos_q, diag)
         return False, ""
 
 
