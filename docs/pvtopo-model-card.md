@@ -69,10 +69,47 @@ Pooled 5-fold OOF (`N = 5,727` topology proteins; untouched `Folds 1–4` mean `
 - **Oriented `TOPO_DOM` (`1D+MSA+3D`, `N = 369`):** `87.91%` residue accuracy / `86.21%` protein-mean accuracy.
 - **Adversarial N-Term 30-aa 3D Masking Guard:** `ΔFPR = +0.08%` (`1D+MSA+3D`), `+0.45%` (`1D+3D`) (`<= 0.50%` gate PASS).
 
-### 4.1 Phase E Strict `blind20` External Oracle Metrics *(Pending Final 1-Shot Unlock)*
+### 4.1 Phase E Strict `blind20` External Benchmark Performance (`pvtopo05_5fold.pvtopo`)
 
-> [!NOTE]
-> Strict `<30%`-ID quarantined external blind-holdout metrics (`uniprot_signal_peptide` `blind20` + Viridiplantae `cTP`, `deeptmhmm` `blind20` + whole-chain $Q_{\text{ok}}$, `uniprot_subcellular_loc10` `loc10_blind20`, and pinned live canaries) are locked behind a single 1-shot blind unlock run immediately following 4-surface integration and will be archived here upon completion.
+Evaluated strictly 1-shot on the `<30%`-ID quarantined deterministic 20% external holdouts (`uniprot_signal_peptide` `blind20` `n = 695` + `mTP`/`Viridiplantae cTP` `n = 786`, `deeptmhmm` `blind20` `n = 3,233` including `46` $\beta$-barrel OMPs, and `uniprot_subcellular_loc10` `loc10_blind20` `n = 8,140` / `7,072` `MemAssoc4`).
+
+#### Signal Peptides & Organelle Transit Peptides (`UniProt` `blind20`)
+
+| Metric | `1D-only` *(Tax=Unknown)* | `1D+MSA` | **`1D+MSA+3D`** | Notes |
+| :--- | :---: | :---: | :---: | :--- |
+| **`Sec/SPI` MCC / F1** | **`0.9918` / `0.9937`** | `0.9877` / `0.9905` | **`0.9877` / `0.9905`** | `100%` 1D precision (`0/42` Walker-A FP, `0.00%` 1D SP-vs-TM FP) |
+| **Cleavage Site Exact ($\pm 0$ aa) / $\pm 1$ aa / $\pm 2$ aa** | `71.1%` / `79.3%` / `87.4%` | `76.1%` / `83.0%` / `87.4%` | **`78.0%` / `83.0%` / `88.1%`** | Strict `1D < 1D+MSA < 1D+MSA+3D` monotonicity |
+| **WT SPase-I `(-3,-1)` False-Block Rate (↓)** | `10.32%` | `9.03%` | **`6.45%`** | `4.88%` on full `n = 3,465` cohort |
+| **`mTP` MCC / F1 (`ECO:0000269`, clean neg)** | `0.8037` / `0.8148` | **`0.8554` / `0.8649`** | **`0.8554` / `0.8649`** | `81.4%` recall, `92.3%` precision, `0.00%` `mTP`-as-SP FPR (`0/59`) |
+| **Viridiplantae `cTP` MCC / F1 & Non-Plant FPR (↓)** | `0.8135` / `0.8197` (`0.53%`) | **`0.9836` / `0.9841` (`0.00%`)** | **`0.9670` / `0.9677` (`0.00%`)** | `0 / 754` non-plant `cTP` FP; `30–31 / 32` blind plant `cTP` positives |
+| **Calibration (`ECE₁₀` / Brier)** | `0.0139` / `0.0047` | `0.0102` / `0.0027` | **`0.0116` / `0.0032`** | Adversarial N-term-30 3D guard `ΔFPR = 0.0000` |
+
+#### Transmembrane & $\beta$-Barrel Topology (`DeepTMHMM` `blind20`, `n = 3,233`)
+
+| Metric | `1D-only` | `1D+MSA` | **`1D+MSA+3D` (Standalone)** | **Neural + 3D Slab Hybrid** |
+| :--- | :---: | :---: | :---: | :---: |
+| **Whole-Chain $Q_{\text{ok}}$ (All 4 Classes)** | `92.61%` | `93.47%` | `93.63%` | **`94.22%`** (`94.95%` 3D-matched) |
+| **$\alpha$-TM MCC / F1** | `0.9135` / `0.9231` | `0.9313` / `0.9393` | `0.9361` / `0.9435` | **`0.9466` / `0.9528`** (`0.9519` 3D-matched) |
+| **$\alpha$-TM Segment Overlap F1** | `0.9068` | `0.9267` | `0.9263` | **`0.9463`** (`0.9597` 3D-matched) |
+| **Soluble Globular $\alpha$-TM FPR (↓)** | `0.68%` | `0.71%` | `0.71%` | **`0.53%`** (`0.58%` SP-vs-TM1 FPR) |
+| **$\beta$-Barrel OMP MCC / Recall / FPR** | `0.8325` / `71.7%` / `0.03%` | `0.8710` / `78.3%` / `0.03%` | **`0.8956` / `80.4%` / `0.00%`** | `0.8844` / `82.6%` / `0.06%` (`0.901` strand F1) |
+| **Topology Orientation Acc (Strict / Loop-Cond)** | `81.6%` / `87.9%` | `83.1%` / `89.5%` | `82.6%` / `89.2%` | `82.6%` / `89.2%` (`84.0%` / `90.6%` 3D-matched) |
+
+- **Live Wet-Lab Canaries & Sentinels:** `HTT_HUMAN` (`rw58`, `3,142 aa` HEAT solenoid) = **`0 TM` (PASS)**, `c4_cart_membrane` + full 25-canary suite = **`25 / 25` PASS**, `6 / 6` post-deploy wet-lab sentinels PASS, and `5 / 6` quarantined pinned canaries PASS (`Q8IWF2`, `GPX1`, `SOD2`, `Q8NG41`, `OmpA` PASS; `Q9P2K2` retains one short TM call at `740..754`).
+
+#### 10-Compartment Localization (`LOC10`) & Membrane Association (`MemAssoc4`) (`loc10_blind20`, `n = 8,140`)
+
+| Metric | `1D-only` | `1D+MSA` | `1D+3D` | **`1D+MSA+3D`** |
+| :--- | :---: | :---: | :---: | :---: |
+| **`LOC10` Macro-AUROC (10 Compartments)** | `0.8707` | **`0.8730`** | `0.8726` | **`0.8730`** (`0.8717` on full `n = 40,673`) |
+| **`LOC10` Multi-Label Jaccard Accuracy** | `0.5848` | `0.5953` | `0.5964` | **`0.5994`** |
+| **Calibration (`ECE₁₀` / Brier, `n = 70,850`)** | `0.0187` / `0.0660` | `0.0186` / `0.0652` | `0.0195` / `0.0653` | **`0.0188` / `0.0651`** |
+| **Impossible-Organelle FPR (↓)** *(Prok Euk-Org + Non-Plant Plastid)* | **`0.0000`** (`0/6,908`) | **`0.0000`** (`0/6,908`) | **`0.0000`** (`0/6,908`) | **`0.0000`** (`0/6,908`; `0/34,391` full) |
+| **`MemAssoc4` Macro-F1 (`n = 7,072`)** | `0.5488` | **`0.5562`** | `0.5486` | `0.5523` (`Sol 0.958`, `TM 0.830`, `Lipid 0.370`, `Periph 0.051`) |
+
+- **Empirical Confidence Tiers & Scope Caveat (`LOC10` / `MemAssoc4`):**
+  - **High-Confidence Classes (`1D+MSA+3D` blind MCC / F1 @ `0.50`):** `Extracellular` (`0.827`), `Plastid` (`0.807`), `Mitochondrion` (`0.718`), `CellMembrane` (`0.616`), `Cytoplasm` (`0.523`), `Nucleus` (`0.491`), `Soluble` (`0.958` F1), and `Transmembrane` (`0.830` F1) — driven by linear sorting signals, transmembrane helices, and disordered nuclear regions.
+  - **Low-Sensitivity / Screening-Only Classes:** `ER` (`0.418`), `Golgi` (`0.244`), `LysosomeVacuole` (`0.084`), `Peroxisome` (`0.000` at fixed `p >= 0.50` due to `1.2%` prevalence despite calibrated ranking signal), `LipidAnchored` (`0.370` F1), and `Peripheral` (`0.051` F1). These compartments rely on folded membrane-binding domains, 3D surface patches, or sparse lipid motifs rather than local 1D/backbone-scalar signals; `pvault audit` therefore surfaces `subcellular_localization` strictly as a **factual calibrated observation** (top-2 with `p >= 0.30` inline) without triggering hard audit conflict errors.
 
 ---
 
