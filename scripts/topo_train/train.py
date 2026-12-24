@@ -135,6 +135,8 @@ class TrainConfigDict(TypedDict):
     use_loc10_head: bool
     bigru_hidden: int
     loc_head_bottleneck: int
+    loc_head_dropout: float
+    detach_loc10_trunk: bool
     use_state18_decode: bool
     loc10_loss_weight: float
     memassoc4_loss_weight: float
@@ -291,6 +293,8 @@ class TrainConfig:
     use_loc10_head: bool = False
     bigru_hidden: int = 0
     loc_head_bottleneck: int = PVTOPO_DEFAULT_LOC_HEAD_BOTTLENECK
+    loc_head_dropout: float = 0.0
+    detach_loc10_trunk: bool = False
     use_state18_decode: bool = False
     loc10_loss_weight: float = 0.0
     memassoc4_loss_weight: float = 0.0
@@ -364,6 +368,14 @@ class TrainConfig:
             raise ValueError(
                 f"loc_head_bottleneck must be in 1..=255, got {self.loc_head_bottleneck}"
             )
+        if (
+            not math.isfinite(self.loc_head_dropout)
+            or self.loc_head_dropout < 0.0
+            or self.loc_head_dropout >= 1.0
+        ):
+            raise ValueError(
+                f"loc_head_dropout must be finite and in [0.0, 1.0), got {self.loc_head_dropout!r}"
+            )
         validate_min_tm_duration_aa(self.min_tm_duration_aa)
         if not math.isfinite(self.euk_tm_orientation_weight) or self.euk_tm_orientation_weight <= 0.0:
             raise ValueError(
@@ -406,6 +418,8 @@ class TrainConfig:
             "use_loc10_head": self.use_loc10_head,
             "bigru_hidden": self.bigru_hidden,
             "loc_head_bottleneck": self.loc_head_bottleneck,
+            "loc_head_dropout": self.loc_head_dropout,
+            "detach_loc10_trunk": self.detach_loc10_trunk,
             "use_state18_decode": self.use_state18_decode,
             "loc10_loss_weight": self.loc10_loss_weight,
             "memassoc4_loss_weight": self.memassoc4_loss_weight,
@@ -620,6 +634,7 @@ def train_candidate(
             use_loc10_head=cfg.use_loc10_head,
             bigru_hidden=cfg.bigru_hidden,
             loc_head_bottleneck=cfg.loc_head_bottleneck,
+            loc_head_dropout=cfg.loc_head_dropout,
         )
         ema = ModelEma(model, decay=cfg.ema_decay) if cfg.ema_decay > 0.0 else None
         footprint = estimate_weight_footprint(model)
@@ -708,6 +723,7 @@ def train_candidate(
                                     batch.lengths,
                                     batch.lineage_tax6,
                                     compute_aux=(use_aux_head or use_lupi_heads),
+                                    detach_loc10_trunk=cfg.detach_loc10_trunk,
                                 )
                             )
                         elif use_aux_head or use_lupi_heads:
@@ -745,7 +761,13 @@ def train_candidate(
                                 lineage_tax6=batch.lineage_tax6[crf_idx],
                             )
                         else:
-                            crf_loss = emissions.sum() * 0.0
+                            # When detach_loc10_trunk is enabled on LOC10-only batches, keep crf_loss
+                            # detached so AdamW does not apply spurious weight decay to trunk weights.
+                            crf_loss = (
+                                emissions.new_zeros((), dtype=torch.float32)
+                                if (cfg.detach_loc10_trunk and loc_out is not None)
+                                else (emissions.sum() * 0.0)
+                            )
                     with (
                         torch.profiler.record_function("topo/aux_and_lupi")
                         if epoch1_prof.active
@@ -769,7 +791,7 @@ def train_candidate(
                             if cfg.memassoc4_loss_weight > 0.0:
                                 loss = loss + cfg.memassoc4_loss_weight * mem_loss
                                 mem4_loss_sum += float(mem_loss.item())
-                        if use_aux_head and aux_logits is not None:
+                        if use_aux_head and aux_logits is not None and crf_idx.numel() > 0:
                             aux_loss = compute_gold_cleavage_aux_loss(
                                 aux_logits,
                                 batch.gold_cleavage_targets,
@@ -778,7 +800,9 @@ def train_candidate(
                             )
                             loss = loss + cfg.aux_cleavage_weight * aux_loss
                             aux_loss_sum += float(aux_loss.item())
-                        if use_lupi_heads and lupi_logits is not None:
+                        if use_lupi_heads and lupi_logits is not None and not (
+                            cfg.detach_loc10_trunk and crf_idx.numel() == 0
+                        ):
                             lupi_loss = compute_lupi_aux_loss(
                                 lupi_logits,
                                 batch.lupi_dssp_targets,
@@ -789,7 +813,7 @@ def train_candidate(
                             )
                             loss = loss + cfg.lupi_aux_weight * lupi_loss
                             lupi_loss_sum += float(lupi_loss.item())
-                        if cfg.nterm_orientation_aux_weight > 0.0:
+                        if cfg.nterm_orientation_aux_weight > 0.0 and crf_idx.numel() > 0:
                             orient_aux = compute_nterm_orientation_aux_loss(
                                 emissions,
                                 batch.nterm_orient_targets,
@@ -1033,6 +1057,8 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--use-loc10-head", action="store_true", help="Enable decoupled LOC10 + MemAssoc4 head (E57)")
     parser.add_argument("--bigru-hidden", type=int, default=0, help="Optional 1-layer BiGRU hidden size (64 for Arm 4)")
     parser.add_argument("--loc-head-bottleneck", type=int, default=PVTOPO_DEFAULT_LOC_HEAD_BOTTLENECK)
+    parser.add_argument("--loc-head-dropout", type=float, default=0.0, help="Dropout rate inside Loc10MemAssocHead MLP during training")
+    parser.add_argument("--detach-loc10-trunk", action="store_true", help="Stop-gradient from LOC10/MemAssoc4 head into shared trunk (0 topology interference)")
     parser.add_argument("--use-state18-decode", action="store_true", help="Use gauge-invariant 18-state *_CS Posterior-Viterbi")
     parser.add_argument("--loc-loss-weight", type=float, default=0.0, help="LOC10 multi-label BCE loss weight (e.g. 0.5)")
     parser.add_argument("--mem-assoc-loss-weight", type=float, default=None, help="MemAssoc4 BCE loss weight (defaults to loc-loss-weight)")
@@ -1175,6 +1201,8 @@ def build_train_config_from_args(args: argparse.Namespace) -> TrainConfig:
         use_loc10_head=bool(args.use_loc10_head),
         bigru_hidden=int(args.bigru_hidden),
         loc_head_bottleneck=int(args.loc_head_bottleneck),
+        loc_head_dropout=float(args.loc_head_dropout),
+        detach_loc10_trunk=bool(args.detach_loc10_trunk),
         use_state18_decode=bool(args.use_state18_decode),
         loc10_loss_weight=loc_w,
         memassoc4_loss_weight=mem_w,

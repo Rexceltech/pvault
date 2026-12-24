@@ -89,6 +89,7 @@ from topo_train.export_pvtopo import export_pvtopo_from_models
 from topo_train.models import (
     DilatedConvBackbone,
     Loc10HeadOutput,
+    build_model,
     compute_loc10_memassoc_loss,
     compute_loc10_motif_spans,
     compute_model_flops_and_budget,
@@ -1304,6 +1305,50 @@ class TestV5Pvtopo05Loc10AndDistill(unittest.TestCase):
         for pos in range(0, 200, 10):
             htt_orth[pos : pos + 5] = rng_htt.choice(20, size=5, p=sprot_freqs).astype(np.uint8)
         self.assertTrue(excl_htt.is_excluded(dummy_ref, htt_orth)[0])
+
+    def test_loc10_head_dropout_and_detach_trunk_zero_grad(self) -> None:
+        torch.manual_seed(7)
+        grammar = CrfGrammar.latent23()
+        model = build_model(
+            ArchKind.A1_V2_LOC10,
+            grammar,
+            in_channels=FEATURE_DIM_V5,
+            dropout=0.0,
+            use_multiscale_stem=True,
+            use_tax_crf_bias=True,
+            use_loc10_head=True,
+            loc_head_bottleneck=32,
+            loc_head_dropout=0.35,
+            min_tm_duration_aa=15,
+        )
+        feats = torch.randn(2, 48, FEATURE_DIM_V5)
+        lengths = torch.tensor([48, 32], dtype=torch.int64)
+        tax6 = torch.tensor([1, 2], dtype=torch.int64)
+
+        # In eval() mode, loc_head_dropout must be a deterministic no-op.
+        model.eval()
+        with torch.no_grad():
+            _, _, _, lo_a = model.forward_trunk_and_heads(feats, lengths, tax6)
+            _, _, _, lo_b = model.forward_trunk_and_heads(feats, lengths, tax6)
+        assert lo_a is not None and lo_b is not None
+        self.assertTrue(torch.allclose(lo_a.loc10_logits, lo_b.loc10_logits, atol=0.0))
+        self.assertTrue(torch.allclose(lo_a.mem_assoc4_logits, lo_b.mem_assoc4_logits, atol=0.0))
+
+        # With detach_loc10_trunk=True, LOC10/MemAssoc4 backward must leave all trunk grads None.
+        model.train()
+        model.zero_grad(set_to_none=True)
+        _, _, _, lo_det = model.forward_trunk_and_heads(
+            feats, lengths, tax6, detach_loc10_trunk=True
+        )
+        assert lo_det is not None
+        loss = lo_det.loc10_logits.sum() + lo_det.mem_assoc4_logits.sum()
+        torch.autograd.backward(loss)
+        for p in model.backbone.parameters():
+            self.assertIsNone(p.grad)
+        assert model.loc_head is not None
+        self.assertTrue(
+            any(p.grad is not None and float(p.grad.abs().sum()) > 0.0 for p in model.loc_head.parameters())
+        )
 
 
 if __name__ == "__main__":

@@ -65,12 +65,16 @@ class Loc10MemAssocHead(nn.Module):
         *,
         bottleneck: int = PVTOPO_DEFAULT_LOC_HEAD_BOTTLENECK,
         ln_eps: float = PVTOPO_DEFAULT_LN_EPS,
+        dropout: float = 0.0,
     ) -> None:
         super().__init__()
         if in_dim < 1 or bottleneck < 1:
             raise ValueError(f"Invalid Loc10MemAssocHead dims: in_dim={in_dim}, bottleneck={bottleneck}")
+        if not math.isfinite(dropout) or dropout < 0.0 or dropout >= 1.0:
+            raise ValueError(f"Loc10MemAssocHead dropout must be in [0.0, 1.0), got {dropout!r}")
         self.in_dim = in_dim
         self.bottleneck = bottleneck
+        self.dropout = float(dropout)
         self.attn_proj = nn.Linear(in_dim, PVTOPO_NUM_LOC_CLASSES)
         self.loc_fc1 = nn.Linear(in_dim + LINEAGE_TAX6_CHANNELS, bottleneck)
         self.loc_ln = nn.LayerNorm(bottleneck, eps=ln_eps)
@@ -103,6 +107,8 @@ class Loc10MemAssocHead(nn.Module):
             tax_exp = tax6_oh.unsqueeze(1).expand(-1, PVTOPO_NUM_LOC_CLASSES, -1)
             loc_in = torch.cat([pooled, tax_exp], dim=-1)  # [B, 10, D + 6]
             loc_h = F.gelu(self.loc_ln(self.loc_fc1(loc_in)))  # [B, 10, bn]
+            if self.dropout > 0.0 and self.training:
+                loc_h = F.dropout(loc_h, p=self.dropout, training=True)
             loc10_logits = (loc_h * self.loc_out_weight.unsqueeze(0)).sum(
                 dim=-1
             ) + self.loc_out_bias.unsqueeze(0)
@@ -112,6 +118,8 @@ class Loc10MemAssocHead(nn.Module):
             g_max = h32.masked_fill(inv_mask, _NEG_POOL_FILL).max(dim=1).values
             mem_in = torch.cat([g_mean, g_max, tax6_oh], dim=-1)  # [B, 2*D + 6]
             mem_h = F.gelu(self.mem_ln(self.mem_fc1(mem_in)))
+            if self.dropout > 0.0 and self.training:
+                mem_h = F.dropout(mem_h, p=self.dropout, training=True)
             mem_assoc4_logits = self.mem_fc2(mem_h)
 
             return Loc10HeadOutput(
@@ -900,6 +908,7 @@ class TopoCrfModel(nn.Module):
         use_tax_crf_bias: bool = False,
         use_loc10_head: bool = False,
         loc_head_bottleneck: int = PVTOPO_DEFAULT_LOC_HEAD_BOTTLENECK,
+        loc_head_dropout: float = 0.0,
     ) -> None:
         super().__init__()
         self.arch = arch
@@ -919,7 +928,11 @@ class TopoCrfModel(nn.Module):
         if isinstance(backbone, (ConvBiGruBackbone, ConvNeXtBiGruBackbone)):
             trunk_dim = backbone.gru.hidden_size * 2
         self.loc_head: Loc10MemAssocHead | None = (
-            Loc10MemAssocHead(trunk_dim, bottleneck=loc_head_bottleneck)
+            Loc10MemAssocHead(
+                trunk_dim,
+                bottleneck=loc_head_bottleneck,
+                dropout=loc_head_dropout,
+            )
             if use_loc10_head
             else None
         )
@@ -994,6 +1007,7 @@ class TopoCrfModel(nn.Module):
         lineage_tax6: Tensor | None = None,
         *,
         compute_aux: bool = False,
+        detach_loc10_trunk: bool = False,
     ) -> tuple[Tensor, Tensor | None, LupiAuxLogits | None, Loc10HeadOutput | None]:
         """Runs shared trunk ONCE and evaluates CRF emissions, optional aux/LUPI heads, and decoupled LOC10 head."""
         if not isinstance(
@@ -1017,7 +1031,8 @@ class TopoCrfModel(nn.Module):
                 if lineage_tax6 is not None
                 else torch.zeros((features.shape[0],), dtype=torch.long, device=features.device)
             )
-            loc_out = self.loc_head(h, valid_mask, tax_t)
+            h_loc = h.detach() if detach_loc10_trunk else h
+            loc_out = self.loc_head(h_loc, valid_mask, tax_t)
         return emissions, aux_logits, lupi_logits, loc_out
 
     def forward(
@@ -1073,6 +1088,7 @@ def build_model(
     use_loc10_head: bool = False,
     bigru_hidden: int = 0,
     loc_head_bottleneck: int = PVTOPO_DEFAULT_LOC_HEAD_BOTTLENECK,
+    loc_head_dropout: float = 0.0,
 ) -> TopoCrfModel:
     """Instantiates a candidate architecture with exact target param/FLOP budget."""
     if in_channels < 1:
@@ -1191,6 +1207,7 @@ def build_model(
         use_tax_crf_bias=eff_tax_bias,
         use_loc10_head=eff_loc10,
         loc_head_bottleneck=loc_head_bottleneck,
+        loc_head_dropout=loc_head_dropout,
     )
 
 
