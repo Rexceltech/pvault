@@ -1191,6 +1191,7 @@ fn wave2_rca4_and_rca6_and_rca5_contract_invariants() {
         locked_positions: Vec::new(),
         unaligned_positions: Vec::new(),
         fitness_source: None,
+        score_unit: None,
         oxidizing_redox_cys_note: None,
         top_single_mutants: Vec::new(),
         all_single_mutants: Vec::new(),

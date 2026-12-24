@@ -698,9 +698,16 @@ pub(super) fn format_lookup_record_inline(
             };
             total_motifs += 1;
             if compact_motifs.len() < 8 {
+                let name = if m.name.chars().count() > 64 {
+                    let prefix: String = m.name.chars().take(63).collect();
+                    format!("{prefix}…")
+                } else {
+                    m.name
+                };
                 compact_motifs.push(json!({
                     "handle": m.handle,
                     "id": m.id,
+                    "name": name,
                     "span": first_span,
                 }));
             }

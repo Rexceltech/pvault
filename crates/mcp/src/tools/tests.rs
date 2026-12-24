@@ -3265,16 +3265,13 @@ fn test_lane_e_mcp_curated_sp_domain_arch_and_domain_slice_termini() -> anyhow::
         &json!({ "vault": "uniref", "query": "UniRef100_Q8IWF2", "mode": "exact" }),
     )?;
     assert!(
-        lk_ur["matches"][0]["biophysics"]
-            .get("has_signal_peptide")
-            .is_none(),
-        "uncurated vault lookup must omit has_signal_peptide: {lk_ur}"
+        lk_ur["matches"][0]["biophysics"]["has_signal_peptide"].is_boolean(),
+        "uncurated vault lookup must emit has_signal_peptide: {lk_ur}"
     );
-    assert!(
-        lk_ur["matches"][0]["biophysics"]
-            .get("signal_peptide_provenance")
-            .is_none(),
-        "uncurated vault lookup must omit signal_peptide_provenance: {lk_ur}"
+    assert_eq!(
+        lk_ur["matches"][0]["biophysics"]["signal_peptide_provenance"].as_str(),
+        Some("predicted"),
+        "uncurated vault lookup must emit signal_peptide_provenance='predicted': {lk_ur}"
     );
 
     // P1 #11c: DomainSlice inspect_cluster omits intact_n_term_count/intact_c_term_count
@@ -4480,5 +4477,140 @@ fn test_evaluate_construct_mass_spec_opt_in_compaction_and_hints() -> anyhow::Re
     }))?;
     assert_eq!(params.observed_mass_da, Some(8564.84));
     assert_eq!(params.digest_protease, Some(DigestProteaseKind::Trypsin));
+    Ok(())
+}
+
+#[test]
+fn test_lane_b_sdp_empty_match_echo_isoform_fail_closed_and_motif_names() -> anyhow::Result<()> {
+    use serde_json::json;
+
+    let tmp = tempfile::tempdir()?;
+    let mut mcp = build_lane_e_mcp_fixture(tmp.path())?;
+
+    // 1. sdp_rules empty match fails fast naming applied rules and 0 sequences (never Invalid phylogenetic TreeNodeId).
+    let sdp_err = mcp
+        .call_tool(
+            "pvault_inspect_cluster",
+            &json!({ "vault": "sprot", "target": 0, "sdp_rules": "1=W,2=W" }),
+        )
+        .expect_err("empty SDP match must fail fast");
+    let sdp_msg = sdp_err.to_string();
+    assert!(
+        sdp_msg.contains("1=W,2=W")
+            && sdp_msg.contains("matched 0")
+            && !sdp_msg.contains("Invalid phylogenetic TreeNodeId"),
+        "unexpected SDP empty error: {sdp_msg}"
+    );
+
+    // 2. Degenerate empty where bitmap fails fast cleanly.
+    let empty_where_err = mcp
+        .call_tool(
+            "pvault_inspect_cluster",
+            &json!({ "vault": "sprot", "target": 0, "where": "len > 60000", "slice_subclade": true }),
+        )
+        .expect_err("empty where tree must fail fast");
+    assert!(
+        empty_where_err
+            .to_string()
+            .contains("empty phylogenetic tree")
+            && !empty_where_err
+                .to_string()
+                .contains("Invalid phylogenetic TreeNodeId"),
+        "unexpected empty tree error: {empty_where_err}"
+    );
+    Ok(())
+}
+
+#[test]
+fn test_lane_b_isoform_fail_closed_provenance_and_motif_names() -> anyhow::Result<()> {
+    use serde_json::json;
+
+    let tmp = tempfile::tempdir()?;
+    let mut mcp = build_lane_e_mcp_fixture(tmp.path())?;
+
+    // 3. Explicit UniProt isoform fails closed under mode='exact' (both single-vault and vault='all').
+    for vault_arg in ["sprot", "all"] {
+        let iso_res = mcp.call_tool(
+            "pvault_lookup_accession",
+            &json!({ "vault": vault_arg, "query": "Q8IWF2-2", "mode": "exact" }),
+        )?;
+        assert_eq!(iso_res["matched_count"].as_u64(), Some(0), "{iso_res}");
+        assert_eq!(iso_res["fallback_used"].as_bool(), Some(false), "{iso_res}");
+        assert!(iso_res.get("matched_via").is_none(), "{iso_res}");
+        assert!(
+            iso_res["hint"]
+                .as_str()
+                .is_some_and(|h| h.contains("Q8IWF2-2")
+                    && h.contains("Q8IWF2")
+                    && h.contains("stem")),
+            "expected actionable isoform hint: {iso_res}"
+        );
+    }
+
+    // 4. True exact hit emits matched_via='exact', fallback_used=false; bare stem fallback emits matched_via='accession_stem', fallback_used=true.
+    let exact_hit = mcp.call_tool(
+        "pvault_lookup_accession",
+        &json!({ "vault": "sprot", "query": "sp|Q8IWF2|LYSC_HUMAN", "mode": "exact" }),
+    )?;
+    assert_eq!(exact_hit["matched_via"].as_str(), Some("exact"));
+    assert_eq!(exact_hit["fallback_used"].as_bool(), Some(false));
+
+    let sprot_stem_fb = mcp.call_tool(
+        "pvault_lookup_accession",
+        &json!({ "vault": "sprot", "query": "Q8IWF2", "mode": "exact" }),
+    )?;
+    assert_eq!(
+        sprot_stem_fb["matched_via"].as_str(),
+        Some("accession_stem")
+    );
+    assert_eq!(sprot_stem_fb["fallback_used"].as_bool(), Some(true));
+
+    // Inline and export_path parity for fail-closed isoform miss.
+    let exp_path = tmp.path().join("isoform_miss.jsonl");
+    let iso_exp = mcp.call_tool(
+        "pvault_lookup_accession",
+        &json!({
+            "vault": "sprot",
+            "query": "Q8IWF2-2",
+            "mode": "exact",
+            "output_path": exp_path.to_string_lossy(),
+        }),
+    )?;
+    assert_eq!(iso_exp["matched_count"].as_u64(), Some(0));
+    assert_eq!(iso_exp["fallback_used"].as_bool(), Some(false));
+    assert!(
+        iso_exp["hint"]
+            .as_str()
+            .is_some_and(|h| h.contains("Q8IWF2-2"))
+    );
+
+    // 5. Non-isoform stem fallback via UniRef prefix emits fallback_used=true + hint.
+    let stem_fb = mcp.call_tool(
+        "pvault_lookup_accession",
+        &json!({ "vault": "uniref", "query": "Q8IWF2", "mode": "exact" }),
+    )?;
+    assert_eq!(stem_fb["matched_count"].as_u64(), Some(1), "{stem_fb}");
+    assert_eq!(
+        stem_fb["matched_via"].as_str(),
+        Some("accession_stem"),
+        "{stem_fb}"
+    );
+    assert_eq!(stem_fb["fallback_used"].as_bool(), Some(true), "{stem_fb}");
+    assert!(
+        stem_fb["hint"]
+            .as_str()
+            .is_some_and(|h| h.contains("accession_stem")),
+        "{stem_fb}"
+    );
+
+    // 6. Matched motifs include concise human-readable `name` when motifs are present.
+    if let Some(motifs) = exact_hit["matches"][0]["matched_motifs"].as_array() {
+        for m in motifs {
+            assert!(
+                m["name"].as_str().is_some_and(|n| !n.is_empty()),
+                "matched motif missing name: {m}"
+            );
+        }
+    }
     Ok(())
 }

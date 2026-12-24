@@ -467,8 +467,25 @@ fn test_exact_motif_candidate_budget_guard_and_len_soa_fusion() -> anyhow::Resul
     let msg_delta = err_delta.to_string();
     assert!(
         msg_delta.contains("exceeding the interactive exact-scan budget")
-            && msg_delta.contains("is_centroid = true"),
-        "unexpected error message: {msg_delta}"
+            && msg_delta.contains("is_centroid = true")
+            && msg_delta.contains("even in default quantized mode")
+            && !msg_delta.contains("use default float_precision = quantized"),
+        "unexpected quantized error message: {msg_delta}"
+    );
+    let err_exact =
+        crate::dsl::eval::fused::motif_eval::enforce_exact_scan_candidate_budget_with_limits_and_precision(
+            DEFAULT_MAX_EXACT_DELTA_CANDIDATES + 1,
+            DEFAULT_MAX_EXACT_DELTA_CANDIDATES + 1,
+            DEFAULT_MAX_EXACT_SCAN_CANDIDATES,
+            DEFAULT_MAX_EXACT_DELTA_CANDIDATES,
+            crate::dsl::ast::FilterFloatPrecision::Exact,
+        )
+        .expect_err("oversized EXACT candidate set must fail fast");
+    let msg_exact = err_exact.to_string();
+    assert!(
+        msg_exact.contains("PRECISION EXACT was requested")
+            && msg_exact.contains("switch to default float_precision = quantized"),
+        "unexpected EXACT error message: {msg_exact}"
     );
     crate::dsl::eval::fused::motif_eval::enforce_exact_scan_candidate_budget(
         DEFAULT_MAX_EXACT_SCAN_CANDIDATES,

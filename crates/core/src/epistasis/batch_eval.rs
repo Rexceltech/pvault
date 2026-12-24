@@ -417,6 +417,8 @@ impl PreparedBatchEvaluator<'_> {
             vep_model: None,
             multi_mutant_mode,
             epistemic_note: BatchLeaderboardMeta::build_epistemic_note(fitness_source, entries),
+            score_unit: Some(BatchLeaderboardMeta::SCORE_UNIT_CALIBRATED_BITS.to_owned()),
+            site_legend: BatchLeaderboardMeta::build_site_legend(entries),
         }
     }
 

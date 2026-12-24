@@ -288,12 +288,38 @@ pub struct BatchLeaderboardMeta {
     /// `msa_disfavored_unmodeled_3d`, `unmodeled_3d`, or scored in an MSA-only regime.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub epistemic_note: Option<String>,
+    /// Physical unit of `composite_score`, `evo_delta_e`, `struct3d_delta_e`, and epistatic terms
+    /// (`"calibrated_bits"`, log2 odds; distinct from `vep_landscape`/`optimize_construct` `"calibrated_nats"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub score_unit: Option<String>,
+    /// Compact 1-line legend defining tokens used inside `batch_leaderboard[].site` when at least
+    /// one row carries a non-empty `site` annotation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub site_legend: Option<String>,
 }
 
 impl BatchLeaderboardMeta {
+    /// Canonical score unit emitted on construct-audit batch leaderboards and DMS windows
+    /// (`log2` calibrated log-odds bits; distinct from `vep_landscape`/`optimize_construct` `"calibrated_nats"`).
+    pub const SCORE_UNIT_CALIBRATED_BITS: &'static str = "calibrated_bits";
+
+    /// Canonical compact 1-line legend explaining `batch_leaderboard[].site` tokens.
+    pub const SITE_LEGEND: &'static str = "surf/bnd/core=HSE-up(<=5/6-12/>12);H/E/C=DSSP;cof:/lig:=bound ligand;metal/active_site/ss/ptm:chromophore/TM/SP/idr=flags;iface:<partner>@<d>A=contact";
+
     /// Canonical compact epistemic caveat hoisted onto [`BatchLeaderboardMeta::epistemic_note`]
     /// whenever a batch contains unmodeled-3D/IDR or MSA-only rows (`INV-W10-1`).
     pub const EPISTEMIC_NOTE_UNMODELED_OR_MSA_ONLY: &'static str = "Unmodeled/IDR and MSA-only scores reflect cross-species MSA conservation only (3D structure and human population allele frequency / clinical pathogenicity are not evaluated); destabilizing_3d reflects 3D structural environment disruption (fold stability or surface packing/solvation).";
+
+    /// Builds `site_legend` iff at least one leaderboard entry carries a non-empty `site` tag.
+    #[must_use]
+    pub fn build_site_legend(
+        entries: &[super::evaluator::ConstructBatchRankEntry],
+    ) -> Option<String> {
+        entries
+            .iter()
+            .any(|e| e.site.as_deref().is_some_and(|s| !s.is_empty()))
+            .then(|| Self::SITE_LEGEND.to_owned())
+    }
 
     /// Builds `epistemic_note` iff `fitness_source` is MSA-only (`PvvepEvoOnly` /
     /// `AnalyticalMsaFallback`) or any leaderboard entry carries `MsaDisfavoredUnmodeled3d` /

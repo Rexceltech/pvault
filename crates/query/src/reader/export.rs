@@ -1601,10 +1601,14 @@ fn select_subclade_af_cluster_ids<S: VaultStorage>(
     else {
         return candidate_raw_ids;
     };
+    let anchor_reserve = usize::from(matches!(
+        query.mode,
+        MsaProjectionMode::QueryProjected { .. }
+    ));
     if candidate_raw_ids.len() <= 1 || num_subclades.get() <= 1 {
         let mut out = candidate_raw_ids;
         if let Some(max_r) = query.max_rows {
-            out.truncate(max_r.get() as usize);
+            out.truncate((max_r.get() as usize).saturating_sub(anchor_reserve));
         }
         return out;
     }
@@ -1678,7 +1682,7 @@ fn select_subclade_af_cluster_ids<S: VaultStorage>(
         }
     }
     if let Some(max_r) = query.max_rows {
-        out.truncate(max_r.get() as usize);
+        out.truncate((max_r.get() as usize).saturating_sub(anchor_reserve));
     }
     out
 }
@@ -1704,7 +1708,26 @@ fn select_filtered_member_ids_with_counts<S: VaultStorage>(
     let has_content_filters = query.prosite_pattern.is_some() || !query.sdp_constraints.is_empty();
     let is_unconstrained = query.filter.is_unconstrained() && !has_content_filters;
 
-    let base_cap = query.max_rows.map_or(usize::MAX, |n| n.get() as usize);
+    let anchor_reserve = usize::from(matches!(
+        query.mode,
+        MsaProjectionMode::QueryProjected { .. }
+    ));
+    let base_cap = query.max_rows.map_or(usize::MAX, |n| {
+        (n.get() as usize).saturating_sub(anchor_reserve)
+    });
+    if base_cap == 0 {
+        let after_filter_count = if is_unconstrained {
+            meta.member_count
+        } else {
+            u32::try_from(
+                reader
+                    .filter_cluster_members(cluster_id, &query.filter)?
+                    .len(),
+            )
+            .unwrap_or(u32::MAX)
+        };
+        return Ok((Vec::new(), after_filter_count));
+    }
     let cap = match subsampling {
         MsaSubsamplingMode::TopIdentity => base_cap,
         MsaSubsamplingMode::MaxDiversityHhfilter { target_depth, .. } => {

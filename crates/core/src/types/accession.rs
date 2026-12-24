@@ -387,6 +387,47 @@ pub fn extract_canonical_uniprot_base_ac_norm(raw: &str) -> Option<CanonicalBase
     None
 }
 
+/// Detects an explicit `UniProtKB` isoform suffix (`<canonical-6-or-10-char-AC>-<digits>`) on
+/// `raw` (including `UniRef*_`, `sp|...|`, `tr|...|`, and `/start-end` wrappers) with zero heap
+/// allocations, returning the normalized canonical base accession.
+///
+/// Rejects bare non-isoform accessions (`"P04637"`), `AlphaFold` tiles (`"AF-P04637-F1"`),
+/// hyphenated gene symbols (`"IL-6"`, `"HLA-A"`), PDB chain IDs (`"1QYS_A"`), and Pfam IDs.
+#[must_use]
+pub fn extract_explicit_uniprot_isoform_base(raw: &str) -> Option<CanonicalBaseAc> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || !trimmed.is_ascii() {
+        return None;
+    }
+    let cleaned = if trimmed.len() > 7
+        && trimmed.as_bytes()[..6].eq_ignore_ascii_case(b"uniref")
+        && let Some(idx) = trimmed.find('_')
+    {
+        &trimmed[idx + 1..]
+    } else {
+        trimmed
+    };
+    let without_range = cleaned.split('/').next().unwrap_or(cleaned);
+    if without_range.len() > 3 && without_range.as_bytes()[..3].eq_ignore_ascii_case(b"af-") {
+        return None;
+    }
+    let core_tok = if without_range.len() > 3
+        && (without_range.as_bytes()[..3].eq_ignore_ascii_case(b"sp|")
+            || without_range.as_bytes()[..3].eq_ignore_ascii_case(b"tr|"))
+    {
+        let rest = &without_range[3..];
+        rest.split('|').next().unwrap_or(rest)
+    } else {
+        without_range
+    };
+    let no_ver = core_tok.split('.').next().unwrap_or(core_tok);
+    let (base, suffix) = no_ver.split_once('-')?;
+    if base.is_empty() || suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    try_build_canonical_base_ac(base)
+}
+
 /// Normalizes an accession probe string by stripping trailing `/range` coordinates and `AF-` /
 /// `sp|` / `tr|` wrapper prefixes while preserving non-UniProt stems (such as PDB chain IDs).
 #[inline]
@@ -805,5 +846,45 @@ mod tests {
         assert_eq!(norm("6LUR_D"), None);
         assert_eq!(norm("PF00069"), None);
         assert_eq!(norm("UniRef100_UPI0001234567"), None);
+    }
+
+    #[test]
+    fn explicit_uniprot_isoform_base_accepts_isoforms_and_rejects_non_isoforms() {
+        let iso =
+            |s: &str| extract_explicit_uniprot_isoform_base(s).map(|ac| ac.as_str().to_owned());
+        assert_eq!(iso("P04637-2").as_deref(), Some("P04637"));
+        assert_eq!(iso("p04637-1").as_deref(), Some("P04637"));
+        assert_eq!(iso("sp|P04637-2|P53_HUMAN").as_deref(), Some("P04637"));
+        assert_eq!(
+            iso("tr|A0A024RBG1-3|A0A024RBG1_HUMAN").as_deref(),
+            Some("A0A024RBG1")
+        );
+        assert_eq!(iso("A0A024RBG1-3").as_deref(), Some("A0A024RBG1"));
+        assert_eq!(iso("UniRef100_P04637-2").as_deref(), Some("P04637"));
+        assert_eq!(
+            iso("sp|P00918-2|CAH2_HUMAN/11-259").as_deref(),
+            Some("P00918")
+        );
+        for non_iso in [
+            "P04637",
+            "A0A024RBG1",
+            "AF-P04637-F1",
+            "AF-P04637-2-model_v4",
+            "IL-6",
+            "HLA-A",
+            "TNF-1",
+            "1QYS_A",
+            "PF00069",
+            "P04637-F1",
+            "P04637-2a",
+            "P04637-",
+            "UniRef100_P04637",
+        ] {
+            assert_eq!(
+                iso(non_iso),
+                None,
+                "'{non_iso}' must NOT be classified as explicit UniProt isoform"
+            );
+        }
     }
 }

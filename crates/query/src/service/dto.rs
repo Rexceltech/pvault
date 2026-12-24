@@ -708,7 +708,9 @@ impl schemars::JsonSchema for Measure3dGeometryReportWireDto {
 pub struct LookupBiophysicsWire<'a>(pub &'a BiophysicsSummaryDto);
 
 impl<'a> LookupBiophysicsWire<'a> {
-    /// Wraps a [`BiophysicsSummaryDto`] for curated-only lookup wire serialization.
+    /// Wraps a [`BiophysicsSummaryDto`] for lookup wire serialization emitting
+    /// `has_signal_peptide` and `signal_peptide_provenance` whenever provenance is populated
+    /// (`Curated` Swiss-Prot or `Predicted` 1D Sec/SPI HMM).
     #[inline]
     #[must_use]
     pub const fn new(bio: &'a BiophysicsSummaryDto) -> Self {
@@ -723,6 +725,13 @@ impl<'a> LookupBiophysicsWire<'a> {
             bio.signal_peptide_provenance,
             Some(SignalPeptideProvenance::Curated)
         )
+    }
+
+    /// Returns `true` iff `bio` carries either curated or predicted signal peptide provenance.
+    #[inline]
+    #[must_use]
+    pub const fn has_signal_peptide_provenance(bio: &BiophysicsSummaryDto) -> bool {
+        bio.signal_peptide_provenance.is_some()
     }
 }
 
@@ -755,7 +764,7 @@ impl Serialize for LookupBiophysicsWire<'_> {
         }
 
         let b = self.0;
-        let curated = Self::is_curated(b);
+        let has_sp_prov = Self::has_signal_peptide_provenance(b);
         Wire {
             pi: b.pi,
             net_charge_ph74: b.net_charge_ph74,
@@ -773,8 +782,8 @@ impl Serialize for LookupBiophysicsWire<'_> {
             fcr: b.fcr,
             max_hydro_19: b.max_hydro_19,
             tm_helices: b.tm_helices,
-            has_signal_peptide: curated.then_some(b.has_signal_peptide),
-            signal_peptide_provenance: curated.then_some(SignalPeptideProvenance::Curated),
+            has_signal_peptide: has_sp_prov.then_some(b.has_signal_peptide),
+            signal_peptide_provenance: b.signal_peptide_provenance,
             coiled_coils: b.coiled_coils,
             longest_idr: b.longest_idr,
         }

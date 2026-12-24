@@ -159,6 +159,14 @@ pub(crate) struct AuditChainSummaryDto {
     pub(crate) chain_id: u32,
     pub(crate) header: String,
     pub(crate) seq_len: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) mature_len: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) mature_mw_da: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) signal_peptide_cleavage_pos: Option<ConstructPos1>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) cofactors: Vec<String>,
     pub(crate) evidence_coverage: EvidenceCoverageDto,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) identical_to_chain_id: Option<u32>,
@@ -631,6 +639,66 @@ fn collect_top_skipped_codes(
     codes
 }
 
+struct ChainSummaryMatureFields {
+    mature_len: Option<u16>,
+    mature_mw_da: Option<f32>,
+    cofactors: Vec<String>,
+}
+
+fn extract_chain_summary_mature_and_cofactors(
+    resolved: &pvault_audit::ChainViabilityDto,
+) -> ChainSummaryMatureFields {
+    let clean_untagged_no_sp = resolved.cleavage_profile.is_none()
+        && !resolved.has_signal_peptide
+        && resolved.signal_peptide_cleavage_pos.is_none()
+        && resolved
+            .exact_mass
+            .as_ref()
+            .is_some_and(|em| em.mature_reduced.is_none());
+    let mature_len = resolved
+        .cleavage_profile
+        .as_ref()
+        .map(|c| c.mature_len)
+        .filter(|&n| n > 0)
+        .or_else(|| {
+            clean_untagged_no_sp
+                .then(|| u16::try_from(resolved.seq_len).ok())
+                .flatten()
+        });
+    let mature_mw_da = resolved
+        .cleavage_profile
+        .as_ref()
+        .and_then(|c| c.mature_mw_da)
+        .or_else(|| {
+            clean_untagged_no_sp
+                .then(|| {
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        reason = "Protein MW in Da is bounded (<10 MDa) and matches CleavageMatureProfileDto::mature_mw_da (f32)"
+                    )]
+                    resolved
+                        .exact_mass
+                        .as_ref()
+                        .map(|em| em.expressed.average_da as f32)
+                })
+                .flatten()
+        });
+    let mut cofactors = Vec::new();
+    for cof in &resolved.cofactors {
+        if !cof.label.is_empty() && !cofactors.iter().any(|l| l == &cof.label) {
+            cofactors.push(cof.label.clone());
+            if cofactors.len() >= 8 {
+                break;
+            }
+        }
+    }
+    ChainSummaryMatureFields {
+        mature_len,
+        mature_mw_da,
+        cofactors,
+    }
+}
+
 fn build_chain_summaries(report: &ConstructAuditReportDto) -> Vec<AuditChainSummaryDto> {
     report
         .chains
@@ -667,10 +735,15 @@ fn build_chain_summaries(report: &ConstructAuditReportDto) -> Vec<AuditChainSumm
                         .map(CompactSubcellularLocalizationDto::from_full)
                 })
                 .flatten();
+            let mature = extract_chain_summary_mature_and_cofactors(resolved);
             AuditChainSummaryDto {
                 chain_id: ch.chain_id,
                 header: truncate_header_utf8(&ch.header, MAX_SUMMARY_HEADER_CHARS),
                 seq_len: ch.seq_len,
+                mature_len: mature.mature_len,
+                mature_mw_da: mature.mature_mw_da,
+                signal_peptide_cleavage_pos: resolved.signal_peptide_cleavage_pos,
+                cofactors: mature.cofactors,
                 evidence_coverage: ch.evidence_coverage,
                 identical_to_chain_id: ch.identical_to_chain_id,
                 detected_conflicts,
@@ -761,6 +834,26 @@ fn trim_one_executive_summary_entry(summary: &mut McpAuditExecutiveSummaryRespon
     }
     for ch in summary.chains.iter_mut().rev() {
         if ch.vep_fitness.take().is_some() {
+            return true;
+        }
+    }
+    for ch in summary.chains.iter_mut().rev() {
+        if ch.cofactors.pop().is_some() {
+            return true;
+        }
+    }
+    for ch in summary.chains.iter_mut().rev() {
+        if ch.mature_mw_da.take().is_some() {
+            return true;
+        }
+    }
+    for ch in summary.chains.iter_mut().rev() {
+        if ch.mature_len.take().is_some() {
+            return true;
+        }
+    }
+    for ch in summary.chains.iter_mut().rev() {
+        if ch.signal_peptide_cleavage_pos.take().is_some() {
             return true;
         }
     }
@@ -1731,6 +1824,8 @@ mod tests {
             vep_model: Some("PVVEP08".to_owned()),
             multi_mutant_mode: None,
             epistemic_note: None,
+            score_unit: Some(BatchLeaderboardMeta::SCORE_UNIT_CALIBRATED_BITS.to_owned()),
+            site_legend: None,
         });
         rep.batch_leaderboard = Some(
             (0..count)
@@ -1885,6 +1980,9 @@ mod tests {
             top_single_mutants: singles.clone(),
             all_single_mutants: singles,
             fitness_source: Some(FitnessSource::PvvepDual3dEvo),
+            score_unit: Some(
+                pvault_core::epistasis::BatchLeaderboardMeta::SCORE_UNIT_CALIBRATED_BITS.to_owned(),
+            ),
             oxidizing_redox_cys_note: None,
         });
         rep
@@ -2002,6 +2100,9 @@ mod tests {
             top_single_mutants: spectrum.top_single_mutants,
             all_single_mutants: spectrum.all_single_mutants,
             fitness_source: Some(FitnessSource::PvvepDual3dEvo),
+            score_unit: Some(
+                pvault_core::epistasis::BatchLeaderboardMeta::SCORE_UNIT_CALIBRATED_BITS.to_owned(),
+            ),
             oxidizing_redox_cys_note: None,
         });
         rep
@@ -2498,5 +2599,107 @@ mod tests {
             full_loc["compartments"][0]["motif_span"],
             json!({"start": 60, "end": 74})
         );
+    }
+
+    #[test]
+    fn lane_b_summary_emits_mature_fields_cofactors_score_unit_and_site_legend() {
+        use pvault_core::biophysics::CleavageMatureProfileDto;
+        use pvault_core::epistasis::{BatchLeaderboardMeta, BatchRankingMode, FitnessSource};
+
+        let mut rep = make_synthetic_batch_report(4);
+        rep.batch_leaderboard_meta = Some(BatchLeaderboardMeta {
+            ranking_mode: BatchRankingMode::ParentAnchored,
+            fitness_source: FitnessSource::PvvepDual3dEvo,
+            msa_neff: Some(42.0),
+            vep_model: Some("PVVEP08".to_owned()),
+            multi_mutant_mode: None,
+            epistemic_note: None,
+            score_unit: Some(BatchLeaderboardMeta::SCORE_UNIT_CALIBRATED_BITS.to_owned()),
+            site_legend: Some(BatchLeaderboardMeta::SITE_LEGEND.to_owned()),
+        });
+        rep.chains[0].signal_peptide_cleavage_pos = ConstructPos1::new(21);
+        rep.chains[0].cleavage_profile = Some(CleavageMatureProfileDto {
+            mature_len: 180,
+            mature_mw_da: Some(20_123.5),
+            ..Default::default()
+        });
+        rep.chains[0].cofactors = ["HEM", "ZN", "HEM"]
+            .into_iter()
+            .map(|lbl| {
+                pvault_audit::CofactorAnnotationDto::new(
+                    lbl,
+                    pvault_audit::CofactorClass::ProstheticMetalOrRedox,
+                    pvault_audit::CofactorProvenance::PdbHolo,
+                    true,
+                )
+            })
+            .collect();
+
+        let summary = build_executive_summary_under_budget(
+            &rep,
+            Some(0),
+            AuditSummaryReason::PayloadExceededBudget,
+            AuditSpillPointers {
+                report_handle: None,
+                report_path: None,
+                download_url: None,
+                report_bytes: 30_000,
+            },
+            &json!(1),
+        )
+        .expect("build summary");
+        let ch = &summary["chains"][0];
+        assert_eq!(ch["mature_len"], json!(180));
+        assert_eq!(ch["mature_mw_da"], json!(20_123.5));
+        assert_eq!(ch["signal_peptide_cleavage_pos"], json!(21));
+        assert_eq!(ch["cofactors"], json!(["HEM", "ZN"]));
+        assert_eq!(
+            summary["batch_leaderboard_meta"]["score_unit"],
+            json!("calibrated_bits")
+        );
+        assert!(
+            summary["batch_leaderboard_meta"]["site_legend"]
+                .as_str()
+                .is_some_and(|s| s.contains("surf/bnd/core") && s.contains("iface:"))
+        );
+        assert!(serde_json::to_string(&summary).unwrap().len() <= MAX_MCP_AUDIT_SUMMARY_BYTES);
+    }
+
+    #[test]
+    fn lane_b_summary_fails_closed_on_mature_reduced_without_cleavage_profile() {
+        use pvault_core::biophysics::{ConstructExactMassProfileDto, ExactMassSummaryDto};
+
+        let mut rep = make_synthetic_report(1, 0);
+        rep.chains[0].exact_mass = Some(ConstructExactMassProfileDto {
+            expressed: ExactMassSummaryDto {
+                monoisotopic_da: 10_000.0,
+                average_da: 10_010.0,
+                formula: "C100H150N30O30".to_owned(),
+            },
+            mature_reduced: Some(ExactMassSummaryDto {
+                monoisotopic_da: 8_000.0,
+                average_da: 8_008.0,
+                formula: "C80H120N24O24".to_owned(),
+            }),
+            met1_excised_mono_da: None,
+            met1_excised_avg_da: None,
+            pyroglu_mono_da: None,
+            pyroglu_avg_da: None,
+        });
+        let fc_summary = build_executive_summary_under_budget(
+            &rep,
+            Some(0),
+            AuditSummaryReason::PayloadExceededBudget,
+            AuditSpillPointers {
+                report_handle: None,
+                report_path: None,
+                download_url: None,
+                report_bytes: 30_000,
+            },
+            &json!(1),
+        )
+        .expect("fail-closed summary");
+        assert!(fc_summary["chains"][0].get("mature_len").is_none());
+        assert!(fc_summary["chains"][0].get("mature_mw_da").is_none());
     }
 }

@@ -3928,6 +3928,8 @@ pub(crate) fn evaluate_pvvep_batch_leaderboard(
         vep_model: Some(landscape.vep_model_label.clone()),
         multi_mutant_mode,
         epistemic_note,
+        score_unit: Some(BatchLeaderboardMeta::SCORE_UNIT_CALIBRATED_BITS.to_owned()),
+        site_legend: BatchLeaderboardMeta::build_site_legend(&entries),
     };
     Ok(Some((meta, entries)))
 }
@@ -5290,6 +5292,7 @@ pub(crate) fn scan_pvvep_windowed_dms(
         locked_positions,
         unaligned_positions,
         fitness_source: Some(landscape.fitness_source),
+        score_unit: Some(BatchLeaderboardMeta::SCORE_UNIT_CALIBRATED_BITS.to_owned()),
         top_single_mutants: spectrum.top_single_mutants,
         all_single_mutants: spectrum.all_single_mutants,
         oxidizing_redox_cys_note,

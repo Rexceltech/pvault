@@ -989,6 +989,32 @@ impl<S: VaultStorage> VaultService<S> {
         self.lookup_with_vault_tag(query, None, enrichment)
     }
 
+    /// Returns `true` iff `query` is an `ExactAccession` carrying an explicit `UniProtKB` isoform
+    /// suffix (`<AC>-<digits>`) so all lower-layer stem/CSR/`.p3d` fallbacks must fail closed.
+    #[inline]
+    pub(super) fn is_strict_isoform_exact_query(query: LookupQuery<'_>) -> bool {
+        matches!(
+            query,
+            LookupQuery::ExactAccession(acc)
+                if pvault_core::types::accession::extract_explicit_uniprot_isoform_base(acc)
+                    .is_some()
+        )
+    }
+
+    /// Returns `true` iff `acc` matches an exact metadata accession inside this service's active
+    /// `universe_mask` (without stem, `.pdom` CSR, or `.p3d` alias fallback).
+    #[must_use]
+    pub fn has_exact_accession_hit(&self, acc: &str) -> bool {
+        self.reader
+            .metadata()
+            .lookup_accession(acc)
+            .is_some_and(|sid| {
+                self.universe_mask
+                    .as_ref()
+                    .is_none_or(|m| m.contains(sid.get()))
+            })
+    }
+
     pub(super) fn lookup_with_vault_tag(
         &self,
         query: LookupQuery<'_>,
@@ -996,7 +1022,7 @@ impl<S: VaultStorage> VaultService<S> {
         enrichment: LookupEnrichment,
     ) -> anyhow::Result<Vec<SequenceLookupRecordDto>> {
         let records = self.lookup_pvault_only(query, vault_name, enrichment)?;
-        if !records.is_empty() {
+        if !records.is_empty() || Self::is_strict_isoform_exact_query(query) {
             return Ok(records);
         }
         if let Some(ref p3d) = self.structure_vault {
@@ -2706,10 +2732,12 @@ impl<S: VaultStorage> VaultService<S> {
         if let Some(ref mask) = self.universe_mask {
             records.retain(|r| mask.contains(r.seq_id.get()));
         }
-        if records.is_empty() {
+        let strict_isoform_exact = Self::is_strict_isoform_exact_query(query);
+        if records.is_empty() && !strict_isoform_exact {
             self.lookup_pvault_records_via_pdom_csr(query, &mut records);
         }
         if records.is_empty()
+            && !strict_isoform_exact
             && let Some(ref p3d) = self.structure_vault
         {
             self.lookup_pvault_records_via_p3d_aliases(p3d, query, &mut records);

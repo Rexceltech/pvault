@@ -8,7 +8,7 @@ use super::types::{
     DmsWindowTarget, HoistedConstructSuiteReport, HoistedConstructSuiteRequest, WindowedDmsReport,
     WindowedDmsScanOptions,
 };
-use super::{DEFAULT_DMS_TOP_K, FitnessSource, MAX_DMS_WINDOW_COLS};
+use super::{BatchLeaderboardMeta, DEFAULT_DMS_TOP_K, FitnessSource, MAX_DMS_WINDOW_COLS};
 use crate::types::{
     CentroidCol, CentroidCol1, CentroidColSpan1, Construct, ConstructPos1, ConstructSpan1,
     FrameProjection, Residue,
@@ -153,6 +153,7 @@ impl HoistedClusterEpistasisTable {
             top_single_mutants: spectrum.top_single_mutants,
             all_single_mutants: spectrum.all_single_mutants,
             fitness_source: Some(FitnessSource::AnalyticalMsaFallback),
+            score_unit: Some(BatchLeaderboardMeta::SCORE_UNIT_CALIBRATED_BITS.to_owned()),
             oxidizing_redox_cys_note,
         })
     }

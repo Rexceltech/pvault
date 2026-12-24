@@ -392,7 +392,8 @@ pub(super) fn serialize_wide_lookup_records(
                     b.a280_01pct,
                     b.max_hydro_19,
                     b.tm_helices,
-                    if pvault_query::service::LookupBiophysicsWire::is_curated(b) {
+                    if pvault_query::service::LookupBiophysicsWire::has_signal_peptide_provenance(b)
+                    {
                         if b.has_signal_peptide {
                             "true"
                         } else {

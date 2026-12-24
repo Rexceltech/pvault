@@ -109,6 +109,8 @@ pub struct CrossClusterInspectionOutcome {
     pub asr: Option<AncestralNodeReconstruction>,
     pub cluster_count: u32,
     pub clusters_evaluated: u32,
+    /// Number of sequences passing query-frame `sdp_constraints` before leaf sampling (`None` if no SDP rules applied).
+    pub sdp_matched_count: Option<u32>,
 }
 
 /// Result of [`VaultService::materialize_cross_cluster_msa`].
@@ -1212,6 +1214,8 @@ impl<S: VaultStorage> VaultService<S> {
         let (clade_bitmap, asr) = resolve_cross_cluster_clade_and_asr(&tree, target_node, opts)?;
         let dto = self.build_cross_cluster_inspection_dto(ctx, opts, &reconciled, &pool, &tree);
 
+        let sdp_matched_count = (!opts.sdp_constraints.is_empty())
+            .then(|| u32::try_from(pool.rows.len()).unwrap_or(u32::MAX));
         Ok(CrossClusterInspectionOutcome {
             dto,
             tree,
@@ -1220,6 +1224,7 @@ impl<S: VaultStorage> VaultService<S> {
             asr,
             cluster_count: reconciled.cluster_count,
             clusters_evaluated: reconciled.clusters_evaluated,
+            sdp_matched_count,
         })
     }
 
@@ -1318,17 +1323,8 @@ impl<S: VaultStorage> VaultService<S> {
             |bm| u32::try_from(bm.len()).unwrap_or(u32::MAX),
         );
 
-        let raw_slab = project_cross_cluster_a3m_slab(
-            self,
-            ctx,
-            &reconciled.hits,
-            opts.max_sequences,
-            opts.subsampling,
-            opts.clone_prune_ceiling,
-            opts.header_format,
-        )?;
-
-        let mut sdp_dropped_count = 0u32;
+        let max_total_inclusive = opts.max_sequences.get() as usize;
+        let max_member_rows = max_total_inclusive.saturating_sub(1);
         let query_ascii: Vec<u8> = ctx
             .query_residues
             .iter()
@@ -1343,6 +1339,32 @@ impl<S: VaultStorage> VaultService<S> {
         let mut out_chunk = crate::reader::A3mChunkSlab::default();
         out_chunk.push_row_slices(None, query_header.as_bytes(), &query_ascii)?;
 
+        if max_member_rows == 0 && opts.sdp_constraints.is_empty() {
+            return Ok(CrossClusterMsaOutcome {
+                slab: ExportedA3mSlab::from_single_chunk(out_chunk),
+                query_len: q_len,
+                cluster_count: reconciled.cluster_count,
+                clusters_evaluated: reconciled.clusters_evaluated,
+                candidate_seq_count,
+                sdp_dropped_count: 0,
+            });
+        }
+
+        let member_budget =
+            NonZeroU32::new(u32::try_from(max_member_rows.max(1)).unwrap_or(u32::MAX))
+                .unwrap_or(NonZeroU32::MIN);
+        let raw_slab = project_cross_cluster_a3m_slab(
+            self,
+            ctx,
+            &reconciled.hits,
+            member_budget,
+            opts.subsampling,
+            opts.clone_prune_ceiling,
+            opts.header_format,
+        )?;
+
+        let mut sdp_dropped_count = 0u32;
+        let mut sdp_matched_any = false;
         let mut scratch_row = if opts.sdp_constraints.is_empty() {
             Vec::new()
         } else {
@@ -1371,11 +1393,15 @@ impl<S: VaultStorage> VaultService<S> {
                     sdp_dropped_count = sdp_dropped_count.saturating_add(1);
                     continue;
                 }
+                sdp_matched_any = true;
+            }
+            if out_chunk.rows.len() >= max_total_inclusive {
+                break;
             }
             out_chunk.push_row_slices(span.seq_id, hdr.as_bytes(), seq)?;
         }
 
-        if out_chunk.rows.len() <= 1 && !opts.sdp_constraints.is_empty() {
+        if !sdp_matched_any && !opts.sdp_constraints.is_empty() {
             anyhow::bail!(
                 "Zero surviving sequences passed query-frame SDP rules ({sdp_dropped_count} dropped)"
             );
@@ -1690,6 +1716,38 @@ mod tests {
         );
         assert_eq!(total_noslice, 3);
         assert_eq!(part_noslice.init_seq_ids.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn test_cross_cluster_msa_max_sequences_includes_query_anchor() -> anyhow::Result<()> {
+        let (_tmp, svc) = build_cross_cluster_test_service()?;
+        let (residues, all_hits, cand_bm) = svc
+            .resolve_cross_cluster_search_context(E59_TEST_QUERY, &MetadataFilterSpec::default())?;
+        let ctx = CrossClusterQueryContext {
+            query_residues: &residues,
+            query_label: "ANCHOR_Q",
+            matched_clusters: &all_hits,
+            candidate_seqs: Some(&cand_bm),
+        };
+        for cap in [1u32, 2u32, 3u32] {
+            let msa = svc.materialize_cross_cluster_msa(
+                &ctx,
+                &CrossClusterMsaOptions {
+                    max_sequences: NonZeroU32::new(cap).expect("cap"),
+                    subsampling: MsaSubsamplingMode::TopIdentity,
+                    clone_prune_ceiling: ClonePruneCeiling::Disabled,
+                    header_format: MsaHeaderFormat::AccessionOnly,
+                    sdp_constraints: &[],
+                },
+            )?;
+            assert!(
+                msa.slab.len() <= cap as usize,
+                "max_sequences={cap} must include >query anchor; got {} rows",
+                msa.slab.len()
+            );
+            assert!(!msa.slab.is_empty());
+        }
         Ok(())
     }
 }

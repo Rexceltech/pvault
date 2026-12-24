@@ -742,7 +742,7 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
         for &(pat, pol) in motif_preds {
             if !crate::prosite::pattern_uses_syncmer_shortlist_o1(&index_view, pat) {
                 let cands = current.as_ref().map_or(total_clusters, RoaringBitmap::len);
-                enforce_exact_scan_candidate_budget(cands, 0)?;
+                self.enforce_exact_scan_budget(cands, 0)?;
             }
             let hits = reader.scan_centroid_seq_ids_prosite(pat, current.as_ref());
             match pol {
@@ -809,7 +809,7 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
         if all_in_p3d {
             return Ok(MotifP3dBridgePolicy::AllCandidatesInP3d);
         }
-        enforce_exact_scan_candidate_budget(active_len, delta_cands)?;
+        self.enforce_exact_scan_budget(active_len, delta_cands)?;
         Ok(if zero_delta_within_budget {
             MotifP3dBridgePolicy::ReuseWarmCacheOnly
         } else {
@@ -893,7 +893,7 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
         for &(pat, pol) in spec.motif_preds {
             let cur_bm = pruned_bm.as_ref().unwrap_or(active_base.as_ref());
             if !crate::prosite::pattern_uses_syncmer_shortlist_o1(&index_view, pat) {
-                enforce_exact_scan_candidate_budget(cur_bm.len(), 0)?;
+                self.enforce_exact_scan_budget(cur_bm.len(), 0)?;
             }
             let hits = reader.scan_centroid_seq_ids_prosite(pat, Some(cur_bm));
             match pol {
@@ -925,6 +925,15 @@ impl<S: VaultStorage, E: DslVaultEnv<S> + ?Sized> DslEval<'_, S, E> {
             });
         }
         Ok(Stage1MotifOutcome::Completed(final_bm.into_owned()))
+    }
+
+    #[inline]
+    fn enforce_exact_scan_budget(&self, total_cands: u64, delta_cands: u64) -> anyhow::Result<()> {
+        enforce_exact_scan_candidate_budget_for_precision(
+            total_cands,
+            delta_cands,
+            self.float_precision(),
+        )
     }
 
     fn eval_exact_member_motif_iter<I: Iterator<Item = u32>>(
@@ -1043,20 +1052,50 @@ pub(crate) fn enforce_exact_scan_candidate_budget(
     total_cands: u64,
     delta_cands: u64,
 ) -> anyhow::Result<()> {
+    enforce_exact_scan_candidate_budget_for_precision(
+        total_cands,
+        delta_cands,
+        crate::dsl::ast::FilterFloatPrecision::Quantized,
+    )
+}
+
+pub(crate) fn enforce_exact_scan_candidate_budget_for_precision(
+    total_cands: u64,
+    delta_cands: u64,
+    precision: crate::dsl::ast::FilterFloatPrecision,
+) -> anyhow::Result<()> {
     let (max_total_cands, max_delta_cands) = active_exact_scan_candidate_budgets();
-    enforce_exact_scan_candidate_budget_with_limits(
+    enforce_exact_scan_candidate_budget_with_limits_and_precision(
         total_cands,
         delta_cands,
         max_total_cands,
         max_delta_cands,
+        precision,
     )
 }
 
+#[cfg(test)]
 pub(crate) fn enforce_exact_scan_candidate_budget_with_limits(
     total_cands: u64,
     delta_cands: u64,
     max_total_cands: u64,
     max_delta_cands: u64,
+) -> anyhow::Result<()> {
+    enforce_exact_scan_candidate_budget_with_limits_and_precision(
+        total_cands,
+        delta_cands,
+        max_total_cands,
+        max_delta_cands,
+        crate::dsl::ast::FilterFloatPrecision::Quantized,
+    )
+}
+
+pub(crate) fn enforce_exact_scan_candidate_budget_with_limits_and_precision(
+    total_cands: u64,
+    delta_cands: u64,
+    max_total_cands: u64,
+    max_delta_cands: u64,
+    precision: crate::dsl::ast::FilterFloatPrecision,
 ) -> anyhow::Result<()> {
     let (eff_total, eff_delta) =
         pvault_storage::config::QueryBudgetScope::accumulate_exact_scan_candidates(
@@ -1066,9 +1105,14 @@ pub(crate) fn enforce_exact_scan_candidate_budget_with_limits(
     if eff_delta <= max_delta_cands && eff_total <= max_total_cands {
         return Ok(());
     }
-    anyhow::bail!(
-        "Exact sequence scan requires evaluating {eff_total} candidate sequences ({eff_delta} multi-member cluster delta candidates), exceeding the interactive exact-scan budget (max {max_delta_cands} multi-member delta candidates / {max_total_cands} total candidates); narrow the query with selective filters (tax_id, family, gene, reviewed, has_3d, len, or stricter 1D biophysics), use default float_precision = quantized, or add `is_centroid = true` to restrict to cluster representatives"
-    )
+    match precision {
+        crate::dsl::ast::FilterFloatPrecision::Exact => anyhow::bail!(
+            "Exact sequence scan requires evaluating {eff_total} candidate sequences ({eff_delta} multi-member cluster delta candidates), exceeding the interactive exact-scan budget (max {max_delta_cands} multi-member delta candidates / {max_total_cands} total candidates); PRECISION EXACT was requested—switch to default float_precision = quantized (or remove PRECISION EXACT), narrow the query with selective filters (tax_id, family, gene, reviewed, has_3d, len, or stricter 1D biophysics), or add `is_centroid = true` to restrict to cluster representatives"
+        ),
+        crate::dsl::ast::FilterFloatPrecision::Quantized => anyhow::bail!(
+            "Exact sequence scan requires evaluating {eff_total} candidate sequences ({eff_delta} multi-member cluster delta candidates), exceeding the interactive exact-scan budget (max {max_delta_cands} multi-member delta candidates / {max_total_cands} total candidates); motif and exact predicates require decoding sequence strings even in default quantized mode—narrow the query with selective filters (tax_id, family, gene, reviewed, has_3d, len, or stricter 1D biophysics) or add `is_centroid = true` to restrict to cluster representatives"
+        ),
+    }
 }
 
 const MAX_RETAINED_MOTIF_RESIDUE_CAP: usize = 65_536;

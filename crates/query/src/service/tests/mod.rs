@@ -756,7 +756,7 @@ fn test_lane_e_lookup_sp_curated_only_resolution_2dp_domain_arch_and_histogram()
     };
     use pvault_core::biophysics::SignalPeptideProvenance;
 
-    // 1. Curated-only SP predicate (`INV-E-LOOKUP-SP-CURATED-ONLY-2`).
+    // 1. LookupBiophysicsWire emits has_signal_peptide + signal_peptide_provenance for both Curated and Predicted.
     let tmp = tempfile::tempdir()?;
     let (svc_sp, svc_pf) = build_lane_a_vault_pair(tmp.path())?;
     let mut curated_rec = svc_sp.lookup(
@@ -767,11 +767,23 @@ fn test_lane_e_lookup_sp_curated_only_resolution_2dp_domain_arch_and_histogram()
     curated_rec.biophysics.has_signal_peptide = false;
     curated_rec.biophysics.signal_peptide_provenance = Some(SignalPeptideProvenance::Curated);
     assert!(LookupBiophysicsWire::is_curated(&curated_rec.biophysics));
+    assert!(LookupBiophysicsWire::has_signal_peptide_provenance(
+        &curated_rec.biophysics
+    ));
 
     let mut uncurated_rec = curated_rec.clone();
     uncurated_rec.biophysics.has_signal_peptide = true;
     uncurated_rec.biophysics.signal_peptide_provenance = Some(SignalPeptideProvenance::Predicted);
     assert!(!LookupBiophysicsWire::is_curated(&uncurated_rec.biophysics));
+    assert!(LookupBiophysicsWire::has_signal_peptide_provenance(
+        &uncurated_rec.biophysics
+    ));
+
+    let mut unannotated_rec = curated_rec.clone();
+    unannotated_rec.biophysics.signal_peptide_provenance = None;
+    assert!(!LookupBiophysicsWire::has_signal_peptide_provenance(
+        &unannotated_rec.biophysics
+    ));
 
     // 2. P1 #11b: Exact 2-decimal resolution rounding (no f32 1.8299999 / 2.8999999 noise).
     for (hundredths, expected) in [(183_u16, 1.83_f64), (290_u16, 2.9_f64), (200_u16, 2.0_f64)] {

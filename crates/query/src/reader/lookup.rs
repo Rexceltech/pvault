@@ -792,6 +792,13 @@ impl<S: VaultStorage> VaultLookupExt<S> for VaultReader<S> {
         let matched: Vec<(SeqId, String)> = match query {
             LookupQuery::ExactAccession(acc) => match self.metadata().lookup_accession(acc) {
                 Some(seq_id) => vec![(seq_id, acc.to_string())],
+                None if pvault_core::types::accession::extract_explicit_uniprot_isoform_base(
+                    acc,
+                )
+                .is_some() =>
+                {
+                    Vec::new()
+                }
                 None => self
                     .metadata()
                     .lookup_accession_stem(acc, NonZeroU32::MIN)

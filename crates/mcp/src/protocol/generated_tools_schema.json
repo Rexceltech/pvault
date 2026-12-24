@@ -265,7 +265,7 @@
             "type": "integer"
           },
           "max_sequences": {
-            "description": "Max sequences (default 128).",
+            "description": "Max seqs incl. anchor (default 128).",
             "type": "integer"
           },
           "mode": {

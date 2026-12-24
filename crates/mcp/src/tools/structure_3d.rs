@@ -177,7 +177,9 @@ impl<S: VaultStorage> McpServer<S> {
                 ..CrossClusterInspectOptions::default()
             },
         };
-        let mut outcome = svc.inspect_cross_cluster_query(&ctx, &opts)?;
+        let mut outcome = svc
+            .inspect_cross_cluster_query(&ctx, &opts)
+            .map_err(|e| map_cross_cluster_sdp_error(e, phy_opt))?;
         let limit_tax = if phy_opt.is_some() { 3 } else { 5 };
         outcome.dto.top_tax_ids.truncate(limit_tax);
         if phy_opt.is_some() {
@@ -200,6 +202,12 @@ impl<S: VaultStorage> McpServer<S> {
         );
         if let Some(sat) = outcome.tree.saturated_pair_fraction {
             obj.insert("saturated_pair_fraction".to_owned(), json!(sat));
+        }
+        if let Some(rules) = phy_opt.and_then(|p| p.raw_sdp_rules.as_deref())
+            && let Some(matched) = outcome.sdp_matched_count
+        {
+            obj.insert("sdp_rules".to_owned(), json!(rules));
+            obj.insert("sdp_matched_count".to_owned(), json!(matched));
         }
 
         if let (Some(phy), Some(clade_bm), Some(asr)) = (phy_opt, outcome.clade_bitmap, outcome.asr)
@@ -253,12 +261,22 @@ impl<S: VaultStorage> McpServer<S> {
     ) -> anyhow::Result<Value> {
         let reader = svc.reader();
         let cluster_id = reader.resolve_cluster(ClusterSelector::ById(cluster_id))?;
+        let mut sdp_matched_count: Option<u64> = None;
         if !phy.sdp_constraints.is_empty() {
             let sdp_bm = svc.filter_cluster_by_column_constraints(
                 ClusterSelector::ById(cluster_id),
                 where_bm.as_ref(),
                 &phy.sdp_constraints,
             )?;
+            let matched = sdp_bm.len();
+            if matched == 0 {
+                let rules_label = phy.raw_sdp_rules.as_deref().unwrap_or("<unspecified>");
+                anyhow::bail!(
+                    "SDP rules '{rules_label}' matched 0 sequences in cluster {}",
+                    cluster_id.get()
+                );
+            }
+            sdp_matched_count = Some(matched);
             where_bm = Some(sdp_bm);
         }
         let mut tree_query = TreeBuildQuery::new(cluster_id);
@@ -267,7 +285,12 @@ impl<S: VaultStorage> McpServer<S> {
         tree_query.max_leaves = phy.max_leaves;
 
         let tree = reader.compute_cluster_phylogeny(&tree_query)?;
-        let target_node = phy.node_id.or(tree.root).unwrap_or(TreeNodeId::ROOT_ZERO);
+        let Some(target_node) = phy.node_id.or(tree.root) else {
+            anyhow::bail!(
+                "Cluster {} produced an empty phylogenetic tree (0 sequences matched active filters)",
+                cluster_id.get()
+            );
+        };
         let clade_bm = tree
             .clade_bitmap(target_node)
             .ok_or_else(|| anyhow::anyhow!("Invalid phylogenetic TreeNodeId"))?;
@@ -296,6 +319,12 @@ impl<S: VaultStorage> McpServer<S> {
         let mut val = serde_json::to_value(dto)?;
         if let Some(obj) = val.as_object_mut() {
             obj.insert("vault".to_owned(), json!(concrete_vname));
+            if let Some(rules) = phy.raw_sdp_rules.as_deref()
+                && let Some(matched) = sdp_matched_count
+            {
+                obj.insert("sdp_rules".to_owned(), json!(rules));
+                obj.insert("sdp_matched_count".to_owned(), json!(matched));
+            }
             stamp_subclade_fields(
                 obj,
                 &SubcladeResponseFields {
@@ -526,6 +555,20 @@ fn measure_3d_geometry_by_accession<S: VaultStorage>(
         }
     }
     Err(last_err.unwrap_or_else(|| anyhow::anyhow!("3D structure not found for '{acc}'")))
+}
+
+fn map_cross_cluster_sdp_error(
+    err: anyhow::Error,
+    phy_opt: Option<&crate::protocol::PhylogenySliceSpec>,
+) -> anyhow::Error {
+    if let Some(rules) = phy_opt.and_then(|p| p.raw_sdp_rules.as_deref())
+        && err.to_string().contains("Zero surviving sequences passed")
+    {
+        return anyhow::anyhow!(
+            "SDP rules '{rules}' matched 0 surviving sequences across query-anchored clusters ({err})"
+        );
+    }
+    err
 }
 
 struct SubcladeResponseFields<'a> {

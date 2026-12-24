@@ -691,6 +691,7 @@ pub struct PhylogenySliceSpec {
     pub algorithm: TreeAlgorithm,
     pub asr_model: AsrSubstitutionModel,
     pub sdp_constraints: Vec<ColumnConstraint>,
+    pub raw_sdp_rules: Option<String>,
     pub max_leaves: TreeLeafLimit,
 }
 
@@ -758,12 +759,13 @@ impl InspectClusterParams {
         if !has_tree_param {
             return Ok(None);
         }
-        let sdp_constraints = match self
+        let raw_sdp_rules = self
             .sdp_rules
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-        {
+            .map(str::to_owned);
+        let sdp_constraints = match raw_sdp_rules.as_deref() {
             Some(rules_str) => ColumnConstraint::parse_rule_list(rules_str)?,
             None => Vec::new(),
         };
@@ -779,6 +781,7 @@ impl InspectClusterParams {
             algorithm: TreeAlgorithm::NeighborJoining,
             asr_model: AsrSubstitutionModel::default(),
             sdp_constraints,
+            raw_sdp_rules,
             max_leaves: TreeLeafLimit::new_clamped(32),
         }))
     }
@@ -1154,7 +1157,7 @@ pub struct MaterializeMsaParams {
     #[serde(default)]
     #[cfg_attr(
         feature = "schema",
-        schemars(description = "Max sequences (default 128).")
+        schemars(description = "Max seqs incl. anchor (default 128).")
     )]
     pub max_sequences: Option<usize>,
     #[serde(default)]

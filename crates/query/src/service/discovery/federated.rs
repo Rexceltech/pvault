@@ -165,7 +165,7 @@ pub fn federated_lookup<S: VaultStorage, N: AsRef<str> + Sync>(
         }
     }
 
-    if !merged.is_empty() {
+    if !merged.is_empty() || VaultService::<S>::is_strict_isoform_exact_query(query) {
         return Ok(merged);
     }
 

@@ -238,10 +238,24 @@ fn wave1_req2_chimeric_p3d_lookup_alias_federated_and_canonical_parent() {
     assert_eq!(direct_6lur.len(), 1);
     assert_eq!(direct_6lur[0].accession, "6LUR_D");
     assert!(
-        !svc_only
+        svc_only
             .lookup(LookupQuery::ExactAccession("P00918-2"), enr)
-            .expect("P00918-2")
-            .is_empty()
+            .expect("P00918-2 exact")
+            .is_empty(),
+        "Explicit UniProt isoform ExactAccession('P00918-2') must fail closed without silent canonical fallback"
+    );
+    assert!(
+        !svc_only
+            .lookup(
+                LookupQuery::AccessionStem {
+                    stem: "P00918-2",
+                    limit: std::num::NonZeroU32::MIN,
+                },
+                enr
+            )
+            .expect("P00918-2 stem")
+            .is_empty(),
+        "Explicit AccessionStem('P00918-2') continues to resolve canonical CAH2"
     );
     assert!(
         !svc_only

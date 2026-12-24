@@ -5276,6 +5276,7 @@ fn empty_unaligned_dms_report(
         unaligned_positions: (requested_span.start_1based()..=requested_span.end_1based())
             .collect(),
         fitness_source,
+        score_unit: Some(BatchLeaderboardMeta::SCORE_UNIT_CALIBRATED_BITS.to_owned()),
         top_single_mutants: Vec::new(),
         all_single_mutants: Vec::new(),
         oxidizing_redox_cys_note: None,

@@ -960,6 +960,10 @@ pub struct WindowedDmsReport {
     /// Scoring modality provenance (`pvvep_evo_only` | `pvvep_3d_only` | `pvvep_dual_3d_evo` | `analytical_msa_fallback`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fitness_source: Option<FitnessSource>,
+    /// Physical unit of `composite_score` (`"calibrated_bits"`, log2 odds; distinct from
+    /// `vep_landscape`/`optimize_construct` `"calibrated_nats"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub score_unit: Option<String>,
     /// Concise redox advisory emitted strictly when at least one reported DMS single mutant
     /// carries `redox_cys_warning == true` under an oxidizing/disulfide compartment (`INV-T1-8`).
     #[serde(default, skip_serializing_if = "Option::is_none")]

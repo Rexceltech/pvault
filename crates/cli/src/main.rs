@@ -884,7 +884,7 @@ pub(crate) struct MsaArgs {
     /// Optional reference column window `START..END` (0-based, end-exclusive) or `START:LEN`
     #[arg(long)]
     pub(crate) cols: Option<String>,
-    /// Maximum number of member sequences to export
+    /// Maximum total sequences to export (including >query / centroid anchor row)
     #[arg(long)]
     pub(crate) max_seqs: Option<NonZeroU32>,
     /// Sequence header format (`seq-id` or `accession`)
