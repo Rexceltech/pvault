@@ -1016,14 +1016,24 @@ class TopoShardCorpus:
         self,
         val_fold: int = 0,
         *,
-        recompute_transitive_folds: bool = False,
+        recompute_transitive_folds: bool | None = False,
     ) -> tuple[list[ProteinIndexRef], list[ProteinIndexRef]]:
         """Partitions corpus into train_folds and val_fold while asserting 0 overlap across
-        cluster_key, u30_cid, sprot_cid, and seq_hash64."""
+        cluster_key, u30_cid, sprot_cid, and seq_hash64.
+
+        When `recompute_transitive_folds is None`, automatically preserves precomputed Rust
+        `folds.rs` N-term 70-aa + SW + LOC10 folds on PVTSHD04 (`format_version >= 4`,
+        `INV-TOPO-V5-NTERM-HOMOLOGY-CV-2`) while recomputing transitive folds on legacy PVTSHD01..03.
+        """
         if val_fold < 0 or val_fold >= NUM_CV_FOLDS:
             raise ValueError(f"val_fold must be in 0..{NUM_CV_FOLDS - 1}, got {val_fold}")
 
-        if recompute_transitive_folds:
+        effective_recompute = (
+            self.format_version < PVTSHD_V4_VERSION
+            if recompute_transitive_folds is None
+            else bool(recompute_transitive_folds)
+        )
+        if effective_recompute:
             t_folds, t_keys = assign_transitive_cv_folds(self.refs)
             active_refs = [
                 ProteinIndexRef(

@@ -622,7 +622,7 @@ def evaluate_checkpoint_full(
     threads: int = 6,
     eval_int8: bool = True,
     verify_sha256: bool = True,
-    recompute_transitive_folds: bool = True,
+    recompute_transitive_folds: bool | None = None,
     run_fold0_probes: bool = True,
 ) -> EvalCheckpointReportDict:
     """Runs full Fold-0 evaluation across all 4 regimes, adversarial guard, Fold-0 stress probes, and int8."""
@@ -939,7 +939,7 @@ def main() -> None:
         threads=args.threads,
         eval_int8=not args.no_int8,
         verify_sha256=not args.skip_sha256,
-        recompute_transitive_folds=not args.raw_shard_folds,
+        recompute_transitive_folds=False if args.raw_shard_folds else None,
         run_fold0_probes=not args.no_fold0_probes,
     )
     atomic_write_json(args.out_json, report)

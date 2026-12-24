@@ -1225,7 +1225,7 @@ def evaluate_5fold_oof(
     cal_shards_dir: Path | None = None,
     threads: int = 6,
     verify_sha256: bool = True,
-    recompute_transitive_folds: bool = True,
+    recompute_transitive_folds: bool | None = None,
 ) -> EnsembleOofReportDict:
     """Runs pooled 5-fold + untouched Folds 1-4 OOF evaluation & leakage-free Gibbs temperature calibration."""
     if len(fold_checkpoints) != NUM_CV_FOLDS:
@@ -1732,7 +1732,7 @@ def main(argv: list[str] | None = None) -> None:
         cal_shards_dir=args.cal_shards_dir,
         threads=args.threads,
         verify_sha256=not args.skip_sha256,
-        recompute_transitive_folds=not args.raw_shard_folds,
+        recompute_transitive_folds=False if args.raw_shard_folds else None,
     )
     atomic_write_json(args.out_json, report)
     print(

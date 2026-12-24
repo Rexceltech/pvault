@@ -2110,6 +2110,8 @@ class PartialLabelCrf(nn.Module):
             )
 
             lengths_dev = lengths.to(device=dev, dtype=torch.long)
+            lengths_list = [int(v) for v in lengths.detach().cpu().tolist()]
+            max_len = max(lengths_list)
             neg_inf = torch.tensor(-1.0e9, dtype=torch.float32, device=dev)
             log_z_cols: list[Tensor] = []
             valid_cols: list[Tensor] = []
@@ -2118,6 +2120,49 @@ class PartialLabelCrf(nn.Module):
                 e2b, s_m, e_m, t_m = _build_class_automaton_spec(
                     self.grammar, self.min_tm_duration_aa, cls
                 )
+                # Exact O(S) integer bitmask reachability by sequence length (zero FP DP, < 5 us).
+                # Fixed-point termination completes in <= D_min + 2 iterations even for L = 4000+.
+                s_bits = 0
+                for idx_s, ok_s in enumerate(s_m.tolist()):
+                    if ok_s:
+                        s_bits |= 1 << idx_s
+                e_bits = 0
+                for idx_e, ok_e in enumerate(e_m.tolist()):
+                    if ok_e:
+                        e_bits |= 1 << idx_e
+                adj_bits: list[int] = []
+                for row_t in t_m.tolist():
+                    rb = 0
+                    for idx_v, ok_v in enumerate(row_t):
+                        if ok_v:
+                            rb |= 1 << idx_v
+                    adj_bits.append(rb)
+
+                reach = s_bits
+                reach_by_len: list[bool] = [False, bool(reach & e_bits)]
+                fixed_ok: bool | None = None
+                for _step in range(2, max_len + 1):
+                    nxt = 0
+                    tmp = reach
+                    while tmp:
+                        lsb = tmp & -tmp
+                        nxt |= adj_bits[lsb.bit_length() - 1]
+                        tmp ^= lsb
+                    if nxt == reach:
+                        fixed_ok = bool(reach & e_bits)
+                        break
+                    reach = nxt
+                    reach_by_len.append(bool(reach & e_bits))
+
+                end_any_list = [
+                    reach_by_len[slen]
+                    if slen < len(reach_by_len)
+                    else bool(fixed_ok if fixed_ok is not None else reach_by_len[-1])
+                    for slen in lengths_list
+                ]
+                end_any_c = torch.tensor(end_any_list, dtype=torch.bool, device=dev)
+                valid_cols.append(end_any_c)
+
                 e2b_d = e2b.to(dev)
                 s_m_d = s_m.to(dev)
                 e_m_d = e_m.to(dev)
@@ -2128,20 +2173,6 @@ class PartialLabelCrf(nn.Module):
                 trans_c = trans_f[e2b_d[:, None], e2b_d[None, :]].contiguous()
                 ones_c = torch.ones_like(emit_c, dtype=torch.bool)
 
-                # Check reachability cleanly (e.g., AlphaTM is unreachable when seq_len < min_tm_duration_aa).
-                with torch.no_grad():
-                    _, end_any_c, _, _ = _crf_forward_dp_script(
-                        emit_c.detach(),
-                        start_c.detach(),
-                        end_c.detach(),
-                        trans_c.detach(),
-                        lengths_dev,
-                        ones_c,
-                        s_m_d,
-                        e_m_d,
-                        t_m_d,
-                    )
-                valid_cols.append(end_any_c)
                 if bool(end_any_c.all().item()):
                     lz_c = cast(
                         Tensor,

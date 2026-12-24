@@ -54,10 +54,12 @@ from .constants import (
 from .crf import collapse_marginals_to_state18
 from .dataset import (
     DEFAULT_MODALITY_DROPOUT_CONFIG,
+    DEFAULT_TRAIN_FILTER_CONFIG,
     ProteinIndexRef,
     TopoShardCorpus,
     collate_protein_batch,
     compute_length_invariant_pos_features,
+    filter_train_refs,
     make_eval_batches,
 )
 from .evaluate import infer_feature_config_from_checkpoint, load_checkpoint
@@ -84,8 +86,10 @@ _AA_CHAR_TO_U8: dict[str, int] = {ch: idx for idx, ch in enumerate(_AA_ORDER)}
 _HYDROPHOBIC_RUN_AA = frozenset({AA_L, AA_I, AA_V, AA_A, AA_F, AA_M})
 _NTERM_HOMOLOGY_WINDOW_AA = 70
 _KMER_LEN = 5
+_KMER4_LEN = 4
 _NTERM_SHARED_KMER_CUTOFF = 3
-_FULL_JACCARD_CUTOFF = 0.30
+_FULL_SHARED_5MER_CUTOFF = 3
+_FULL_SHARED_4MER_CUTOFF = 8
 
 
 def load_holdout_fasta_sequences(fasta_paths: Sequence[Path]) -> list[npt.NDArray[np.uint8]]:
@@ -124,20 +128,21 @@ def load_holdout_fasta_sequences(fasta_paths: Sequence[Path]) -> list[npt.NDArra
     return seqs
 
 
-def extract_high_complexity_5mers(
+def extract_high_complexity_kmers(
     aa_u8: npt.NDArray[np.uint8],
     *,
+    k: int,
     max_len: int | None = None,
 ) -> frozenset[int]:
-    """Extracts high-complexity 5-mer integer codes filtering hydrophobic-only & homopolymer runs."""
+    """Extracts high-complexity k-mer integer codes filtering hydrophobic-only & homopolymer runs."""
     seq = aa_u8[:max_len] if max_len is not None else aa_u8
     n = int(seq.size)
-    if n < _KMER_LEN:
+    if n < k:
         return frozenset()
     vals = [int(x) for x in seq.tolist()]
     kmers: set[int] = set()
-    for i in range(n - _KMER_LEN + 1):
-        w = vals[i : i + _KMER_LEN]
+    for i in range(n - k + 1):
+        w = vals[i : i + k]
         # Filter non-canonical X, homopolymers, and pure hydrophobic {L,I,V,A,F,M} h-region runs.
         if any(a >= 20 for a in w):
             continue
@@ -145,9 +150,20 @@ def extract_high_complexity_5mers(
             continue
         if all(a in _HYDROPHOBIC_RUN_AA for a in w):
             continue
-        code = (((w[0] * 20 + w[1]) * 20 + w[2]) * 20 + w[3]) * 20 + w[4]
+        code = 0
+        for a in w:
+            code = code * 20 + a
         kmers.add(code)
     return frozenset(kmers)
+
+
+def extract_high_complexity_5mers(
+    aa_u8: npt.NDArray[np.uint8],
+    *,
+    max_len: int | None = None,
+) -> frozenset[int]:
+    """Extracts high-complexity 5-mer integer codes filtering hydrophobic-only & homopolymer runs."""
+    return extract_high_complexity_kmers(aa_u8, k=_KMER_LEN, max_len=max_len)
 
 
 @dataclass(frozen=True, slots=True)
@@ -161,7 +177,7 @@ class FoldExclusionFilter:
     excluded_sprot_cids: frozenset[int]
     nterm_kmer_to_seq_ids: dict[int, tuple[int, ...]]
     full_kmer_to_seq_ids: dict[int, tuple[int, ...]]
-    full_seq_kmer_counts: tuple[int, ...]
+    full_4mer_to_seq_ids: dict[int, tuple[int, ...]]
 
     @classmethod
     def from_refs_and_sequences(
@@ -181,16 +197,18 @@ class FoldExclusionFilter:
         sp_cids = {r.sprot_cid for r in excluded_refs if r.sprot_cid is not None} | set(extra_sprot_cids)
 
         nterm_inv: dict[int, list[int]] = {}
-        full_inv: dict[int, list[int]] = {}
-        full_counts: list[int] = []
+        full5_inv: dict[int, list[int]] = {}
+        full4_inv: dict[int, list[int]] = {}
         for sid, seq in enumerate(excluded_sequences):
             nk = extract_high_complexity_5mers(seq, max_len=_NTERM_HOMOLOGY_WINDOW_AA)
             for k in nk:
                 nterm_inv.setdefault(k, []).append(sid)
-            fk = extract_high_complexity_5mers(seq, max_len=None)
-            full_counts.append(len(fk))
-            for k in fk:
-                full_inv.setdefault(k, []).append(sid)
+            fk5 = extract_high_complexity_5mers(seq, max_len=None)
+            for k in fk5:
+                full5_inv.setdefault(k, []).append(sid)
+            fk4 = extract_high_complexity_kmers(seq, k=_KMER4_LEN, max_len=None)
+            for k in fk4:
+                full4_inv.setdefault(k, []).append(sid)
 
         return cls(
             fold_idx=fold_idx,
@@ -199,8 +217,8 @@ class FoldExclusionFilter:
             excluded_u30_cids=frozenset(u30_cids),
             excluded_sprot_cids=frozenset(sp_cids),
             nterm_kmer_to_seq_ids={k: tuple(v) for k, v in nterm_inv.items()},
-            full_kmer_to_seq_ids={k: tuple(v) for k, v in full_inv.items()},
-            full_seq_kmer_counts=tuple(full_counts),
+            full_kmer_to_seq_ids={k: tuple(v) for k, v in full5_inv.items()},
+            full_4mer_to_seq_ids={k: tuple(v) for k, v in full4_inv.items()},
         )
 
     def is_excluded(
@@ -208,7 +226,13 @@ class FoldExclusionFilter:
         ref: ProteinIndexRef,
         aa_u8: npt.NDArray[np.uint8] | None = None,
     ) -> tuple[bool, str]:
-        """Returns (excluded, reason) if ref or its sequence overlaps Fold-f validation or holdout."""
+        """Returns (excluded, reason) if ref or its sequence overlaps Fold-f validation or holdout.
+
+        Full-length homology uses conservative high-complexity seed counts (>= 3 shared 5-mers OR
+        >= 8 shared 4-mers), avoiding the p^5 Jaccard under-sensitivity trap so both 40-85%-ID
+        orthologs and 100%-ID embedded domains inside multi-domain chimeras are excluded while
+        keeping unrelated random false-exclusion < 3e-5 and admitting low-complexity hydrophobic runs.
+        """
         if ref.seq_hash64 in self.excluded_seq_hashes:
             return True, "seq_hash64"
         if ref.cluster_key in self.excluded_cluster_keys:
@@ -217,7 +241,9 @@ class FoldExclusionFilter:
             return True, "u30_cid"
         if ref.sprot_cid is not None and ref.sprot_cid in self.excluded_sprot_cids:
             return True, "sprot_cid"
-        if aa_u8 is not None and (self.nterm_kmer_to_seq_ids or self.full_kmer_to_seq_ids):
+        if aa_u8 is not None and (
+            self.nterm_kmer_to_seq_ids or self.full_kmer_to_seq_ids or self.full_4mer_to_seq_ids
+        ):
             nk = extract_high_complexity_5mers(aa_u8, max_len=_NTERM_HOMOLOGY_WINDOW_AA)
             if nk and self.nterm_kmer_to_seq_ids:
                 hits_n: dict[int, int] = {}
@@ -229,19 +255,28 @@ class FoldExclusionFilter:
                             if cnt >= _NTERM_SHARED_KMER_CUTOFF:
                                 return True, "nterm_70aa_homology"
                             hits_n[sid] = cnt
-            fk = extract_high_complexity_5mers(aa_u8, max_len=None)
-            if fk and self.full_kmer_to_seq_ids:
-                hits_f: dict[int, int] = {}
-                for k in fk:
+            fk5 = extract_high_complexity_5mers(aa_u8, max_len=None)
+            if fk5 and self.full_kmer_to_seq_ids:
+                hits_f5: dict[int, int] = {}
+                for k in fk5:
                     sids = self.full_kmer_to_seq_ids.get(k)
                     if sids is not None:
                         for sid in sids:
-                            hits_f[sid] = hits_f.get(sid, 0) + 1
-                n_fk = len(fk)
-                for sid, inter in hits_f.items():
-                    union = n_fk + self.full_seq_kmer_counts[sid] - inter
-                    if union > 0 and (float(inter) / float(union)) >= _FULL_JACCARD_CUTOFF:
-                        return True, "full_length_homology"
+                            cnt = hits_f5.get(sid, 0) + 1
+                            if cnt >= _FULL_SHARED_5MER_CUTOFF:
+                                return True, "full_length_5mer_homology"
+                            hits_f5[sid] = cnt
+            fk4 = extract_high_complexity_kmers(aa_u8, k=_KMER4_LEN, max_len=None)
+            if fk4 and self.full_4mer_to_seq_ids:
+                hits_f4: dict[int, int] = {}
+                for k in fk4:
+                    sids = self.full_4mer_to_seq_ids.get(k)
+                    if sids is not None:
+                        for sid in sids:
+                            cnt = hits_f4.get(sid, 0) + 1
+                            if cnt >= _FULL_SHARED_4MER_CUTOFF:
+                                return True, "full_length_4mer_homology"
+                            hits_f4[sid] = cnt
         return False, ""
 
 
@@ -771,6 +806,7 @@ def train_distilled_student_fold(
     seed: int = 42,
     threads: int = 6,
     verify_sha256: bool = True,
+    recompute_transitive_folds: bool | None = None,
 ) -> dict[str, Any]:
     """Fine-tunes student_f strictly on Fold-f-excluded 1D/shallow-MSA teacher soft targets.
 
@@ -827,8 +863,13 @@ def train_distilled_student_fold(
     replay_refs: list[ProteinIndexRef] = []
     if labeled_replay_shards_dir is not None:
         replay_corpus = TopoShardCorpus(labeled_replay_shards_dir, verify_sha256=verify_sha256)
-        replay_refs, _ = replay_corpus.split_train_val(
-            val_fold=fold_idx, recompute_transitive_folds=True
+        raw_replay_refs, _ = replay_corpus.split_train_val(
+            val_fold=fold_idx, recompute_transitive_folds=recompute_transitive_folds
+        )
+        replay_refs, _ = filter_train_refs(
+            raw_replay_refs,
+            DEFAULT_TRAIN_FILTER_CONFIG,
+            min_sorting_cleavage_for_latent23=student.use_latent_cs_crf,
         )
 
     n_prot = cache.num_proteins
@@ -1015,6 +1056,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p_gen.add_argument("--max-proteins", type=int, default=None)
     p_gen.add_argument("--threads", type=int, default=6)
     p_gen.add_argument("--skip-sha256", action="store_true")
+    p_gen.add_argument("--raw-shard-folds", action="store_true")
 
     p_trn = sub.add_parser(
         "train-student", help="Distill teacher_f soft targets into 1D/shallow-MSA student_f"
@@ -1037,11 +1079,13 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p_trn.add_argument("--seed", type=int, default=42)
     p_trn.add_argument("--threads", type=int, default=6)
     p_trn.add_argument("--skip-sha256", action="store_true")
+    p_trn.add_argument("--raw-shard-folds", action="store_true")
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> None:
     args = _parse_args(argv)
+    recompute_folds: bool | None = False if args.raw_shard_folds else None
     if args.cmd == "generate-targets":
         if not args.holdout_fasta and not args.holdout_shards_dir and not args.allow_empty_holdout:
             raise ValueError(
@@ -1061,7 +1105,9 @@ def main(argv: list[str] | None = None) -> None:
                 holdout_seqs.extend(hc.slice_protein_views(r)[0].copy() for r in hc.refs)
 
         with TopoShardCorpus(args.labeled_shards_dir, verify_sha256=not args.skip_sha256) as lab:
-            _, val_refs_f = lab.split_train_val(val_fold=args.fold, recompute_transitive_folds=True)
+            _, val_refs_f = lab.split_train_val(
+                val_fold=args.fold, recompute_transitive_folds=recompute_folds
+            )
             val_seqs_f = [lab.slice_protein_views(r)[0].copy() for r in val_refs_f]
             excl = FoldExclusionFilter.from_refs_and_sequences(
                 args.fold,
@@ -1098,6 +1144,7 @@ def main(argv: list[str] | None = None) -> None:
                 seed=args.seed,
                 threads=args.threads,
                 verify_sha256=not args.skip_sha256,
+                recompute_transitive_folds=recompute_folds,
             )
         print(json.dumps(summary, indent=2), flush=True)
 

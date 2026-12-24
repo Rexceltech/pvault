@@ -571,7 +571,7 @@ def train_candidate(
     cfg: TrainConfig,
     *,
     verify_sha256: bool = True,
-    recompute_transitive_folds: bool = True,
+    recompute_transitive_folds: bool | None = None,
 ) -> TrainSummaryDict:
     """Trains a candidate architecture on quarantined CV folds with early stopping."""
     torch.set_num_threads(cfg.threads)
@@ -1240,7 +1240,7 @@ def main() -> None:
         out_dir=args.out_dir,
         cfg=cfg,
         verify_sha256=not args.skip_sha256,
-        recompute_transitive_folds=not args.raw_shard_folds,
+        recompute_transitive_folds=False if args.raw_shard_folds else None,
     )
 
 

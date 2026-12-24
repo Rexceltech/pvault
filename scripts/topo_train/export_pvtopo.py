@@ -2854,7 +2854,7 @@ def _select_fold0_case_inputs(
     with TopoShardCorpus(
         shards_dir, verify_sha256=verify_sha256, verify_section_crc32c=False
     ) as corpus:
-        _, val_refs = corpus.split_train_val(val_fold=0, recompute_transitive_folds=True)
+        _, val_refs = corpus.split_train_val(val_fold=0, recompute_transitive_folds=None)
         compact_refs = sorted(
             [r for r in val_refs if r.has_topology_crf and 40 <= r.seq_len <= 180],
             key=lambda r: (r.seq_len, r.shard_idx, r.rec_idx),

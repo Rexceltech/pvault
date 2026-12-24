@@ -1154,6 +1154,104 @@ class TestV5Pvtopo05Loc10AndDistill(unittest.TestCase):
                 atol=0.0,
             )
 
+    def test_round2_review_regressions_pvtshd04_folds_native_cls8_and_homolog_filter(self) -> None:
+        import topo_train.crf as crf_mod
+        from topo_train.crf_native import is_native_crf_available
+        from topo_train.dataset import ProteinIndexRef
+
+        # 1. PVTSHD04 preserves precomputed shard folds by default (recompute_transitive_folds=None)
+        specs = [
+            {
+                "acc": f"FOLD_PRESERVE_{i}",
+                "seq_len": 32,
+                "seq_hash64": 77_000 + i,
+                "cluster_id": 7_700 + i,
+                "cv_fold": i % 5,
+                "primary_class": int(TopoProteinClass.GLOBULAR),
+                "lineage_tax6": int(LineageTax6.EUK_NON_PLASTID),
+                "v5_supervision_flags": int(V5SupervisionFlags.HAS_TOPOLOGY_CRF_LABEL),
+            }
+            for i in range(10)
+        ]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            d4 = Path(tmpdir) / "s4_folds"
+            _write_synthetic_shard_dir(
+                d4,
+                specs,
+                format_magic=PVTSHD_V4_MAGIC,
+                format_version=PVTSHD_V4_VERSION,
+                struct3d_channels=STRUCT_3D_CHANNELS_V4,
+            )
+            with TopoShardCorpus(d4, verify_sha256=True) as corpus:
+                train_r, val_r = corpus.split_train_val(val_fold=2, recompute_transitive_folds=None)
+                self.assertEqual(sorted(r.seq_hash64 for r in val_r), [77_002, 77_007])
+                self.assertTrue(all(r.cv_fold != 2 for r in train_r))
+
+        # 2. PartialLabelCrf.class_log_posteriors uses bitmask reachability (0 _crf_forward_dp_script calls)
+        model = _make_seeded_v5(808, self.grammar23, min_tm_duration_aa=15)
+        emit = torch.randn((2, 24, NUM_LATENT_CRF_STATES), dtype=torch.float32)
+        lens = torch.tensor([10, 24], dtype=torch.int64)  # L=10 < D_min=15 cannot reach AlphaTM
+        tax6 = torch.tensor([int(LineageTax6.EUK_NON_PLASTID), int(LineageTax6.BAC_GRAM_NEG)])
+        p_ref = model.crf.class_posteriors(emit, lens, temperature=1.3, lineage_tax6=tax6)
+
+        with mock.patch.object(
+            crf_mod, "_crf_forward_dp_script", wraps=crf_mod._crf_forward_dp_script
+        ) as spy_script:
+            log_p, valid_m = model.crf.class_log_posteriors(
+                emit, lens, temperature=1.3, lineage_tax6=tax6, detach_potentials=True
+            )
+            if is_native_crf_available():
+                self.assertEqual(spy_script.call_count, 0)
+
+        self.assertFalse(bool(valid_m[0, int(TopoProteinClass.ALPHA_TM)].item()))
+        self.assertTrue(bool(valid_m[1, int(TopoProteinClass.ALPHA_TM)].item()))
+        p_got = torch.where(valid_m, torch.exp(log_p), torch.zeros_like(log_p))
+        self.assertLess(float(torch.max(torch.abs(p_got - p_ref)).item()), 1.0e-5)
+
+        # 3. FoldExclusionFilter catches 50%-ID full-length ortholog & 100%-ID 80aa embedded domain
+        rng = np.random.default_rng(909)
+        polar_pool = np.array([_AA_TO_IDX[c] for c in "ACDEFGHKNPQRSTWY"], dtype=np.uint8)
+        holdout_seq = rng.choice(polar_pool, size=240)
+        excl = FoldExclusionFilter.from_refs_and_sequences(0, [], [holdout_seq])
+        dummy_ref = ProteinIndexRef(
+            shard_idx=0,
+            rec_idx=0,
+            seq_len=240,
+            primary_class=0,
+            label_tier=0,
+            coarse_tax=1,
+            cv_fold=1,
+            presence_flags=0,
+            cleavage_pos=0,
+            seq_hash64=999_999,
+            cluster_key=(0, 999_999),
+            u30_cid=None,
+            sprot_cid=None,
+            slab_orientation_score=0.0,
+            n_eff=0.0,
+            lineage_tax6=1,
+        )
+
+        # (a) ~55%-ID full-length ortholog with completely divergent N-term 70aa
+        ortholog = holdout_seq.copy()
+        ortholog[:70] = rng.choice(polar_pool, size=70)
+        # Mutate ~40% of remaining 170 aa in scattered positions (leaving intact >=4/5-mer blocks)
+        for pos in range(70, 240, 10):
+            ortholog[pos : pos + 4] = (ortholog[pos : pos + 4] + 3) % 20
+        is_ex_orth, reason_orth = excl.is_excluded(dummy_ref, ortholog)
+        self.assertTrue(is_ex_orth, f"Ortholog should be excluded, got {reason_orth!r}")
+
+        # (b) 100%-ID 80-aa embedded domain inside a 300-aa multi-domain chimera
+        chimera_300 = rng.choice(polar_pool, size=300)
+        chimera_300[110:190] = holdout_seq[120:200]
+        is_ex_dom, reason_dom = excl.is_excluded(dummy_ref, chimera_300)
+        self.assertTrue(is_ex_dom, f"Embedded 80aa domain should be excluded, got {reason_dom!r}")
+
+        # (c) Low-complexity hydrophobic chain must NOT be falsely excluded
+        low_cplx = _encode_seq("M" + "L" * 120 + "I" * 80 + "V" * 40)
+        is_ex_lc, _ = excl.is_excluded(dummy_ref, low_cplx)
+        self.assertFalse(is_ex_lc)
+
 
 if __name__ == "__main__":
     unittest.main()
