@@ -20,12 +20,20 @@ import numpy as np
 import torch
 from torch import Tensor, nn
 
-from .augment import DEFAULT_AUGMENT_CONFIG, V4_TRAIN_AUGMENT_CONFIG, AugmentConfig, AugmentConfigDict
+from .augment import (
+    DEFAULT_AUGMENT_CONFIG,
+    V4_TRAIN_AUGMENT_CONFIG,
+    V5_TRAIN_AUGMENT_CONFIG,
+    AugmentConfig,
+    AugmentConfigDict,
+)
 from .constants import (
     DEFAULT_CLASS_WEIGHTS,
     DEFAULT_FEATURE_CONFIG,
     DEFAULT_TIER_WEIGHTS,
+    PVTOPO_DEFAULT_LOC_HEAD_BOTTLENECK,
     PVTOPO_DEFAULT_MIN_TM_DURATION_AA,
+    PVTOPO_MAX_BIGRU_HIDDEN,
     STRUCT_3D_CHANNELS_V2,
     ArchKind,
     ClassLossWeights,
@@ -58,6 +66,7 @@ from .models import (
     TopoCrfModel,
     build_model,
     compute_gold_cleavage_aux_loss,
+    compute_loc10_memassoc_loss,
     compute_lupi_aux_loss,
     compute_model_flops_and_budget,
     compute_nterm_orientation_aux_loss,
@@ -87,6 +96,8 @@ class EpochRecordDict(TypedDict):
     train_loss: float
     train_aux_cleave_loss: float
     train_lupi_loss: float
+    train_loc10_loss: float
+    train_memassoc4_loss: float
     n_batches: int
     train_tokens: int
     lr_end: float
@@ -120,6 +131,13 @@ class TrainConfigDict(TypedDict):
     feature_config: FeatureConfigDict
     use_latent_cs_crf: bool
     use_multiscale_stem: bool
+    use_tax_crf_bias: bool
+    use_loc10_head: bool
+    bigru_hidden: int
+    loc_head_bottleneck: int
+    use_state18_decode: bool
+    loc10_loss_weight: float
+    memassoc4_loss_weight: float
     aux_cleavage_weight: float
     lupi_aux_weight: float
     min_tm_duration_aa: int
@@ -144,6 +162,11 @@ class CheckpointPayload(TypedDict):
     dilations: list[int] | None
     use_latent_cs_crf: bool
     use_multiscale_stem: bool
+    use_tax_crf_bias: bool
+    use_loc10_head: bool
+    bigru_hidden: int
+    loc_head_bottleneck: int
+    use_state18_decode: bool
     use_aux_cleavage_head: bool
     use_lupi_aux_heads: bool
     min_tm_duration_aa: int
@@ -264,6 +287,13 @@ class TrainConfig:
     feature_config: FeatureConfig = DEFAULT_FEATURE_CONFIG
     use_latent_cs_crf: bool = False
     use_multiscale_stem: bool = False
+    use_tax_crf_bias: bool = False
+    use_loc10_head: bool = False
+    bigru_hidden: int = 0
+    loc_head_bottleneck: int = PVTOPO_DEFAULT_LOC_HEAD_BOTTLENECK
+    use_state18_decode: bool = False
+    loc10_loss_weight: float = 0.0
+    memassoc4_loss_weight: float = 0.0
     aux_cleavage_weight: float = 0.0
     profile_steps: int = 0
     fast_val_until_epoch: int = 0
@@ -318,6 +348,22 @@ class TrainConfig:
             raise ValueError(
                 f"lupi_aux_weight must be finite and >= 0.0, got {self.lupi_aux_weight!r}"
             )
+        if not math.isfinite(self.loc10_loss_weight) or self.loc10_loss_weight < 0.0:
+            raise ValueError(
+                f"loc10_loss_weight must be finite and >= 0.0, got {self.loc10_loss_weight!r}"
+            )
+        if not math.isfinite(self.memassoc4_loss_weight) or self.memassoc4_loss_weight < 0.0:
+            raise ValueError(
+                f"memassoc4_loss_weight must be finite and >= 0.0, got {self.memassoc4_loss_weight!r}"
+            )
+        if self.bigru_hidden < 0 or self.bigru_hidden > PVTOPO_MAX_BIGRU_HIDDEN:
+            raise ValueError(
+                f"bigru_hidden must be in 0..={PVTOPO_MAX_BIGRU_HIDDEN}, got {self.bigru_hidden}"
+            )
+        if self.loc_head_bottleneck < 1 or self.loc_head_bottleneck > 255:
+            raise ValueError(
+                f"loc_head_bottleneck must be in 1..=255, got {self.loc_head_bottleneck}"
+            )
         validate_min_tm_duration_aa(self.min_tm_duration_aa)
         if not math.isfinite(self.euk_tm_orientation_weight) or self.euk_tm_orientation_weight <= 0.0:
             raise ValueError(
@@ -356,6 +402,13 @@ class TrainConfig:
             "feature_config": self.feature_config.to_dict(),
             "use_latent_cs_crf": self.use_latent_cs_crf,
             "use_multiscale_stem": self.use_multiscale_stem,
+            "use_tax_crf_bias": self.use_tax_crf_bias,
+            "use_loc10_head": self.use_loc10_head,
+            "bigru_hidden": self.bigru_hidden,
+            "loc_head_bottleneck": self.loc_head_bottleneck,
+            "use_state18_decode": self.use_state18_decode,
+            "loc10_loss_weight": self.loc10_loss_weight,
+            "memassoc4_loss_weight": self.memassoc4_loss_weight,
             "aux_cleavage_weight": self.aux_cleavage_weight,
             "lupi_aux_weight": self.lupi_aux_weight,
             "min_tm_duration_aa": self.min_tm_duration_aa,
@@ -463,6 +516,7 @@ def run_quick_val_regimes(
     use_bf16: bool,
     feature_cfg: FeatureConfig = DEFAULT_FEATURE_CONFIG,
     regimes: tuple[ModalityRegime, ...] = tuple(ModalityRegime),
+    use_state18_decode: bool = False,
 ) -> dict[str, QuickValRegimeDict]:
     """Evaluates validation batches across the requested regimes for checkpoint selection."""
     model.eval()
@@ -480,8 +534,17 @@ def run_quick_val_regimes(
             )
             with torch.amp.autocast(device_type="cpu", dtype=torch.bfloat16, enabled=use_bf16):
                 emissions = model.emit(batch.features, batch.lengths)
-            paths = model.crf.viterbi_decode_canon13(emissions, batch.lengths)
+            if use_state18_decode and model.use_latent_cs_crf:
+                paths, _, _, _ = model.crf.posterior_viterbi_decode_state18(
+                    emissions, batch.lengths, lineage_tax6=batch.lineage_tax6
+                )
+            else:
+                paths = model.crf.viterbi_decode_canon13(
+                    emissions, batch.lengths, lineage_tax6=batch.lineage_tax6
+                )
             for ref, path in zip(batch.refs, paths, strict=True):
+                if not ref.has_topology_crf:
+                    continue
                 aa_u8, lmask, _, _, _ = corpus.slice_protein_views(ref)
                 samples.append(
                     EvaluatedSample(
@@ -508,7 +571,7 @@ def train_candidate(
     cfg: TrainConfig,
     *,
     verify_sha256: bool = True,
-    recompute_transitive_folds: bool = True,
+    recompute_transitive_folds: bool | None = None,
 ) -> TrainSummaryDict:
     """Trains a candidate architecture on quarantined CV folds with early stopping."""
     torch.set_num_threads(cfg.threads)
@@ -526,14 +589,18 @@ def train_candidate(
             cfg.train_filter,
             min_sorting_cleavage_for_latent23=cfg.use_latent_cs_crf,
         )
-        in_channels, effective_s3d, *_ = cfg.feature_config.resolve_for_shard_channels(
+        layout = cfg.feature_config.resolve_layout(
             corpus.struct3d_channels, format_version=corpus.format_version
         )
+        in_channels = layout.feature_dim
+        effective_s3d = layout.effective_s3d_ch
         effective_feature_cfg = FeatureConfig(
             use_slab_channels=(effective_s3d == STRUCT_3D_CHANNELS_V2),
             use_biophys_1d=cfg.feature_config.use_biophys_1d,
             use_lineage_tax6=cfg.feature_config.use_lineage_tax6,
             use_continuous_neff=cfg.feature_config.use_continuous_neff,
+            use_pssm_profile_feats=cfg.feature_config.use_pssm_profile_feats,
+            use_v5_motifs=cfg.feature_config.use_v5_motifs,
         )
         active_grammar = CrfGrammar.latent23() if cfg.use_latent_cs_crf else corpus.grammar
         use_aux_head = cfg.aux_cleavage_weight > 0.0
@@ -549,12 +616,21 @@ def train_candidate(
             use_aux_cleavage_head=use_aux_head,
             use_lupi_aux_heads=use_lupi_heads,
             min_tm_duration_aa=cfg.min_tm_duration_aa,
+            use_tax_crf_bias=cfg.use_tax_crf_bias,
+            use_loc10_head=cfg.use_loc10_head,
+            bigru_hidden=cfg.bigru_hidden,
+            loc_head_bottleneck=cfg.loc_head_bottleneck,
         )
         ema = ModelEma(model, decay=cfg.ema_decay) if cfg.ema_decay > 0.0 else None
         footprint = estimate_weight_footprint(model)
         compute_budget = compute_model_flops_and_budget(model, seq_len=400)
         sampler = ClusterBalancedEpochSampler(train_refs, config=cfg.sampler, seed=cfg.seed)
-        val_batches = make_eval_batches(val_refs, max_tokens_per_batch=16384, max_batch_size=32)
+        val_topo_refs = [r for r in val_refs if r.has_topology_crf]
+        val_batches = make_eval_batches(
+            val_topo_refs if val_topo_refs else val_refs,
+            max_tokens_per_batch=16384,
+            max_batch_size=32,
+        )
 
         sample_batches_0 = sampler.sample_epoch_batches(0)
         est_steps_per_epoch = max(1, len(sample_batches_0))
@@ -585,6 +661,8 @@ def train_candidate(
                 loss_sum = 0.0
                 aux_loss_sum = 0.0
                 lupi_loss_sum = 0.0
+                loc10_loss_sum = 0.0
+                mem4_loss_sum = 0.0
                 n_batches = 0
                 total_tokens = 0
                 grad_norm_max = 0.0
@@ -612,6 +690,7 @@ def train_candidate(
                             min_tm_duration_aa=cfg.min_tm_duration_aa,
                             euk_tm_orientation_weight=cfg.euk_tm_orientation_weight,
                             active_grammar=active_grammar,
+                            chimera_tm_pool=sampler.chimera_tm_pool,
                         )
                     optimizer.zero_grad(set_to_none=True)
                     with (
@@ -622,28 +701,74 @@ def train_candidate(
                             device_type="cpu", dtype=torch.bfloat16, enabled=cfg.use_bf16
                         ),
                     ):
-                        if use_aux_head or use_lupi_heads:
+                        if model.use_loc10_head:
+                            emissions, aux_logits, lupi_logits, loc_out = (
+                                model.forward_trunk_and_heads(
+                                    batch.features,
+                                    batch.lengths,
+                                    batch.lineage_tax6,
+                                    compute_aux=(use_aux_head or use_lupi_heads),
+                                )
+                            )
+                        elif use_aux_head or use_lupi_heads:
                             emissions, aux_logits, lupi_logits = model.emit_with_all_aux(
                                 batch.features, batch.lengths
                             )
+                            loc_out = None
                         else:
                             emissions = model.emit(batch.features, batch.lengths)
                             aux_logits = None
                             lupi_logits = None
+                            loc_out = None
                     with (
                         torch.profiler.record_function("topo/crf_loss")
                         if epoch1_prof.active
                         else contextlib.nullcontext()
                     ):
-                        crf_loss = model.crf.weighted_loss(
-                            emissions, batch.label_masks, batch.lengths, batch.tier_weights
-                        )
+                        # LOC10-only rows (HAS_TOPOLOGY_CRF_LABEL == 0) skip CRF Forward-Backward DP completely!
+                        crf_idx = batch.has_topology_crf.nonzero(as_tuple=False).flatten()
+                        if crf_idx.numel() == batch.lengths.shape[0]:
+                            crf_loss = model.crf.weighted_loss(
+                                emissions,
+                                batch.label_masks,
+                                batch.lengths,
+                                batch.tier_weights,
+                                lineage_tax6=batch.lineage_tax6,
+                            )
+                        elif crf_idx.numel() > 0:
+                            t_crf = int(batch.lengths[crf_idx].max().item())
+                            crf_loss = model.crf.weighted_loss(
+                                emissions[crf_idx, :t_crf],
+                                batch.label_masks[crf_idx, :t_crf],
+                                batch.lengths[crf_idx],
+                                batch.tier_weights[crf_idx],
+                                lineage_tax6=batch.lineage_tax6[crf_idx],
+                            )
+                        else:
+                            crf_loss = emissions.sum() * 0.0
                     with (
                         torch.profiler.record_function("topo/aux_and_lupi")
                         if epoch1_prof.active
                         else contextlib.nullcontext()
                     ):
                         loss = crf_loss
+                        if loc_out is not None and (
+                            cfg.loc10_loss_weight > 0.0 or cfg.memassoc4_loss_weight > 0.0
+                        ):
+                            loc_loss, mem_loss = compute_loc10_memassoc_loss(
+                                loc_out,
+                                batch.loc10_targets,
+                                batch.loc10_loss_mask,
+                                batch.mem_assoc4_targets,
+                                batch.mem_assoc4_loss_mask,
+                                batch.lineage_tax6,
+                            )
+                            if cfg.loc10_loss_weight > 0.0:
+                                loss = loss + cfg.loc10_loss_weight * loc_loss
+                                loc10_loss_sum += float(loc_loss.item())
+                            if cfg.memassoc4_loss_weight > 0.0:
+                                loss = loss + cfg.memassoc4_loss_weight * mem_loss
+                                mem4_loss_sum += float(mem_loss.item())
                         if use_aux_head and aux_logits is not None:
                             aux_loss = compute_gold_cleavage_aux_loss(
                                 aux_logits,
@@ -722,6 +847,7 @@ def train_candidate(
                         use_bf16=cfg.use_bf16,
                         feature_cfg=effective_feature_cfg,
                         regimes=active_val_regimes,
+                        use_state18_decode=cfg.use_state18_decode,
                     )
                     val_secs = time.perf_counter() - t0_val
                     mean_macro_mcc = float(np.mean([v["macro_mcc"] for v in val_regimes.values()]))
@@ -739,6 +865,11 @@ def train_candidate(
                             "dilations": list(model.dilations) if model.dilations else None,
                             "use_latent_cs_crf": model.use_latent_cs_crf,
                             "use_multiscale_stem": model.use_multiscale_stem,
+                            "use_tax_crf_bias": model.use_tax_crf_bias,
+                            "use_loc10_head": model.use_loc10_head,
+                            "bigru_hidden": model.bigru_hidden,
+                            "loc_head_bottleneck": model.loc_head_bottleneck,
+                            "use_state18_decode": cfg.use_state18_decode,
                             "use_aux_cleavage_head": use_aux_head,
                             "use_lupi_aux_heads": use_lupi_heads,
                             "min_tm_duration_aa": model.min_tm_duration_aa,
@@ -762,6 +893,8 @@ def train_candidate(
                     "train_loss": loss_sum / max(1, n_batches),
                     "train_aux_cleave_loss": aux_loss_sum / max(1, n_batches),
                     "train_lupi_loss": lupi_loss_sum / max(1, n_batches),
+                    "train_loc10_loss": loc10_loss_sum / max(1, n_batches),
+                    "train_memassoc4_loss": mem4_loss_sum / max(1, n_batches),
                     "n_batches": n_batches,
                     "train_tokens": total_tokens,
                     "lr_end": float(optimizer.param_groups[0]["lr"]),
@@ -865,32 +998,44 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--p-drop-3d", type=float, default=0.50)
     parser.add_argument("--p-span-mask-3d", type=float, default=0.30)
     parser.add_argument("--p-nterm-mask-3d", type=float, default=0.0)
+    parser.add_argument("--p-nterm-3d-jitter", type=float, default=0.0)
+    parser.add_argument("--nterm-3d-jitter-min", type=int, default=1)
+    parser.add_argument("--nterm-3d-jitter-max", type=int, default=45)
     parser.add_argument("--p-drop-slab", type=float, default=0.0)
     parser.add_argument("--silver-slab-mask-slab-conf-prob", type=float, default=0.0)
     parser.add_argument("--silver-slab-mask-slab-conf", action="store_true")
     parser.add_argument("--use-biophys-1d", action="store_true")
     parser.add_argument("--use-lineage-tax6", action="store_true", help="Use 6-bucket LineageTax6 (79-ch with biophys_1d)")
+    parser.add_argument("--use-pssm-profile-feats", action="store_true", help="Enable 3-ch PSSM profile features (PVTOPO05)")
+    parser.add_argument("--use-v5-motifs", action="store_true", help="Extend biophys_1d from 18 to 23 ch (PVTOPO05)")
     parser.add_argument("--disable-continuous-neff", action="store_true", help="Revert IDX_HAS_MSA to binary 0/1")
     parser.add_argument(
         "--enable-slab-channels",
         action="store_true",
-        help="Opt in to legacy PVTSHD02 10-ch slab features (forbidden on PVTSHD03)",
+        help="Opt in to legacy PVTSHD02 10-ch slab features (forbidden on PVTSHD03/04)",
     )
     parser.add_argument(
         "--disable-slab-channels",
         action="store_true",
-        help="Explicitly disable legacy slab channels (default in PVTOPO04)",
+        help="Explicitly disable legacy slab channels (default in PVTOPO04/05)",
     )
     parser.add_argument(
         "--use-latent-cs-crf",
         action="store_true",
-        help="Enable 23-state Latent Region Sub-State semi-Markov CRF (PVTOPO04)",
+        help="Enable 23-state Latent Region Sub-State semi-Markov CRF (PVTOPO04/05)",
     )
     parser.add_argument(
         "--use-multiscale-stem",
         action="store_true",
         help="Use parallel k=3 + k=9 multi-scale stem on dilated ConvNeXt backbones",
     )
+    parser.add_argument("--use-tax-crf-bias", action="store_true", help="Enable O(1) 6x23 LineageTax6 CRF start prior")
+    parser.add_argument("--use-loc10-head", action="store_true", help="Enable decoupled LOC10 + MemAssoc4 head (E57)")
+    parser.add_argument("--bigru-hidden", type=int, default=0, help="Optional 1-layer BiGRU hidden size (64 for Arm 4)")
+    parser.add_argument("--loc-head-bottleneck", type=int, default=PVTOPO_DEFAULT_LOC_HEAD_BOTTLENECK)
+    parser.add_argument("--use-state18-decode", action="store_true", help="Use gauge-invariant 18-state *_CS Posterior-Viterbi")
+    parser.add_argument("--loc-loss-weight", type=float, default=0.0, help="LOC10 multi-label BCE loss weight (e.g. 0.5)")
+    parser.add_argument("--mem-assoc-loss-weight", type=float, default=None, help="MemAssoc4 BCE loss weight (defaults to loc-loss-weight)")
     parser.add_argument("--aux-cleavage-weight", type=float, default=0.0)
     parser.add_argument(
         "--lupi-aux-weight",
@@ -899,11 +1044,13 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Training-only 0-FLOP privileged LUPI (DSSP/HSE/3Di) aux loss weight (0 disables; 0.15 for Arms 1-3)",
     )
     parser.add_argument("--use-v4-augment", action="store_true", help="Enable PVTOPO04 shallow-MSA & construct augmentations")
+    parser.add_argument("--use-v5-augment", action="store_true", help="Enable PVTOPO05 augmentations including synthetic chimeras")
     parser.add_argument("--p-shallow-msa", type=float, default=None)
     parser.add_argument("--p-nterm-msa-mask", type=float, default=None)
     parser.add_argument("--p-mature-crop", type=float, default=None)
     parser.add_argument("--p-synthetic-tag", type=float, default=None)
     parser.add_argument("--p-benign-mut-jitter", type=float, default=None)
+    parser.add_argument("--p-chimera", type=float, default=None)
     parser.add_argument("--min-tm-duration", type=int, default=PVTOPO_DEFAULT_MIN_TM_DURATION_AA)
     parser.add_argument(
         "--mask-silver-slab-non-tm",
@@ -922,6 +1069,8 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--min-alpha-slab-score", type=float, default=12.0)
     parser.add_argument("--globular-weight", type=float, default=1.0)
     parser.add_argument("--beta-omp-boost", type=float, default=1.0)
+    parser.add_argument("--beta-omp-oversample", type=float, default=1.0, help="BetaOMP batch oversampling multiplier (e.g. 2.5)")
+    parser.add_argument("--loc-only-epoch-samples", type=int, default=0, help="LOC10-only rows sampled per epoch (skip CRF DP)")
     parser.add_argument("--beta-omp-weight", type=float, default=1.0)
     parser.add_argument("--tat-boost", type=float, default=1.0)
     parser.add_argument("--tat-weight", type=float, default=1.0)
@@ -962,7 +1111,12 @@ def build_train_config_from_args(args: argparse.Namespace) -> TrainConfig:
         parts = [p.strip() for p in str(args.dilations).split(",") if p.strip()]
         dilations_override = tuple(int(p) for p in parts)
 
-    base_aug = V4_TRAIN_AUGMENT_CONFIG if args.use_v4_augment else DEFAULT_AUGMENT_CONFIG
+    if args.use_v5_augment:
+        base_aug = V5_TRAIN_AUGMENT_CONFIG
+    elif args.use_v4_augment:
+        base_aug = V4_TRAIN_AUGMENT_CONFIG
+    else:
+        base_aug = DEFAULT_AUGMENT_CONFIG
     augment_cfg = AugmentConfig(
         p_shallow_msa=base_aug.p_shallow_msa if args.p_shallow_msa is None else float(args.p_shallow_msa),
         shallow_msa_depths=base_aug.shallow_msa_depths,
@@ -983,9 +1137,16 @@ def build_train_config_from_args(args: argparse.Namespace) -> TrainConfig:
         ),
         benign_mut_rate_min=base_aug.benign_mut_rate_min,
         benign_mut_rate_max=base_aug.benign_mut_rate_max,
+        p_chimera=base_aug.p_chimera if args.p_chimera is None else float(args.p_chimera),
+        chimera_ecto_min_len=base_aug.chimera_ecto_min_len,
+        chimera_ecto_max_len=base_aug.chimera_ecto_max_len,
+        chimera_stalk_collar_min=base_aug.chimera_stalk_collar_min,
+        chimera_stalk_collar_max=base_aug.chimera_stalk_collar_max,
     )
 
     use_slab = bool(args.enable_slab_channels) and not bool(args.disable_slab_channels)
+    loc_w = float(args.loc_loss_weight)
+    mem_w = loc_w if args.mem_assoc_loss_weight is None else float(args.mem_assoc_loss_weight)
 
     return TrainConfig(
         arch=ArchKind(args.arch),
@@ -1005,9 +1166,18 @@ def build_train_config_from_args(args: argparse.Namespace) -> TrainConfig:
             use_biophys_1d=bool(args.use_biophys_1d),
             use_lineage_tax6=bool(args.use_lineage_tax6),
             use_continuous_neff=not bool(args.disable_continuous_neff),
+            use_pssm_profile_feats=bool(args.use_pssm_profile_feats),
+            use_v5_motifs=bool(args.use_v5_motifs),
         ),
         use_latent_cs_crf=bool(args.use_latent_cs_crf),
         use_multiscale_stem=bool(args.use_multiscale_stem),
+        use_tax_crf_bias=bool(args.use_tax_crf_bias),
+        use_loc10_head=bool(args.use_loc10_head),
+        bigru_hidden=int(args.bigru_hidden),
+        loc_head_bottleneck=int(args.loc_head_bottleneck),
+        use_state18_decode=bool(args.use_state18_decode),
+        loc10_loss_weight=loc_w,
+        memassoc4_loss_weight=mem_w,
         aux_cleavage_weight=float(args.aux_cleavage_weight),
         profile_steps=(
             int(args.profile_steps)
@@ -1023,11 +1193,13 @@ def build_train_config_from_args(args: argparse.Namespace) -> TrainConfig:
         dilations=dilations_override,
         sampler=SamplerConfig(
             epoch_samples=args.epoch_samples,
+            loc_only_epoch_samples=int(args.loc_only_epoch_samples),
             euk_oriented_alpha_tm_cluster_boost=float(args.euk_oriented_alpha_tm_boost),
             euk_alpha_tm_cluster_boost=float(args.euk_alpha_tm_boost),
             beta_omp_curated_cluster_boost=float(args.beta_omp_curated_boost),
             tat_curated_cluster_boost=float(args.tat_curated_boost),
             beta_omp_quota_boost=args.beta_omp_boost,
+            beta_omp_oversample=float(args.beta_omp_oversample),
             tat_quota_boost=args.tat_boost,
             mtp_quota_boost=args.mtp_boost,
         ),
@@ -1036,6 +1208,9 @@ def build_train_config_from_args(args: argparse.Namespace) -> TrainConfig:
             p_drop_3d=args.p_drop_3d,
             p_span_mask_3d=args.p_span_mask_3d,
             p_nterm_mask_3d=args.p_nterm_mask_3d,
+            p_nterm_3d_jitter=float(args.p_nterm_3d_jitter),
+            nterm_3d_jitter_min=int(args.nterm_3d_jitter_min),
+            nterm_3d_jitter_max=int(args.nterm_3d_jitter_max),
             p_drop_slab=args.p_drop_slab,
             silver_slab_mask_slab_conf_prob=silver_mask_prob,
         ),
@@ -1065,7 +1240,7 @@ def main() -> None:
         out_dir=args.out_dir,
         cfg=cfg,
         verify_sha256=not args.skip_sha256,
-        recompute_transitive_folds=not args.raw_shard_folds,
+        recompute_transitive_folds=False if args.raw_shard_folds else None,
     )
 
 

@@ -23,6 +23,7 @@ from .constants import (
     CrfState,
     PresenceFlags,
     TopoProteinClass,
+    V5SupervisionFlags,
     neff_to_confidence,
 )
 
@@ -62,6 +63,11 @@ class AugmentConfigDict(TypedDict):
     p_benign_mut_jitter: float
     benign_mut_rate_min: float
     benign_mut_rate_max: float
+    p_chimera: float
+    chimera_ecto_min_len: int
+    chimera_ecto_max_len: int
+    chimera_stalk_collar_min: int
+    chimera_stalk_collar_max: int
 
 
 def _require_prob(name: str, val: float) -> None:
@@ -71,7 +77,7 @@ def _require_prob(name: str, val: float) -> None:
 
 @dataclass(frozen=True, slots=True)
 class AugmentConfig:
-    """Training-only shallow-MSA & construct-aware augmentation probabilities (0 inference cost)."""
+    """Training-only shallow-MSA, chimera & construct-aware augmentation probabilities (0 inference cost)."""
 
     p_shallow_msa: float = 0.0
     shallow_msa_depths: tuple[int, ...] = (2, 3, 5)
@@ -84,6 +90,11 @@ class AugmentConfig:
     p_benign_mut_jitter: float = 0.0
     benign_mut_rate_min: float = 0.01
     benign_mut_rate_max: float = 0.02
+    p_chimera: float = 0.0
+    chimera_ecto_min_len: int = 40
+    chimera_ecto_max_len: int = 240
+    chimera_stalk_collar_min: int = 5
+    chimera_stalk_collar_max: int = 25
 
     def __post_init__(self) -> None:
         _require_prob("p_shallow_msa", self.p_shallow_msa)
@@ -91,6 +102,7 @@ class AugmentConfig:
         _require_prob("p_mature_crop", self.p_mature_crop)
         _require_prob("p_synthetic_tag", self.p_synthetic_tag)
         _require_prob("p_benign_mut_jitter", self.p_benign_mut_jitter)
+        _require_prob("p_chimera", self.p_chimera)
         if not self.shallow_msa_depths or any(d < 2 for d in self.shallow_msa_depths):
             raise ValueError(
                 f"shallow_msa_depths must contain integers >= 2, got {self.shallow_msa_depths!r}"
@@ -113,6 +125,17 @@ class AugmentConfig:
             raise ValueError(
                 f"Invalid benign_mut_rate range [{self.benign_mut_rate_min}, {self.benign_mut_rate_max}]"
             )
+        if self.chimera_ecto_min_len < 16 or self.chimera_ecto_min_len > self.chimera_ecto_max_len:
+            raise ValueError(
+                f"Invalid chimera_ecto range [{self.chimera_ecto_min_len}, {self.chimera_ecto_max_len}]"
+            )
+        if (
+            self.chimera_stalk_collar_min < 0
+            or self.chimera_stalk_collar_min > self.chimera_stalk_collar_max
+        ):
+            raise ValueError(
+                f"Invalid chimera_stalk_collar range [{self.chimera_stalk_collar_min}, {self.chimera_stalk_collar_max}]"
+            )
 
     @property
     def any_enabled(self) -> bool:
@@ -122,6 +145,7 @@ class AugmentConfig:
             or self.p_mature_crop > 0.0
             or self.p_synthetic_tag > 0.0
             or self.p_benign_mut_jitter > 0.0
+            or self.p_chimera > 0.0
         )
 
     def to_dict(self) -> AugmentConfigDict:
@@ -137,6 +161,11 @@ class AugmentConfig:
             "p_benign_mut_jitter": self.p_benign_mut_jitter,
             "benign_mut_rate_min": self.benign_mut_rate_min,
             "benign_mut_rate_max": self.benign_mut_rate_max,
+            "p_chimera": self.p_chimera,
+            "chimera_ecto_min_len": self.chimera_ecto_min_len,
+            "chimera_ecto_max_len": self.chimera_ecto_max_len,
+            "chimera_stalk_collar_min": self.chimera_stalk_collar_min,
+            "chimera_stalk_collar_max": self.chimera_stalk_collar_max,
         }
 
 
@@ -154,6 +183,24 @@ V4_TRAIN_AUGMENT_CONFIG = AugmentConfig(
     benign_mut_rate_min=0.01,
     benign_mut_rate_max=0.02,
 )
+V5_TRAIN_AUGMENT_CONFIG = AugmentConfig(
+    p_shallow_msa=0.35,
+    shallow_msa_depths=(2, 3, 5),
+    p_nterm_msa_mask=0.25,
+    nterm_msa_min=5,
+    nterm_msa_max=30,
+    p_mature_crop=0.20,
+    mature_crop_min_len=40,
+    p_synthetic_tag=0.15,
+    p_benign_mut_jitter=0.20,
+    benign_mut_rate_min=0.01,
+    benign_mut_rate_max=0.02,
+    p_chimera=0.08,
+    chimera_ecto_min_len=40,
+    chimera_ecto_max_len=240,
+    chimera_stalk_collar_min=5,
+    chimera_stalk_collar_max=25,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -169,6 +216,10 @@ class RawProteinSample:
     cleavage_pos: int
     presence_flags: int
     primary_class: int
+    loc10_mask: int = 0
+    mem_assoc4_mask: int = 0
+    v5_supervision_flags: int = int(V5SupervisionFlags.HAS_TOPOLOGY_CRF_LABEL)
+    is_synthetic_chimera: bool = False
 
 
 def subsample_shallow_msa(
@@ -344,6 +395,10 @@ def _prepend_initiator_met(sample: RawProteinSample) -> RawProteinSample:
         cleavage_pos=0,
         presence_flags=sample.presence_flags,
         primary_class=sample.primary_class,
+        loc10_mask=sample.loc10_mask,
+        mem_assoc4_mask=sample.mem_assoc4_mask,
+        v5_supervision_flags=sample.v5_supervision_flags,
+        is_synthetic_chimera=sample.is_synthetic_chimera,
     )
 
 
@@ -364,6 +419,9 @@ def apply_mature_core_crop(
     """
     seq_len = int(sample.aa_u8.shape[0])
     if seq_len < max(60, min_len):
+        return sample
+    # Never crop LOC10-only rows (placeholder GLOBULAR class, label_mask_u16 == 0).
+    if (sample.v5_supervision_flags & int(V5SupervisionFlags.HAS_TOPOLOGY_CRF_LABEL)) == 0:
         return sample
 
     is_sorting_precursor = sample.primary_class in _SORTING_PRIMARY_CLASSES
@@ -472,6 +530,11 @@ def apply_mature_core_crop(
         | int(PresenceFlags.HAS_EXACT_CLEAVAGE)
         | int(PresenceFlags.HAS_GOLD269_CLEAVAGE)
     )
+    # Trimming either terminus may slice off N-term (SP/mTP/cTP/PTS2) or C-term (KDEL/KKXX/PTS1/GPI)
+    # targeting motifs or TM stalks, so always clear LOC10/MemAssoc4 supervision on any cropped sample.
+    cleared_v5_flags = sample.v5_supervision_flags & ~(
+        int(V5SupervisionFlags.HAS_LOC10_LABEL) | int(V5SupervisionFlags.HAS_MEM_ASSOC4_LABEL)
+    )
     cropped = RawProteinSample(
         aa_u8=sample.aa_u8[start:end].copy(),
         label_mask_u16=cropped_masks,
@@ -482,6 +545,10 @@ def apply_mature_core_crop(
         cleavage_pos=0,
         presence_flags=cleared_flags,
         primary_class=new_primary_class,
+        loc10_mask=0,
+        mem_assoc4_mask=0,
+        v5_supervision_flags=cleared_v5_flags,
+        is_synthetic_chimera=sample.is_synthetic_chimera,
     )
     if prepend_met:
         return _prepend_initiator_met(cropped)
@@ -537,7 +604,184 @@ def apply_synthetic_nterm_tag(
         cleavage_pos=0,
         presence_flags=sample.presence_flags,
         primary_class=sample.primary_class,
+        loc10_mask=sample.loc10_mask,
+        mem_assoc4_mask=sample.mem_assoc4_mask,
+        v5_supervision_flags=sample.v5_supervision_flags,
+        is_synthetic_chimera=sample.is_synthetic_chimera,
     )
+
+
+def apply_synthetic_chimera(
+    ectodomain: RawProteinSample,
+    tm_stalk_donor: RawProteinSample,
+    rng: np.random.Generator,
+    *,
+    min_tm_duration_aa: int = 1,
+    ecto_min_len: int = 40,
+    ecto_max_len: int = 240,
+    collar_min: int = 5,
+    collar_max: int = 25,
+) -> tuple[RawProteinSample, bool]:
+    """Splices a soluble/ectodomain loop onto a single-pass AlphaTM stalk with an MSA-depth step jump.
+
+    Enforces INV-TOPO-V5-PARTIAL-SPTM-AND-HARDNEG-1:
+    - Produces a 100% legal AlphaTM CRF mask under min_tm_duration_aa.
+    - Injects a realistic MSA-depth step jump across the chimera splice junction.
+    - STRICTLY zeros loc10_mask, mem_assoc4_mask, HAS_LOC10_LABEL, and HAS_MEM_ASSOC4_LABEL,
+      and marks is_synthetic_chimera=True so synthetic chimeras NEVER contaminate LOC10 or
+      MemAssoc4 supervision losses.
+    """
+    if (
+        (ectodomain.v5_supervision_flags & int(V5SupervisionFlags.HAS_TOPOLOGY_CRF_LABEL)) == 0
+        or (tm_stalk_donor.v5_supervision_flags & int(V5SupervisionFlags.HAS_TOPOLOGY_CRF_LABEL)) == 0
+    ):
+        return ectodomain, False
+    if tm_stalk_donor.primary_class != int(TopoProteinClass.ALPHA_TM):
+        return ectodomain, False
+
+    d_masks = tm_stalk_donor.label_mask_u16
+    d_len = int(tm_stalk_donor.aa_u8.shape[0])
+    if d_len < max(30, min_tm_duration_aa + 10):
+        return ectodomain, False
+    if bool(np.any((d_masks & np.uint16(BETA_OMP_MASK)) != 0)):
+        return ectodomain, False
+
+    strict_tm = ((d_masks & np.uint16(ALPHA_TM_MASK)) != 0) & (
+        (d_masks & np.uint16(ALPHA_LOOP_MASK)) == 0
+    )
+    tm_idx = np.flatnonzero(strict_tm)
+    if tm_idx.size < min_tm_duration_aa:
+        return ectodomain, False
+    first_tm = int(tm_idx[0])
+    tm_end = first_tm
+    while tm_end < d_len and bool(strict_tm[tm_end]):
+        tm_end += 1
+    if (tm_end - first_tm) < min_tm_duration_aa:
+        return ectodomain, False
+
+    d_sort_pos = np.flatnonzero((d_masks & np.uint16(ALL_SORTING_MASK)) != 0)
+    d_min_start = int(d_sort_pos[-1]) + 1 if d_sort_pos.size > 0 else 0
+    if d_min_start > first_tm:
+        return ectodomain, False
+
+    avail_collar = first_tm - d_min_start
+    c_hi = min(collar_max, avail_collar)
+    c_lo = min(collar_min, c_hi)
+    collar = int(rng.integers(c_lo, c_hi + 1)) if c_hi > 0 else 0
+    stalk_start = first_tm - collar
+    stalk_masks = d_masks[stalk_start:].copy()
+    if bool(np.any((stalk_masks & np.uint16(ALL_SORTING_MASK)) != 0)):
+        return ectodomain, False
+
+    in_bit = 1 << int(CrfState.INSIDE)
+    out_bit = 1 << int(CrfState.OUTSIDE)
+    tm_in2out_bit = 1 << int(CrfState.ALPHA_TM_IN_TO_OUT)
+    tm_out2in_bit = 1 << int(CrfState.ALPHA_TM_OUT_TO_IN)
+
+    if collar > 0:
+        boundary_mask = int(stalk_masks[0])
+        if (boundary_mask & out_bit) != 0 and (boundary_mask & in_bit) == 0:
+            ecto_loop_bit = out_bit
+        elif (boundary_mask & in_bit) != 0 and (boundary_mask & out_bit) == 0:
+            ecto_loop_bit = in_bit
+        elif (boundary_mask & ALPHA_LOOP_MASK) != 0:
+            ecto_loop_bit = boundary_mask & ALPHA_LOOP_MASK
+        else:
+            return ectodomain, False
+    else:
+        tm0_mask = int(d_masks[first_tm])
+        if (tm0_mask & tm_out2in_bit) != 0 and (tm0_mask & tm_in2out_bit) == 0:
+            ecto_loop_bit = out_bit
+        elif (tm0_mask & tm_in2out_bit) != 0 and (tm0_mask & tm_out2in_bit) == 0:
+            ecto_loop_bit = in_bit
+        else:
+            ecto_loop_bit = ALPHA_LOOP_MASK
+
+    e_masks = ectodomain.label_mask_u16
+    e_len = int(ectodomain.aa_u8.shape[0])
+    e_sort_pos = np.flatnonzero((e_masks & np.uint16(ALL_SORTING_MASK)) != 0)
+    e_min_start = max(
+        ectodomain.cleavage_pos,
+        int(e_sort_pos[-1]) + 1 if e_sort_pos.size > 0 else 0,
+    )
+    if e_len - e_min_start < ecto_min_len:
+        return ectodomain, False
+    tail_e = e_masks[e_min_start:]
+    if bool(np.any((tail_e & np.uint16(ALPHA_TM_MASK | BETA_OMP_MASK | ALL_SORTING_MASK)) != 0)):
+        return ectodomain, False
+
+    avail_e = e_len - e_min_start
+    frag_hi = min(ecto_max_len, avail_e)
+    frag_len = int(rng.integers(ecto_min_len, frag_hi + 1))
+    max_e_start = e_len - frag_len
+    e_start = (
+        int(rng.integers(e_min_start, max_e_start + 1))
+        if max_e_start > e_min_start
+        else e_min_start
+    )
+    e_end = e_start + frag_len
+
+    ecto_aa = ectodomain.aa_u8[e_start:e_end].copy()
+    ecto_flags = ectodomain.col_flags_u8[e_start:e_end].copy()
+    ecto_msa = ectodomain.msa_f32[e_start:e_end].copy()
+    ecto_s3d = ectodomain.s3d_f32[e_start:e_end].copy()
+    ecto_lmask = np.full((frag_len,), ecto_loop_bit, dtype=np.uint16)
+
+    stalk_aa = tm_stalk_donor.aa_u8[stalk_start:].copy()
+    stalk_flags = tm_stalk_donor.col_flags_u8[stalk_start:].copy()
+    stalk_msa = tm_stalk_donor.msa_f32[stalk_start:].copy()
+    stalk_s3d = tm_stalk_donor.s3d_f32[stalk_start:].copy()
+
+    # Realistic MSA-depth step jump across splice junction: drop or shallow-resample one half.
+    msa_bit = np.uint8(int(ColFlags.HAS_MSA_COL))
+    if bool(rng.random() < 0.5):
+        if bool(rng.random() < 0.5):
+            stalk_msa[:] = 0.0
+            stalk_flags &= np.uint8(~int(ColFlags.HAS_MSA_COL) & 0xFF)
+        else:
+            has_m = (stalk_flags & msa_bit) != 0
+            if bool(np.any(has_m)):
+                stalk_msa, _ = subsample_shallow_msa(
+                    stalk_aa, stalk_msa, has_m, int(rng.choice([2, 3, 5])), rng
+                )
+        out_n_eff = ectodomain.n_eff
+    else:
+        if bool(rng.random() < 0.5):
+            ecto_msa[:] = 0.0
+            ecto_flags &= np.uint8(~int(ColFlags.HAS_MSA_COL) & 0xFF)
+        else:
+            has_m = (ecto_flags & msa_bit) != 0
+            if bool(np.any(has_m)):
+                ecto_msa, _ = subsample_shallow_msa(
+                    ecto_aa, ecto_msa, has_m, int(rng.choice([2, 3, 5])), rng
+                )
+        out_n_eff = tm_stalk_donor.n_eff
+
+    cleared_pres = (
+        tm_stalk_donor.presence_flags
+        & ~(
+            int(ALL_SORTING_PRESENCE_FLAGS)
+            | int(PresenceFlags.HAS_EXACT_CLEAVAGE)
+            | int(PresenceFlags.HAS_GOLD269_CLEAVAGE)
+        )
+    ) | int(PresenceFlags.HAS_ALPHA_TM)
+
+    chimera = RawProteinSample(
+        aa_u8=np.concatenate([ecto_aa, stalk_aa]),
+        label_mask_u16=np.concatenate([ecto_lmask, stalk_masks]),
+        col_flags_u8=np.concatenate([ecto_flags, stalk_flags]),
+        msa_f32=np.concatenate([ecto_msa, stalk_msa], axis=0),
+        s3d_f32=np.concatenate([ecto_s3d, stalk_s3d], axis=0),
+        n_eff=out_n_eff,
+        cleavage_pos=0,
+        presence_flags=cleared_pres,
+        primary_class=int(TopoProteinClass.ALPHA_TM),
+        loc10_mask=0,
+        mem_assoc4_mask=0,
+        v5_supervision_flags=int(V5SupervisionFlags.HAS_TOPOLOGY_CRF_LABEL),
+        is_synthetic_chimera=True,
+    )
+    return chimera, True
 
 
 def _compute_protected_mutation_mask(sample: RawProteinSample) -> npt.NDArray[np.bool_]:
@@ -629,7 +873,50 @@ def apply_benign_mutation_jitter(
         cleavage_pos=sample.cleavage_pos,
         presence_flags=sample.presence_flags,
         primary_class=sample.primary_class,
+        loc10_mask=sample.loc10_mask,
+        mem_assoc4_mask=sample.mem_assoc4_mask,
+        v5_supervision_flags=sample.v5_supervision_flags,
+        is_synthetic_chimera=sample.is_synthetic_chimera,
     )
+
+
+def apply_nterm_3d_jitter_or_dropout(
+    s3d_out: npt.NDArray[np.float32],
+    has_3d_bool: npt.NDArray[np.bool_],
+    rng: np.random.Generator,
+    *,
+    min_width: int = 1,
+    max_width: int = 45,
+) -> tuple[int, int, bool]:
+    """Applies N-terminal 1..45 aa 3D dropout (50%) or continuous HSE/pLDDT/DSSP jitter (50%) in-place."""
+    seq_len = int(s3d_out.shape[0])
+    if seq_len <= 1:
+        return 0, 0, False
+    hi = min(max_width, seq_len - 1)
+    lo = min(max(1, min_width), hi)
+    width = int(rng.integers(lo, hi + 1))
+
+    if bool(rng.random() < 0.5):
+        s3d_out[:width, :] = 0.0
+        return 0, width, True
+
+    # Respect already-masked/zeroed residues (s3d_out[:, 5] == has_3d_col > 0.5) so jitter never
+    # writes non-zero values back into residues dropped by apply_nterm_3d_prefix_mask (LUPI safety).
+    active = has_3d_bool[:width] & (s3d_out[:width, 5] > 0.5)
+    if bool(np.any(active)):
+        idx = np.flatnonzero(active)
+        hse_noise = rng.normal(0.0, 0.08, size=idx.size).astype(np.float32)
+        plddt_drop = rng.uniform(0.05, 0.25, size=idx.size).astype(np.float32)
+        plddt_noise = rng.normal(0.0, 0.05, size=idx.size).astype(np.float32)
+        s3d_out[idx, 3] = np.clip(s3d_out[idx, 3] + hse_noise, 0.0, 1.0)
+        s3d_out[idx, 4] = np.clip(s3d_out[idx, 4] - plddt_drop + plddt_noise, 0.0, 1.0)
+        flip_mask = rng.random(size=idx.size) < 0.20
+        if bool(np.any(flip_mask)):
+            f_idx = idx[flip_mask]
+            s3d_out[f_idx, 0] = 0.0
+            s3d_out[f_idx, 1] = 0.0
+            s3d_out[f_idx, 2] = 1.0
+    return 0, width, False
 
 
 def apply_construct_augmentations(
@@ -638,17 +925,37 @@ def apply_construct_augmentations(
     rng: np.random.Generator,
     *,
     min_tm_duration_aa: int = 1,
+    chimera_donor: RawProteinSample | None = None,
 ) -> RawProteinSample:
     """Applies construct-level augmentations strictly BEFORE derived feature/target/mask construction."""
     cur = sample
-    if cfg.p_mature_crop > 0.0 and bool(rng.random() < cfg.p_mature_crop):
+    if (
+        cfg.p_chimera > 0.0
+        and chimera_donor is not None
+        and cur.primary_class == int(TopoProteinClass.GLOBULAR)
+        and (cur.v5_supervision_flags & int(V5SupervisionFlags.HAS_TOPOLOGY_CRF_LABEL)) != 0
+        and bool(rng.random() < cfg.p_chimera)
+    ):
+        chimera, applied = apply_synthetic_chimera(
+            cur,
+            chimera_donor,
+            rng,
+            min_tm_duration_aa=min_tm_duration_aa,
+            ecto_min_len=cfg.chimera_ecto_min_len,
+            ecto_max_len=cfg.chimera_ecto_max_len,
+            collar_min=cfg.chimera_stalk_collar_min,
+            collar_max=cfg.chimera_stalk_collar_max,
+        )
+        if applied:
+            cur = chimera
+    if not cur.is_synthetic_chimera and cfg.p_mature_crop > 0.0 and bool(rng.random() < cfg.p_mature_crop):
         cur = apply_mature_core_crop(
             cur,
             rng,
             min_len=cfg.mature_crop_min_len,
             min_tm_duration_aa=min_tm_duration_aa,
         )
-    if cfg.p_synthetic_tag > 0.0 and bool(rng.random() < cfg.p_synthetic_tag):
+    if not cur.is_synthetic_chimera and cfg.p_synthetic_tag > 0.0 and bool(rng.random() < cfg.p_synthetic_tag):
         cur = apply_synthetic_nterm_tag(cur, rng)
     if cfg.p_benign_mut_jitter > 0.0 and bool(rng.random() < cfg.p_benign_mut_jitter):
         cur = apply_benign_mutation_jitter(

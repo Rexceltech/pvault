@@ -19,7 +19,7 @@ from .augment import (
     apply_synthetic_nterm_tag,
     subsample_shallow_msa,
 )
-from .biophys_1d import compute_biophys_1d_features
+from .biophys_1d import compute_biophys_1d_features, compute_pssm_profile_features
 from .constants import (
     ALL_SORTING_PRESENCE_FLAGS,
     DEFAULT_FEATURE_CONFIG,
@@ -29,7 +29,13 @@ from .constants import (
     FEATURE_DIM_V2_BIOPHYS,
     FEATURE_DIM_V4,
     FEATURE_DIM_V4_NO_BIOPHYS,
+    FEATURE_DIM_V5,
+    FEATURE_DIM_V5_NO_BIOPHYS,
     IDX_HAS_MSA,
+    LOC10_TAX_MASK,
+    PVTOPO_DEFAULT_LOC_HEAD_BOTTLENECK,
+    PVTOPO_NUM_LOC_CLASSES,
+    PVTOPO_NUM_MEM_ASSOC,
     SLICE_MSA,
     STRUCT_3D_CHANNELS_V2,
     ArchKind,
@@ -52,7 +58,9 @@ from .dataset import (
 )
 from .metrics import (
     EvaluatedSample,
+    Loc10MetricsDict,
     StratifiedMetricsDict,
+    evaluate_loc10_memassoc,
     evaluate_predictions,
     evaluate_stratified,
     predict_primary_class,
@@ -157,6 +165,7 @@ class EvalCheckpointReportDict(TypedDict):
     dilations: list[int] | None
     use_latent_cs_crf: bool
     use_multiscale_stem: bool
+    use_state18_decode: bool
     min_tm_duration_aa: int
     checkpoint: str
     best_epoch: int
@@ -174,6 +183,7 @@ class EvalCheckpointReportDict(TypedDict):
     fold0_shallow_msa_probe: Fold0ShallowMsaProbeDict | None
     fold0_his6_tev_tag_fpr_probe: Fold0TagFprProbeDict | None
     fp32_regimes: dict[str, StratifiedMetricsDict]
+    loc10_regimes: dict[str, Loc10MetricsDict] | None
     diagnostic_no_slab_ch: StratifiedMetricsDict | None
     int8_preview: Int8PreviewDict | None
 
@@ -196,11 +206,29 @@ def infer_feature_config_from_checkpoint(raw_ckpt: Mapping[str, Any]) -> Feature
         return FeatureConfig(use_slab_channels=False, use_biophys_1d=False, use_lineage_tax6=True, use_continuous_neff=True)
     if in_ch == FEATURE_DIM_V4:
         return FeatureConfig(use_slab_channels=False, use_biophys_1d=True, use_lineage_tax6=True, use_continuous_neff=True)
+    if in_ch == FEATURE_DIM_V5_NO_BIOPHYS:
+        return FeatureConfig(
+            use_slab_channels=False,
+            use_biophys_1d=False,
+            use_lineage_tax6=True,
+            use_continuous_neff=True,
+            use_pssm_profile_feats=True,
+            use_v5_motifs=False,
+        )
+    if in_ch == FEATURE_DIM_V5:
+        return FeatureConfig(
+            use_slab_channels=False,
+            use_biophys_1d=True,
+            use_lineage_tax6=True,
+            use_continuous_neff=True,
+            use_pssm_profile_feats=True,
+            use_v5_motifs=True,
+        )
     return DEFAULT_FEATURE_CONFIG
 
 
 def load_checkpoint(ckpt_path: Path) -> tuple[TopoCrfModel, dict[str, Any]]:
-    """Loads a trained v1, v2, or PVTOPO04 TopoCrfModel checkpoint on CPU in eval mode."""
+    """Loads a trained v1, v2, PVTOPO04, or PVTOPO05 TopoCrfModel checkpoint on CPU in eval mode."""
     raw = cast(dict[str, Any], torch.load(ckpt_path, map_location="cpu", weights_only=False))
     arch = ArchKind(str(raw["arch"]))
     grammar = CrfGrammar.from_manifest_dict(raw["grammar"])
@@ -211,6 +239,12 @@ def load_checkpoint(ckpt_path: Path) -> tuple[TopoCrfModel, dict[str, Any]]:
     use_aux_head = bool(raw.get("use_aux_cleavage_head", False))
     use_lupi_heads = bool(raw.get("use_lupi_aux_heads", False))
     use_multiscale_stem = bool(raw.get("use_multiscale_stem", False))
+    use_tax_crf_bias = bool(raw.get("use_tax_crf_bias", False))
+    use_loc10_head = bool(raw.get("use_loc10_head", False))
+    bigru_hidden = int(raw.get("bigru_hidden", 0))
+    loc_head_bottleneck = int(raw.get("loc_head_bottleneck", PVTOPO_DEFAULT_LOC_HEAD_BOTTLENECK))
+    if loc_head_bottleneck < 1:
+        loc_head_bottleneck = PVTOPO_DEFAULT_LOC_HEAD_BOTTLENECK
     cfg_raw = raw.get("config", {})
     min_tm_val = raw.get("min_tm_duration_aa")
     if min_tm_val is None and isinstance(cfg_raw, Mapping):
@@ -226,6 +260,10 @@ def load_checkpoint(ckpt_path: Path) -> tuple[TopoCrfModel, dict[str, Any]]:
         use_aux_cleavage_head=use_aux_head,
         use_lupi_aux_heads=use_lupi_heads,
         min_tm_duration_aa=min_tm_duration_aa,
+        use_tax_crf_bias=use_tax_crf_bias,
+        use_loc10_head=use_loc10_head,
+        bigru_hidden=bigru_hidden,
+        loc_head_bottleneck=loc_head_bottleneck,
     )
     model.load_state_dict(raw["model_state_dict"])
     model.eval()
@@ -243,9 +281,11 @@ def _decode_refs(
     mask_slab_channels: bool = False,
     adversarial_mask_nterm_3d_aa: int = 0,
     max_tokens_per_batch: int = 16384,
+    use_state18_decode: bool = False,
 ) -> list[EvaluatedSample]:
     model.eval()
-    batches = make_eval_batches(refs, max_tokens_per_batch=max_tokens_per_batch, max_batch_size=32)
+    topo_refs = [r for r in refs if r.has_topology_crf]
+    batches = make_eval_batches(topo_refs, max_tokens_per_batch=max_tokens_per_batch, max_batch_size=32)
     samples: list[EvaluatedSample] = []
     for batch_refs in batches:
         batch = collate_protein_batch(
@@ -258,7 +298,14 @@ def _decode_refs(
             active_grammar=model.crf.grammar,
         )
         emissions = model.emit(batch.features, batch.lengths)
-        paths = model.crf.viterbi_decode_canon13(emissions, batch.lengths)
+        if use_state18_decode and model.use_latent_cs_crf:
+            paths, _, _, _ = model.crf.posterior_viterbi_decode_state18(
+                emissions, batch.lengths, lineage_tax6=batch.lineage_tax6
+            )
+        else:
+            paths = model.crf.viterbi_decode_canon13(
+                emissions, batch.lengths, lineage_tax6=batch.lineage_tax6
+            )
         for ref, path in zip(batch.refs, paths, strict=True):
             aa_u8, lmask, _, _, _ = corpus.slice_protein_views(ref)
             samples.append(
@@ -267,6 +314,67 @@ def _decode_refs(
                 )
             )
     return samples
+
+
+@torch.no_grad()
+def _evaluate_loc10_refs(
+    model: TopoCrfModel,
+    corpus: TopoShardCorpus,
+    refs: list[ProteinIndexRef],
+    *,
+    regime: ModalityRegime,
+    feature_cfg: FeatureConfig = DEFAULT_FEATURE_CONFIG,
+    max_tokens_per_batch: int = 16384,
+) -> Loc10MetricsDict | None:
+    """Evaluates decoupled LOC10 + MemAssoc4 head across all val_refs (including LOC10-only rows)."""
+    if not model.use_loc10_head or not refs:
+        return None
+    model.eval()
+    n_all = len(refs)
+    loc_p = np.zeros((n_all, PVTOPO_NUM_LOC_CLASSES), dtype=np.float32)
+    loc_y = np.zeros((n_all, PVTOPO_NUM_LOC_CLASSES), dtype=np.float32)
+    loc_m = np.zeros((n_all,), dtype=np.bool_)
+    tax6 = np.zeros((n_all,), dtype=np.int64)
+    mem_p = np.zeros((n_all, PVTOPO_NUM_MEM_ASSOC), dtype=np.float32)
+    mem_y = np.zeros((n_all, PVTOPO_NUM_MEM_ASSOC), dtype=np.float32)
+    mem_m = np.zeros((n_all,), dtype=np.bool_)
+    tax_lut = torch.tensor(LOC10_TAX_MASK, dtype=torch.float32)
+
+    batches = make_eval_batches(refs, max_tokens_per_batch=max_tokens_per_batch, max_batch_size=32)
+    cur = 0
+    for batch_refs in batches:
+        batch = collate_protein_batch(
+            corpus,
+            batch_refs,
+            regime=regime,
+            feature_cfg=feature_cfg,
+            active_grammar=model.crf.grammar,
+            min_tm_duration_aa=model.min_tm_duration_aa,
+        )
+        _, _, _, loc_out = model.forward_trunk_and_heads(
+            batch.features, batch.lengths, batch.lineage_tax6, compute_aux=False
+        )
+        assert loc_out is not None
+        bsz = len(batch.refs)
+        valid_tax = tax_lut.index_select(0, batch.lineage_tax6)
+        loc_p[cur : cur + bsz] = (torch.sigmoid(loc_out.loc10_logits) * valid_tax).cpu().numpy()
+        loc_y[cur : cur + bsz] = batch.loc10_targets.cpu().numpy()
+        loc_m[cur : cur + bsz] = batch.loc10_loss_mask.cpu().numpy()
+        tax6[cur : cur + bsz] = batch.lineage_tax6.cpu().numpy()
+        mem_p[cur : cur + bsz] = torch.sigmoid(loc_out.mem_assoc4_logits).cpu().numpy()
+        mem_y[cur : cur + bsz] = batch.mem_assoc4_targets.cpu().numpy()
+        mem_m[cur : cur + bsz] = batch.mem_assoc4_loss_mask.cpu().numpy()
+        cur += bsz
+
+    return evaluate_loc10_memassoc(
+        loc_p[:cur],
+        loc_y[:cur],
+        loc_m[:cur],
+        tax6[:cur],
+        mem_p[:cur],
+        mem_y[:cur],
+        mem_m[:cur],
+    )
 
 
 @torch.no_grad()
@@ -279,6 +387,7 @@ def evaluate_fold0_shallow_msa_flip_probe(
     baseline_msa_samples: list[EvaluatedSample],
     depths: tuple[int, ...] = (2, 3, 5),
     seed: int = 20261221,
+    use_state18_decode: bool = False,
 ) -> Fold0ShallowMsaProbeDict:
     """Fold-0-only synthetic shallow-MSA (N in {2, 3, 5}) primary-class flip-rate probe."""
     model.eval()
@@ -289,6 +398,8 @@ def evaluate_fold0_shallow_msa_flip_probe(
 
     msa_refs: list[ProteinIndexRef] = []
     for ref in val_refs:
+        if not ref.has_topology_crf:
+            continue
         _, _, col_flags, _, _ = corpus.slice_protein_views(ref)
         if bool(np.any((col_flags & int(ColFlags.HAS_MSA_COL)) != 0)):
             msa_refs.append(ref)
@@ -296,11 +407,14 @@ def evaluate_fold0_shallow_msa_flip_probe(
     if not msa_refs:
         return {"n_msa_proteins": 0, "mean_flip_rate": 0.0, "by_depth": {}}
 
-    feat_dim, _eff_s3d, _s3d, slice_tax, slice_pos, slice_biophys = (
-        feature_cfg.resolve_for_shard_channels(
-            corpus.struct3d_channels, format_version=corpus.format_version
-        )
+    layout = feature_cfg.resolve_layout(
+        corpus.struct3d_channels, format_version=corpus.format_version
     )
+    feat_dim = layout.feature_dim
+    slice_pssm = layout.slice_pssm
+    slice_tax = layout.slice_tax
+    slice_pos = layout.slice_pos
+    slice_biophys = layout.slice_biophys
     eval_grammar = CrfGrammar.canonical()
     by_depth: dict[str, ShallowMsaDepthProbeDict] = {}
     flip_rates: list[float] = []
@@ -321,16 +435,26 @@ def evaluate_fold0_shallow_msa_flip_probe(
             feats[np.arange(seq_len, dtype=np.intp), aa_u8] = 1.0
             feats[:, SLICE_MSA] = msa_sub
             feats[:, IDX_HAS_MSA] = conf_sub
+            if slice_pssm is not None:
+                feats[:, slice_pssm] = compute_pssm_profile_features(msa_sub, conf_sub > 0.0)
             tax_code = ref.lineage_tax6 if feature_cfg.use_lineage_tax6 else ref.coarse_tax
             feats[:, slice_tax.start + tax_code] = 1.0
             feats[:, slice_pos] = compute_length_invariant_pos_features(seq_len)
             if slice_biophys is not None:
-                feats[:, slice_biophys] = compute_biophys_1d_features(aa_u8)
+                feats[:, slice_biophys] = compute_biophys_1d_features(
+                    aa_u8, include_v5_motifs=feature_cfg.use_v5_motifs
+                )
 
             x_t = torch.from_numpy(feats).unsqueeze(0)
             len_t = torch.tensor([seq_len], dtype=torch.int64)
+            tax_t = torch.tensor([ref.lineage_tax6], dtype=torch.int64)
             em = model.emit(x_t, len_t)
-            path = model.crf.viterbi_decode_canon13(em, len_t)[0]
+            if use_state18_decode and model.use_latent_cs_crf:
+                path = model.crf.posterior_viterbi_decode_state18(
+                    em, len_t, lineage_tax6=tax_t
+                )[0][0]
+            else:
+                path = model.crf.viterbi_decode_canon13(em, len_t, lineage_tax6=tax_t)[0]
             pred_cls, _ = predict_primary_class(path)
             if base_cls_by_key.get((ref.shard_idx, ref.rec_idx)) != pred_cls:
                 n_flipped += 1
@@ -365,6 +489,7 @@ def evaluate_fold0_his6_tev_tag_fpr_probe(
     feature_cfg: FeatureConfig,
     untagged_1d_samples: list[EvaluatedSample],
     tag_seq: str = HIS6_TEV_TAG_SEQ,
+    use_state18_decode: bool = False,
 ) -> Fold0TagFprProbeDict:
     """Fold-0-only synthetic His6-TEV N-terminal purification tag FPR probe on mature cytosolic Globulars."""
     model.eval()
@@ -392,11 +517,13 @@ def evaluate_fold0_his6_tev_tag_fpr_probe(
             "delta_fpr": 0.0,
         }
 
-    feat_dim, _eff_s3d, _s3d, slice_tax, slice_pos, slice_biophys = (
-        feature_cfg.resolve_for_shard_channels(
-            corpus.struct3d_channels, format_version=corpus.format_version
-        )
+    layout = feature_cfg.resolve_layout(
+        corpus.struct3d_channels, format_version=corpus.format_version
     )
+    feat_dim = layout.feature_dim
+    slice_tax = layout.slice_tax
+    slice_pos = layout.slice_pos
+    slice_biophys = layout.slice_biophys
     rng = np.random.default_rng(0)
     untagged_fps = 0
     tagged_fps = 0
@@ -428,12 +555,20 @@ def evaluate_fold0_his6_tev_tag_fpr_probe(
         feats[:, slice_tax.start + tax_code] = 1.0
         feats[:, slice_pos] = compute_length_invariant_pos_features(t_len)
         if slice_biophys is not None:
-            feats[:, slice_biophys] = compute_biophys_1d_features(tagged.aa_u8)
+            feats[:, slice_biophys] = compute_biophys_1d_features(
+                tagged.aa_u8, include_v5_motifs=feature_cfg.use_v5_motifs
+            )
 
         x_t = torch.from_numpy(feats).unsqueeze(0)
         len_t = torch.tensor([t_len], dtype=torch.int64)
+        tax_t = torch.tensor([ref.lineage_tax6], dtype=torch.int64)
         em = model.emit(x_t, len_t)
-        path = model.crf.viterbi_decode_canon13(em, len_t)[0]
+        if use_state18_decode and model.use_latent_cs_crf:
+            path = model.crf.posterior_viterbi_decode_state18(
+                em, len_t, lineage_tax6=tax_t
+            )[0][0]
+        else:
+            path = model.crf.viterbi_decode_canon13(em, len_t, lineage_tax6=tax_t)[0]
         pred_cls, _ = predict_primary_class(path)
         if pred_cls != TopoProteinClass.GLOBULAR:
             tagged_fps += 1
@@ -487,13 +622,16 @@ def evaluate_checkpoint_full(
     threads: int = 6,
     eval_int8: bool = True,
     verify_sha256: bool = True,
-    recompute_transitive_folds: bool = True,
+    recompute_transitive_folds: bool | None = None,
     run_fold0_probes: bool = True,
 ) -> EvalCheckpointReportDict:
     """Runs full Fold-0 evaluation across all 4 regimes, adversarial guard, Fold-0 stress probes, and int8."""
     torch.set_num_threads(threads)
     model, raw_ckpt = load_checkpoint(ckpt_path)
     feature_cfg = infer_feature_config_from_checkpoint(raw_ckpt)
+    use_state18 = bool(
+        raw_ckpt.get("use_state18_decode", model.use_loc10_head and model.use_latent_cs_crf)
+    ) and model.use_latent_cs_crf
     footprint = estimate_weight_footprint(model)
     compute_budget = compute_model_flops_and_budget(model, seq_len=400)
     eval_grammar = CrfGrammar.canonical()
@@ -511,16 +649,32 @@ def evaluate_checkpoint_full(
             val_fold=val_fold,
             recompute_transitive_folds=recompute_transitive_folds,
         )
-        glob_val_refs = [r for r in val_refs if r.primary_class == int(TopoProteinClass.GLOBULAR)]
+        glob_val_refs = [
+            r
+            for r in val_refs
+            if r.has_topology_crf and r.primary_class == int(TopoProteinClass.GLOBULAR)
+        ]
 
         fp32_regimes: dict[str, StratifiedMetricsDict] = {}
+        loc10_regimes: dict[str, Loc10MetricsDict] | None = {} if model.use_loc10_head else None
         samples_by_regime: dict[ModalityRegime, list[EvaluatedSample]] = {}
         for regime in ModalityRegime:
             samples = _decode_refs(
-                model, corpus, val_refs, regime=regime, feature_cfg=feature_cfg
+                model,
+                corpus,
+                val_refs,
+                regime=regime,
+                feature_cfg=feature_cfg,
+                use_state18_decode=use_state18,
             )
             samples_by_regime[regime] = samples
             fp32_regimes[regime.value] = evaluate_stratified(samples, eval_grammar)
+            if loc10_regimes is not None:
+                loc_m = _evaluate_loc10_refs(
+                    model, corpus, val_refs, regime=regime, feature_cfg=feature_cfg
+                )
+                if loc_m is not None:
+                    loc10_regimes[regime.value] = loc_m
 
         diagnostic_no_slab_ch: StratifiedMetricsDict | None = None
         if effective_s3d == STRUCT_3D_CHANNELS_V2:
@@ -531,6 +685,7 @@ def evaluate_checkpoint_full(
                 regime=ModalityRegime.SEQ_1D_MSA_3D,
                 feature_cfg=feature_cfg,
                 mask_slab_channels=True,
+                use_state18_decode=use_state18,
             )
             diagnostic_no_slab_ch = evaluate_stratified(no_slab_samples, eval_grammar)
 
@@ -544,6 +699,7 @@ def evaluate_checkpoint_full(
                 regime=regime,
                 feature_cfg=feature_cfg,
                 adversarial_mask_nterm_3d_aa=30,
+                use_state18_decode=use_state18,
             )
             masked_metrics = evaluate_predictions(masked_samples, eval_grammar)
             masked_fpr = float(masked_metrics["globular_fpr"])
@@ -566,6 +722,7 @@ def evaluate_checkpoint_full(
                 val_refs,
                 feature_cfg=feature_cfg,
                 baseline_msa_samples=samples_by_regime[ModalityRegime.SEQ_1D_MSA],
+                use_state18_decode=use_state18,
             )
             tag_fpr_probe = evaluate_fold0_his6_tev_tag_fpr_probe(
                 model,
@@ -573,6 +730,7 @@ def evaluate_checkpoint_full(
                 glob_val_refs,
                 feature_cfg=feature_cfg,
                 untagged_1d_samples=samples_by_regime[ModalityRegime.SEQ_1D_ONLY],
+                use_state18_decode=use_state18,
             )
 
         int8_out: Int8PreviewDict | None = None
@@ -583,7 +741,12 @@ def evaluate_checkpoint_full(
             deltas: dict[str, Int8DeltaDict] = {}
             for regime in ModalityRegime:
                 q_samples = _decode_refs(
-                    q_model, corpus, val_refs, regime=regime, feature_cfg=feature_cfg
+                    q_model,
+                    corpus,
+                    val_refs,
+                    regime=regime,
+                    feature_cfg=feature_cfg,
+                    use_state18_decode=use_state18,
                 )
                 q_strat = evaluate_stratified(q_samples, eval_grammar)
                 q_regimes[regime.value] = q_strat
@@ -622,6 +785,7 @@ def evaluate_checkpoint_full(
             "dilations": list(model.dilations) if model.dilations else None,
             "use_latent_cs_crf": model.use_latent_cs_crf,
             "use_multiscale_stem": model.use_multiscale_stem,
+            "use_state18_decode": use_state18,
             "min_tm_duration_aa": model.min_tm_duration_aa,
             "checkpoint": str(ckpt_path),
             "best_epoch": int(raw_ckpt.get("best_epoch", -1)),
@@ -639,6 +803,7 @@ def evaluate_checkpoint_full(
             "fold0_shallow_msa_probe": shallow_msa_probe,
             "fold0_his6_tev_tag_fpr_probe": tag_fpr_probe,
             "fp32_regimes": fp32_regimes,
+            "loc10_regimes": loc10_regimes,
             "diagnostic_no_slab_ch": diagnostic_no_slab_ch,
             "int8_preview": int8_out,
         }
@@ -774,7 +939,7 @@ def main() -> None:
         threads=args.threads,
         eval_int8=not args.no_int8,
         verify_sha256=not args.skip_sha256,
-        recompute_transitive_folds=not args.raw_shard_folds,
+        recompute_transitive_folds=False if args.raw_shard_folds else None,
         run_fold0_probes=not args.no_fold0_probes,
     )
     atomic_write_json(args.out_json, report)

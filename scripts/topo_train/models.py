@@ -1,16 +1,34 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Strictly length-invariant neural architectures (A1, A2, B, A2-Large, A1-V2, ConvBiGRU) + 13/23-state CRF & 0-FLOP LUPI aux heads."""
+"""Strictly length-invariant neural architectures (A1, A2, B, A2-Large, A1-V2, A1-V2-Loc10, A1-V2-BiGRU-Loc10, ConvBiGRU) + 13/23-state CRF, decoupled LOC10/MemAssoc4 head & 0-FLOP LUPI aux heads."""
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Protocol, TypedDict, assert_never, cast
 
+import numpy as np
+import numpy.typing as npt
 import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
-from .constants import FEATURE_DIM, NUM_CRF_STATES, NUM_STATE_3DI, STATE_3DI_IGNORE_INDEX, ArchKind
+from .constants import (
+    FEATURE_DIM,
+    LINEAGE_TAX6_CHANNELS,
+    LOC10_TAX_MASK,
+    NUM_CRF_STATES,
+    NUM_STATE_3DI,
+    PVTOPO_DEFAULT_LN_EPS,
+    PVTOPO_DEFAULT_LOC_HEAD_BOTTLENECK,
+    PVTOPO_LOC_MOTIF_THRESHOLD,
+    PVTOPO_MAX_BIGRU_HIDDEN,
+    PVTOPO_MOTIF_WINDOW_AA,
+    PVTOPO_NUM_LOC_CLASSES,
+    PVTOPO_NUM_MEM_ASSOC,
+    STATE_3DI_IGNORE_INDEX,
+    ArchKind,
+)
 from .crf import CrfGrammar, PartialLabelCrf
 
 _NEG_POOL_FILL = -1.0e9
@@ -23,6 +41,179 @@ def make_valid_mask(lengths: Tensor, t_max: int) -> Tensor:
     """Returns boolean valid-residue mask [B, T_max]."""
     steps = torch.arange(t_max, device=lengths.device)
     return steps.unsqueeze(0) < lengths.unsqueeze(1)
+
+
+@dataclass(frozen=True, slots=True)
+class Loc10HeadOutput:
+    """Decoupled multi-query LOC10 + DeepLoc 2.1 MemAssoc4 head outputs (zero CRF cls8 dependency)."""
+
+    loc10_logits: Tensor  # [B, 10] float32
+    mem_assoc4_logits: Tensor  # [B, 4] float32
+    attn_weights: Tensor  # [B, T, 10] float32 (softmax over valid 0..L, 0 on padding)
+
+
+class Loc10MemAssocHead(nn.Module):
+    """Decoupled multi-query LOC10 + DeepLoc 2.1 MemAssoc4 head (INV-TOPO-V5-LOC10-MEMASSOC-HEAD-5).
+
+    Operates strictly on trunk embeddings H [B, L, D] and lineage_tax6 [B] (6-dim one-hot) with
+    ZERO dependency on CRF cls8 posteriors so LOC10-only rows skip CRF DP cleanly.
+    """
+
+    def __init__(
+        self,
+        in_dim: int,
+        *,
+        bottleneck: int = PVTOPO_DEFAULT_LOC_HEAD_BOTTLENECK,
+        ln_eps: float = PVTOPO_DEFAULT_LN_EPS,
+    ) -> None:
+        super().__init__()
+        if in_dim < 1 or bottleneck < 1:
+            raise ValueError(f"Invalid Loc10MemAssocHead dims: in_dim={in_dim}, bottleneck={bottleneck}")
+        self.in_dim = in_dim
+        self.bottleneck = bottleneck
+        self.attn_proj = nn.Linear(in_dim, PVTOPO_NUM_LOC_CLASSES)
+        self.loc_fc1 = nn.Linear(in_dim + LINEAGE_TAX6_CHANNELS, bottleneck)
+        self.loc_ln = nn.LayerNorm(bottleneck, eps=ln_eps)
+        self.loc_out_weight = nn.Parameter(torch.empty(PVTOPO_NUM_LOC_CLASSES, bottleneck))
+        self.loc_out_bias = nn.Parameter(torch.zeros(PVTOPO_NUM_LOC_CLASSES))
+        bound = 1.0 / math.sqrt(float(bottleneck))
+        nn.init.uniform_(self.loc_out_weight, -bound, bound)
+
+        self.mem_fc1 = nn.Linear(2 * in_dim + LINEAGE_TAX6_CHANNELS, bottleneck)
+        self.mem_ln = nn.LayerNorm(bottleneck, eps=ln_eps)
+        self.mem_fc2 = nn.Linear(bottleneck, PVTOPO_NUM_MEM_ASSOC)
+
+    def forward(
+        self,
+        h: Tensor,
+        valid_mask: Tensor,
+        lineage_tax6: Tensor,
+    ) -> Loc10HeadOutput:
+        with torch.amp.autocast(device_type=h.device.type, enabled=False):
+            h32 = h.to(torch.float32)
+            mask_f = valid_mask.unsqueeze(-1).to(torch.float32)
+            inv_mask = ~valid_mask.unsqueeze(-1)
+            tax_idx = lineage_tax6.to(device=h32.device, dtype=torch.long)
+            tax6_oh = F.one_hot(tax_idx, num_classes=LINEAGE_TAX6_CHANNELS).to(torch.float32)
+
+            attn_logits = self.attn_proj(h32).masked_fill(inv_mask, _NEG_POOL_FILL)
+            attn_weights = F.softmax(attn_logits, dim=1) * mask_f  # [B, T, 10]
+            pooled = torch.einsum("btc,btd->bcd", attn_weights, h32)  # [B, 10, D]
+
+            tax_exp = tax6_oh.unsqueeze(1).expand(-1, PVTOPO_NUM_LOC_CLASSES, -1)
+            loc_in = torch.cat([pooled, tax_exp], dim=-1)  # [B, 10, D + 6]
+            loc_h = F.gelu(self.loc_ln(self.loc_fc1(loc_in)))  # [B, 10, bn]
+            loc10_logits = (loc_h * self.loc_out_weight.unsqueeze(0)).sum(
+                dim=-1
+            ) + self.loc_out_bias.unsqueeze(0)
+
+            valid_count = mask_f.sum(dim=1).clamp_min(1.0)
+            g_mean = (h32 * mask_f).sum(dim=1) / valid_count
+            g_max = h32.masked_fill(inv_mask, _NEG_POOL_FILL).max(dim=1).values
+            mem_in = torch.cat([g_mean, g_max, tax6_oh], dim=-1)  # [B, 2*D + 6]
+            mem_h = F.gelu(self.mem_ln(self.mem_fc1(mem_in)))
+            mem_assoc4_logits = self.mem_fc2(mem_h)
+
+            return Loc10HeadOutput(
+                loc10_logits=loc10_logits,
+                mem_assoc4_logits=mem_assoc4_logits,
+                attn_weights=attn_weights,
+            )
+
+
+def compute_loc10_motif_spans(
+    attn_weights: npt.NDArray[np.float32],
+    loc10_probs: npt.NDArray[np.float32],
+    lineage_tax6: int,
+    *,
+    window_aa: int = PVTOPO_MOTIF_WINDOW_AA,
+    threshold: float = PVTOPO_LOC_MOTIF_THRESHOLD,
+) -> list[tuple[int, int] | None]:
+    """Deterministic W_eff = min(15, L) top-attended 1-based closed motif span per LOC10 compartment.
+
+    Ties are broken strictly by smallest start index (`>`). Suppressed (`None`) whenever
+    LOC10_TAX_MASK[lineage_tax6][c] == 0 or loc10_probs[c] < threshold.
+    """
+    if attn_weights.ndim != 2 or attn_weights.shape[1] != PVTOPO_NUM_LOC_CLASSES:
+        raise ValueError(
+            f"attn_weights must have shape [L, {PVTOPO_NUM_LOC_CLASSES}], got {attn_weights.shape}"
+        )
+    if loc10_probs.shape != (PVTOPO_NUM_LOC_CLASSES,):
+        raise ValueError(
+            f"loc10_probs must have shape ({PVTOPO_NUM_LOC_CLASSES},), got {loc10_probs.shape}"
+        )
+    seq_len = int(attn_weights.shape[0])
+    tax_row = LOC10_TAX_MASK[int(lineage_tax6)]
+    if seq_len == 0:
+        return [None] * PVTOPO_NUM_LOC_CLASSES
+
+    w_eff = min(int(window_aa), seq_len)
+    spans: list[tuple[int, int] | None] = []
+    for c in range(PVTOPO_NUM_LOC_CLASSES):
+        if tax_row[c] == 0 or float(loc10_probs[c]) < threshold:
+            spans.append(None)
+            continue
+        col = attn_weights[:, c].astype(np.float64, copy=False)
+        cs = np.empty(seq_len + 1, dtype=np.float64)
+        cs[0] = 0.0
+        np.cumsum(col, out=cs[1:])
+        best_i = 0
+        best_sum = float(cs[w_eff] - cs[0])
+        for i in range(1, seq_len - w_eff + 1):
+            win_sum = float(cs[i + w_eff] - cs[i])
+            if win_sum > best_sum:
+                best_sum = win_sum
+                best_i = i
+        spans.append((best_i + 1, best_i + w_eff))
+    return spans
+
+
+def compute_loc10_memassoc_loss(
+    loc_out: Loc10HeadOutput,
+    loc10_targets: Tensor,  # [B, 10] float32
+    loc10_loss_mask: Tensor,  # [B] bool
+    mem_assoc4_targets: Tensor,  # [B, 4] float32
+    mem_assoc4_loss_mask: Tensor,  # [B] bool
+    lineage_tax6: Tensor,  # [B] int64
+) -> tuple[Tensor, Tensor]:
+    """Exact fp32 taxonomy-masked LOC10 BCE + MemAssoc4 BCE (0 on synthetic chimeras & unlabeled rows)."""
+    dev = loc_out.loc10_logits.device
+    with torch.amp.autocast(device_type=dev.type, enabled=False):
+        loc_logits = loc_out.loc10_logits.to(torch.float32)
+        mem_logits = loc_out.mem_assoc4_logits.to(torch.float32)
+        zero_loc = loc_logits.sum() * 0.0
+        zero_mem = mem_logits.sum() * 0.0
+
+        tax_mask_lut = torch.tensor(LOC10_TAX_MASK, dtype=torch.float32, device=dev)  # [6, 10]
+        tax_idx = lineage_tax6.to(device=dev, dtype=torch.long)
+        valid_tax = tax_mask_lut.index_select(0, tax_idx)  # [B, 10]
+
+        loc_row_m = loc10_loss_mask.to(device=dev, dtype=torch.float32).unsqueeze(1)  # [B, 1]
+        loc_cell_m = loc_row_m * valid_tax  # [B, 10]
+        loc_denom = loc_cell_m.sum()
+        if float(loc_denom.item()) > 0.0:
+            loc_bce = F.binary_cross_entropy_with_logits(
+                loc_logits,
+                loc10_targets.to(device=dev, dtype=torch.float32),
+                reduction="none",
+            )
+            loc_loss = (loc_bce * loc_cell_m).sum() / loc_denom.clamp_min(1.0)
+        else:
+            loc_loss = zero_loc
+
+        mem_row_m = mem_assoc4_loss_mask.to(device=dev, dtype=torch.float32).unsqueeze(1)  # [B, 1]
+        mem_denom = mem_row_m.sum() * float(PVTOPO_NUM_MEM_ASSOC)
+        if float(mem_denom.item()) > 0.0:
+            mem_bce = F.binary_cross_entropy_with_logits(
+                mem_logits,
+                mem_assoc4_targets.to(device=dev, dtype=torch.float32),
+                reduction="none",
+            )
+            mem_loss = (mem_bce * mem_row_m).sum() / mem_denom.clamp_min(1.0)
+        else:
+            mem_loss = zero_mem
+
+        return loc_loss, mem_loss
 
 
 @dataclass(frozen=True, slots=True)
@@ -189,7 +380,7 @@ class DilatedDepthwiseBlock(nn.Module):
 
 
 class DilatedConvBackbone(nn.Module):
-    """Multi-scale dilated depthwise-separable Conv1D backbone (A1, A2, A2-Large, A1-V2)."""
+    """Multi-scale dilated depthwise-separable Conv1D backbone (A1, A2, A2-Large, A1-V2, optional BiGRU)."""
 
     def __init__(
         self,
@@ -208,13 +399,20 @@ class DilatedConvBackbone(nn.Module):
         use_aux_cleavage_head: bool = False,
         use_lupi_aux_heads: bool = False,
         num_states: int = NUM_CRF_STATES,
+        bigru_hidden: int = 0,
     ) -> None:
         super().__init__()
+        if bigru_hidden < 0 or bigru_hidden > PVTOPO_MAX_BIGRU_HIDDEN:
+            raise ValueError(
+                f"bigru_hidden must be in 0..={PVTOPO_MAX_BIGRU_HIDDEN}, got {bigru_hidden}"
+            )
         self.in_channels = in_channels
         self.channels = channels
         self.dilations = tuple(int(d) for d in dilations)
         self.kernel_size = kernel_size
         self.expand = expand
+        self.bigru_hidden = int(bigru_hidden)
+        self.trunk_dim = 2 * self.bigru_hidden if self.bigru_hidden > 0 else channels
         self.num_states = num_states
         self.use_multiscale_stem = use_multiscale_stem
         self.use_aux_cleavage_head = use_aux_cleavage_head
@@ -250,10 +448,21 @@ class DilatedConvBackbone(nn.Module):
                 for idx, d in enumerate(self.dilations)
             ]
         )
-        self.out_ln = nn.LayerNorm(channels)
-        self.head = nn.Linear(channels, num_states)
-        self.aux_cleavage_head = nn.Linear(channels, 1) if use_aux_cleavage_head else None
-        self.lupi_heads = LupiAuxHeads(channels) if use_lupi_aux_heads else None
+        self.gru: nn.GRU | None = (
+            nn.GRU(
+                input_size=channels,
+                hidden_size=self.bigru_hidden,
+                num_layers=1,
+                batch_first=True,
+                bidirectional=True,
+            )
+            if self.bigru_hidden > 0
+            else None
+        )
+        self.out_ln = nn.LayerNorm(self.trunk_dim)
+        self.head = nn.Linear(self.trunk_dim, num_states)
+        self.aux_cleavage_head = nn.Linear(self.trunk_dim, 1) if use_aux_cleavage_head else None
+        self.lupi_heads = LupiAuxHeads(self.trunk_dim) if use_lupi_aux_heads else None
 
     def forward_features(self, features: Tensor, lengths: Tensor) -> tuple[Tensor, Tensor]:
         t_max = features.shape[1]
@@ -270,6 +479,8 @@ class DilatedConvBackbone(nn.Module):
         x = self.stem_drop(F.gelu(self.stem_ln(x))) * mask_f
         for block in self.blocks:
             x = block(x, valid_mask, mask_f)
+        if self.gru is not None:
+            x = _run_fused_exact_bidir_gru(self.gru, x, lengths, valid_mask).to(features.dtype)
         out_x: Tensor = self.out_ln(x) * mask_f
         return out_x, mask_f
 
@@ -652,7 +863,7 @@ def compute_lupi_aux_loss(
 
 
 class TopoCrfModel(nn.Module):
-    """Complete sorting & membrane topology model combining backbone + exact fp32 CRF."""
+    """Complete sorting, membrane topology & optional LOC10/MemAssoc4 model combining backbone + exact fp32 CRF."""
 
     def __init__(
         self,
@@ -661,11 +872,32 @@ class TopoCrfModel(nn.Module):
         grammar: CrfGrammar,
         *,
         min_tm_duration_aa: int = 1,
+        use_tax_crf_bias: bool = False,
+        use_loc10_head: bool = False,
+        loc_head_bottleneck: int = PVTOPO_DEFAULT_LOC_HEAD_BOTTLENECK,
     ) -> None:
         super().__init__()
         self.arch = arch
         self.backbone = backbone
-        self.crf = PartialLabelCrf(grammar, min_tm_duration_aa=min_tm_duration_aa)
+        self.crf = PartialLabelCrf(
+            grammar,
+            min_tm_duration_aa=min_tm_duration_aa,
+            use_tax_crf_bias=use_tax_crf_bias,
+        )
+        trunk_dim = int(
+            getattr(
+                backbone,
+                "trunk_dim",
+                getattr(backbone, "channels", 128),
+            )
+        )
+        if isinstance(backbone, (ConvBiGruBackbone, ConvNeXtBiGruBackbone)):
+            trunk_dim = backbone.gru.hidden_size * 2
+        self.loc_head: Loc10MemAssocHead | None = (
+            Loc10MemAssocHead(trunk_dim, bottleneck=loc_head_bottleneck)
+            if use_loc10_head
+            else None
+        )
 
     @property
     def min_tm_duration_aa(self) -> int:
@@ -696,6 +928,22 @@ class TopoCrfModel(nn.Module):
     def use_latent_cs_crf(self) -> bool:
         return self.crf.grammar.is_latent23
 
+    @property
+    def use_tax_crf_bias(self) -> bool:
+        return self.crf.use_tax_crf_bias
+
+    @property
+    def use_loc10_head(self) -> bool:
+        return self.loc_head is not None
+
+    @property
+    def bigru_hidden(self) -> int:
+        return int(getattr(self.backbone, "bigru_hidden", 0))
+
+    @property
+    def loc_head_bottleneck(self) -> int:
+        return self.loc_head.bottleneck if self.loc_head is not None else 0
+
     def emit(self, features: Tensor, lengths: Tensor) -> Tensor:
         """Computes per-residue CRF emission logits [B, T, S] (0 aux-head FLOPs)."""
         out: Tensor = self.backbone(features, lengths)
@@ -714,20 +962,63 @@ class TopoCrfModel(nn.Module):
             return self.backbone.forward_with_aux(features, lengths)
         return self.emit(features, lengths), None, None
 
+    def forward_trunk_and_heads(
+        self,
+        features: Tensor,
+        lengths: Tensor,
+        lineage_tax6: Tensor | None = None,
+        *,
+        compute_aux: bool = False,
+    ) -> tuple[Tensor, Tensor | None, LupiAuxLogits | None, Loc10HeadOutput | None]:
+        """Runs shared trunk ONCE and evaluates CRF emissions, optional aux/LUPI heads, and decoupled LOC10 head."""
+        if not isinstance(
+            self.backbone, (DilatedConvBackbone, ConvBiGruBackbone, ConvNeXtBiGruBackbone)
+        ):
+            return self.emit(features, lengths), None, None, None
+        h, mask_f = self.backbone.forward_features(features, lengths)
+        emissions: Tensor = self.backbone.head(h) * mask_f
+        aux_logits: Tensor | None = None
+        lupi_logits: LupiAuxLogits | None = None
+        if compute_aux:
+            if self.backbone.aux_cleavage_head is not None:
+                aux_logits = self.backbone.aux_cleavage_head(h).squeeze(-1) * mask_f.squeeze(-1)
+            if self.backbone.lupi_heads is not None:
+                lupi_logits = self.backbone.lupi_heads(h, mask_f)
+        loc_out: Loc10HeadOutput | None = None
+        if self.loc_head is not None:
+            valid_mask = make_valid_mask(lengths, features.shape[1])
+            tax_t = (
+                lineage_tax6
+                if lineage_tax6 is not None
+                else torch.zeros((features.shape[0],), dtype=torch.long, device=features.device)
+            )
+            loc_out = self.loc_head(h, valid_mask, tax_t)
+        return emissions, aux_logits, lupi_logits, loc_out
+
     def forward(
         self,
         features: Tensor,
         label_masks: Tensor,
         lengths: Tensor,
         tier_weights: Tensor,
+        *,
+        lineage_tax6: Tensor | None = None,
     ) -> Tensor:
         emissions = self.emit(features, lengths)
-        return self.crf.weighted_loss(emissions, label_masks, lengths, tier_weights)
+        return self.crf.weighted_loss(
+            emissions, label_masks, lengths, tier_weights, lineage_tax6=lineage_tax6
+        )
 
     @torch.no_grad()
-    def predict_viterbi(self, features: Tensor, lengths: Tensor) -> list[list[int]]:
+    def predict_viterbi(
+        self,
+        features: Tensor,
+        lengths: Tensor,
+        *,
+        lineage_tax6: Tensor | None = None,
+    ) -> list[list[int]]:
         emissions = self.emit(features, lengths)
-        return self.crf.viterbi_decode(emissions, lengths)
+        return self.crf.viterbi_decode(emissions, lengths, lineage_tax6=lineage_tax6)
 
 
 def _resolve_dilations(
@@ -753,11 +1044,17 @@ def build_model(
     use_aux_cleavage_head: bool = False,
     use_lupi_aux_heads: bool = False,
     min_tm_duration_aa: int = 1,
+    use_tax_crf_bias: bool = False,
+    use_loc10_head: bool = False,
+    bigru_hidden: int = 0,
+    loc_head_bottleneck: int = PVTOPO_DEFAULT_LOC_HEAD_BOTTLENECK,
 ) -> TopoCrfModel:
     """Instantiates a candidate architecture with exact target param/FLOP budget."""
     if in_channels < 1:
         raise ValueError(f"in_channels must be >= 1, got {in_channels}")
     num_states = grammar.num_states
+    eff_tax_bias = use_tax_crf_bias
+    eff_loc10 = use_loc10_head
     backbone: nn.Module
     if arch is ArchKind.A1:
         backbone = DilatedConvBackbone(
@@ -773,9 +1070,23 @@ def build_model(
             use_lupi_aux_heads=use_lupi_aux_heads,
             num_states=num_states,
         )
-    elif arch is ArchKind.A1_V2:
+    elif arch in (ArchKind.A1_V2, ArchKind.A1_V2_LOC10, ArchKind.A1_V2_BIGRU_LOC10):
         resolved_d = _resolve_dilations((1, 2, 4, 8, 16, 32), dilations)
         ctx_blocks = frozenset(idx for idx in (1, 3, 5) if idx < len(resolved_d))
+        eff_multiscale = True if arch in (ArchKind.A1_V2_LOC10, ArchKind.A1_V2_BIGRU_LOC10) else use_multiscale_stem
+        if arch in (ArchKind.A1_V2_LOC10, ArchKind.A1_V2_BIGRU_LOC10):
+            eff_tax_bias = True
+            eff_loc10 = True
+        eff_bigru = (
+            (bigru_hidden if bigru_hidden > 0 else 64)
+            if arch is ArchKind.A1_V2_BIGRU_LOC10
+            else bigru_hidden
+        )
+        if arch is ArchKind.A1_V2_LOC10 and eff_bigru != 0:
+            raise ValueError(
+                f"ArchKind.A1_V2_LOC10 forbids bigru_hidden != 0 (got {eff_bigru}); "
+                "use ArchKind.A1_V2_BIGRU_LOC10"
+            )
         backbone = DilatedConvBackbone(
             in_channels=in_channels,
             channels=128,
@@ -786,10 +1097,11 @@ def build_model(
             se_blocks=frozenset(),
             global_ctx_blocks=ctx_blocks,
             global_ctx_bottleneck=16,
-            use_multiscale_stem=use_multiscale_stem,
+            use_multiscale_stem=eff_multiscale,
             use_aux_cleavage_head=use_aux_cleavage_head,
             use_lupi_aux_heads=use_lupi_aux_heads,
             num_states=num_states,
+            bigru_hidden=eff_bigru,
         )
     elif arch is ArchKind.A2:
         backbone = DilatedConvBackbone(
@@ -851,6 +1163,9 @@ def build_model(
         backbone=backbone,
         grammar=grammar,
         min_tm_duration_aa=min_tm_duration_aa,
+        use_tax_crf_bias=eff_tax_bias,
+        use_loc10_head=eff_loc10,
+        loc_head_bottleneck=loc_head_bottleneck,
     )
 
 
@@ -953,7 +1268,10 @@ def compute_model_flops_and_budget(
             if blk.global_ctx is not None:
                 b_gc = blk.global_ctx.bottleneck
                 flops += 2.0 * (2 * c * b_gc + b_gc * (2 * c)) + 2.0 * seq_len * c
-        flops += 2.0 * seq_len * c * bb.num_states
+        if bb.gru is not None:
+            h_gru = bb.gru.hidden_size
+            flops += 2.0 * seq_len * 2 * 3 * (c * h_gru + h_gru * h_gru)
+        flops += 2.0 * seq_len * bb.trunk_dim * bb.num_states
     elif isinstance(bb, ConvBiGruBackbone):
         half = bb.stem_k3.out_channels
         rest = bb.stem_k9.out_channels
@@ -979,6 +1297,14 @@ def compute_model_flops_and_budget(
         flops += 2.0 * seq_len * (2 * h) * bb.num_states
     else:
         raise ValueError(f"Unsupported backbone for FLOP accounting: {type(bb).__name__}")
+
+    if model.loc_head is not None:
+        d_tr = model.loc_head.in_dim
+        bn_loc = model.loc_head.bottleneck
+        flops += 2.0 * seq_len * d_tr * PVTOPO_NUM_LOC_CLASSES  # attn_proj
+        flops += 2.0 * seq_len * d_tr * PVTOPO_NUM_LOC_CLASSES  # attention pooling
+        flops += 2.0 * PVTOPO_NUM_LOC_CLASSES * ((d_tr + LINEAGE_TAX6_CHANNELS) * bn_loc + bn_loc)
+        flops += 2.0 * ((2 * d_tr + LINEAGE_TAX6_CHANNELS) * bn_loc + bn_loc * PVTOPO_NUM_MEM_ASSOC)
 
     mflops = flops * 1.0e-6
     ref_mflops = V1_A1_L400_MFLOPS * (float(seq_len) / 400.0)
