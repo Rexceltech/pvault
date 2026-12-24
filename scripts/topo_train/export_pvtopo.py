@@ -41,6 +41,7 @@ from .constants import (
     PVTOPO_ALIGN,
     PVTOPO_DEFAULT_LOC_HEAD_BOTTLENECK,
     PVTOPO_DEFAULT_MIN_TM_DURATION_AA,
+    PVTOPO_FLAG_LOC10_GLOBAL_CTX,
     PVTOPO_HEADER_BYTES,
     PVTOPO_HEADER_CRC_END,
     PVTOPO_HEADER_CRC_OFFSET,
@@ -57,6 +58,7 @@ from .constants import (
     PVTOPO_TEMP_MAX,
     PVTOPO_TEMP_MIN,
     PVTOPO_V5_CANONICAL_FLAGS,
+    PVTOPO_V5_VALID_FLAGS_MASK,
     PVTOPO_VERSION_V5,
     PVTOPO_WEIGHT_DTYPE_F32,
     SLICE_3D_V5,
@@ -169,6 +171,7 @@ def _tensor_specs_for_v5(
     global_ctx_bottleneck: int,
     bigru_hidden: int,
     loc_head_bottleneck: int,
+    use_loc_global_ctx: bool = False,
 ) -> tuple[tuple[str, tuple[int, ...]], ...]:
     """Canonical ordered tensor (name, shape) spec for one 64B-aligned PVTOPO05 member."""
     half = channels // 2
@@ -237,7 +240,13 @@ def _tensor_specs_for_v5(
             ("crf.tax_crf_bias", (LINEAGE_TAX6_CHANNELS, num_states)),
             ("loc_head.attn_proj.weight", (num_loc_classes, trunk_dim)),
             ("loc_head.attn_proj.bias", (num_loc_classes,)),
-            ("loc_head.loc_fc1.weight", (loc_head_bottleneck, trunk_dim + LINEAGE_TAX6_CHANNELS)),
+            (
+                "loc_head.loc_fc1.weight",
+                (
+                    loc_head_bottleneck,
+                    (3 * trunk_dim if use_loc_global_ctx else trunk_dim) + LINEAGE_TAX6_CHANNELS,
+                ),
+            ),
             ("loc_head.loc_fc1.bias", (loc_head_bottleneck,)),
             ("loc_head.loc_ln.weight", (loc_head_bottleneck,)),
             ("loc_head.loc_ln.bias", (loc_head_bottleneck,)),
@@ -270,6 +279,7 @@ def compute_member_stride_bytes(
     global_ctx_bottleneck: int = 16,
     bigru_hidden: int = 0,
     loc_head_bottleneck: int = PVTOPO_DEFAULT_LOC_HEAD_BOTTLENECK,
+    use_loc_global_ctx: bool = False,
 ) -> int:
     """Computes exact 64B-aligned byte stride for one PVTOPO05 member from header dimensions."""
     total = 0
@@ -288,6 +298,7 @@ def compute_member_stride_bytes(
         global_ctx_bottleneck=global_ctx_bottleneck,
         bigru_hidden=bigru_hidden,
         loc_head_bottleneck=loc_head_bottleneck,
+        use_loc_global_ctx=use_loc_global_ctx,
     ):
         numel = 1
         for dim in shape:
@@ -388,9 +399,12 @@ class PvtopoHeader:
                 f"PVTOPO05 A1V2BiGruLoc10 requires 1 <= bigru_hidden <= {PVTOPO_MAX_BIGRU_HIDDEN}, "
                 f"got {self.bigru_hidden}"
             )
-        if self.flags != PVTOPO_V5_CANONICAL_FLAGS:
+        if (self.flags & PVTOPO_V5_CANONICAL_FLAGS) != PVTOPO_V5_CANONICAL_FLAGS or (
+            self.flags & ~PVTOPO_V5_VALID_FLAGS_MASK
+        ) != 0:
             raise ValueError(
-                f"PVTOPO05 invalid flags {self.flags:#x} (expected {PVTOPO_V5_CANONICAL_FLAGS:#x})"
+                f"PVTOPO05 invalid flags {self.flags:#x} "
+                f"(required {PVTOPO_V5_CANONICAL_FLAGS:#x}, valid mask {PVTOPO_V5_VALID_FLAGS_MASK:#x})"
             )
         if self.weight_dtype != PVTOPO_WEIGHT_DTYPE_F32:
             raise ValueError(
@@ -525,6 +539,10 @@ class PvtopoHeader:
     def active_dilations(self) -> tuple[int, ...]:
         return self.dilations[: self.num_blocks]
 
+    @property
+    def use_loc_global_ctx(self) -> bool:
+        return (self.flags & PVTOPO_FLAG_LOC10_GLOBAL_CTX) != 0
+
     def expected_member_stride(self) -> int:
         return compute_member_stride_bytes(
             input_dim=self.input_dim,
@@ -541,6 +559,7 @@ class PvtopoHeader:
             global_ctx_bottleneck=self.global_ctx_bottleneck,
             bigru_hidden=self.bigru_hidden,
             loc_head_bottleneck=self.loc_head_bottleneck,
+            use_loc_global_ctx=self.use_loc_global_ctx,
         )
 
     def pack(self) -> bytes:
@@ -888,6 +907,7 @@ class MmapPvtopoModel:
                     global_ctx_bottleneck=header.global_ctx_bottleneck,
                     bigru_hidden=header.bigru_hidden,
                     loc_head_bottleneck=header.loc_head_bottleneck,
+                    use_loc_global_ctx=header.use_loc_global_ctx,
                 )
                 members_list: list[PvtopoMemberView] = []
                 for m_idx in range(header.num_members):
@@ -1301,6 +1321,8 @@ def _numpy_loc10_head(
     loc_head: PvtopoLocHeadView,
     lineage_tax6: int,
     eps: float,
+    *,
+    use_loc_global_ctx: bool = False,
 ) -> tuple[npt.NDArray[np.float32], npt.NDArray[np.float32], npt.NDArray[np.float32]]:
     """Pure-NumPy decoupled LOC10 + MemAssoc4 head returning (loc10_logits[10], mem4_logits[4], attn[L, 10])."""
     attn_logits = np.asarray(
@@ -1310,11 +1332,18 @@ def _numpy_loc10_head(
     exp_w = np.exp(shifted).astype(np.float32, copy=False)
     attn = np.asarray(exp_w / np.maximum(np.sum(exp_w, axis=0, keepdims=True), np.float32(1.0e-38)), dtype=np.float32)
 
+    g_mean = h.mean(axis=0, dtype=np.float32)
+    g_max = h.max(axis=0).astype(np.float32, copy=False)
     pooled = np.asarray(attn.T @ h, dtype=np.float32)  # [10, D]
     tax6_oh = np.zeros((LINEAGE_TAX6_CHANNELS,), dtype=np.float32)
     tax6_oh[int(lineage_tax6)] = np.float32(1.0)
     tax_mat = np.broadcast_to(tax6_oh, (PVTOPO_NUM_LOC_CLASSES, LINEAGE_TAX6_CHANNELS))
-    loc_in = np.concatenate([pooled, tax_mat], axis=1)  # [10, D + 6]
+    if use_loc_global_ctx:
+        gm_mat = np.broadcast_to(g_mean, (PVTOPO_NUM_LOC_CLASSES, g_mean.shape[0]))
+        gx_mat = np.broadcast_to(g_max, (PVTOPO_NUM_LOC_CLASSES, g_max.shape[0]))
+        loc_in = np.concatenate([pooled, gm_mat, gx_mat, tax_mat], axis=1)  # [10, 3*D + 6]
+    else:
+        loc_in = np.concatenate([pooled, tax_mat], axis=1)  # [10, D + 6]
     loc_lin = np.asarray(loc_in @ loc_head.loc_fc1_weight.T + loc_head.loc_fc1_bias, dtype=np.float32)
     loc_h = _numpy_gelu_exact(
         _numpy_layer_norm(loc_lin, loc_head.loc_ln_weight, loc_head.loc_ln_bias, eps)
@@ -1323,8 +1352,6 @@ def _numpy_loc10_head(
         np.sum(loc_h * loc_head.loc_out_weight, axis=1) + loc_head.loc_out_bias, dtype=np.float32
     )
 
-    g_mean = h.mean(axis=0, dtype=np.float32)
-    g_max = h.max(axis=0).astype(np.float32, copy=False)
     mem_in = np.concatenate([g_mean, g_max, tax6_oh], axis=0)
     mem_lin = np.asarray(mem_in @ loc_head.mem_fc1_weight.T + loc_head.mem_fc1_bias, dtype=np.float32)
     mem_h = _numpy_gelu_exact(
@@ -1421,7 +1448,11 @@ def _numpy_forward_member(
     trunk_h = _numpy_layer_norm(x, member.out_ln_weight, member.out_ln_bias, header.layer_norm_eps)
     emissions = np.asarray(trunk_h @ member.head_weight.T + member.head_bias, dtype=np.float32)
     loc10_logits, mem4_logits, attn = _numpy_loc10_head(
-        trunk_h, member.loc_head, lineage_tax6, header.layer_norm_eps
+        trunk_h,
+        member.loc_head,
+        lineage_tax6,
+        header.layer_norm_eps,
+        use_loc_global_ctx=header.use_loc_global_ctx,
     )
     return emissions, loc10_logits, mem4_logits, attn
 
@@ -2396,6 +2427,7 @@ def _extract_packed_v5_member_tensors(
         "global_ctx_block_mask": global_ctx_block_mask,
         "global_ctx_bottleneck": 0 if global_ctx_bottleneck is None else global_ctx_bottleneck,
         "loc_head_bottleneck": int(model.loc_head.bottleneck),
+        "use_loc_global_ctx": bool(model.loc_head.use_global_ctx),
     }
     return packed, meta
 
@@ -2479,6 +2511,7 @@ def export_pvtopo_from_models(
         global_ctx_bottleneck=ref_meta["global_ctx_bottleneck"],
         bigru_hidden=ref_meta["bigru_hidden"],
         loc_head_bottleneck=ref_meta["loc_head_bottleneck"],
+        use_loc_global_ctx=bool(ref_meta["use_loc_global_ctx"]),
     )
     stride = compute_member_stride_bytes(
         input_dim=ref_meta["input_dim"],
@@ -2495,6 +2528,7 @@ def export_pvtopo_from_models(
         global_ctx_bottleneck=ref_meta["global_ctx_bottleneck"],
         bigru_hidden=ref_meta["bigru_hidden"],
         loc_head_bottleneck=ref_meta["loc_head_bottleneck"],
+        use_loc_global_ctx=bool(ref_meta["use_loc_global_ctx"]),
     )
     num_members = len(member_packs)
     payload_bytes = num_members * stride
@@ -2529,7 +2563,11 @@ def export_pvtopo_from_models(
         legal_end_mask=grammar.legal_end_mask,
         next_state_masks=grammar.next_state_masks,
         layer_norm_eps=ref_meta["layer_norm_eps"],
-        flags=PVTOPO_V5_CANONICAL_FLAGS,
+        flags=(
+            PVTOPO_V5_CANONICAL_FLAGS | PVTOPO_FLAG_LOC10_GLOBAL_CTX
+            if ref_meta["use_loc_global_ctx"]
+            else PVTOPO_V5_CANONICAL_FLAGS
+        ),
         dilations=ref_meta["dilations"],
         input_dim=ref_meta["input_dim"],
         channels=ref_meta["channels"],

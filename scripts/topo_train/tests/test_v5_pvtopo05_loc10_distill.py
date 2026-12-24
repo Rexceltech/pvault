@@ -85,7 +85,12 @@ from topo_train.ensemble import (
     fit_loc10_memassoc_temperatures_on_oof,
 )
 from topo_train.evaluate import evaluate_checkpoint_full, load_checkpoint
-from topo_train.export_pvtopo import export_pvtopo_from_models
+from topo_train.export_pvtopo import (
+    MmapPvtopoModel,
+    _numpy_forward_member,
+    compute_member_stride_bytes,
+    export_pvtopo_from_models,
+)
 from topo_train.models import (
     DilatedConvBackbone,
     Loc10HeadOutput,
@@ -1349,6 +1354,54 @@ class TestV5Pvtopo05Loc10AndDistill(unittest.TestCase):
         self.assertTrue(
             any(p.grad is not None and float(p.grad.abs().sum()) > 0.0 for p in model.loc_head.parameters())
         )
+
+    def test_loc10_global_ctx_export_and_numpy_parity(self) -> None:
+        torch.manual_seed(19)
+        grammar = CrfGrammar.latent23()
+        model = build_model(
+            ArchKind.A1_V2_LOC10,
+            grammar,
+            in_channels=FEATURE_DIM_V5,
+            dropout=0.0,
+            use_multiscale_stem=True,
+            use_tax_crf_bias=True,
+            use_loc10_head=True,
+            loc_head_bottleneck=64,
+            loc_head_dropout=0.25,
+            use_loc_global_ctx=True,
+            min_tm_duration_aa=15,
+        )
+        model.eval()
+        # Verify 5-fold exported size stays strictly <= 10.5 MiB
+        stride = compute_member_stride_bytes(
+            loc_head_bottleneck=64,
+            use_loc_global_ctx=True,
+        )
+        total_5fold_mib = (512 + 5 * stride) / (1024.0 * 1024.0)
+        self.assertLessEqual(total_5fold_mib, 10.5, f"5-fold size {total_5fold_mib:.3f} MiB > 10.5 MiB")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_path = Path(tmp) / "gctx_test.pvtopo"
+            export_pvtopo_from_models([model], out_path)
+            with MmapPvtopoModel(out_path) as mm:
+                self.assertTrue(mm.header.use_loc_global_ctx)
+                self.assertEqual(mm.members[0].loc_head.loc_fc1_weight.shape, (64, 3 * 128 + 6))
+                feats_np = np.random.default_rng(77).standard_normal((53, FEATURE_DIM_V5)).astype(np.float32)
+                tax_code = int(LineageTax6.EUK_NON_PLASTID)
+                with torch.no_grad():
+                    em_pt, _, _, lo_pt = model.forward_trunk_and_heads(
+                        torch.from_numpy(feats_np[None, :, :]),
+                        torch.tensor([53], dtype=torch.int64),
+                        torch.tensor([tax_code], dtype=torch.int64),
+                    )
+                assert lo_pt is not None
+                em_np, loc_np, mem_np, attn_np = _numpy_forward_member(
+                    mm.members[0], feats_np, mm.header, tax_code
+                )
+                self.assertLess(float(np.max(np.abs(em_pt[0].numpy() - em_np))), 1.0e-4)
+                self.assertLess(float(np.max(np.abs(lo_pt.loc10_logits[0].numpy() - loc_np))), 1.0e-4)
+                self.assertLess(float(np.max(np.abs(lo_pt.mem_assoc4_logits[0].numpy() - mem_np))), 1.0e-4)
+                self.assertLess(float(np.max(np.abs(lo_pt.attn_weights[0].numpy() - attn_np))), 1.0e-4)
 
 
 if __name__ == "__main__":

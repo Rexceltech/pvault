@@ -1247,6 +1247,7 @@ def evaluate_5fold_oof(
     ref_use_loc10_head: bool | None = None
     ref_bigru_hidden: int | None = None
     ref_loc_head_bottleneck: int | None = None
+    ref_use_loc_global_ctx: bool | None = None
     ref_use_state18_decode: bool | None = None
     seen_folds: set[int] = set()
 
@@ -1279,6 +1280,7 @@ def evaluate_5fold_oof(
             ref_use_loc10_head = model.use_loc10_head
             ref_bigru_hidden = model.bigru_hidden
             ref_loc_head_bottleneck = model.loc_head_bottleneck
+            ref_use_loc_global_ctx = model.use_loc_global_ctx
             ref_use_state18_decode = ckpt_use_state18
         else:
             if model.arch is not ref_arch:
@@ -1323,6 +1325,10 @@ def evaluate_5fold_oof(
                 raise ValueError(
                     f"Fold {expected_fold} loc_head_bottleneck {model.loc_head_bottleneck} "
                     f"disagrees with fold 0 {ref_loc_head_bottleneck}"
+                )
+            if model.use_loc_global_ctx != ref_use_loc_global_ctx:
+                raise ValueError(
+                    f"Fold {expected_fold} use_loc_global_ctx disagrees with fold 0"
                 )
             if ckpt_use_state18 != ref_use_state18_decode:
                 raise ValueError(

@@ -136,6 +136,7 @@ class TrainConfigDict(TypedDict):
     bigru_hidden: int
     loc_head_bottleneck: int
     loc_head_dropout: float
+    use_loc_global_ctx: bool
     detach_loc10_trunk: bool
     use_state18_decode: bool
     loc10_loss_weight: float
@@ -294,6 +295,7 @@ class TrainConfig:
     bigru_hidden: int = 0
     loc_head_bottleneck: int = PVTOPO_DEFAULT_LOC_HEAD_BOTTLENECK
     loc_head_dropout: float = 0.0
+    use_loc_global_ctx: bool = False
     detach_loc10_trunk: bool = False
     use_state18_decode: bool = False
     loc10_loss_weight: float = 0.0
@@ -419,6 +421,7 @@ class TrainConfig:
             "bigru_hidden": self.bigru_hidden,
             "loc_head_bottleneck": self.loc_head_bottleneck,
             "loc_head_dropout": self.loc_head_dropout,
+            "use_loc_global_ctx": self.use_loc_global_ctx,
             "detach_loc10_trunk": self.detach_loc10_trunk,
             "use_state18_decode": self.use_state18_decode,
             "loc10_loss_weight": self.loc10_loss_weight,
@@ -635,6 +638,7 @@ def train_candidate(
             bigru_hidden=cfg.bigru_hidden,
             loc_head_bottleneck=cfg.loc_head_bottleneck,
             loc_head_dropout=cfg.loc_head_dropout,
+            use_loc_global_ctx=cfg.use_loc_global_ctx,
         )
         ema = ModelEma(model, decay=cfg.ema_decay) if cfg.ema_decay > 0.0 else None
         footprint = estimate_weight_footprint(model)
@@ -1058,6 +1062,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--bigru-hidden", type=int, default=0, help="Optional 1-layer BiGRU hidden size (64 for Arm 4)")
     parser.add_argument("--loc-head-bottleneck", type=int, default=PVTOPO_DEFAULT_LOC_HEAD_BOTTLENECK)
     parser.add_argument("--loc-head-dropout", type=float, default=0.0, help="Dropout rate inside Loc10MemAssocHead MLP during training")
+    parser.add_argument("--use-loc-global-ctx", action="store_true", help="Concatenate [pooled_c, g_mean, g_max, tax6] inside Loc10MemAssocHead.loc_fc1")
     parser.add_argument("--detach-loc10-trunk", action="store_true", help="Stop-gradient from LOC10/MemAssoc4 head into shared trunk (0 topology interference)")
     parser.add_argument("--use-state18-decode", action="store_true", help="Use gauge-invariant 18-state *_CS Posterior-Viterbi")
     parser.add_argument("--loc-loss-weight", type=float, default=0.0, help="LOC10 multi-label BCE loss weight (e.g. 0.5)")
@@ -1202,6 +1207,7 @@ def build_train_config_from_args(args: argparse.Namespace) -> TrainConfig:
         bigru_hidden=int(args.bigru_hidden),
         loc_head_bottleneck=int(args.loc_head_bottleneck),
         loc_head_dropout=float(args.loc_head_dropout),
+        use_loc_global_ctx=bool(args.use_loc_global_ctx),
         detach_loc10_trunk=bool(args.detach_loc10_trunk),
         use_state18_decode=bool(args.use_state18_decode),
         loc10_loss_weight=loc_w,

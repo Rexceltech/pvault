@@ -66,6 +66,7 @@ class Loc10MemAssocHead(nn.Module):
         bottleneck: int = PVTOPO_DEFAULT_LOC_HEAD_BOTTLENECK,
         ln_eps: float = PVTOPO_DEFAULT_LN_EPS,
         dropout: float = 0.0,
+        use_global_ctx: bool = False,
     ) -> None:
         super().__init__()
         if in_dim < 1 or bottleneck < 1:
@@ -75,8 +76,10 @@ class Loc10MemAssocHead(nn.Module):
         self.in_dim = in_dim
         self.bottleneck = bottleneck
         self.dropout = float(dropout)
+        self.use_global_ctx = bool(use_global_ctx)
         self.attn_proj = nn.Linear(in_dim, PVTOPO_NUM_LOC_CLASSES)
-        self.loc_fc1 = nn.Linear(in_dim + LINEAGE_TAX6_CHANNELS, bottleneck)
+        loc_in_dim = (3 * in_dim if self.use_global_ctx else in_dim) + LINEAGE_TAX6_CHANNELS
+        self.loc_fc1 = nn.Linear(loc_in_dim, bottleneck)
         self.loc_ln = nn.LayerNorm(bottleneck, eps=ln_eps)
         self.loc_out_weight = nn.Parameter(torch.empty(PVTOPO_NUM_LOC_CLASSES, bottleneck))
         self.loc_out_bias = nn.Parameter(torch.zeros(PVTOPO_NUM_LOC_CLASSES))
@@ -104,8 +107,17 @@ class Loc10MemAssocHead(nn.Module):
             attn_weights = F.softmax(attn_logits, dim=1) * mask_f  # [B, T, 10]
             pooled = torch.einsum("btc,btd->bcd", attn_weights, h32)  # [B, 10, D]
 
+            valid_count = mask_f.sum(dim=1).clamp_min(1.0)
+            g_mean = (h32 * mask_f).sum(dim=1) / valid_count
+            g_max = h32.masked_fill(inv_mask, _NEG_POOL_FILL).max(dim=1).values
+
             tax_exp = tax6_oh.unsqueeze(1).expand(-1, PVTOPO_NUM_LOC_CLASSES, -1)
-            loc_in = torch.cat([pooled, tax_exp], dim=-1)  # [B, 10, D + 6]
+            if self.use_global_ctx:
+                gm_exp = g_mean.unsqueeze(1).expand(-1, PVTOPO_NUM_LOC_CLASSES, -1)
+                gx_exp = g_max.unsqueeze(1).expand(-1, PVTOPO_NUM_LOC_CLASSES, -1)
+                loc_in = torch.cat([pooled, gm_exp, gx_exp, tax_exp], dim=-1)  # [B, 10, 3*D + 6]
+            else:
+                loc_in = torch.cat([pooled, tax_exp], dim=-1)  # [B, 10, D + 6]
             loc_h = F.gelu(self.loc_ln(self.loc_fc1(loc_in)))  # [B, 10, bn]
             if self.dropout > 0.0 and self.training:
                 loc_h = F.dropout(loc_h, p=self.dropout, training=True)
@@ -113,9 +125,6 @@ class Loc10MemAssocHead(nn.Module):
                 dim=-1
             ) + self.loc_out_bias.unsqueeze(0)
 
-            valid_count = mask_f.sum(dim=1).clamp_min(1.0)
-            g_mean = (h32 * mask_f).sum(dim=1) / valid_count
-            g_max = h32.masked_fill(inv_mask, _NEG_POOL_FILL).max(dim=1).values
             mem_in = torch.cat([g_mean, g_max, tax6_oh], dim=-1)  # [B, 2*D + 6]
             mem_h = F.gelu(self.mem_ln(self.mem_fc1(mem_in)))
             if self.dropout > 0.0 and self.training:
@@ -909,6 +918,7 @@ class TopoCrfModel(nn.Module):
         use_loc10_head: bool = False,
         loc_head_bottleneck: int = PVTOPO_DEFAULT_LOC_HEAD_BOTTLENECK,
         loc_head_dropout: float = 0.0,
+        use_loc_global_ctx: bool = False,
     ) -> None:
         super().__init__()
         self.arch = arch
@@ -932,6 +942,7 @@ class TopoCrfModel(nn.Module):
                 trunk_dim,
                 bottleneck=loc_head_bottleneck,
                 dropout=loc_head_dropout,
+                use_global_ctx=use_loc_global_ctx,
             )
             if use_loc10_head
             else None
@@ -981,6 +992,10 @@ class TopoCrfModel(nn.Module):
     @property
     def loc_head_bottleneck(self) -> int:
         return self.loc_head.bottleneck if self.loc_head is not None else 0
+
+    @property
+    def use_loc_global_ctx(self) -> bool:
+        return self.loc_head.use_global_ctx if self.loc_head is not None else False
 
     def emit(self, features: Tensor, lengths: Tensor) -> Tensor:
         """Computes per-residue CRF emission logits [B, T, S] (0 aux-head FLOPs)."""
@@ -1089,6 +1104,7 @@ def build_model(
     bigru_hidden: int = 0,
     loc_head_bottleneck: int = PVTOPO_DEFAULT_LOC_HEAD_BOTTLENECK,
     loc_head_dropout: float = 0.0,
+    use_loc_global_ctx: bool = False,
 ) -> TopoCrfModel:
     """Instantiates a candidate architecture with exact target param/FLOP budget."""
     if in_channels < 1:
@@ -1208,6 +1224,7 @@ def build_model(
         use_loc10_head=eff_loc10,
         loc_head_bottleneck=loc_head_bottleneck,
         loc_head_dropout=loc_head_dropout,
+        use_loc_global_ctx=use_loc_global_ctx,
     )
 
 

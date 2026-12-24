@@ -246,6 +246,12 @@ def load_checkpoint(ckpt_path: Path) -> tuple[TopoCrfModel, dict[str, Any]]:
     if loc_head_bottleneck < 1:
         loc_head_bottleneck = PVTOPO_DEFAULT_LOC_HEAD_BOTTLENECK
     cfg_raw = raw.get("config", {})
+    use_loc_global_ctx = bool(
+        raw.get(
+            "use_loc_global_ctx",
+            cfg_raw.get("use_loc_global_ctx", False) if isinstance(cfg_raw, Mapping) else False,
+        )
+    )
     min_tm_val = raw.get("min_tm_duration_aa")
     if min_tm_val is None and isinstance(cfg_raw, Mapping):
         min_tm_val = cfg_raw.get("min_tm_duration_aa", 1)
@@ -264,6 +270,7 @@ def load_checkpoint(ckpt_path: Path) -> tuple[TopoCrfModel, dict[str, Any]]:
         use_loc10_head=use_loc10_head,
         bigru_hidden=bigru_hidden,
         loc_head_bottleneck=loc_head_bottleneck,
+        use_loc_global_ctx=use_loc_global_ctx,
     )
     model.load_state_dict(raw["model_state_dict"])
     model.eval()
