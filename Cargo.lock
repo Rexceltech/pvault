@@ -1348,6 +1348,7 @@ dependencies = [
  "bytemuck",
  "bytes",
  "crc32c",
+ "flate2",
  "pvault-3d",
  "pvault-codec",
  "pvault-core",

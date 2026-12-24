@@ -437,10 +437,13 @@ fn test_all_cli_subcommands_documented_in_oss_docs() {
             assert!(args.bias_audit_report.is_some());
             assert!(args.supplement_sorting_tsv.is_empty());
             assert!(!args.scan_p3d_beta_omp);
-            assert_eq!(args.shard_format, CliTopoShardFormat::V3);
+            assert_eq!(args.shard_format, CliTopoShardFormat::V4);
             assert_eq!(args.evidence_policy, CliTopoEvidencePolicy::StrictV4);
             assert_eq!(args.silver_slab_policy, CliTopoSilverSlabPolicy::Disabled);
             assert_eq!(args.cv_mode, CliTopoCvMode::PairwiseSw);
+            assert!(args.loc10_tsv.is_empty());
+            assert!(args.pfam_vault.is_none());
+            assert!(args.pfam_clans.is_none());
         }
         other => panic!("expected ExtractTopoTrain subcommand, got {other:?}"),
     }
@@ -507,6 +510,12 @@ fn test_extract_topo_train_v2_additive_flags() {
         "memprotmd.tsv",
         "--nag-anchors-tsv",
         "nag.tsv",
+        "--loc10-tsv",
+        "loc10.tsv",
+        "--pfam-vault",
+        "pfam_a.pvault",
+        "--pfam-clans",
+        "Pfam-A.clans.tsv.gz",
         "--out-dir",
         "out_v2",
         "--scan-p3d-beta-omp",
@@ -515,7 +524,7 @@ fn test_extract_topo_train_v2_additive_flags() {
         "--evidence-policy",
         "legacy-v2",
         "--silver-slab-policy",
-        "enabled-legacy",
+        "pdb-beta-omp-only",
         "--cv-mode",
         "cluster-only",
     ]);
@@ -525,12 +534,15 @@ fn test_extract_topo_train_v2_additive_flags() {
             assert_eq!(args.extra_soluble_tsv.len(), 1);
             assert_eq!(args.memprotmd_tsv.len(), 1);
             assert_eq!(args.nag_anchors_tsv.len(), 1);
+            assert_eq!(args.loc10_tsv.len(), 1);
+            assert!(args.pfam_vault.is_some());
+            assert!(args.pfam_clans.is_some());
             assert!(args.scan_p3d_beta_omp);
             assert_eq!(args.shard_format, CliTopoShardFormat::V1);
             assert_eq!(args.evidence_policy, CliTopoEvidencePolicy::LegacyV2);
             assert_eq!(
                 args.silver_slab_policy,
-                CliTopoSilverSlabPolicy::EnabledLegacy
+                CliTopoSilverSlabPolicy::PdbBetaOmpOnly
             );
             assert_eq!(args.cv_mode, CliTopoCvMode::ClusterOnly);
         }

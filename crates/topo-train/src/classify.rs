@@ -5,6 +5,7 @@
 use crate::bias_audit::{BiasAuditSample, SlabAuditObs};
 use crate::crf_labels::{
     CrfMaskBuildSpec, SilverSlabNonTmPolicy, SortingPrefixSpec, Span1Based, build_crf_label_masks,
+    build_partial_gold_sp_tm_masks,
 };
 use crate::features_3d::{
     Afdb3dFeaturesV2, Protein3dEval, SlabConfidenceGate, evaluate_protein_3d,
@@ -18,7 +19,7 @@ use crate::p3d_beta_scan::DirectBetaOmpHit;
 use crate::types::{
     CanonicalClusterKey, CoarseTaxonomy, EvidenceAdmissionPolicy, LabelSourceTier, LineageTax6,
     NO_AFDB_PLDDT_SENTINEL, PvtshdFormatVersion, SilverSlabPolicy, SlabSourceKind,
-    TopoProteinClass, presence_flags,
+    TopoProteinClass, crf_state, loc10_bits, mem_assoc4_bits, presence_flags, v5_supervision_flags,
 };
 use crate::uniprot_tsv::{
     FtEvidenceTier, ParsedIntramemFt, ParsedSignalFt, ParsedTopoDomFt, SignalKind,
@@ -39,6 +40,9 @@ pub(crate) enum AdmitOrigin {
     RescuedNoFtTmBetaOmp = 1,
     DirectP3dBetaOmp = 2,
     MemProtMd = 3,
+    Loc10Only = 4,
+    PartialGoldSpTm = 5,
+    PdbBetaOmp = 6,
 }
 
 /// Decoded candidate source variant carrying joined `UniProtKB` and/or `MemProtMD` metadata.
@@ -50,7 +54,9 @@ pub(crate) enum CandidateKind {
     MemProtMdOnly(Box<MemProtMdRecord>),
     Soluble {
         is_hard_negative_domain: bool,
+        is_hard_neg_solenoid: bool,
     },
+    Loc10Only,
 }
 
 /// Raw pre-extraction candidate carrying its decoded precursor sequence and vault mappings.
@@ -65,6 +71,8 @@ pub(crate) struct ResolvedCandidate {
     pub u30_seq_id: Option<SeqId>,
     pub u30_cid: Option<u32>,
     pub sprot_cid: Option<u32>,
+    pub loc10_mask: u16,
+    pub mem_assoc4_mask: u8,
     pub source: CandidateKind,
 }
 
@@ -113,6 +121,9 @@ pub(crate) struct AdmittedProtein {
     pub afdb_slab_class: MembraneSlabClass,
     pub origin: AdmitOrigin,
     pub meta_flags: AdmittedMetaFlags,
+    pub loc10_mask: u16,
+    pub mem_assoc4_mask: u8,
+    pub v5_supervision_flags: u8,
     pub label_masks: Vec<u16>,
     pub struct_3d: Vec<f32>,
     pub has_3d_col: Vec<bool>,
@@ -147,6 +158,7 @@ pub(crate) struct ClassifyContext<'a> {
     pub nag_anchors_by_acc: &'a HashMap<String, Vec<NagOrientationAnchor>>,
 }
 
+#[derive(Copy, Clone)]
 struct SortingResolution {
     class: TopoProteinClass,
     tier: LabelSourceTier,
@@ -173,11 +185,21 @@ pub(crate) fn evaluate_and_classify_candidate(
     match &cand.source {
         CandidateKind::Soluble {
             is_hard_negative_domain,
+            is_hard_neg_solenoid,
         } => {
             let hard_neg = *is_hard_negative_domain;
+            let hard_solenoid = *is_hard_neg_solenoid;
             let audit = build_soluble_audit_sample(&eval_3d);
-            let admitted = build_globular_admitted(cand, eval_3d, ctx.shard_format, hard_neg);
+            let admitted =
+                build_globular_admitted(cand, eval_3d, ctx.shard_format, hard_neg, hard_solenoid);
             EvalOutcome::Admitted(Box::new(admitted), audit)
+        }
+        CandidateKind::Loc10Only => {
+            if cand.loc10_mask == 0 && cand.mem_assoc4_mask == 0 {
+                return EvalOutcome::Skipped(SkipReason::StrictV4Evidence, None);
+            }
+            let admitted = build_loc10_only_admitted(cand, eval_3d, ctx.shard_format);
+            EvalOutcome::Admitted(Box::new(admitted), None)
         }
         CandidateKind::SortingTm { row, .. } => {
             let audit = build_tm_audit_sample(row, &eval_3d, ctx.evidence_policy);
@@ -185,6 +207,25 @@ pub(crate) fn evaluate_and_classify_candidate(
         }
         CandidateKind::MemProtMdOnly(_) => classify_memprotmd_only_candidate(cand, eval_3d, ctx),
     }
+}
+
+fn compose_v5_flags(
+    shard_format: PvtshdFormatVersion,
+    base_flags: u8,
+    loc10_mask: u16,
+    mem_assoc4_mask: u8,
+) -> (u16, u8, u8) {
+    if shard_format != PvtshdFormatVersion::V4 {
+        return (0, 0, 0);
+    }
+    let mut flags = base_flags;
+    if loc10_mask != 0 {
+        flags |= v5_supervision_flags::HAS_LOC10_LABEL;
+    }
+    if mem_assoc4_mask != 0 {
+        flags |= v5_supervision_flags::HAS_MEM_ASSOC4_LABEL;
+    }
+    (loc10_mask, mem_assoc4_mask, flags)
 }
 
 pub(crate) fn admitted_from_direct_beta_hit(
@@ -231,6 +272,13 @@ pub(crate) fn admitted_from_direct_beta_hit(
         afdb_slab_class: unpacked.slab_class,
         origin: AdmitOrigin::DirectP3dBetaOmp,
         meta_flags: AdmittedMetaFlags::new(meta_bits),
+        loc10_mask: 0,
+        mem_assoc4_mask: 0,
+        v5_supervision_flags: if shard_format == PvtshdFormatVersion::V4 {
+            v5_supervision_flags::HAS_TOPOLOGY_CRF_LABEL
+        } else {
+            0
+        },
         label_masks: hit.label_masks,
         struct_3d: unpacked.struct_3d,
         has_3d_col: unpacked.has_3d_col,
@@ -298,15 +346,29 @@ fn build_globular_admitted(
     eval_3d: Protein3dEval,
     shard_format: PvtshdFormatVersion,
     is_hard_negative_globular: bool,
+    is_hard_neg_solenoid: bool,
 ) -> AdmittedProtein {
     let len = cand.seq.len();
     let unpacked = unpack_afdb_3d_features_opt(eval_3d.afdb_features, len, shard_format);
     let cluster_key = canonical_cluster_key(cand.u30_cid, cand.sprot_cid, cand.seq_hash64);
-    let meta_bits = if is_hard_negative_globular {
+    let meta_bits = if is_hard_negative_globular || is_hard_neg_solenoid {
         AdmittedMetaFlags::HARD_NEGATIVE_GLOBULAR
     } else {
         0
     };
+    let mut base_v5 = v5_supervision_flags::HAS_TOPOLOGY_CRF_LABEL;
+    if is_hard_neg_solenoid {
+        base_v5 |= v5_supervision_flags::IS_HARD_NEG_SOLENOID;
+    }
+    let eff_mem = if cand.mem_assoc4_mask != 0 {
+        cand.mem_assoc4_mask
+    } else if cand.loc10_mask != 0 {
+        mem_assoc4_bits::SOLUBLE
+    } else {
+        0
+    };
+    let (loc10_mask, mem_assoc4_mask, v5_flags) =
+        compose_v5_flags(shard_format, base_v5, cand.loc10_mask, eff_mem);
     AdmittedProtein {
         accession: cand.accession,
         tax_id: cand.tax_id,
@@ -329,11 +391,75 @@ fn build_globular_admitted(
         afdb_slab_class: unpacked.slab_class,
         origin: AdmitOrigin::SwissProtTsv,
         meta_flags: AdmittedMetaFlags::new(meta_bits),
-        label_masks: vec![crate::types::crf_state::INSIDE; len],
+        loc10_mask,
+        mem_assoc4_mask,
+        v5_supervision_flags: v5_flags,
+        label_masks: vec![crf_state::INSIDE; len],
         struct_3d: unpacked.struct_3d,
         has_3d_col: unpacked.has_3d_col,
         states_3di: unpacked.states_3di,
     }
+}
+
+fn build_loc10_only_admitted(
+    cand: ResolvedCandidate,
+    eval_3d: Protein3dEval,
+    shard_format: PvtshdFormatVersion,
+) -> AdmittedProtein {
+    let len = cand.seq.len();
+    let unpacked = unpack_afdb_3d_features_opt(eval_3d.afdb_features, len, shard_format);
+    let cluster_key = canonical_cluster_key(cand.u30_cid, cand.sprot_cid, cand.seq_hash64);
+    let loc10_clean = cand.loc10_mask & loc10_bits::tax_mask(cand.lineage_tax6);
+    let (loc10_mask, mem_assoc4_mask, v5_flags) =
+        compose_v5_flags(shard_format, 0, loc10_clean, cand.mem_assoc4_mask);
+    AdmittedProtein {
+        accession: cand.accession,
+        tax_id: cand.tax_id,
+        coarse_tax: cand.coarse_tax,
+        lineage_tax6: cand.lineage_tax6,
+        seq: cand.seq,
+        seq_hash64: cand.seq_hash64,
+        u30_seq_id: cand.u30_seq_id,
+        u30_cid: cand.u30_cid,
+        sprot_cid: cand.sprot_cid,
+        cluster_key,
+        primary_class: TopoProteinClass::Globular,
+        label_tier: LabelSourceTier::Gold269,
+        cleavage_pos: 0,
+        presence_flags: unpacked.f3d_flag,
+        tm_span_count: 0,
+        slab_orientation_score: 0.0,
+        slab_source: SlabSourceKind::None,
+        afdb_mean_plddt: unpacked.mean_plddt,
+        afdb_slab_class: unpacked.slab_class,
+        origin: AdmitOrigin::Loc10Only,
+        meta_flags: AdmittedMetaFlags::default(),
+        loc10_mask,
+        mem_assoc4_mask,
+        v5_supervision_flags: v5_flags,
+        label_masks: vec![crf_state::ALL_VALID_MASK; len],
+        struct_3d: unpacked.struct_3d,
+        has_3d_col: unpacked.has_3d_col,
+        states_3di: unpacked.states_3di,
+    }
+}
+
+fn fallback_loc10_or_skip(
+    cand: ResolvedCandidate,
+    eval_3d: Protein3dEval,
+    shard_format: PvtshdFormatVersion,
+    reason: SkipReason,
+    audit: Option<BiasAuditSample>,
+) -> EvalOutcome {
+    if shard_format == PvtshdFormatVersion::V4
+        && (cand.loc10_mask != 0 || cand.mem_assoc4_mask != 0)
+    {
+        return EvalOutcome::Admitted(
+            Box::new(build_loc10_only_admitted(cand, eval_3d, shard_format)),
+            audit,
+        );
+    }
+    EvalOutcome::Skipped(reason, audit)
 }
 
 fn classify_memprotmd_only_candidate(
@@ -559,7 +685,9 @@ fn classify_sorting_tm_candidate(
     let verified_sorting =
         match resolve_verified_sorting(row, &cand.seq, cand.coarse_tax, ctx.evidence_policy) {
             Ok(s) => s,
-            Err(reason) => return EvalOutcome::Skipped(reason, audit),
+            Err(reason) => {
+                return fallback_loc10_or_skip(cand, eval_3d, ctx.shard_format, reason, audit);
+            }
         };
     let has_rule_only_sorting = verified_sorting.is_none()
         && (row.signals.iter().any(|s| !s.not_cleaved)
@@ -580,53 +708,54 @@ fn classify_sorting_tm_candidate(
         );
     }
 
-    // Legacy no-FT-TM β-OMP slab rescue is ONLY permitted under `SilverSlabPolicy::EnabledLegacy`.
-    if ctx.silver_slab_policy == SilverSlabPolicy::EnabledLegacy
-        && let Some(beta_slab) = select_silver_slab(&eval_3d, cand.seq.len(), ctx.slab_gate)
-        && beta_slab.class == MembraneSlabClass::BetaOmp
-        && ((row.has_beta_omp_kw || row.has_outer_membrane_cc)
-            || (verified_sorting.is_none()
-                && cand.coarse_tax == CoarseTaxonomy::Bac
-                && passes_strict_unannotated_beta_barrel_gate(beta_slab)))
+    // Commercial-clean `CC0-1.0` experimental `PDB100` `BetaOMP` rescue (0 AFDB slabs) when
+    // `SilverSlabPolicy::PdbBetaOmpOnly` is active.
+    if ctx.silver_slab_policy == SilverSlabPolicy::PdbBetaOmpOnly
+        && (row.has_beta_omp_kw || row.has_outer_membrane_cc)
+        && let Some(outcome) = try_admit_pdb_beta_omp(
+            &cand,
+            &eval_3d,
+            row,
+            ctx,
+            verified_sorting.as_ref(),
+            has_rule_only_sorting,
+            audit.clone(),
+        )
     {
-        let slab_spans = beta_slab.spans.clone();
-        let slab_observed = beta_slab.slab_observed.clone();
-        let slab_orientation_score = beta_slab.slab_orientation_score;
-        let slab_source = beta_slab.source;
-        let admitted_topo_doms: Vec<_> = row
-            .topo_doms
-            .iter()
-            .copied()
-            .filter(|d| d.evidence.is_admitted_under(ctx.evidence_policy))
-            .collect();
-        let marginalize_sp = has_rule_only_sorting || verified_sorting.is_none();
-        return finalize_membrane_admitted(
-            cand,
-            eval_3d,
-            MembraneAdmitSpec {
-                primary_class: TopoProteinClass::BetaOmp,
-                label_tier: LabelSourceTier::SilverSlab3d,
-                verified_sorting,
-                has_rule_only_sorting: marginalize_sp,
-                tm_spans: &slab_spans,
-                topo_doms: &admitted_topo_doms,
-                intramems: &[],
-                slab_observed: Some(&slab_observed),
-                slab_orientation_score,
-                slab_source,
-                origin: AdmitOrigin::RescuedNoFtTmBetaOmp,
-                shard_format: ctx.shard_format,
-                protected_loop_positions_1based: &[],
-                is_memprotmd_nag_oriented: false,
-                is_unannotated_or_250_silver: false,
-            },
-            audit,
-        );
+        return outcome;
     }
 
-    // Anti-TM-Poisoning for `KW-1134` entries lacking `FT TRANSMEM` and `MemProtMD`.
+    // Legacy no-FT-TM β-OMP slab rescue is ONLY permitted under `SilverSlabPolicy::EnabledLegacy`.
+    if ctx.silver_slab_policy == SilverSlabPolicy::EnabledLegacy
+        && let Some(outcome) = try_admit_legacy_no_ft_tm_beta_slab(
+            &cand,
+            &eval_3d,
+            row,
+            ctx,
+            verified_sorting.as_ref(),
+            has_rule_only_sorting,
+            audit.clone(),
+        )
+    {
+        return outcome;
+    }
+
+    // Anti-TM-Poisoning for `KW-1134` entries lacking `FT TRANSMEM` and `MemProtMD`:
+    // admit as partial-label gold `SP+TM` (`ANY_MATURE` on `cs..L`) if gold `Sec/SPI` exists!
     if row.has_beta_omp_kw {
-        return EvalOutcome::Skipped(SkipReason::RuleOnlyWithoutSlab, audit);
+        if ctx.shard_format == PvtshdFormatVersion::V4
+            && let Some(ref sort) = verified_sorting
+            && let Some(admitted) = try_admit_partial_gold_sp_tm(&cand, &eval_3d, sort, ctx)
+        {
+            return EvalOutcome::Admitted(Box::new(admitted), audit);
+        }
+        return fallback_loc10_or_skip(
+            cand,
+            eval_3d,
+            ctx.shard_format,
+            SkipReason::RuleOnlyWithoutSlab,
+            audit,
+        );
     }
 
     let Some(sort) = verified_sorting else {
@@ -643,9 +772,207 @@ fn classify_sorting_tm_candidate(
         } else {
             SkipReason::RuleOnlyWithoutSlab
         };
-        return EvalOutcome::Skipped(reason, audit);
+        return fallback_loc10_or_skip(cand, eval_3d, ctx.shard_format, reason, audit);
     };
     admit_pure_sorting_protein(cand, eval_3d, &sort, ctx.shard_format, audit)
+}
+
+fn clone_resolved_candidate_shell(cand: &ResolvedCandidate) -> ResolvedCandidate {
+    ResolvedCandidate {
+        accession: cand.accession.clone(),
+        entry_name: cand.entry_name.clone(),
+        tax_id: cand.tax_id,
+        coarse_tax: cand.coarse_tax,
+        lineage_tax6: cand.lineage_tax6,
+        seq: cand.seq.clone(),
+        seq_hash64: cand.seq_hash64,
+        u30_seq_id: cand.u30_seq_id,
+        u30_cid: cand.u30_cid,
+        sprot_cid: cand.sprot_cid,
+        loc10_mask: cand.loc10_mask,
+        mem_assoc4_mask: cand.mem_assoc4_mask,
+        source: CandidateKind::Loc10Only,
+    }
+}
+
+fn try_admit_legacy_no_ft_tm_beta_slab(
+    cand: &ResolvedCandidate,
+    eval_3d: &Protein3dEval,
+    row: &SortingTmCandidate,
+    ctx: &ClassifyContext<'_>,
+    verified_sorting: Option<&SortingResolution>,
+    has_rule_only_sorting: bool,
+    audit: Option<BiasAuditSample>,
+) -> Option<EvalOutcome> {
+    let beta_slab = select_silver_slab(eval_3d, cand.seq.len(), ctx.slab_gate)?;
+    if beta_slab.class != MembraneSlabClass::BetaOmp {
+        return None;
+    }
+    let eligible = (row.has_beta_omp_kw || row.has_outer_membrane_cc)
+        || (verified_sorting.is_none()
+            && cand.coarse_tax == CoarseTaxonomy::Bac
+            && passes_strict_unannotated_beta_barrel_gate(beta_slab));
+    if !eligible {
+        return None;
+    }
+    let slab_spans = beta_slab.spans.clone();
+    let slab_observed = beta_slab.slab_observed.clone();
+    let slab_orientation_score = beta_slab.slab_orientation_score;
+    let slab_source = beta_slab.source;
+    let admitted_topo_doms: Vec<_> = row
+        .topo_doms
+        .iter()
+        .copied()
+        .filter(|d| d.evidence.is_admitted_under(ctx.evidence_policy))
+        .collect();
+    let marginalize_sp = has_rule_only_sorting || verified_sorting.is_none();
+    let cloned_eval = Protein3dEval {
+        afdb_features: eval_3d.afdb_features.clone(),
+        pdb_slab: None,
+        afdb_slab: None,
+        rejected_truncated_afdb: eval_3d.rejected_truncated_afdb,
+    };
+    Some(finalize_membrane_admitted(
+        clone_resolved_candidate_shell(cand),
+        cloned_eval,
+        MembraneAdmitSpec {
+            primary_class: TopoProteinClass::BetaOmp,
+            label_tier: LabelSourceTier::SilverSlab3d,
+            verified_sorting: verified_sorting.copied(),
+            has_rule_only_sorting: marginalize_sp,
+            tm_spans: &slab_spans,
+            topo_doms: &admitted_topo_doms,
+            intramems: &[],
+            slab_observed: Some(&slab_observed),
+            slab_orientation_score,
+            slab_source,
+            origin: AdmitOrigin::RescuedNoFtTmBetaOmp,
+            shard_format: ctx.shard_format,
+            protected_loop_positions_1based: &[],
+            is_memprotmd_nag_oriented: false,
+            is_unannotated_or_250_silver: false,
+        },
+        audit,
+    ))
+}
+
+fn try_admit_pdb_beta_omp(
+    cand: &ResolvedCandidate,
+    eval_3d: &Protein3dEval,
+    row: &SortingTmCandidate,
+    ctx: &ClassifyContext<'_>,
+    verified_sorting: Option<&SortingResolution>,
+    has_rule_only_sorting: bool,
+    audit: Option<BiasAuditSample>,
+) -> Option<EvalOutcome> {
+    let pdb = eval_3d.pdb_slab.as_ref()?;
+    if pdb.class != MembraneSlabClass::BetaOmp
+        || !passes_silver_slab_gate(pdb, cand.seq.len(), ctx.slab_gate)
+    {
+        return None;
+    }
+    let slab_spans = pdb.spans.clone();
+    let slab_observed = pdb.slab_observed.clone();
+    let slab_orientation_score = pdb.slab_orientation_score;
+    let admitted_topo_doms: Vec<_> = row
+        .topo_doms
+        .iter()
+        .copied()
+        .filter(|d| d.evidence.is_admitted_under(ctx.evidence_policy))
+        .collect();
+    let marginalize_sp = has_rule_only_sorting || verified_sorting.is_none();
+    let cloned_eval = Protein3dEval {
+        afdb_features: eval_3d.afdb_features.clone(),
+        pdb_slab: None,
+        afdb_slab: None,
+        rejected_truncated_afdb: eval_3d.rejected_truncated_afdb,
+    };
+    let res = finalize_membrane_admitted(
+        clone_resolved_candidate_shell(cand),
+        cloned_eval,
+        MembraneAdmitSpec {
+            primary_class: TopoProteinClass::BetaOmp,
+            label_tier: LabelSourceTier::SilverSlab3d,
+            verified_sorting: verified_sorting.copied(),
+            has_rule_only_sorting: marginalize_sp,
+            tm_spans: &slab_spans,
+            topo_doms: &admitted_topo_doms,
+            intramems: &[],
+            slab_observed: Some(&slab_observed),
+            slab_orientation_score,
+            slab_source: SlabSourceKind::Pdb100,
+            origin: AdmitOrigin::PdbBetaOmp,
+            shard_format: ctx.shard_format,
+            protected_loop_positions_1based: &[],
+            is_memprotmd_nag_oriented: false,
+            is_unannotated_or_250_silver: false,
+        },
+        audit,
+    );
+    matches!(res, EvalOutcome::Admitted(_, _)).then_some(res)
+}
+
+fn try_admit_partial_gold_sp_tm(
+    cand: &ResolvedCandidate,
+    eval_3d: &Protein3dEval,
+    sort: &SortingResolution,
+    ctx: &ClassifyContext<'_>,
+) -> Option<AdmittedProtein> {
+    if sort.class != TopoProteinClass::SecSpi || !sort.cleavage_is_gold269 {
+        return None;
+    }
+    let cs = sort.prefix.exact_end_1based?;
+    let masks = build_partial_gold_sp_tm_masks(
+        cand.seq.len(),
+        cs,
+        pvault_core::biophysics::pvtopo::PVTOPO_DEFAULT_MIN_TM_DURATION_AA,
+    )?;
+    let len = cand.seq.len();
+    let unpacked =
+        unpack_afdb_3d_features_opt(eval_3d.afdb_features.clone(), len, ctx.shard_format);
+    let flags = presence_flags::HAS_SEC_SPI
+        | presence_flags::HAS_EXACT_CLEAVAGE
+        | presence_flags::HAS_GOLD269_CLEAVAGE
+        | unpacked.f3d_flag;
+    let cluster_key = canonical_cluster_key(cand.u30_cid, cand.sprot_cid, cand.seq_hash64);
+    let base_v5 =
+        v5_supervision_flags::HAS_TOPOLOGY_CRF_LABEL | v5_supervision_flags::IS_PARTIAL_GOLD_SP_TM;
+    let (loc10_mask, mem_assoc4_mask, v5_flags) = compose_v5_flags(
+        ctx.shard_format,
+        base_v5,
+        cand.loc10_mask,
+        cand.mem_assoc4_mask,
+    );
+    Some(AdmittedProtein {
+        accession: cand.accession.clone(),
+        tax_id: cand.tax_id,
+        coarse_tax: cand.coarse_tax,
+        lineage_tax6: cand.lineage_tax6,
+        seq: cand.seq.clone(),
+        seq_hash64: cand.seq_hash64,
+        u30_seq_id: cand.u30_seq_id,
+        u30_cid: cand.u30_cid,
+        sprot_cid: cand.sprot_cid,
+        cluster_key,
+        primary_class: TopoProteinClass::SecSpi,
+        label_tier: LabelSourceTier::Gold269,
+        cleavage_pos: cs,
+        presence_flags: flags,
+        tm_span_count: 0,
+        slab_orientation_score: 0.0,
+        slab_source: SlabSourceKind::None,
+        afdb_mean_plddt: unpacked.mean_plddt,
+        afdb_slab_class: unpacked.slab_class,
+        origin: AdmitOrigin::PartialGoldSpTm,
+        meta_flags: AdmittedMetaFlags::default(),
+        loc10_mask,
+        mem_assoc4_mask,
+        v5_supervision_flags: v5_flags,
+        label_masks: masks,
+        struct_3d: unpacked.struct_3d,
+        has_3d_col: unpacked.has_3d_col,
+        states_3di: unpacked.states_3di,
+    })
 }
 
 fn extract_uniprot_tm_class_and_spans(
@@ -803,18 +1130,11 @@ fn classify_transmem_protein(
             audit,
         );
     }
-    if ctx.silver_slab_policy == SilverSlabPolicy::Disabled {
-        return EvalOutcome::Skipped(
-            disabled_slab_tm_skip_reason(row, ctx.evidence_policy, is_mixed_rule_tm),
-            audit,
-        );
-    }
-    admit_silver_slab_protein(
+    classify_transmem_fallback(
         cand,
         eval_3d,
-        SilverSlabContext {
-            slab_gate: ctx.slab_gate,
-            shard_format: ctx.shard_format,
+        ctx,
+        TransmemFallbackState {
             verified_sorting,
             has_rule_only_sorting,
             is_mixed_rule_tm,
@@ -825,6 +1145,74 @@ fn classify_transmem_protein(
     )
 }
 
+#[derive(Copy, Clone)]
+struct TransmemFallbackState<'a> {
+    verified_sorting: Option<SortingResolution>,
+    has_rule_only_sorting: bool,
+    is_mixed_rule_tm: bool,
+    admitted_topo_doms: &'a [ParsedTopoDomFt],
+    admitted_intramems: &'a [ParsedIntramemFt],
+}
+
+fn classify_transmem_fallback(
+    cand: ResolvedCandidate,
+    eval_3d: Protein3dEval,
+    ctx: &ClassifyContext<'_>,
+    state: TransmemFallbackState<'_>,
+    audit: Option<BiasAuditSample>,
+) -> EvalOutcome {
+    let CandidateKind::SortingTm { ref row, .. } = cand.source else {
+        return EvalOutcome::Skipped(SkipReason::UnsatisfiableMask, audit);
+    };
+    if ctx.silver_slab_policy == SilverSlabPolicy::PdbBetaOmpOnly
+        && (row.has_beta_omp_kw
+            || row.has_outer_membrane_cc
+            || row
+                .transmems
+                .iter()
+                .any(|t| t.kind == TransmemKind::BetaStranded))
+        && let Some(outcome) = try_admit_pdb_beta_omp(
+            &cand,
+            &eval_3d,
+            row,
+            ctx,
+            state.verified_sorting.as_ref(),
+            state.has_rule_only_sorting,
+            audit.clone(),
+        )
+    {
+        return outcome;
+    }
+    if ctx.shard_format == PvtshdFormatVersion::V4
+        && let Some(ref sort) = state.verified_sorting
+        && let Some(admitted) = try_admit_partial_gold_sp_tm(&cand, &eval_3d, sort, ctx)
+    {
+        return EvalOutcome::Admitted(Box::new(admitted), audit);
+    }
+    if matches!(
+        ctx.silver_slab_policy,
+        SilverSlabPolicy::Disabled | SilverSlabPolicy::PdbBetaOmpOnly
+    ) {
+        let reason = disabled_slab_tm_skip_reason(row, ctx.evidence_policy, state.is_mixed_rule_tm);
+        return fallback_loc10_or_skip(cand, eval_3d, ctx.shard_format, reason, audit);
+    }
+    admit_silver_slab_protein(
+        cand,
+        eval_3d,
+        SilverSlabContext {
+            slab_gate: ctx.slab_gate,
+            shard_format: ctx.shard_format,
+            verified_sorting: state.verified_sorting,
+            has_rule_only_sorting: state.has_rule_only_sorting,
+            is_mixed_rule_tm: state.is_mixed_rule_tm,
+            admitted_topo_doms: state.admitted_topo_doms,
+            admitted_intramems: state.admitted_intramems,
+        },
+        audit,
+    )
+}
+
+#[derive(Copy, Clone)]
 struct UniprotTmContext<'a> {
     primary_class: TopoProteinClass,
     spans: &'a [Span1Based],
@@ -872,6 +1260,7 @@ fn admit_uniprot_tm_protein(
     )
 }
 
+#[derive(Copy, Clone)]
 struct MemProtMdJoinContext<'a> {
     verified_sorting: Option<SortingResolution>,
     has_rule_only_sorting: bool,
@@ -1002,6 +1391,12 @@ fn admit_pure_sorting_protein(
     } else {
         0
     };
+    let (loc10_mask, mem_assoc4_mask, v5_flags) = compose_v5_flags(
+        shard_format,
+        v5_supervision_flags::HAS_TOPOLOGY_CRF_LABEL,
+        cand.loc10_mask,
+        cand.mem_assoc4_mask,
+    );
     EvalOutcome::Admitted(
         Box::new(AdmittedProtein {
             accession: cand.accession,
@@ -1025,6 +1420,9 @@ fn admit_pure_sorting_protein(
             afdb_slab_class: unpacked.slab_class,
             origin: AdmitOrigin::SwissProtTsv,
             meta_flags: AdmittedMetaFlags::new(meta_bits),
+            loc10_mask,
+            mem_assoc4_mask,
+            v5_supervision_flags: v5_flags,
             label_masks: mask_res.label_masks,
             struct_3d: unpacked.struct_3d,
             has_3d_col: unpacked.has_3d_col,
@@ -1034,6 +1432,7 @@ fn admit_pure_sorting_protein(
     )
 }
 
+#[derive(Copy, Clone)]
 struct SilverSlabContext<'a> {
     slab_gate: &'a SlabConfidenceGate,
     shard_format: PvtshdFormatVersion,
@@ -1124,6 +1523,7 @@ fn select_silver_slab<'a>(
     None
 }
 
+#[derive(Copy, Clone)]
 struct MembraneAdmitSpec<'a> {
     primary_class: TopoProteinClass,
     label_tier: LabelSourceTier,
@@ -1243,20 +1643,18 @@ fn finalize_membrane_admitted(
 
     let cluster_key = canonical_cluster_key(cand.u30_cid, cand.sprot_cid, cand.seq_hash64);
     let tm_span_count = u16::try_from(admit.tm_spans.len()).unwrap_or(u16::MAX);
-
-    let mut meta_bits = 0u8;
-    if admit.is_memprotmd_nag_oriented && mask_res.has_oriented_topo_dom {
-        meta_bits |= AdmittedMetaFlags::MEMPROTMD_NAG_ORIENTED;
-    }
-    if admit.is_unannotated_or_250_silver {
-        meta_bits |= AdmittedMetaFlags::UNANNOTATED_OR_250_SILVER;
-    }
-    if mask_res.n_term_sorting_marginalized {
-        meta_bits |= AdmittedMetaFlags::N_TERM_SORTING_MARGINALIZED;
-    }
-    if mask_res.adjacent_tm_junctions_relaxed > 0 {
-        meta_bits |= AdmittedMetaFlags::ADJACENT_TM_JUNCTION;
-    }
+    let meta_flags = build_membrane_meta_flags(&admit, &mask_res);
+    let eff_mem = if cand.loc10_mask != 0 || cand.mem_assoc4_mask != 0 {
+        (cand.mem_assoc4_mask & !mem_assoc4_bits::SOLUBLE) | mem_assoc4_bits::TRANSMEMBRANE
+    } else {
+        0
+    };
+    let (loc10_mask, mem_assoc4_mask, v5_flags) = compose_v5_flags(
+        admit.shard_format,
+        v5_supervision_flags::HAS_TOPOLOGY_CRF_LABEL,
+        cand.loc10_mask,
+        eff_mem,
+    );
     EvalOutcome::Admitted(
         Box::new(AdmittedProtein {
             accession: cand.accession,
@@ -1279,7 +1677,10 @@ fn finalize_membrane_admitted(
             afdb_mean_plddt: unpacked.mean_plddt,
             afdb_slab_class: unpacked.slab_class,
             origin: admit.origin,
-            meta_flags: AdmittedMetaFlags::new(meta_bits),
+            meta_flags,
+            loc10_mask,
+            mem_assoc4_mask,
+            v5_supervision_flags: v5_flags,
             label_masks: mask_res.label_masks,
             struct_3d: unpacked.struct_3d,
             has_3d_col: unpacked.has_3d_col,
@@ -1287,6 +1688,26 @@ fn finalize_membrane_admitted(
         }),
         audit,
     )
+}
+
+fn build_membrane_meta_flags(
+    admit: &MembraneAdmitSpec<'_>,
+    mask_res: &crate::crf_labels::CrfMaskBuildResult,
+) -> AdmittedMetaFlags {
+    let mut meta_bits = 0u8;
+    if admit.is_memprotmd_nag_oriented && mask_res.has_oriented_topo_dom {
+        meta_bits |= AdmittedMetaFlags::MEMPROTMD_NAG_ORIENTED;
+    }
+    if admit.is_unannotated_or_250_silver {
+        meta_bits |= AdmittedMetaFlags::UNANNOTATED_OR_250_SILVER;
+    }
+    if mask_res.n_term_sorting_marginalized {
+        meta_bits |= AdmittedMetaFlags::N_TERM_SORTING_MARGINALIZED;
+    }
+    if mask_res.adjacent_tm_junctions_relaxed > 0 {
+        meta_bits |= AdmittedMetaFlags::ADJACENT_TM_JUNCTION;
+    }
+    AdmittedMetaFlags::new(meta_bits)
 }
 
 struct UnpackedAfdb3d {
@@ -1308,7 +1729,7 @@ fn unpack_afdb_3d_features_opt(
         let mean_plddt = afdb.mean_plddt;
         let (struct_3d, has_3d_col, states_3di) = match shard_format {
             PvtshdFormatVersion::V2 => (afdb.struct_3d, afdb.has_3d_col, afdb.states_3di),
-            PvtshdFormatVersion::V1 | PvtshdFormatVersion::V3 => {
+            PvtshdFormatVersion::V1 | PvtshdFormatVersion::V3 | PvtshdFormatVersion::V4 => {
                 let v1 = afdb.to_v1();
                 (v1.struct_3d, v1.has_3d_col, v1.states_3di)
             }

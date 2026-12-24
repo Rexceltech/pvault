@@ -1,5 +1,5 @@
 //! Closed domain ADTs, 13-state graph-disjoint CRF transition constants, and 64-byte-aligned
-//! `PVTSHD01` / `PVTSHD02` / `PVTSHD03` binary shard structs (`pvault_topo_train::types`).
+//! `PVTSHD01` / `PVTSHD02` / `PVTSHD03` / `PVTSHD04` binary shard structs (`pvault_topo_train::types`).
 
 use pvault_core::types::State3Di;
 use serde::{Deserialize, Serialize};
@@ -36,25 +36,36 @@ pub const PVTSHD_V3_VERSION: u32 = 3;
 /// (`dssp_h, dssp_e, dssp_c, hse_up_norm, plddt_norm, has_3d_col`; slab `ch 6..9` retired).
 pub const STRUCT_3D_CHANNELS_V3: usize = 6;
 
-/// Current default magic header (`PVTSHD03`).
-pub const PVTSHD_MAGIC: [u8; 8] = PVTSHD_V3_MAGIC;
+/// 8-byte magic header identifying a `PVTSHD04` (`RM-197` v5) commercial-clean topology, `LOC10`,
+/// and `MemAssoc4` training shard (`6` non-slab 3D channels, `loc10_mask`, `mem_assoc4_mask`,
+/// `v5_supervision_flags`).
+pub const PVTSHD_V4_MAGIC: [u8; 8] = *b"PVTSHD04";
 
-/// Current default binary shard format version (`3`).
-pub const PVTSHD_VERSION: u32 = PVTSHD_V3_VERSION;
+/// Format version for `PVTSHD04` binary shards.
+pub const PVTSHD_V4_VERSION: u32 = 4;
+
+/// Number of per-residue 3D structure feature channels in `PVTSHD04` (`6` non-slab channels).
+pub const STRUCT_3D_CHANNELS_V4: usize = 6;
+
+/// Current default magic header (`PVTSHD04`).
+pub const PVTSHD_MAGIC: [u8; 8] = PVTSHD_V4_MAGIC;
+
+/// Current default binary shard format version (`4`).
+pub const PVTSHD_VERSION: u32 = PVTSHD_V4_VERSION;
 
 /// Mandatory cache-line section alignment (`64` bytes) for zero-copy `mmap` & `np.frombuffer`.
 pub const PVTSHD_SECTION_ALIGN: usize = 64;
 
-/// Fixed number of 64B-aligned sections inside every `PVTSHD01` / `PVTSHD02` / `PVTSHD03` shard.
+/// Fixed number of 64B-aligned sections inside every `PVTSHD` shard.
 pub const PVTSHD_NUM_SECTIONS: usize = 8;
 
 /// Number of per-residue MSA profile channels (`20 AA freqs + gap_frac + norm_entropy`).
 pub const MSA_PROFILE_CHANNELS: usize = 22;
 
-/// Default number of per-residue 3D structure feature channels (`PVTSHD03` = `6`).
-pub const STRUCT_3D_CHANNELS: usize = STRUCT_3D_CHANNELS_V3;
+/// Default number of per-residue 3D structure feature channels (`PVTSHD04` = `6`).
+pub const STRUCT_3D_CHANNELS: usize = STRUCT_3D_CHANNELS_V4;
 
-/// Closed 1-byte discriminator for supported `PVTSHD` binary shard versions (`V1` / `V2` / `V3`).
+/// Closed 1-byte discriminator for supported `PVTSHD` binary shard versions (`V1`..=`V4`).
 #[repr(u8)]
 #[derive(
     Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
@@ -64,9 +75,12 @@ pub enum PvtshdFormatVersion {
     V1 = 1,
     /// Legacy `PVTSHD02` (`version = 2`, `struct3d_channels = 10`, with 4 `RM-177` slab channels).
     V2 = 2,
-    /// Current `PVTSHD03` (`version = 3`, `struct3d_channels = 6`, `lineage_tax6`, `state_3di_plus1`).
-    #[default]
+    /// Legacy `PVTSHD03` (`version = 3`, `struct3d_channels = 6`, `lineage_tax6`, `state_3di_plus1`).
     V3 = 3,
+    /// Current `PVTSHD04` (`version = 4`, `struct3d_channels = 6`, `loc10_mask`, `mem_assoc4_mask`,
+    /// `v5_supervision_flags`).
+    #[default]
+    V4 = 4,
 }
 
 const _: () = assert!(core::mem::size_of::<PvtshdFormatVersion>() == 1);
@@ -81,6 +95,7 @@ impl PvtshdFormatVersion {
             Self::V1 => PVTSHD_V1_MAGIC,
             Self::V2 => PVTSHD_V2_MAGIC,
             Self::V3 => PVTSHD_V3_MAGIC,
+            Self::V4 => PVTSHD_V4_MAGIC,
         }
     }
 
@@ -92,6 +107,7 @@ impl PvtshdFormatVersion {
             Self::V1 => "PVTSHD01",
             Self::V2 => "PVTSHD02",
             Self::V3 => "PVTSHD03",
+            Self::V4 => "PVTSHD04",
         }
     }
 
@@ -103,10 +119,11 @@ impl PvtshdFormatVersion {
             Self::V1 => PVTSHD_V1_VERSION,
             Self::V2 => PVTSHD_V2_VERSION,
             Self::V3 => PVTSHD_V3_VERSION,
+            Self::V4 => PVTSHD_V4_VERSION,
         }
     }
 
-    /// Canonical per-residue `struct_3d_f32` channel count (`6` for V1/V3, `10` for V2).
+    /// Canonical per-residue `struct_3d_f32` channel count (`6` for V1/V3/V4, `10` for V2).
     #[inline]
     #[must_use]
     pub const fn struct3d_channels(self) -> usize {
@@ -114,7 +131,15 @@ impl PvtshdFormatVersion {
             Self::V1 => STRUCT_3D_CHANNELS_V1,
             Self::V2 => STRUCT_3D_CHANNELS_V2,
             Self::V3 => STRUCT_3D_CHANNELS_V3,
+            Self::V4 => STRUCT_3D_CHANNELS_V4,
         }
+    }
+
+    /// Returns `true` iff this shard format packs `State3Di-v2` into `col_flags_u8` (`V3` / `V4`).
+    #[inline]
+    #[must_use]
+    pub const fn packs_state_3di(self) -> bool {
+        matches!(self, Self::V3 | Self::V4)
     }
 
     /// Strictly validates the `(magic, version, struct3d_channels)` cross-field tuple.
@@ -129,6 +154,7 @@ impl PvtshdFormatVersion {
             (PVTSHD_V1_MAGIC, PVTSHD_V1_VERSION, 6) => Some(Self::V1),
             (PVTSHD_V2_MAGIC, PVTSHD_V2_VERSION, 10) => Some(Self::V2),
             (PVTSHD_V3_MAGIC, PVTSHD_V3_VERSION, 6) => Some(Self::V3),
+            (PVTSHD_V4_MAGIC, PVTSHD_V4_VERSION, 6) => Some(Self::V4),
             _ => None,
         }
     }
@@ -437,11 +463,15 @@ const _: () = assert!(core::mem::size_of::<Option<EvidenceAdmissionPolicy>>() ==
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SilverSlabPolicy {
-    /// Strictly disabled for BOTH `AFDB` and `PDB100` (`SilverSlab3d == 0` under `PVTSHD03`).
+    /// Strictly disabled for BOTH `AFDB` and `PDB100` (`SilverSlab3d == 0`).
     #[default]
     Disabled = 1,
-    /// Legacy `V1`/`V2` `RM-177` 3D membrane-slab admission.
+    /// Legacy `V1`/`V2` `RM-177` 3D membrane-slab admission (`PDB100` + `AFDB`).
     EnabledLegacy = 2,
+    /// Commercial-clean `RM-197` v5 policy: `0` `AFDB` slab labels; admits experimental
+    /// `CC0-1.0` `PDB100` `BetaOMP` barrels (`VDAC`/`TOM40`/`SAM50`/`TOC75` and bacterial OMPs)
+    /// when `UniProtKB` `FT TRANSMEM` is absent or rule-only.
+    PdbBetaOmpOnly = 3,
 }
 
 const _: () = assert!(core::mem::size_of::<SilverSlabPolicy>() == 1);
@@ -584,6 +614,123 @@ pub mod presence_flags {
         (13, "HAS_INTRAMEM"),
         (14, "HAS_GOLD269_CLEAVAGE"),
         (15, "HAS_MEMPROTMD_LABEL"),
+    ];
+}
+
+/// 10-compartment multi-label subcellular localization bitmask (`RawTopoRecord::loc10_mask`,
+/// `PVTSHD04`, `INV-TOPO-V5-LOC10-MEMASSOC-HEAD-5`).
+pub mod loc10_bits {
+    use super::LineageTax6;
+
+    pub const COUNT: usize = 10;
+
+    pub const CYTOPLASM: u16 = 1 << 0;
+    pub const NUCLEUS: u16 = 1 << 1;
+    pub const EXTRACELLULAR: u16 = 1 << 2;
+    pub const CELL_MEMBRANE: u16 = 1 << 3;
+    pub const MITOCHONDRION: u16 = 1 << 4;
+    pub const PLASTID: u16 = 1 << 5;
+    pub const ER: u16 = 1 << 6;
+    pub const GOLGI: u16 = 1 << 7;
+    pub const LYSOSOME_VACUOLE: u16 = 1 << 8;
+    pub const PEROXISOME: u16 = 1 << 9;
+
+    /// Union of all 10 valid compartment bits (`0x03FF`); bits `10..=15` MUST be zero.
+    pub const VALID_MASK: u16 = (1 << COUNT) - 1;
+
+    /// Prokaryotic allowable `LOC10` mask (`Cytoplasm | Extracellular | CellMembrane`).
+    pub const PROKARYOTE_MASK: u16 = CYTOPLASM | EXTRACELLULAR | CELL_MEMBRANE;
+
+    /// Canonical compartment names in bit order `0..10`.
+    pub const NAMES: [&str; COUNT] = [
+        "Cytoplasm",
+        "Nucleus",
+        "Extracellular",
+        "CellMembrane",
+        "Mitochondrion",
+        "Plastid",
+        "Er",
+        "Golgi",
+        "LysosomeVacuole",
+        "Peroxisome",
+    ];
+
+    /// Ordered `(bit_index, name)` descriptors serialized into `manifest.json`.
+    pub const ALL_BITS: [(u8, &str); COUNT] = [
+        (0, "Cytoplasm"),
+        (1, "Nucleus"),
+        (2, "Extracellular"),
+        (3, "CellMembrane"),
+        (4, "Mitochondrion"),
+        (5, "Plastid"),
+        (6, "Er"),
+        (7, "Golgi"),
+        (8, "LysosomeVacuole"),
+        (9, "Peroxisome"),
+    ];
+
+    /// Exact `6 × 10` `LOC10_TAX_MASK` (`INV-TOPO-V5-LOC10-MEMASSOC-HEAD-5`).
+    #[inline]
+    #[must_use]
+    pub const fn tax_mask(lineage: LineageTax6) -> u16 {
+        match lineage {
+            LineageTax6::Unknown | LineageTax6::EukPlastid => VALID_MASK,
+            LineageTax6::EukNonPlastid => VALID_MASK & !PLASTID,
+            LineageTax6::BacGramNeg | LineageTax6::BacGramPos | LineageTax6::Arc => PROKARYOTE_MASK,
+        }
+    }
+}
+
+/// 4-class multi-label `DeepLoc` 2.1 membrane-association bitmask (`RawTopoRecord::mem_assoc4_mask`,
+/// `PVTSHD04`, `INV-TOPO-V5-LOC10-MEMASSOC-HEAD-5`).
+pub mod mem_assoc4_bits {
+    pub const COUNT: usize = 4;
+
+    pub const SOLUBLE: u8 = 1 << 0;
+    pub const TRANSMEMBRANE: u8 = 1 << 1;
+    pub const PERIPHERAL: u8 = 1 << 2;
+    pub const LIPID_ANCHORED: u8 = 1 << 3;
+
+    /// Union of all 4 valid membrane-association bits (`0x0F`); bits `4..=7` MUST be zero.
+    pub const VALID_MASK: u8 = (1 << COUNT) - 1;
+
+    /// Canonical names in bit order `0..4`.
+    pub const NAMES: [&str; COUNT] = ["Soluble", "Transmembrane", "Peripheral", "LipidAnchored"];
+
+    /// Ordered `(bit_index, name)` descriptors serialized into `manifest.json`.
+    pub const ALL_BITS: [(u8, &str); COUNT] = [
+        (0, "Soluble"),
+        (1, "Transmembrane"),
+        (2, "Peripheral"),
+        (3, "LipidAnchored"),
+    ];
+}
+
+/// `PVTSHD04` supervision provenance & task-masking flags (`RawTopoRecord::v5_supervision_flags`).
+pub mod v5_supervision_flags {
+    /// Bit 0 (`0x01`): protein carries supervised CRF topology/sorting masks (`label_mask_u16`).
+    pub const HAS_TOPOLOGY_CRF_LABEL: u8 = 1 << 0;
+    /// Bit 1 (`0x02`): protein carries `ECO:0000269` `LOC10` multi-label supervision (`loc10_mask`).
+    pub const HAS_LOC10_LABEL: u8 = 1 << 1;
+    /// Bit 2 (`0x04`): protein carries `DeepLoc` 2.1 `MemAssoc4` supervision (`mem_assoc4_mask`).
+    pub const HAS_MEM_ASSOC4_LABEL: u8 = 1 << 2;
+    /// Bit 3 (`0x08`): protein is a partial-label gold `SP+TM` record (`0..cs` gold `Sec/SPI`,
+    /// `cs..L` masked `ANY_MATURE`, `0` `ECO:0000255` TM boundaries).
+    pub const IS_PARTIAL_GOLD_SP_TM: u8 = 1 << 3;
+    /// Bit 4 (`0x10`): protein is a hard-negative cytosolic solenoid (`HEAT`/`ARM`/`ANK`/`TPR`/
+    /// `WD40`) or long (`> 1,000 aa`) cytosolic chain (`Globular` CRF).
+    pub const IS_HARD_NEG_SOLENOID: u8 = 1 << 4;
+
+    /// Union of all 5 valid `v5_supervision_flags` bits (`0x1F`); bits `5..=7` MUST be zero.
+    pub const VALID_MASK: u8 = 0x1F;
+
+    /// Ordered `(bit_index, name)` descriptors serialized into `manifest.json`.
+    pub const ALL_BITS: [(u8, &str); 5] = [
+        (0, "HAS_TOPOLOGY_CRF_LABEL"),
+        (1, "HAS_LOC10_LABEL"),
+        (2, "HAS_MEM_ASSOC4_LABEL"),
+        (3, "IS_PARTIAL_GOLD_SP_TM"),
+        (4, "IS_HARD_NEG_SOLENOID"),
     ];
 }
 
@@ -867,10 +1014,16 @@ pub struct RawTopoRecord {
     pub slab_source: u8,
     /// Discriminant of [`ClusterSourceKind`].
     pub cluster_source: u8,
-    /// Discriminant of [`LineageTax6`] (`0..=5`; offset `55`, formerly `reserved[0]`).
+    /// Discriminant of [`LineageTax6`] (`0..=5`; offset `55`).
     pub lineage_tax6: u8,
-    /// Zeroed reserved padding (offsets `56..64`; MUST be all zero in `PVTSHD03`).
-    pub reserved: [u8; 8],
+    /// `PVTSHD04` 10-compartment multi-label bitmask (`bits 0..10`; bits `10..15` zero; offset `56..58`).
+    pub loc10_mask: u16,
+    /// `PVTSHD04` 4-class `DeepLoc` 2.1 membrane-association bitmask (`bits 0..4`; bits `4..7` zero; offset `58`).
+    pub mem_assoc4_mask: u8,
+    /// `PVTSHD04` supervision & task-masking flags ([`v5_supervision_flags`]; offset `59`).
+    pub v5_supervision_flags: u8,
+    /// Zeroed reserved padding (offsets `60..64`; MUST be all zero in `PVTSHD04`).
+    pub reserved_v4: [u8; 4],
 }
 
 const _: () = assert!(core::mem::size_of::<RawTopoRecord>() == 64);
@@ -894,7 +1047,10 @@ const _: () = assert!(core::mem::offset_of!(RawTopoRecord, afdb_mean_plddt) == 5
 const _: () = assert!(core::mem::offset_of!(RawTopoRecord, slab_source) == 53);
 const _: () = assert!(core::mem::offset_of!(RawTopoRecord, cluster_source) == 54);
 const _: () = assert!(core::mem::offset_of!(RawTopoRecord, lineage_tax6) == 55);
-const _: () = assert!(core::mem::offset_of!(RawTopoRecord, reserved) == 56);
+const _: () = assert!(core::mem::offset_of!(RawTopoRecord, loc10_mask) == 56);
+const _: () = assert!(core::mem::offset_of!(RawTopoRecord, mem_assoc4_mask) == 58);
+const _: () = assert!(core::mem::offset_of!(RawTopoRecord, v5_supervision_flags) == 59);
+const _: () = assert!(core::mem::offset_of!(RawTopoRecord, reserved_v4) == 60);
 
 /// Canonical cluster key used for `<30%`-ID cross-validation grouping (`INV-TOPO-CLUSTER-CV-1`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

@@ -1295,10 +1295,13 @@ pub(crate) enum CliTopoShardFormat {
     /// Legacy `PVTSHD02` binary shard (`version = 2`, `10` 3D feature channels with 3D membrane-slab geometry)
     #[value(name = "v2")]
     V2,
-    /// Current `PVTSHD03` (`RM-194` v4) binary shard (`version = 3`, `6` non-slab 3D channels, `lineage_tax6`, `state_3di_plus1`)
-    #[default]
+    /// Legacy `PVTSHD03` (`RM-194` v4) binary shard (`version = 3`, `6` non-slab 3D channels, `lineage_tax6`, `state_3di_plus1`)
     #[value(name = "v3")]
     V3,
+    /// Current `PVTSHD04` (`RM-197` v5) binary shard (`version = 4`, `6` non-slab 3D channels, `loc10_mask`, `mem_assoc4_mask`, `v5_supervision_flags`)
+    #[default]
+    #[value(name = "v4")]
+    V4,
 }
 
 impl From<CliTopoShardFormat> for pvault_topo_train::types::PvtshdFormatVersion {
@@ -1307,6 +1310,7 @@ impl From<CliTopoShardFormat> for pvault_topo_train::types::PvtshdFormatVersion 
             CliTopoShardFormat::V1 => Self::V1,
             CliTopoShardFormat::V2 => Self::V2,
             CliTopoShardFormat::V3 => Self::V3,
+            CliTopoShardFormat::V4 => Self::V4,
         }
     }
 }
@@ -1333,13 +1337,16 @@ impl From<CliTopoEvidencePolicy> for pvault_topo_train::types::EvidenceAdmission
 
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq, ValueEnum)]
 pub(crate) enum CliTopoSilverSlabPolicy {
-    /// Strictly disabled for BOTH `AFDB` and `PDB100` (`0` `SilverSlab3d` records; `PVTSHD03` default)
+    /// Strictly disabled for BOTH `AFDB` and `PDB100` (`0` `SilverSlab3d` records)
     #[default]
     #[value(name = "disabled")]
     Disabled,
     /// Legacy `V1`/`V2` `RM-177` 3D membrane-slab supervision
     #[value(name = "enabled-legacy")]
     EnabledLegacy,
+    /// Commercial-clean `RM-197` v5 policy: `0` AFDB slabs; admits `CC0-1.0` experimental `PDB100` `BetaOMP` barrels only
+    #[value(name = "pdb-beta-omp-only")]
+    PdbBetaOmpOnly,
 }
 
 impl From<CliTopoSilverSlabPolicy> for pvault_topo_train::types::SilverSlabPolicy {
@@ -1347,6 +1354,7 @@ impl From<CliTopoSilverSlabPolicy> for pvault_topo_train::types::SilverSlabPolic
         match p {
             CliTopoSilverSlabPolicy::Disabled => Self::Disabled,
             CliTopoSilverSlabPolicy::EnabledLegacy => Self::EnabledLegacy,
+            CliTopoSilverSlabPolicy::PdbBetaOmpOnly => Self::PdbBetaOmpOnly,
         }
     }
 }
@@ -1394,13 +1402,22 @@ pub(crate) struct ExtractTopoTrainArgs {
     /// Repeatable commercial-clean `CC0-1.0` wwPDB covalent `NAG` orientation anchor TSV(s)
     #[arg(long)]
     pub(crate) nag_anchors_tsv: Vec<PathBuf>,
+    /// Repeatable commercial-clean `CC-BY-4.0` `UniProtKB ECO:0000269` `LOC10` + `MemAssoc4` TSV(s)
+    #[arg(long)]
+    pub(crate) loc10_tsv: Vec<PathBuf>,
+    /// Optional `Pfam-A` `.pvault` path (with `PVDOM23` `.pdom` sidecar) for cytosolic solenoid hard-negative mining
+    #[arg(long)]
+    pub(crate) pfam_vault: Option<PathBuf>,
+    /// Optional `Pfam-A.clans.tsv.gz` path supplementing solenoid Pfam clan matching
+    #[arg(long)]
+    pub(crate) pfam_clans: Option<PathBuf>,
     /// Repeatable `UniProt` TSV file(s) whose accessions, sequences, and `<30%`-ID clusters are strictly quarantined
     #[arg(long)]
     pub(crate) exclude_tsv: Vec<PathBuf>,
     /// Repeatable FASTA / 3-line FASTA file(s) whose accessions, sequences, and `<30%`-ID clusters are strictly quarantined
     #[arg(long)]
     pub(crate) exclude_fasta: Vec<PathBuf>,
-    /// Output directory where 64B-aligned `PVTSHD03` (or legacy `PVTSHD02`/`PVTSHD01`) binary shards and `manifest.json` are written atomically
+    /// Output directory where 64B-aligned `PVTSHD04` (or legacy `PVTSHD01`..=`PVTSHD03`) binary shards and `manifest.json` are written atomically
     #[arg(long)]
     pub(crate) out_dir: PathBuf,
     /// Optional Markdown output path for the quarantined 3-bias 3D membrane-slab sanity audit report
@@ -1409,8 +1426,8 @@ pub(crate) struct ExtractTopoTrainArgs {
     /// MSA extraction mode (`pooled-pass1` = primary cluster when Neff>=100 else `Pass1Only` syncmer pooling; `primary-cluster` = cluster-only)
     #[arg(long, value_enum, default_value_t = CliTopoMsaMode::PooledPass1)]
     pub(crate) msa_mode: CliTopoMsaMode,
-    /// Binary shard format version (`v3` = `PVTSHD03` 6-ch non-slab [default]; `v2` = `PVTSHD02` 10-ch; `v1` = `PVTSHD01` 6-ch)
-    #[arg(long, value_enum, default_value_t = CliTopoShardFormat::V3)]
+    /// Binary shard format version (`v4` = `PVTSHD04` 6-ch + `LOC10`/`MemAssoc4` [default]; `v3` = `PVTSHD03`; `v2` = `PVTSHD02`; `v1` = `PVTSHD01`)
+    #[arg(long, value_enum, default_value_t = CliTopoShardFormat::V4)]
     pub(crate) shard_format: CliTopoShardFormat,
     /// Evidence admission policy (`strict-v4` = `ECO:269/305` + `MemProtMD` + reviewed motifs [default]; `legacy-v2`)
     #[arg(long, value_enum, default_value_t = CliTopoEvidencePolicy::StrictV4)]

@@ -12,7 +12,8 @@ use crate::types::{
     CoarseTaxonomy, LabelSourceTier, LineageTax6, MSA_PROFILE_CHANNELS, N_TERM_INTACT_WINDOW_AA,
     PVTSHD_NUM_SECTIONS, PVTSHD_SECTION_ALIGN, PvtshdFormatVersion, RawTopoRecord,
     RawTopoShardHeader, RawTopoShardSectionDesc, TopoProteinClass, UNMAPPED_CLUSTER_ID,
-    align_up_64, col_flags, crf_state, presence_flags,
+    align_up_64, col_flags, crf_state, loc10_bits, mem_assoc4_bits, presence_flags,
+    v5_supervision_flags,
 };
 use anyhow::{Context, Result, bail, ensure};
 use pvault_core::sha256::Sha256Hasher;
@@ -52,10 +53,10 @@ pub struct PvtshdShardBuilder {
 }
 
 impl PvtshdShardBuilder {
-    /// Initializes an empty flat 1D shard builder for `shard_index` using the default `PVTSHD03` format.
+    /// Initializes an empty flat 1D shard builder for `shard_index` using the default `PVTSHD04` format.
     #[must_use]
     pub fn new(shard_index: u32) -> Self {
-        Self::new_with_version(shard_index, PvtshdFormatVersion::V3)
+        Self::new_with_version(shard_index, PvtshdFormatVersion::V4)
     }
 
     /// Initializes an empty flat 1D shard builder for `shard_index` with an explicit format version
@@ -385,7 +386,7 @@ fn validate_shard_header(raw: &[u8]) -> Result<(&RawTopoShardHeader, PvtshdForma
     ) else {
         bail!(
             "Unsupported or mismatched PVTSHD header tuple (magic={:?}, version={}, struct3d_channels={}; \
-             expected (PVTSHD01, 1, 6), (PVTSHD02, 2, 10), or (PVTSHD03, 3, 6))",
+             expected (PVTSHD01, 1, 6), (PVTSHD02, 2, 10), (PVTSHD03, 3, 6), or (PVTSHD04, 4, 6))",
             header.magic,
             header.version,
             header.struct3d_channels
@@ -508,8 +509,10 @@ fn validate_shard_relational_slices(s: &ShardRelationalSlices<'_>) -> Result<()>
             rec.n_eff.is_finite() && rec.n_eff >= 1.0 && rec.slab_orientation_score.is_finite(),
             "PVTSHD record {i} has non-finite or invalid n_eff/slab_orientation_score"
         );
-        if s.format == PvtshdFormatVersion::V3 {
-            validate_v3_record_invariants(i, rec)?;
+        match s.format {
+            PvtshdFormatVersion::V3 => validate_v3_record_invariants(i, rec)?,
+            PvtshdFormatVersion::V4 => validate_v4_record_invariants(i, rec)?,
+            PvtshdFormatVersion::V1 | PvtshdFormatVersion::V2 => {}
         }
     }
     for (pos, &mask) in s.label_mask_u16.iter().enumerate() {
@@ -518,12 +521,13 @@ fn validate_shard_relational_slices(s: &ShardRelationalSlices<'_>) -> Result<()>
             "PVTSHD invalid CRF label_mask {mask:#06x} at residue {pos}"
         );
     }
-    if s.format == PvtshdFormatVersion::V3 {
+    if s.format.packs_state_3di() {
         for (pos, &flag) in s.col_flags_u8.iter().enumerate() {
             ensure!(
                 col_flags::is_valid_v3(flag),
-                "PVTSHD03 invalid col_flags_u8 {flag:#04x} at residue {pos} \
-                 (bit7 must be 0, state_3di_plus1 <= 20, non-zero state_3di_plus1 requires HAS_3D_COL)"
+                "{} invalid col_flags_u8 {flag:#04x} at residue {pos} \
+                 (bit7 must be 0, state_3di_plus1 <= 20, non-zero state_3di_plus1 requires HAS_3D_COL)",
+                s.format.magic_str()
             );
         }
     }
@@ -557,10 +561,89 @@ fn validate_v3_record_invariants(idx: usize, rec: &RawTopoRecord) -> Result<()> 
         rec.coarse_tax
     );
     ensure!(
-        rec.reserved == [0u8; 8],
-        "PVTSHD03 record {idx} has non-zero reserved bytes {:?}",
-        rec.reserved
+        rec.loc10_mask == 0
+            && rec.mem_assoc4_mask == 0
+            && rec.v5_supervision_flags == 0
+            && rec.reserved_v4 == [0u8; 4],
+        "PVTSHD03 record {idx} has non-zero reserved tail bytes (offsets 56..64)"
     );
+    Ok(())
+}
+
+fn validate_v4_record_invariants(idx: usize, rec: &RawTopoRecord) -> Result<()> {
+    ensure!(
+        LabelSourceTier::from_u8(rec.label_tier).is_some(),
+        "PVTSHD04 record {idx} has invalid label_tier discriminant {}",
+        rec.label_tier
+    );
+    let Some(lt) = LineageTax6::from_u8(rec.lineage_tax6) else {
+        bail!(
+            "PVTSHD04 record {idx} has invalid lineage_tax6 discriminant {}",
+            rec.lineage_tax6
+        );
+    };
+    ensure!(
+        (lt.coarse_taxonomy() as u8) == rec.coarse_tax,
+        "PVTSHD04 record {idx} lineage_tax6={:?} inconsistent with coarse_tax={}",
+        lt,
+        rec.coarse_tax
+    );
+    ensure!(
+        (rec.loc10_mask & !loc10_bits::VALID_MASK) == 0,
+        "PVTSHD04 record {idx} has reserved loc10_mask bits set: {:#06x}",
+        rec.loc10_mask
+    );
+    ensure!(
+        (rec.mem_assoc4_mask & !mem_assoc4_bits::VALID_MASK) == 0,
+        "PVTSHD04 record {idx} has reserved mem_assoc4_mask bits set: {:#04x}",
+        rec.mem_assoc4_mask
+    );
+    ensure!(
+        (rec.v5_supervision_flags & !v5_supervision_flags::VALID_MASK) == 0,
+        "PVTSHD04 record {idx} has reserved v5_supervision_flags bits set: {:#04x}",
+        rec.v5_supervision_flags
+    );
+    ensure!(
+        rec.reserved_v4 == [0u8; 4],
+        "PVTSHD04 record {idx} has non-zero reserved_v4 bytes {:?}",
+        rec.reserved_v4
+    );
+    let f = rec.v5_supervision_flags;
+    let has_crf = (f & v5_supervision_flags::HAS_TOPOLOGY_CRF_LABEL) != 0;
+    let has_loc = (f & v5_supervision_flags::HAS_LOC10_LABEL) != 0;
+    let has_mem = (f & v5_supervision_flags::HAS_MEM_ASSOC4_LABEL) != 0;
+    ensure!(
+        has_crf || has_loc || has_mem,
+        "PVTSHD04 record {idx} has no supervision bits set (v5_supervision_flags={f:#04x})"
+    );
+    ensure!(
+        has_loc == (rec.loc10_mask != 0),
+        "PVTSHD04 record {idx} HAS_LOC10_LABEL mismatch with loc10_mask={:#06x}",
+        rec.loc10_mask
+    );
+    ensure!(
+        (rec.loc10_mask & !loc10_bits::tax_mask(lt)) == 0,
+        "PVTSHD04 record {idx} loc10_mask={:#06x} violates LOC10_TAX_MASK for {:?}",
+        rec.loc10_mask,
+        lt
+    );
+    ensure!(
+        has_mem == (rec.mem_assoc4_mask != 0),
+        "PVTSHD04 record {idx} HAS_MEM_ASSOC4_LABEL mismatch with mem_assoc4_mask={:#04x}",
+        rec.mem_assoc4_mask
+    );
+    if (f & v5_supervision_flags::IS_PARTIAL_GOLD_SP_TM) != 0 {
+        ensure!(
+            has_crf,
+            "PVTSHD04 record {idx} IS_PARTIAL_GOLD_SP_TM requires HAS_TOPOLOGY_CRF_LABEL"
+        );
+    }
+    if (f & v5_supervision_flags::IS_HARD_NEG_SOLENOID) != 0 {
+        ensure!(
+            has_crf && rec.primary_class == TopoProteinClass::Globular as u8,
+            "PVTSHD04 record {idx} IS_HARD_NEG_SOLENOID requires HAS_TOPOLOGY_CRF_LABEL + Globular"
+        );
+    }
     Ok(())
 }
 
@@ -871,6 +954,21 @@ pub struct CleanV4ProvenanceSummary {
     pub lineage_tax6_counts: BTreeMap<String, usize>,
 }
 
+/// Clean `RM-197` v5 (`PVTSHD04`) `LOC10`, `MemAssoc4`, partial-gold `SP+TM`, solenoid hard-neg,
+/// and `CC0-1.0` PDB `BetaOMP` summary persisted in `manifest.json`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct CleanV5Summary {
+    pub topology_crf_count: usize,
+    pub loc10_labeled_count: usize,
+    pub mem_assoc4_labeled_count: usize,
+    pub loc10_only_count: usize,
+    pub partial_gold_sp_tm_count: usize,
+    pub hard_negative_solenoid_count: usize,
+    pub pdb_beta_omp_count: usize,
+    pub loc10_counts: BTreeMap<String, ClassTierFoldCounts>,
+    pub mem_assoc4_counts: BTreeMap<String, ClassTierFoldCounts>,
+}
+
 /// Modality & biological annotation coverage summary persisted in `manifest.json`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ModalityCoverageSummary {
@@ -955,6 +1053,12 @@ pub struct TopoTrainManifest {
     pub coarse_taxonomy_codes: Vec<String>,
     #[serde(default)]
     pub lineage_tax6_codes: Vec<String>,
+    #[serde(default)]
+    pub loc10_names: Vec<String>,
+    #[serde(default)]
+    pub mem_assoc4_names: Vec<String>,
+    #[serde(default)]
+    pub v5_supervision_flag_bits: BTreeMap<String, u8>,
     pub presence_flag_bits: BTreeMap<String, u8>,
     pub shards: Vec<ShardManifestEntry>,
     pub counts_by_class_tier: BTreeMap<String, BTreeMap<String, ClassTierFoldCounts>>,
@@ -964,6 +1068,8 @@ pub struct TopoTrainManifest {
     pub cross_fold_verification: Option<CrossFoldLeakageReceipt>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clean_v4_provenance: Option<CleanV4ProvenanceSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clean_v5_summary: Option<CleanV5Summary>,
     pub skipped: SkippedCounters,
     pub slab_gate: SlabConfidenceGate,
     pub bias_audit: Option<BiasAuditReport>,
@@ -973,14 +1079,14 @@ pub struct TopoTrainManifest {
 }
 
 impl TopoTrainManifest {
-    /// Builds static metadata header fields for the default `PVTSHD03` format before populating
+    /// Builds static metadata header fields for the default `PVTSHD04` format before populating
     /// per-run summaries.
     #[must_use]
     pub fn empty_shell(slab_gate: SlabConfidenceGate) -> Self {
-        Self::empty_shell_for_version(slab_gate, PvtshdFormatVersion::V3)
+        Self::empty_shell_for_version(slab_gate, PvtshdFormatVersion::V4)
     }
 
-    /// Builds static metadata header fields for `format` (`PVTSHD01`, `PVTSHD02`, or `PVTSHD03`).
+    /// Builds static metadata header fields for `format` (`PVTSHD01`..=`PVTSHD04`).
     #[must_use]
     pub fn empty_shell_for_version(
         slab_gate: SlabConfidenceGate,
@@ -989,6 +1095,10 @@ impl TopoTrainManifest {
         let mut presence_flag_bits = BTreeMap::new();
         for (bit, name) in presence_flags::ALL_BITS {
             presence_flag_bits.insert(name.to_owned(), bit);
+        }
+        let mut v5_supervision_flag_bits = BTreeMap::new();
+        for (bit, name) in v5_supervision_flags::ALL_BITS {
+            v5_supervision_flag_bits.insert(name.to_owned(), bit);
         }
         Self {
             format_magic: format.magic_str().to_owned(),
@@ -1020,6 +1130,12 @@ impl TopoTrainManifest {
                 .iter()
                 .map(|t| t.as_str().to_owned())
                 .collect(),
+            loc10_names: loc10_bits::NAMES.iter().map(|s| (*s).to_owned()).collect(),
+            mem_assoc4_names: mem_assoc4_bits::NAMES
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect(),
+            v5_supervision_flag_bits,
             presence_flag_bits,
             shards: Vec::new(),
             counts_by_class_tier: BTreeMap::new(),
@@ -1027,6 +1143,7 @@ impl TopoTrainManifest {
             quarantine: QuarantineSummary::default(),
             cross_fold_verification: None,
             clean_v4_provenance: None,
+            clean_v5_summary: None,
             skipped: SkippedCounters::default(),
             slab_gate,
             bias_audit: None,
