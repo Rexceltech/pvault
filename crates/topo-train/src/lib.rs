@@ -22,6 +22,7 @@ pub mod crf_labels;
 pub mod features_3d;
 pub mod features_msa;
 pub mod folds;
+pub mod loc10;
 pub mod memprotmd;
 pub mod p3d_beta_scan;
 pub mod quarantine;
@@ -40,8 +41,12 @@ use crate::features_3d::SlabConfidenceGate;
 use crate::features_msa::extract_msa_profile;
 use crate::folds::{
     CrossFoldLeakageReceipt, FoldCandidateKey, PairwiseFoldCandidate,
-    assign_cluster_stratified_folds, assign_pairwise_sw_stratified_folds,
-    verify_cross_fold_zero_leakage,
+    assign_cluster_stratified_folds, assign_pairwise_sw_stratified_folds_detailed,
+    verify_cross_fold_zero_leakage_detailed,
+};
+use crate::loc10::{
+    HARD_NEG_LONG_CYTOSOLIC_MIN_LEN, Loc10Supervision, Loc10TsvRow, SolenoidPfamMatcher,
+    parse_uniprot_loc10_tsv,
 };
 use crate::memprotmd::{
     MemProtMdRecord, NagOrientationAnchor, parse_memprotmd_tsv, parse_nag_anchors_tsv,
@@ -56,16 +61,16 @@ use crate::quarantine::{
 };
 use crate::quarantine_homolog::LocalHomologScratch;
 use crate::shard_io::{
-    ClassTierFoldCounts, CleanV4ProvenanceSummary, ExtractedProteinItem, ExtractionTelemetry,
-    ModalityCoverageSummary, PvtshdShardBuilder, SkippedCounters, StagedShardSet,
-    TopoTrainManifest, verify_staged_shards_zero_leakage, write_text_file_atomic,
+    ClassTierFoldCounts, CleanV4ProvenanceSummary, CleanV5Summary, ExtractedProteinItem,
+    ExtractionTelemetry, ModalityCoverageSummary, PvtshdShardBuilder, SkippedCounters,
+    StagedShardSet, TopoTrainManifest, verify_staged_shards_zero_leakage, write_text_file_atomic,
 };
 use crate::taxonomy::LineageTax6Resolver;
 use crate::types::{
     CanonicalClusterKey, DEFAULT_MAX_SEQ_LEN, DEFAULT_MAX_SHARD_BYTES, DEFAULT_MIN_SEQ_LEN,
     EvidenceAdmissionPolicy, LabelSourceTier, MsaExtractMode, PvtshdFormatVersion, RawTopoRecord,
-    SilverSlabPolicy, TopoProteinClass, UNKNOWN_AA_U8, UNMAPPED_CLUSTER_ID, col_flags,
-    presence_flags,
+    SilverSlabPolicy, SlabSourceKind, TopoProteinClass, UNKNOWN_AA_U8, UNMAPPED_CLUSTER_ID,
+    col_flags, loc10_bits, mem_assoc4_bits, presence_flags, v5_supervision_flags,
 };
 use crate::uniprot_tsv::{
     CandidateParseStats, SolubleCandidate, SortingTmCandidate, parse_soluble_pe1_tsv,
@@ -104,6 +109,13 @@ pub struct TopoExtractConfig<'a> {
     pub memprotmd_tsvs: &'a [PathBuf],
     /// Optional commercial-clean `CC0-1.0` wwPDB covalent `NAG` orientation anchor TSV(s).
     pub nag_anchors_tsvs: &'a [PathBuf],
+    /// Optional commercial-clean `CC-BY-4.0` `UniProtKB ECO:0000269` `LOC10` + `MemAssoc4` TSV(s).
+    pub loc10_tsvs: &'a [PathBuf],
+    /// Optional `Pfam-A` `.pvault` path (with `PVDOM23` `.pdom` sidecar) for cytosolic solenoid
+    /// (`HEAT`/`ARM`/`ANK`/`TPR`/`WD40`) hard-negative mining.
+    pub pfam_vault: Option<&'a Path>,
+    /// Optional `Pfam-A.clans.tsv.gz` path supplementing solenoid Pfam clan matching.
+    pub pfam_clans_tsv_gz: Option<&'a Path>,
     pub exclude_tsvs: &'a [PathBuf],
     pub exclude_fastas: &'a [PathBuf],
     pub out_dir: &'a Path,
@@ -116,13 +128,13 @@ pub struct TopoExtractConfig<'a> {
     /// When `true` (and `silver_slab_policy == EnabledLegacy`), scans commercial-clean `AFDB` +
     /// `wwPDB` chains in `p3d_vault` for `BetaOmp` `SilverSlab3d` examples.
     pub scan_p3d_beta_omp: bool,
-    /// Binary shard format version to emit (`PVTSHD03` default, `PVTSHD02`/`PVTSHD01` supported).
+    /// Binary shard format version to emit (`PVTSHD04` default, `PVTSHD01`..=`PVTSHD03` supported).
     pub shard_format: PvtshdFormatVersion,
-    /// Evidence-tier admission policy (`StrictV4` default for `V3`).
+    /// Evidence-tier admission policy (`StrictV4` default).
     pub evidence_policy: EvidenceAdmissionPolicy,
-    /// `RM-177` 3D membrane-slab supervision policy (`Disabled` default for `V3`).
+    /// `RM-177` 3D membrane-slab supervision policy (`Disabled` default; `PdbBetaOmpOnly` for v5).
     pub silver_slab_policy: SilverSlabPolicy,
-    /// Enables exact pairwise `<30%`-ID SW connected-component fold partitioning & verification.
+    /// Enables indexed pairwise `<30%`-ID SW + anti-snowballing N-term `70 aa` CV partitioning.
     pub pairwise_cv_sw: bool,
 }
 
@@ -157,6 +169,9 @@ impl<'a> TopoExtractConfig<'a> {
             extra_soluble_tsvs: &[],
             memprotmd_tsvs: &[],
             nag_anchors_tsvs: &[],
+            loc10_tsvs: &[],
+            pfam_vault: None,
+            pfam_clans_tsv_gz: None,
             exclude_tsvs: paths.exclude_tsvs,
             exclude_fastas: paths.exclude_fastas,
             out_dir: paths.out_dir,
@@ -167,7 +182,7 @@ impl<'a> TopoExtractConfig<'a> {
             max_shard_bytes: DEFAULT_MAX_SHARD_BYTES,
             slab_gate: SlabConfidenceGate::default(),
             scan_p3d_beta_omp: false,
-            shard_format: PvtshdFormatVersion::V3,
+            shard_format: PvtshdFormatVersion::V4,
             evidence_policy: EvidenceAdmissionPolicy::StrictV4,
             silver_slab_policy: SilverSlabPolicy::Disabled,
             pairwise_cv_sw: true,
@@ -181,6 +196,7 @@ struct OpenedPipelineVaults {
     p3d_reader: StructureVaultReader<LocalP3dMmapStorage>,
     tax_view: TaxPvtaxView,
     lineage_resolver: LineageTax6Resolver,
+    solenoid_matcher: Option<SolenoidPfamMatcher>,
 }
 
 fn open_pipeline_vaults(cfg: &TopoExtractConfig<'_>) -> Result<OpenedPipelineVaults> {
@@ -205,12 +221,24 @@ fn open_pipeline_vaults(cfg: &TopoExtractConfig<'_>) -> Result<OpenedPipelineVau
     let tax_view = TaxPvtaxView::open(cfg.tax_pvtax, IntegrityPolicy::HeaderOnlyFastOpen)
         .with_context(|| format!("Failed to open .pvtax {}", cfg.tax_pvtax.display()))?;
     let lineage_resolver = LineageTax6Resolver::from_tax_view(&tax_view);
+    let solenoid_matcher = if let Some(pf_path) = cfg.pfam_vault {
+        let matcher = SolenoidPfamMatcher::open(pf_path, cfg.pfam_clans_tsv_gz)?;
+        eprintln!(
+            "[topo-train] SolenoidPfamMatcher indexed {} HEAT/ARM/ANK/TPR/WD40 families from {}",
+            matcher.solenoid_family_count(),
+            pf_path.display()
+        );
+        Some(matcher)
+    } else {
+        None
+    };
     Ok(OpenedPipelineVaults {
         u30_reader,
         sprot_reader,
         p3d_reader,
         tax_view,
         lineage_resolver,
+        solenoid_matcher,
     })
 }
 
@@ -247,6 +275,7 @@ pub fn run_topo_extract_pipeline(cfg: &TopoExtractConfig<'_>) -> Result<TopoTrai
         parsed.sorting_rows,
         parsed.soluble_rows,
         parsed.memprotmd_by_acc,
+        parsed.loc10_by_acc,
         &mut resolve_ctx,
     );
 
@@ -340,6 +369,7 @@ fn stage_verify_and_commit_shards(
     let mut manifest = TopoTrainManifest::empty_shell_for_version(cfg.slab_gate, cfg.shard_format);
     let mut coverage = ModalityCoverageSummary::default();
     let mut v4_prov = CleanV4ProvenanceSummary::default();
+    let mut v5_acc = V5SummaryAcc::default();
     let mut all_clusters: HashSet<CanonicalClusterKey> = HashSet::new();
     let mut ctf_acc: HashMap<(TopoProteinClass, LabelSourceTier), ClassTierFoldAcc> =
         HashMap::new();
@@ -352,6 +382,7 @@ fn stage_verify_and_commit_shards(
         manifest: &mut manifest,
         coverage: &mut coverage,
         v4_prov: &mut v4_prov,
+        v5_acc: &mut v5_acc,
         all_clusters: &mut all_clusters,
         ctf_acc: &mut ctf_acc,
     };
@@ -376,6 +407,7 @@ fn stage_verify_and_commit_shards(
             q_summary: inputs.q_summary,
             cross_fold_receipt: inputs.cross_fold_receipt,
             v4_prov,
+            v5_summary: v5_acc.into_summary(),
             skipped: inputs.skipped,
             bias_report: inputs.bias_report,
             p3d_scan_stats: inputs.p3d_scan_stats,
@@ -389,6 +421,7 @@ struct ParsedInputTables {
     soluble_rows: Vec<SolubleCandidate>,
     memprotmd_by_acc: HashMap<String, MemProtMdRecord>,
     nag_anchors_by_acc: HashMap<String, Vec<NagOrientationAnchor>>,
+    loc10_by_acc: HashMap<String, Loc10TsvRow>,
     parse_stats: CandidateParseStats,
 }
 
@@ -424,11 +457,19 @@ fn parse_all_input_tables(cfg: &TopoExtractConfig<'_>) -> Result<ParsedInputTabl
         anchors.dedup_by(|a, b| a.pos_1based == b.pos_1based);
     }
 
+    let mut loc10_by_acc: HashMap<String, Loc10TsvRow> = HashMap::new();
+    for loc_path in cfg.loc10_tsvs {
+        for row in parse_uniprot_loc10_tsv(loc_path)? {
+            loc10_by_acc.entry(row.accession.clone()).or_insert(row);
+        }
+    }
+
     Ok(ParsedInputTables {
         sorting_rows,
         soluble_rows,
         memprotmd_by_acc,
         nag_anchors_by_acc,
+        loc10_by_acc,
         parse_stats,
     })
 }
@@ -437,15 +478,32 @@ fn verify_clean_v4_admission_invariants(
     cfg: &TopoExtractConfig<'_>,
     admitted: &[AdmittedProtein],
 ) -> Result<()> {
-    if cfg.silver_slab_policy == SilverSlabPolicy::Disabled {
-        let slab_cnt = admitted
-            .iter()
-            .filter(|p| p.label_tier == LabelSourceTier::SilverSlab3d)
-            .count();
-        ensure!(
-            slab_cnt == 0,
-            "INV-TOPO-V4-CLEAN-LABELS-1 VIOLATION: found {slab_cnt} SilverSlab3d records while SilverSlabPolicy::Disabled"
-        );
+    match cfg.silver_slab_policy {
+        SilverSlabPolicy::Disabled => {
+            let slab_cnt = admitted
+                .iter()
+                .filter(|p| p.label_tier == LabelSourceTier::SilverSlab3d)
+                .count();
+            ensure!(
+                slab_cnt == 0,
+                "INV-TOPO-V4-CLEAN-LABELS-1 VIOLATION: found {slab_cnt} SilverSlab3d records while SilverSlabPolicy::Disabled"
+            );
+        }
+        SilverSlabPolicy::PdbBetaOmpOnly => {
+            let bad_slab_cnt = admitted
+                .iter()
+                .filter(|p| {
+                    p.label_tier == LabelSourceTier::SilverSlab3d
+                        && (p.slab_source != SlabSourceKind::Pdb100
+                            || p.primary_class != TopoProteinClass::BetaOmp)
+                })
+                .count();
+            ensure!(
+                bad_slab_cnt == 0,
+                "INV-TOPO-V5-PARTIAL-SPTM-AND-HARDNEG-1 VIOLATION: found {bad_slab_cnt} non-PDB100 or non-BetaOMP SilverSlab3d records under PdbBetaOmpOnly"
+            );
+        }
+        SilverSlabPolicy::EnabledLegacy => {}
     }
     if cfg.evidence_policy == EvidenceAdmissionPolicy::StrictV4 {
         let legacy_cnt = admitted
@@ -556,19 +614,31 @@ fn assign_and_verify_folds(
                 seq_hash64: p.seq_hash64,
                 primary_class: p.primary_class,
                 label_tier: p.label_tier,
+                has_topology_crf_label: p.origin != AdmitOrigin::Loc10Only,
+                loc10_mask: p.loc10_mask,
             },
             accession: &p.accession,
             seq: &p.seq,
         })
         .collect();
-    let (fold_ids, sw_edges) = if pairwise_cv_sw {
-        assign_pairwise_sw_stratified_folds(&candidates)
+    if pairwise_cv_sw {
+        let assigned = assign_pairwise_sw_stratified_folds_detailed(&candidates)?;
+        let receipt = verify_cross_fold_zero_leakage_detailed(
+            &candidates,
+            &assigned.fold_ids,
+            assigned.full_sw_edges_added,
+            assigned.nterm_sw_edges_added,
+            Some(assigned.fold_balance),
+            true,
+        )?;
+        Ok((assigned.fold_ids, receipt))
     } else {
         let keys: Vec<FoldCandidateKey> = candidates.iter().map(|c| c.key).collect();
-        (assign_cluster_stratified_folds(&keys), 0)
-    };
-    let receipt = verify_cross_fold_zero_leakage(&candidates, &fold_ids, sw_edges, pairwise_cv_sw)?;
-    Ok((fold_ids, receipt))
+        let fold_ids = assign_cluster_stratified_folds(&keys);
+        let receipt =
+            verify_cross_fold_zero_leakage_detailed(&candidates, &fold_ids, 0, 0, None, false)?;
+        Ok((fold_ids, receipt))
+    }
 }
 
 struct DirectBetaAppendState<'a> {
@@ -638,6 +708,7 @@ struct ManifestCommitInputs<'a> {
     q_summary: QuarantineSummary,
     cross_fold_receipt: CrossFoldLeakageReceipt,
     v4_prov: CleanV4ProvenanceSummary,
+    v5_summary: CleanV5Summary,
     skipped: SkippedCounters,
     bias_report: crate::bias_audit::BiasAuditReport,
     p3d_scan_stats: Option<P3dBetaScanStats>,
@@ -655,6 +726,7 @@ fn finalize_manifest_and_commit(
     manifest.quarantine = inputs.q_summary;
     manifest.cross_fold_verification = Some(inputs.cross_fold_receipt);
     manifest.clean_v4_provenance = Some(inputs.v4_prov);
+    manifest.clean_v5_summary = Some(inputs.v5_summary);
     manifest.skipped = inputs.skipped;
     manifest.bias_audit = Some(inputs.bias_report);
     manifest.p3d_beta_scan = inputs.p3d_scan_stats;
@@ -706,6 +778,7 @@ struct RawCandidateEntry {
     tsv_length: Option<u16>,
     inline_sequence_primary: Option<String>,
     inline_sequence_secondary: Option<String>,
+    loc10_row: Option<Box<Loc10TsvRow>>,
     source: CandidateKind,
 }
 
@@ -713,12 +786,13 @@ fn merge_dedup_raw_candidates(
     sorting_rows: Vec<SortingTmCandidate>,
     soluble_rows: Vec<SolubleCandidate>,
     mut memprotmd_by_acc: HashMap<String, MemProtMdRecord>,
+    mut loc10_by_acc: HashMap<String, Loc10TsvRow>,
     skipped: &mut SkippedCounters,
 ) -> (Vec<String>, HashSet<String>, Vec<RawCandidateEntry>) {
-    let mut covered_acc_set: HashSet<String> =
-        HashSet::with_capacity(sorting_rows.len() + soluble_rows.len() + memprotmd_by_acc.len());
-    let mut all_stems: Vec<String> = Vec::with_capacity(covered_acc_set.capacity());
-    let mut raw_cands: Vec<RawCandidateEntry> = Vec::with_capacity(covered_acc_set.capacity());
+    let cap = sorting_rows.len() + soluble_rows.len() + memprotmd_by_acc.len() + loc10_by_acc.len();
+    let mut covered_acc_set: HashSet<String> = HashSet::with_capacity(cap);
+    let mut all_stems: Vec<String> = Vec::with_capacity(cap);
+    let mut raw_cands: Vec<RawCandidateEntry> = Vec::with_capacity(cap);
 
     // First, detect & reject contradictory accessions present in BOTH `MemProtMD` and `soluble_rows`.
     let mut conflict_accs: HashSet<String> = HashSet::new();
@@ -729,6 +803,7 @@ fn merge_dedup_raw_candidates(
     }
     for acc in &conflict_accs {
         memprotmd_by_acc.remove(acc);
+        loc10_by_acc.remove(acc);
         covered_acc_set.insert(acc.clone());
         skipped.skipped_memprotmd_soluble_conflict += 1;
     }
@@ -738,13 +813,21 @@ fn merge_dedup_raw_candidates(
             let accession = row.accession.clone();
             let entry_name = row.entry_name.clone();
             let mpm = memprotmd_by_acc.remove(&accession);
+            let loc = loc10_by_acc.remove(&accession);
             let tax_id = if row.tax_id != 0 {
                 row.tax_id
+            } else if let Some(ref m) = mpm
+                && m.tax_id != 0
+            {
+                m.tax_id
             } else {
-                mpm.as_ref().map_or(0, |m| m.tax_id)
+                loc.as_ref().map_or(0, |l| l.tax_id)
             };
             let tsv_length = row.tsv_length;
-            let inline_primary = row.inline_sequence.clone();
+            let inline_primary = row
+                .inline_sequence
+                .clone()
+                .or_else(|| loc.as_ref().and_then(|l| l.inline_sequence.clone()));
             let inline_secondary = mpm.as_ref().and_then(|m| m.inline_sequence.clone());
             all_stems.push(accession.clone());
             raw_cands.push(RawCandidateEntry {
@@ -754,6 +837,7 @@ fn merge_dedup_raw_candidates(
                 tsv_length,
                 inline_sequence_primary: inline_primary,
                 inline_sequence_secondary: inline_secondary,
+                loc10_row: loc.map(Box::new),
                 source: CandidateKind::SortingTm {
                     row: Box::new(row),
                     memprotmd: mpm.map(Box::new),
@@ -762,48 +846,134 @@ fn merge_dedup_raw_candidates(
         }
     }
 
+    append_soluble_raw_candidates(
+        soluble_rows,
+        &mut loc10_by_acc,
+        &mut covered_acc_set,
+        &mut all_stems,
+        &mut raw_cands,
+    );
+    append_remaining_memprotmd_and_loc10(
+        memprotmd_by_acc,
+        loc10_by_acc,
+        &mut covered_acc_set,
+        &mut all_stems,
+        &mut raw_cands,
+    );
+
+    all_stems.sort_unstable();
+    all_stems.dedup();
+    (all_stems, covered_acc_set, raw_cands)
+}
+
+fn append_soluble_raw_candidates(
+    soluble_rows: Vec<SolubleCandidate>,
+    loc10_by_acc: &mut HashMap<String, Loc10TsvRow>,
+    covered_acc_set: &mut HashSet<String>,
+    all_stems: &mut Vec<String>,
+    raw_cands: &mut Vec<RawCandidateEntry>,
+) {
+    let mut soluble_idx_by_acc: HashMap<String, usize> = HashMap::new();
     for row in soluble_rows {
         if covered_acc_set.insert(row.accession.clone()) {
             let accession = row.accession;
+            let loc = loc10_by_acc.remove(&accession);
+            let tax_id = if row.tax_id != 0 {
+                row.tax_id
+            } else {
+                loc.as_ref().map_or(0, |l| l.tax_id)
+            };
+            let inline_primary = row
+                .inline_sequence
+                .or_else(|| loc.as_ref().and_then(|l| l.inline_sequence.clone()));
+            let idx = raw_cands.len();
+            soluble_idx_by_acc.insert(accession.clone(), idx);
             all_stems.push(accession.clone());
             raw_cands.push(RawCandidateEntry {
                 accession,
                 entry_name: row.entry_name,
-                tax_id: row.tax_id,
+                tax_id,
                 tsv_length: row.tsv_length,
-                inline_sequence_primary: row.inline_sequence,
+                inline_sequence_primary: inline_primary,
                 inline_sequence_secondary: None,
+                loc10_row: loc.map(Box::new),
                 source: CandidateKind::Soluble {
                     is_hard_negative_domain: row.is_hard_negative_domain,
+                    is_hard_neg_solenoid: false,
                 },
             });
+        } else if row.is_hard_negative_domain
+            && let Some(&existing_idx) = soluble_idx_by_acc.get(&row.accession)
+            && let CandidateKind::Soluble {
+                ref mut is_hard_negative_domain,
+                ..
+            } = raw_cands[existing_idx].source
+        {
+            // Preserve hard-negative clan flag when extra_soluble_tsv overlaps soluble_pe1_tsv.
+            *is_hard_negative_domain = true;
         }
     }
+}
 
-    // Remaining `MemProtMD`-only accessions absent from both `sorting_rows` and `soluble_rows`.
+fn append_remaining_memprotmd_and_loc10(
+    memprotmd_by_acc: HashMap<String, MemProtMdRecord>,
+    mut loc10_by_acc: HashMap<String, Loc10TsvRow>,
+    covered_acc_set: &mut HashSet<String>,
+    all_stems: &mut Vec<String>,
+    raw_cands: &mut Vec<RawCandidateEntry>,
+) {
     let mut mpm_only: Vec<MemProtMdRecord> = memprotmd_by_acc.into_values().collect();
     mpm_only.sort_unstable_by(|a, b| a.accession.cmp(&b.accession));
     for mpm in mpm_only {
         if covered_acc_set.insert(mpm.accession.clone()) {
             let accession = mpm.accession.clone();
-            let tax_id = mpm.tax_id;
-            let inline_primary = mpm.inline_sequence.clone();
+            let loc = loc10_by_acc.remove(&accession);
+            let tax_id = if mpm.tax_id != 0 {
+                mpm.tax_id
+            } else {
+                loc.as_ref().map_or(0, |l| l.tax_id)
+            };
+            let inline_primary = mpm
+                .inline_sequence
+                .clone()
+                .or_else(|| loc.as_ref().and_then(|l| l.inline_sequence.clone()));
             all_stems.push(accession.clone());
             raw_cands.push(RawCandidateEntry {
                 accession,
-                entry_name: String::new(),
+                entry_name: loc
+                    .as_ref()
+                    .map_or_else(String::new, |l| l.entry_name.clone()),
                 tax_id,
                 tsv_length: None,
                 inline_sequence_primary: inline_primary,
                 inline_sequence_secondary: None,
+                loc10_row: loc.map(Box::new),
                 source: CandidateKind::MemProtMdOnly(Box::new(mpm)),
             });
         }
     }
 
-    all_stems.sort_unstable();
-    all_stems.dedup();
-    (all_stems, covered_acc_set, raw_cands)
+    let mut loc_only: Vec<Loc10TsvRow> = loc10_by_acc.into_values().collect();
+    loc_only.sort_unstable_by(|a, b| a.accession.cmp(&b.accession));
+    for loc in loc_only {
+        if covered_acc_set.insert(loc.accession.clone()) {
+            let accession = loc.accession.clone();
+            let entry_name = loc.entry_name.clone();
+            let tax_id = loc.tax_id;
+            let inline_primary = loc.inline_sequence.clone();
+            all_stems.push(accession.clone());
+            raw_cands.push(RawCandidateEntry {
+                accession,
+                entry_name,
+                tax_id,
+                tsv_length: None,
+                inline_sequence_primary: inline_primary,
+                inline_sequence_secondary: None,
+                loc10_row: Some(Box::new(loc)),
+                source: CandidateKind::Loc10Only,
+            });
+        }
+    }
 }
 
 fn parse_ascii_residues(raw: &str) -> Vec<Residue> {
@@ -888,20 +1058,76 @@ fn decode_raw_candidate(
         .vaults
         .lineage_resolver
         .resolve(&ctx.vaults.tax_view, raw.tax_id);
-    let coarse_tax = lineage_tax6.coarse_taxonomy();
+    let (loc_sup, source) = resolve_candidate_loc10_and_solenoid(
+        &acc,
+        seq.len(),
+        sprot_hit.is_some(),
+        lineage_tax6,
+        raw.loc10_row.as_deref(),
+        raw.source,
+        ctx.vaults.solenoid_matcher.as_ref(),
+    );
+
     DecodedOutcome::Ready(Box::new(ResolvedCandidate {
         accession: acc,
         entry_name: raw.entry_name,
         tax_id: raw.tax_id,
-        coarse_tax,
+        coarse_tax: lineage_tax6.coarse_taxonomy(),
         lineage_tax6,
         seq,
         seq_hash64,
         u30_seq_id: u30_hit.map(|(sid, _)| sid),
         u30_cid,
         sprot_cid,
-        source: raw.source,
+        loc10_mask: loc_sup.loc10_mask,
+        mem_assoc4_mask: loc_sup.mem_assoc4_mask,
+        source,
     }))
+}
+
+fn resolve_candidate_loc10_and_solenoid(
+    acc: &str,
+    seq_len: usize,
+    in_sprot: bool,
+    lineage_tax6: crate::types::LineageTax6,
+    loc10_row: Option<&Loc10TsvRow>,
+    raw_source: CandidateKind,
+    solenoid_matcher: Option<&SolenoidPfamMatcher>,
+) -> (Loc10Supervision, CandidateKind) {
+    let loc_sup = loc10_row.map_or(Loc10Supervision::default(), |row| {
+        row.evaluate_supervision(lineage_tax6)
+    });
+    let is_solenoid_or_long = || {
+        seq_len >= HARD_NEG_LONG_CYTOSOLIC_MIN_LEN
+            || solenoid_matcher.is_some_and(|m| m.has_solenoid_domain(acc))
+    };
+    let source = match raw_source {
+        CandidateKind::Soluble {
+            is_hard_negative_domain,
+            is_hard_neg_solenoid,
+        } => {
+            let solenoid = is_hard_neg_solenoid || is_solenoid_or_long();
+            CandidateKind::Soluble {
+                is_hard_negative_domain: is_hard_negative_domain || solenoid,
+                is_hard_neg_solenoid: solenoid,
+            }
+        }
+        CandidateKind::Loc10Only => {
+            let promote_solenoid = in_sprot
+                && loc10_row.is_some_and(Loc10TsvRow::is_pure_cytosolic_nuclear)
+                && is_solenoid_or_long();
+            if promote_solenoid {
+                CandidateKind::Soluble {
+                    is_hard_negative_domain: true,
+                    is_hard_neg_solenoid: true,
+                }
+            } else {
+                CandidateKind::Loc10Only
+            }
+        }
+        other => other,
+    };
+    (loc_sup, source)
 }
 
 fn record_quarantine_hit(q_summary: &mut QuarantineSummary, reason: QuarantineHitReason) {
@@ -979,10 +1205,16 @@ fn resolve_and_quarantine_exact_pools(
     sorting_rows: Vec<SortingTmCandidate>,
     soluble_rows: Vec<SolubleCandidate>,
     memprotmd_by_acc: HashMap<String, MemProtMdRecord>,
+    loc10_by_acc: HashMap<String, Loc10TsvRow>,
     ctx: &mut ResolveQuarantineCtx<'_>,
 ) -> QuarantineStageOutputs {
-    let (all_stems, tsv_covered_accs, raw_cands) =
-        merge_dedup_raw_candidates(sorting_rows, soluble_rows, memprotmd_by_acc, ctx.skipped);
+    let (all_stems, tsv_covered_accs, raw_cands) = merge_dedup_raw_candidates(
+        sorting_rows,
+        soluble_rows,
+        memprotmd_by_acc,
+        loc10_by_acc,
+        ctx.skipped,
+    );
     let sprot_map = batch_resolve_vault_clusters(&ctx.vaults.sprot_reader, &all_stems);
     let u30_map = batch_resolve_vault_clusters(&ctx.vaults.u30_reader, &all_stems);
 
@@ -1077,6 +1309,111 @@ enum DecodedOutcome {
     Skipped(DecodeSkip, Option<TransitiveClosureRecord>),
 }
 
+#[derive(Default)]
+struct V5SummaryAcc {
+    topology_crf_count: usize,
+    loc10_labeled_count: usize,
+    mem_assoc4_labeled_count: usize,
+    loc10_only_count: usize,
+    partial_gold_sp_tm_count: usize,
+    hard_negative_solenoid_count: usize,
+    pdb_beta_omp_count: usize,
+    loc10_acc: [ClassTierFoldAcc; loc10_bits::COUNT],
+    mem_assoc4_acc: [ClassTierFoldAcc; mem_assoc4_bits::COUNT],
+}
+
+impl V5SummaryAcc {
+    fn record(&mut self, prot: &AdmittedProtein, rec: &RawTopoRecord, fold: u8) {
+        let f_idx = usize::from(fold).min(4);
+        let flags = rec.v5_supervision_flags;
+        let has_crf = prot.origin != AdmitOrigin::Loc10Only;
+        if has_crf {
+            self.topology_crf_count += 1;
+        } else {
+            self.loc10_only_count += 1;
+        }
+        if (flags & v5_supervision_flags::IS_PARTIAL_GOLD_SP_TM) != 0 {
+            self.partial_gold_sp_tm_count += 1;
+        }
+        if (flags & v5_supervision_flags::IS_HARD_NEG_SOLENOID) != 0 {
+            self.hard_negative_solenoid_count += 1;
+        }
+        if prot.origin == AdmitOrigin::PdbBetaOmp {
+            self.pdb_beta_omp_count += 1;
+        }
+        if rec.loc10_mask != 0 {
+            self.loc10_labeled_count += 1;
+            let mut m = rec.loc10_mask & loc10_bits::VALID_MASK;
+            while m != 0 {
+                let bit = m.trailing_zeros() as usize;
+                let slot = &mut self.loc10_acc[bit];
+                slot.proteins += 1;
+                slot.clusters.insert(prot.cluster_key);
+                slot.per_fold_proteins[f_idx] += 1;
+                slot.per_fold_clusters[f_idx].insert(prot.cluster_key);
+                m &= m - 1;
+            }
+        }
+        if rec.mem_assoc4_mask != 0 {
+            self.mem_assoc4_labeled_count += 1;
+            let mut m = rec.mem_assoc4_mask & mem_assoc4_bits::VALID_MASK;
+            while m != 0 {
+                let bit = m.trailing_zeros() as usize;
+                let slot = &mut self.mem_assoc4_acc[bit];
+                slot.proteins += 1;
+                slot.clusters.insert(prot.cluster_key);
+                slot.per_fold_proteins[f_idx] += 1;
+                slot.per_fold_clusters[f_idx].insert(prot.cluster_key);
+                m &= m - 1;
+            }
+        }
+    }
+
+    fn into_summary(self) -> CleanV5Summary {
+        let mut loc10_counts = BTreeMap::new();
+        for (bit, name) in loc10_bits::NAMES.iter().enumerate() {
+            let acc = &self.loc10_acc[bit];
+            if acc.proteins > 0 {
+                loc10_counts.insert(
+                    (*name).to_owned(),
+                    ClassTierFoldCounts {
+                        proteins: acc.proteins,
+                        unique_clusters: acc.clusters.len(),
+                        per_fold_proteins: acc.per_fold_proteins,
+                        per_fold_clusters: std::array::from_fn(|f| acc.per_fold_clusters[f].len()),
+                    },
+                );
+            }
+        }
+        let mut mem_assoc4_counts = BTreeMap::new();
+        for (bit, name) in mem_assoc4_bits::NAMES.iter().enumerate() {
+            let acc = &self.mem_assoc4_acc[bit];
+            if acc.proteins > 0 {
+                mem_assoc4_counts.insert(
+                    (*name).to_owned(),
+                    ClassTierFoldCounts {
+                        proteins: acc.proteins,
+                        unique_clusters: acc.clusters.len(),
+                        per_fold_proteins: acc.per_fold_proteins,
+                        per_fold_clusters: std::array::from_fn(|f| acc.per_fold_clusters[f].len()),
+                    },
+                );
+            }
+        }
+        CleanV5Summary {
+            topology_crf_count: self.topology_crf_count,
+            loc10_labeled_count: self.loc10_labeled_count,
+            mem_assoc4_labeled_count: self.mem_assoc4_labeled_count,
+            loc10_only_count: self.loc10_only_count,
+            partial_gold_sp_tm_count: self.partial_gold_sp_tm_count,
+            hard_negative_solenoid_count: self.hard_negative_solenoid_count,
+            pdb_beta_omp_count: self.pdb_beta_omp_count,
+            loc10_counts,
+            mem_assoc4_counts,
+        }
+    }
+}
+
 struct ShardStagingCtx<'a> {
     u30_reader: &'a VaultReader<LocalMmapStorage>,
     quarantine: &'a QuarantineIndex,
@@ -1085,6 +1422,7 @@ struct ShardStagingCtx<'a> {
     manifest: &'a mut TopoTrainManifest,
     coverage: &'a mut ModalityCoverageSummary,
     v4_prov: &'a mut CleanV4ProvenanceSummary,
+    v5_acc: &'a mut V5SummaryAcc,
     all_clusters: &'a mut HashSet<CanonicalClusterKey>,
     ctf_acc: &'a mut HashMap<(TopoProteinClass, LabelSourceTier), ClassTierFoldAcc>,
 }
@@ -1117,15 +1455,7 @@ fn extract_and_stage_shards(
         for (local_i, item) in batch_items.into_iter().enumerate() {
             let prot = &admitted[batch_start + local_i];
             let fold = fold_ids[batch_start + local_i];
-            record_coverage_and_counts(
-                prot,
-                &item,
-                fold,
-                ctx.coverage,
-                ctx.v4_prov,
-                ctx.all_clusters,
-                ctx.ctf_acc,
-            );
+            record_coverage_and_counts(prot, &item, fold, ctx);
 
             if builder.num_records() > 0 && builder.estimated_bytes() >= ctx.cfg.max_shard_bytes {
                 let (tmp_path, final_name) = ctx.staging.register_shard(shard_idx);
@@ -1176,7 +1506,7 @@ fn build_extracted_item(
         .map(|i| {
             let has_msa = msa.has_msa_col[i];
             let has_3d = prot.has_3d_col[i];
-            if shard_format == PvtshdFormatVersion::V3 {
+            if shard_format.packs_state_3di() {
                 col_flags::pack_v3(has_msa, has_3d, prot.states_3di.get(i).copied())
             } else {
                 let mut f = 0u8;
@@ -1217,7 +1547,10 @@ fn build_extracted_item(
         slab_source: prot.slab_source as u8,
         cluster_source: prot.cluster_key.source_kind() as u8,
         lineage_tax6: prot.lineage_tax6 as u8,
-        reserved: [0u8; 8],
+        loc10_mask: prot.loc10_mask,
+        mem_assoc4_mask: prot.mem_assoc4_mask,
+        v5_supervision_flags: prot.v5_supervision_flags,
+        reserved_v4: [0u8; 4],
     };
 
     ExtractedProteinItem {
@@ -1275,53 +1608,55 @@ fn record_coverage_and_counts(
     prot: &AdmittedProtein,
     item: &ExtractedProteinItem,
     fold: u8,
-    coverage: &mut ModalityCoverageSummary,
-    v4_prov: &mut CleanV4ProvenanceSummary,
-    all_clusters: &mut HashSet<CanonicalClusterKey>,
-    ctf_acc: &mut HashMap<(TopoProteinClass, LabelSourceTier), ClassTierFoldAcc>,
+    ctx: &mut ShardStagingCtx<'_>,
 ) {
     let rec = &item.record;
-    coverage.total_proteins += 1;
-    coverage.total_residues += u64::from(rec.seq_len);
-    all_clusters.insert(prot.cluster_key);
-    record_v4_provenance(prot, item, v4_prov);
+    ctx.coverage.total_proteins += 1;
+    ctx.coverage.total_residues += u64::from(rec.seq_len);
+    ctx.all_clusters.insert(prot.cluster_key);
+    record_v4_provenance(prot, item, ctx.v4_prov);
+    ctx.v5_acc.record(prot, rec, fold);
 
     let f = rec.presence_flags;
     if (f & presence_flags::HAS_MSA_PROFILE) != 0 {
-        coverage.with_msa_profile += 1;
+        ctx.coverage.with_msa_profile += 1;
     }
     if (f & presence_flags::HAS_3D_FEATURES) != 0 {
-        coverage.with_afdb_3d_features += 1;
+        ctx.coverage.with_afdb_3d_features += 1;
         match prot.afdb_slab_class {
-            MembraneSlabClass::AlphaTm => coverage.afdb_slab_alpha_features += 1,
-            MembraneSlabClass::BetaOmp => coverage.afdb_slab_beta_features += 1,
+            MembraneSlabClass::AlphaTm => ctx.coverage.afdb_slab_alpha_features += 1,
+            MembraneSlabClass::BetaOmp => ctx.coverage.afdb_slab_beta_features += 1,
             MembraneSlabClass::Soluble => {}
         }
     }
     match prot.origin {
-        AdmitOrigin::DirectP3dBetaOmp => coverage.p3d_direct_beta_omp_admitted += 1,
-        AdmitOrigin::RescuedNoFtTmBetaOmp => coverage.beta_omp_rescued_from_no_ft_tm += 1,
-        AdmitOrigin::SwissProtTsv | AdmitOrigin::MemProtMd => {}
+        AdmitOrigin::DirectP3dBetaOmp => ctx.coverage.p3d_direct_beta_omp_admitted += 1,
+        AdmitOrigin::RescuedNoFtTmBetaOmp => ctx.coverage.beta_omp_rescued_from_no_ft_tm += 1,
+        AdmitOrigin::SwissProtTsv
+        | AdmitOrigin::MemProtMd
+        | AdmitOrigin::Loc10Only
+        | AdmitOrigin::PartialGoldSpTm
+        | AdmitOrigin::PdbBetaOmp => {}
     }
     if (f & presence_flags::HAS_GOLD269_CLEAVAGE) != 0 {
-        coverage.gold269_cleavage += 1;
+        ctx.coverage.gold269_cleavage += 1;
     }
     if (f & presence_flags::HAS_ALPHA_TM) != 0 && (f & presence_flags::HAS_SEC_SPI) != 0 {
-        coverage.dual_sp_alpha_tm += 1;
+        ctx.coverage.dual_sp_alpha_tm += 1;
     }
     if (f & presence_flags::HAS_BETA_OMP) != 0 && (f & presence_flags::HAS_SEC_SPI) != 0 {
-        coverage.dual_sp_beta_omp += 1;
+        ctx.coverage.dual_sp_beta_omp += 1;
     }
     if (f & presence_flags::HAS_ALPHA_TM) != 0
         && (f & (presence_flags::HAS_MTP | presence_flags::HAS_CTP)) != 0
     {
-        coverage.dual_transit_alpha_tm += 1;
+        ctx.coverage.dual_transit_alpha_tm += 1;
     }
     if (f & (presence_flags::HAS_ALPHA_TM | presence_flags::HAS_BETA_OMP)) != 0 {
         if (f & presence_flags::HAS_ORIENTED_TOPO_DOM) != 0 {
-            coverage.oriented_topo_dom += 1;
+            ctx.coverage.oriented_topo_dom += 1;
         } else {
-            coverage.unoriented_tm += 1;
+            ctx.coverage.unoriented_tm += 1;
         }
     }
     if (f
@@ -1333,32 +1668,35 @@ fn record_coverage_and_counts(
         != 0
     {
         if (f & presence_flags::HAS_EXACT_CLEAVAGE) != 0 {
-            coverage.exact_cleavage += 1;
+            ctx.coverage.exact_cleavage += 1;
         } else {
-            coverage.unknown_cleavage += 1;
+            ctx.coverage.unknown_cleavage += 1;
         }
     }
     if prot.meta_flags.has(AdmittedMetaFlags::ADJACENT_TM_JUNCTION) {
-        coverage.adjacent_tm_junction_proteins += 1;
+        ctx.coverage.adjacent_tm_junction_proteins += 1;
     }
     if (f & presence_flags::HAS_INTRAMEM) != 0 {
-        coverage.intramem_proteins += 1;
+        ctx.coverage.intramem_proteins += 1;
     }
     if prot
         .meta_flags
         .has(AdmittedMetaFlags::N_TERM_SORTING_MARGINALIZED)
     {
-        coverage.n_term_sorting_marginalized += 1;
+        ctx.coverage.n_term_sorting_marginalized += 1;
     }
 
-    let entry = ctf_acc
-        .entry((prot.primary_class, prot.label_tier))
-        .or_default();
-    entry.proteins += 1;
-    entry.clusters.insert(prot.cluster_key);
-    let f_idx = usize::from(fold).min(4);
-    entry.per_fold_proteins[f_idx] += 1;
-    entry.per_fold_clusters[f_idx].insert(prot.cluster_key);
+    if prot.origin != AdmitOrigin::Loc10Only {
+        let entry = ctx
+            .ctf_acc
+            .entry((prot.primary_class, prot.label_tier))
+            .or_default();
+        entry.proteins += 1;
+        entry.clusters.insert(prot.cluster_key);
+        let f_idx = usize::from(fold).min(4);
+        entry.per_fold_proteins[f_idx] += 1;
+        entry.per_fold_clusters[f_idx].insert(prot.cluster_key);
+    }
 }
 
 fn finalize_class_tier_counts(

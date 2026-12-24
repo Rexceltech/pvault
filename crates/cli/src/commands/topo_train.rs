@@ -28,6 +28,9 @@ pub(crate) fn cmd_extract_topo_train(args: &ExtractTopoTrainArgs) -> anyhow::Res
         extra_soluble_tsvs: &args.extra_soluble_tsv,
         memprotmd_tsvs: &args.memprotmd_tsv,
         nag_anchors_tsvs: &args.nag_anchors_tsv,
+        loc10_tsvs: &args.loc10_tsv,
+        pfam_vault: args.pfam_vault.as_deref(),
+        pfam_clans_tsv_gz: args.pfam_clans.as_deref(),
         exclude_tsvs: &args.exclude_tsv,
         exclude_fastas: &args.exclude_fasta,
         out_dir: &args.out_dir,
@@ -110,12 +113,14 @@ fn print_topo_extract_summary(manifest: &TopoTrainManifest, args: &ExtractTopoTr
     );
     if let Some(ref cf) = manifest.cross_fold_verification {
         println!(
-            "  Cross-Fold Verified: sw_pairs={} dup_hash={} shared_u30={} shared_sprot={} (sw_edges_added={}, exhaustive={})",
+            "  Cross-Fold Verified: sw_pairs={} nterm_pairs={} dup_hash={} shared_u30={} shared_sprot={} (sw_edges={}, nterm_edges={}, verified={})",
             cf.cross_fold_pairs_30pct,
+            cf.cross_fold_nterm_pairs_30pct,
             cf.cross_fold_dup_seq_hash,
             cf.cross_fold_shared_u30,
             cf.cross_fold_shared_sprot,
             cf.pairwise_sw_edges_added,
+            cf.nterm_sw_edges_added,
             cf.exhaustive_sw_verified
         );
     }
@@ -128,6 +133,18 @@ fn print_topo_extract_summary(manifest: &TopoTrainManifest, args: &ExtractTopoTr
             prov.memprotmd_nag_oriented_count,
             prov.hard_negative_globular_count,
             prov.state_3di_covered_residues
+        );
+    }
+    if let Some(ref v5) = manifest.clean_v5_summary {
+        println!(
+            "  Clean v5 Summary:    TopoCRF={} | LOC10={} (LOC10-only={}) | MemAssoc4={} | PartialSP+TM={} | HardNegSolenoid={} | PdbBetaOMP={}",
+            v5.topology_crf_count,
+            v5.loc10_labeled_count,
+            v5.loc10_only_count,
+            v5.mem_assoc4_labeled_count,
+            v5.partial_gold_sp_tm_count,
+            v5.hard_negative_solenoid_count,
+            v5.pdb_beta_omp_count
         );
     }
     println!(

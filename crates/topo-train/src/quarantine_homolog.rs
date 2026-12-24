@@ -28,6 +28,8 @@ const FULL_MIN_ALN_LEN: u32 = 40;
 const FULL_MIN_PCT_ID: usize = 30;
 const NTERM_WINDOW_AA: usize = 70;
 const NTERM_MIN_ALN_LEN: u32 = 15;
+/// Anti-snowballing N-terminal `70 aa` CV alignment length floor (`INV-TOPO-V5-NTERM-HOMOLOGY-CV-2`).
+pub(crate) const NTERM_CV_MIN_ALN_LEN: u32 = 20;
 const NTERM_MIN_PCT_ID: usize = 30;
 /// Standard `MMseqs2` / BLASTP / `GraphPart` homology-partitioning E-value ceiling (`E <= 1e-3`).
 const AXIS5_MAX_EVALUE: f64 = 1.0e-3;
@@ -268,6 +270,138 @@ fn visit_murphy10_6mers(seq: &[Residue], shape: [usize; 6], emit: &mut dyn FnMut
     }
     for pos in 0..=(seq.len() - span) {
         if let Some(key) = murphy10_6mer_key_at(seq, pos, shape) {
+            emit(pos, key);
+        }
+    }
+}
+
+#[inline]
+const fn is_hydrophobic_run_residue(res: Residue) -> bool {
+    matches!(
+        res,
+        Residue::L | Residue::I | Residue::V | Residue::A | Residue::F | Residue::M
+    )
+}
+
+/// High-complexity non-hydrophobic-run 4-mer seed filter for N-terminal `70 aa` CV partitioning
+/// (`INV-TOPO-V5-NTERM-HOMOLOGY-CV-2`): rejects homopolymers and `{L,I,V,A,F,M}`-only seeds.
+#[inline]
+fn hc_nterm_4mer_key_at(seq: &[Residue], pos: usize, shape: [usize; 4]) -> Option<usize> {
+    if pos + shape[3] >= seq.len() {
+        return None;
+    }
+    let (r0, r1, r2, r3) = (
+        seq[pos + shape[0]],
+        seq[pos + shape[1]],
+        seq[pos + shape[2]],
+        seq[pos + shape[3]],
+    );
+    if is_hydrophobic_run_residue(r0)
+        && is_hydrophobic_run_residue(r1)
+        && is_hydrophobic_run_residue(r2)
+        && is_hydrophobic_run_residue(r3)
+    {
+        return None;
+    }
+    let (a, b, c, d) = (
+        canonical_aa20(r0)?,
+        canonical_aa20(r1)?,
+        canonical_aa20(r2)?,
+        canonical_aa20(r3)?,
+    );
+    if a == b && b == c && c == d {
+        return None;
+    }
+    Some(((a * 20 + b) * 20 + c) * 20 + d)
+}
+
+#[inline]
+fn visit_hc_nterm_4mers(seq: &[Residue], shape: [usize; 4], emit: &mut dyn FnMut(usize, usize)) {
+    let span = shape[3] + 1;
+    if seq.len() < span {
+        return;
+    }
+    for pos in 0..=(seq.len() - span) {
+        if let Some(key) = hc_nterm_4mer_key_at(seq, pos, shape) {
+            emit(pos, key);
+        }
+    }
+}
+
+/// High-complexity non-hydrophobic-run 3-mer seed filter for N-terminal `70 aa` CV partitioning
+/// (`INV-TOPO-V5-NTERM-HOMOLOGY-CV-2`): rejects homopolymers and `{L,I,V,A,F,M}`-only seeds.
+#[inline]
+fn hc_nterm_3mer_key_at(seq: &[Residue], pos: usize, shape: [usize; 3]) -> Option<usize> {
+    if pos + shape[2] >= seq.len() {
+        return None;
+    }
+    let (r0, r1, r2) = (
+        seq[pos + shape[0]],
+        seq[pos + shape[1]],
+        seq[pos + shape[2]],
+    );
+    if is_hydrophobic_run_residue(r0)
+        && is_hydrophobic_run_residue(r1)
+        && is_hydrophobic_run_residue(r2)
+    {
+        return None;
+    }
+    let (a, b, c) = (
+        canonical_aa20(r0)?,
+        canonical_aa20(r1)?,
+        canonical_aa20(r2)?,
+    );
+    if a == b && b == c {
+        return None;
+    }
+    Some((a * 20 + b) * 20 + c)
+}
+
+#[inline]
+fn visit_hc_nterm_3mers(seq: &[Residue], shape: [usize; 3], emit: &mut dyn FnMut(usize, usize)) {
+    let span = shape[2] + 1;
+    if seq.len() < span {
+        return;
+    }
+    for pos in 0..=(seq.len() - span) {
+        if let Some(key) = hc_nterm_3mer_key_at(seq, pos, shape) {
+            emit(pos, key);
+        }
+    }
+}
+
+/// High-complexity Murphy-10 6-mer filter rejecting pure aliphatic/Ala `{L,V,I,M,A}` runs
+/// to prevent TM-helix bucket saturation during near-linear `N ≈ 45k` CV graph construction.
+#[inline]
+fn hc_murphy10_6mer_key_at(seq: &[Residue], pos: usize, shape: [usize; 6]) -> Option<usize> {
+    if pos + shape[5] >= seq.len() {
+        return None;
+    }
+    let (c0, c1, c2, c3, c4, c5) = (
+        murphy10_code(seq[pos + shape[0]])?,
+        murphy10_code(seq[pos + shape[1]])?,
+        murphy10_code(seq[pos + shape[2]])?,
+        murphy10_code(seq[pos + shape[3]])?,
+        murphy10_code(seq[pos + shape[4]])?,
+        murphy10_code(seq[pos + shape[5]])?,
+    );
+    if c0 == c1 && c1 == c2 && c2 == c3 && c3 == c4 && c4 == c5 {
+        return None;
+    }
+    if [c0, c1, c2, c3, c4, c5].iter().all(|&c| c == 0 || c == 2) {
+        return None;
+    }
+    Some(((((c0 * 10 + c1) * 10 + c2) * 10 + c3) * 10 + c4) * 10 + c5)
+}
+
+#[inline]
+fn visit_hc_murphy10_6mers(seq: &[Residue], shape: [usize; 6], emit: &mut dyn FnMut(usize, usize)) {
+    let span = shape[5] + 1;
+    if seq.len() < span {
+        return;
+    }
+    for pos in 0..=(seq.len() - span) {
+        if let Some(key) = hc_murphy10_6mer_key_at(seq, pos, shape) {
             emit(pos, key);
         }
     }
@@ -616,6 +750,51 @@ fn eval_full_chain_sw(
     }
 }
 
+/// Evaluates the gated anti-snowballing N-terminal `70 aa` CV local SW predicate
+/// (`INV-TOPO-V5-NTERM-HOMOLOGY-CV-2`: `E <= 1e-3`, `aln_len >= 20`, `pct_id >= 30%`,
+/// and non-hydrophobic complexity `>= max(6, aln_len / 4)` on both aligned segments so
+/// convergent `{L,I,V,A,F,M}` hydrophobic SP h-regions never percolate through transitive DSU).
+#[inline]
+fn eval_nterm_cv_sw(
+    q_n: &[Residue],
+    t_n: &[Residue],
+    spec: SeqLocalCentroidSpec<'_>,
+    aligner: &mut AlignerScratch,
+) -> Option<(i32, u32, u16)> {
+    let min_n = q_n.len().min(t_n.len());
+    if min_n < NTERM_CV_MIN_ALN_LEN as usize {
+        return None;
+    }
+    let hit = align_query_local_sw_centroid(q_n, t_n, spec, aligner)?;
+    let aln = hit.alignment?;
+    let aln_len = aln.aln_len.get();
+    let matches = usize::from(aln.matches_1d);
+    if aln_len < NTERM_CV_MIN_ALN_LEN || matches * 100 < NTERM_MIN_PCT_ID * (aln_len as usize) {
+        return None;
+    }
+    let q_s = usize::from(aln.query_span.start().get()).saturating_sub(1);
+    let q_e = usize::from(aln.query_span.end().get()).min(q_n.len());
+    let t_s = usize::from(aln.target_span.start().get()).saturating_sub(1);
+    let t_e = usize::from(aln.target_span.end().get()).min(t_n.len());
+    let q_non_hydro = q_n
+        .get(q_s..q_e)
+        .unwrap_or(&[])
+        .iter()
+        .filter(|&&r| !is_hydrophobic_run_residue(r))
+        .count();
+    let t_non_hydro = t_n
+        .get(t_s..t_e)
+        .unwrap_or(&[])
+        .iter()
+        .filter(|&&r| !is_hydrophobic_run_residue(r))
+        .count();
+    let min_non_hydro = 6usize.max((aln_len as usize) / 4);
+    if q_non_hydro < min_non_hydro || t_non_hydro < min_non_hydro {
+        return None;
+    }
+    Some((hit.score, aln_len, aln.matches_1d))
+}
+
 /// Evaluates the exact non-SEG N-terminal `70 aa` local SW predicate (`aln_len >= 15`,
 /// `pct_id >= 30%` over both aligned length and shorter N-term prefix, `score >= min_score`).
 #[inline]
@@ -644,7 +823,7 @@ fn eval_nterm_sw(
 }
 
 /// Database statistics feeding canonical symmetric Karlin–Altschul `E <= 1e-3` pairwise CV checks.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct PairwiseSwDbStats {
     pub total_residues: u64,
     pub total_nterm_residues: u64,
@@ -757,6 +936,538 @@ impl<'a> HoistedPairwiseQuery<'a> {
     }
 }
 
+/// Edge kind discovered by [`PairwiseCvHomologIndex::find_matches_after`].
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum PairwiseCvEdgeKind {
+    FullChain = 1,
+    GatedNterm = 2,
+}
+
+/// Flat 1D CSR multi-seed inverted index powering near-linear `N ≈ 35k–45k` self-homology
+/// graph construction & cross-fold zero-leakage verification (`INV-TOPO-V5-NTERM-HOMOLOGY-CV-2`).
+///
+/// Sequences are stored in canonical order `0..N` (`(seq.len(), seq_hash64, accession)`), so every
+/// CSR bucket is monotonically sorted by `canon_pos` and queries only inspect upper-triangular
+/// targets `pos_j > pos_i` via `partition_point`. N-terminal `70 aa` seeding strictly forbids raw
+/// unmasked `k=5` edges and enforces high-complexity non-hydrophobic-run seeds + diagonal-consistent
+/// `BLOSUM62 (-11/-1)` local SW `E <= 1e-3` AND `>= 30%`-ID over `>= 20 aa` aligned.
+#[derive(Clone, Debug, Default)]
+pub struct PairwiseCvHomologIndex {
+    seq_offsets: Vec<u32>,
+    seq_residues: Vec<Residue>,
+    nterm_offsets: Vec<u32>,
+    nterm_residues: Vec<Residue>,
+    db_stats: PairwiseSwDbStats,
+    exact_4mer: [SeedCsrTable; 4],
+    murphy10_6mer: [SeedCsrTable; 2],
+    nterm_hc_4mer: [SeedCsrTable; 4],
+    nterm_hc_3mer: [SeedCsrTable; 4],
+}
+
+impl PairwiseCvHomologIndex {
+    /// Builds all 14 flat 1D CSR seed tables over canonically ordered 21-letter sequences.
+    pub fn build(canon_seqs_in_order: &[&[Residue]]) -> Result<Self> {
+        let num_seqs = canon_seqs_in_order.len();
+        if num_seqs == 0 {
+            return Ok(Self::default());
+        }
+        let db_stats = PairwiseSwDbStats::from_sequences(canon_seqs_in_order);
+        let total_res_usize: usize = canon_seqs_in_order.iter().map(|s| s.len()).sum();
+        let mut seq_offsets = Vec::with_capacity(num_seqs + 1);
+        seq_offsets.push(0u32);
+        let mut seq_residues = Vec::with_capacity(total_res_usize);
+        let mut nterm_offsets = Vec::with_capacity(num_seqs + 1);
+        nterm_offsets.push(0u32);
+        let mut nterm_residues = Vec::with_capacity(num_seqs.saturating_mul(NTERM_WINDOW_AA));
+
+        for &s in canon_seqs_in_order {
+            seq_residues.extend_from_slice(s);
+            let end_u32 = u32::try_from(seq_residues.len()).map_err(|_| {
+                anyhow::anyhow!("PairwiseCvHomologIndex seq arena exceeds u32::MAX")
+            })?;
+            seq_offsets.push(end_u32);
+
+            let n_len = s.len().min(NTERM_WINDOW_AA);
+            nterm_residues.extend_from_slice(&s[..n_len]);
+            let n_end_u32 = u32::try_from(nterm_residues.len()).map_err(|_| {
+                anyhow::anyhow!("PairwiseCvHomologIndex nterm arena exceeds u32::MAX")
+            })?;
+            nterm_offsets.push(n_end_u32);
+        }
+
+        let mut exact_4mer: [SeedCsrTable; 4] = Default::default();
+        for (idx, shape) in SHAPE_4_EXACT.iter().enumerate() {
+            exact_4mer[idx] = SeedCsrTable::build(
+                EXACT_4MER_BUCKETS,
+                &seq_offsets,
+                &seq_residues,
+                None,
+                |seq, emit| visit_exact_4mers(seq, *shape, emit),
+            )?;
+        }
+
+        let mut murphy10_6mer: [SeedCsrTable; 2] = Default::default();
+        for (idx, shape) in SHAPE_6_MURPHY10.iter().enumerate() {
+            murphy10_6mer[idx] = SeedCsrTable::build(
+                MURPHY10_6MER_BUCKETS,
+                &seq_offsets,
+                &seq_residues,
+                None,
+                |seq, emit| visit_hc_murphy10_6mers(seq, *shape, emit),
+            )?;
+        }
+
+        let mut nterm_hc_4mer: [SeedCsrTable; 4] = Default::default();
+        for (idx, shape) in SHAPE_4_EXACT.iter().enumerate() {
+            nterm_hc_4mer[idx] = SeedCsrTable::build(
+                EXACT_4MER_BUCKETS,
+                &nterm_offsets,
+                &nterm_residues,
+                None,
+                |seq, emit| visit_hc_nterm_4mers(seq, *shape, emit),
+            )?;
+        }
+
+        let mut nterm_hc_3mer: [SeedCsrTable; 4] = Default::default();
+        for (idx, shape) in SHAPE_3_NTERM.iter().enumerate() {
+            nterm_hc_3mer[idx] = SeedCsrTable::build(
+                EXACT_3MER_BUCKETS,
+                &nterm_offsets,
+                &nterm_residues,
+                None,
+                |seq, emit| visit_hc_nterm_3mers(seq, *shape, emit),
+            )?;
+        }
+
+        Ok(Self {
+            seq_offsets,
+            seq_residues,
+            nterm_offsets,
+            nterm_residues,
+            db_stats,
+            exact_4mer,
+            murphy10_6mer,
+            nterm_hc_4mer,
+            nterm_hc_3mer,
+        })
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn num_seqs(&self) -> usize {
+        self.seq_offsets.len().saturating_sub(1)
+    }
+
+    #[inline]
+    fn seq_at(&self, pos: usize) -> &[Residue] {
+        let s = self.seq_offsets[pos] as usize;
+        let e = self.seq_offsets[pos + 1] as usize;
+        &self.seq_residues[s..e]
+    }
+
+    #[inline]
+    fn nterm_at(&self, pos: usize) -> &[Residue] {
+        let s = self.nterm_offsets[pos] as usize;
+        let e = self.nterm_offsets[pos + 1] as usize;
+        &self.nterm_residues[s..e]
+    }
+
+    /// Finds all upper-triangular (`pos_j > pos_i`) full-chain (`>= 40 aa`, `>= 30%`-ID,
+    /// `E <= 1e-3`) and anti-snowballing gated N-term `70 aa` (`>= 20 aa`, `>= 30%`-ID,
+    /// `E <= 1e-3`) homology matches for `pos_i`, skipping any target for which `skip_target(pos_j)`
+    /// returns `true`.
+    pub fn find_matches_after<F>(
+        &self,
+        pos_i: usize,
+        mut skip_target: F,
+        scratch: &mut LocalHomologScratch,
+        out_edges: &mut Vec<(usize, PairwiseCvEdgeKind)>,
+    ) where
+        F: FnMut(usize) -> bool,
+    {
+        out_edges.clear();
+        let n = self.num_seqs();
+        if n < 2 || pos_i + 1 >= n {
+            return;
+        }
+        let query = self.seq_at(pos_i);
+        let q_n = self.nterm_at(pos_i);
+        let epoch = scratch.begin_query(n);
+
+        // 1. Full-chain indexed shortlist + SIMD SW verification.
+        if query.len() >= FULL_MIN_ALN_LEN as usize {
+            let min_score = full_chain_min_sw_score(
+                query.len(),
+                self.db_stats.total_residues,
+                self.db_stats.num_seqs,
+            );
+            self.collect_cv_full_shortlist(
+                pos_i,
+                query,
+                epoch,
+                min_score,
+                &mut skip_target,
+                scratch,
+            );
+            self.verify_cv_full_shortlist(query, min_score, scratch, out_edges);
+        }
+
+        // 2. Anti-snowballing gated N-term 70-aa indexed shortlist + SIMD SW verification.
+        if q_n.len() >= NTERM_CV_MIN_ALN_LEN as usize {
+            let nterm_min = nterm_min_sw_score(
+                q_n.len(),
+                self.db_stats.total_nterm_residues,
+                self.db_stats.num_seqs,
+            );
+            let nterm_epoch = scratch.next_gen();
+            // Mark targets already matched via full-chain so we never double-emit an edge.
+            for &(pos_j, _) in out_edges.iter() {
+                scratch.diag_state[pos_j].sw_checked_gen = nterm_epoch;
+            }
+            self.collect_cv_nterm_shortlist(
+                pos_i,
+                q_n,
+                nterm_epoch,
+                nterm_min,
+                &mut skip_target,
+                scratch,
+            );
+            self.verify_cv_nterm_shortlist(q_n, nterm_min, scratch, out_edges);
+        }
+    }
+
+    fn process_cv_bucket<F>(
+        &self,
+        ctx: &CvBucketScanCtx<'_>,
+        bucket: &[u64],
+        q_pos: usize,
+        skip_target: &mut F,
+        scratch: &mut LocalHomologScratch,
+    ) where
+        F: FnMut(usize) -> bool,
+    {
+        if bucket.is_empty() {
+            return;
+        }
+        let min_key = ((ctx.pos_i as u64) + 1) << 32;
+        let start = bucket.partition_point(|&p| p < min_key);
+        if start >= bucket.len() {
+            return;
+        }
+        let (Ok(q_pos_i32), Ok(q_pos_u32)) = (i32::try_from(q_pos), u32::try_from(q_pos)) else {
+            return;
+        };
+        let policy = ctx.policy;
+        let max_diag_delta = policy.diag_band.unsigned_abs();
+
+        for &posting in &bucket[start..] {
+            let (pos_j, t_pos) = unpack_posting(posting);
+            if skip_target(pos_j) {
+                continue;
+            }
+            let slot = &mut scratch.diag_state[pos_j];
+            if slot.sw_checked_gen == ctx.epoch {
+                continue;
+            }
+            let Ok(t_pos_i32) = i32::try_from(t_pos) else {
+                continue;
+            };
+            let diag = t_pos_i32.saturating_sub(q_pos_i32);
+            let is_sep_multi =
+                slot.record_hit(ctx.epoch, diag, q_pos_u32, max_diag_delta, policy.min_sep);
+
+            let (min_ungapped, min_matches) = if is_sep_multi {
+                (policy.multi_ungapped_floor, policy.multi_min_matches)
+            } else if policy.allow_single_hit {
+                (policy.single_ungapped_floor, policy.single_min_matches)
+            } else {
+                continue;
+            };
+
+            let target = if policy.nterm_mode {
+                self.nterm_at(pos_j)
+            } else {
+                self.seq_at(pos_j)
+            };
+            if !is_sep_multi
+                && policy.single_hit_require_5th_match
+                && (q_pos + 4 >= ctx.query.len()
+                    || t_pos + 4 >= target.len()
+                    || ctx.query[q_pos + 4] != target[t_pos + 4])
+            {
+                continue;
+            }
+            let (ug_score, ug_matches, ug_len) =
+                ungapped_blosum62_xdrop(ctx.query, target, q_pos, t_pos);
+            if ug_score >= min_ungapped && ug_matches >= min_matches && ug_matches * 4 >= ug_len {
+                slot.sw_checked_gen = ctx.epoch;
+                if let Ok(j_u32) = u32::try_from(pos_j) {
+                    if policy.nterm_mode {
+                        scratch.shortlist_nterm.push((ug_score, j_u32));
+                    } else {
+                        scratch.shortlist_full.push((ug_score, j_u32));
+                    }
+                }
+            }
+        }
+    }
+
+    fn collect_cv_full_shortlist<F>(
+        &self,
+        pos_i: usize,
+        query: &[Residue],
+        epoch: u32,
+        min_sw_score: i32,
+        skip_target: &mut F,
+        scratch: &mut LocalHomologScratch,
+    ) where
+        F: FnMut(usize) -> bool,
+    {
+        let large_db = self.num_seqs() >= 1_000;
+        let single_floor = if large_db {
+            (min_sw_score * 46 / 100).clamp(UNGAPPED_SCORE_EXACT4_SINGLE, 48)
+        } else {
+            (min_sw_score * 38 / 100).clamp(UNGAPPED_SCORE_EXACT4_SINGLE, 42)
+        };
+        let multi_floor = if large_db {
+            (min_sw_score * 38 / 100).clamp(UNGAPPED_SCORE_MULTI_HIT, 40)
+        } else {
+            (min_sw_score * 30 / 100).clamp(UNGAPPED_SCORE_MULTI_HIT, 32)
+        };
+        let exact4_contig = SeedScanPolicy {
+            diag_band: FULL_DIAG_BAND_AA,
+            min_sep: FULL_EXACT4_MIN_SEP_AA,
+            single_ungapped_floor: single_floor,
+            multi_ungapped_floor: multi_floor,
+            single_min_matches: if large_db { 5 } else { 4 },
+            multi_min_matches: 4,
+            allow_single_hit: true,
+            single_hit_require_5th_match: large_db,
+            nterm_mode: false,
+        };
+        let exact4_spaced = SeedScanPolicy {
+            allow_single_hit: !large_db,
+            single_hit_require_5th_match: false,
+            single_min_matches: 4,
+            ..exact4_contig
+        };
+        let murphy6 = SeedScanPolicy {
+            min_sep: FULL_MURPHY6_MIN_SEP_AA,
+            single_min_matches: 6,
+            allow_single_hit: false,
+            single_hit_require_5th_match: false,
+            ..exact4_contig
+        };
+        let ctx_contig = CvBucketScanCtx {
+            pos_i,
+            query,
+            epoch,
+            policy: &exact4_contig,
+        };
+        let ctx_spaced = CvBucketScanCtx {
+            pos_i,
+            query,
+            epoch,
+            policy: &exact4_spaced,
+        };
+        let ctx_murphy = CvBucketScanCtx {
+            pos_i,
+            query,
+            epoch,
+            policy: &murphy6,
+        };
+
+        for q_pos in 0..query.len() {
+            for (idx, &shape) in SHAPE_4_EXACT.iter().enumerate() {
+                if let Some(key) = exact_4mer_key_at(query, q_pos, shape) {
+                    let ctx = if idx == 0 { &ctx_contig } else { &ctx_spaced };
+                    self.process_cv_bucket(
+                        ctx,
+                        self.exact_4mer[idx].bucket(key),
+                        q_pos,
+                        skip_target,
+                        scratch,
+                    );
+                }
+            }
+            for (idx, &shape) in SHAPE_6_MURPHY10.iter().enumerate() {
+                if let Some(key) = hc_murphy10_6mer_key_at(query, q_pos, shape) {
+                    self.process_cv_bucket(
+                        &ctx_murphy,
+                        self.murphy10_6mer[idx].bucket(key),
+                        q_pos,
+                        skip_target,
+                        scratch,
+                    );
+                }
+            }
+        }
+    }
+
+    fn collect_cv_nterm_shortlist<F>(
+        &self,
+        pos_i: usize,
+        q_n: &[Residue],
+        epoch: u32,
+        min_sw_score: i32,
+        skip_target: &mut F,
+        scratch: &mut LocalHomologScratch,
+    ) where
+        F: FnMut(usize) -> bool,
+    {
+        let large_db = self.num_seqs() >= 1_000;
+        let single_floor = if large_db {
+            (min_sw_score * 46 / 100).clamp(UNGAPPED_SCORE_NTERM_SINGLE, 42)
+        } else {
+            (min_sw_score * 38 / 100).clamp(UNGAPPED_SCORE_NTERM_SINGLE, 34)
+        };
+        let multi_floor = if large_db {
+            (min_sw_score * 38 / 100).clamp(UNGAPPED_SCORE_NTERM_MULTI, 36)
+        } else {
+            (min_sw_score * 32 / 100).clamp(UNGAPPED_SCORE_NTERM_MULTI, 28)
+        };
+        let hc3_multi = SeedScanPolicy {
+            diag_band: NTERM_DIAG_BAND_AA,
+            min_sep: NTERM_MIN_MULTI_HIT_SEP_AA,
+            single_ungapped_floor: single_floor,
+            multi_ungapped_floor: multi_floor,
+            single_min_matches: 4,
+            multi_min_matches: 4,
+            allow_single_hit: false,
+            single_hit_require_5th_match: false,
+            nterm_mode: true,
+        };
+        let hc4_policy = SeedScanPolicy {
+            single_min_matches: if large_db { 5 } else { 4 },
+            allow_single_hit: true,
+            single_hit_require_5th_match: large_db,
+            ..hc3_multi
+        };
+        let hc4_spaced = SeedScanPolicy {
+            allow_single_hit: !large_db,
+            single_hit_require_5th_match: false,
+            ..hc4_policy
+        };
+        let ctx_hc3 = CvBucketScanCtx {
+            pos_i,
+            query: q_n,
+            epoch,
+            policy: &hc3_multi,
+        };
+        let ctx_hc4 = CvBucketScanCtx {
+            pos_i,
+            query: q_n,
+            epoch,
+            policy: &hc4_policy,
+        };
+        let ctx_hc4_spaced = CvBucketScanCtx {
+            pos_i,
+            query: q_n,
+            epoch,
+            policy: &hc4_spaced,
+        };
+
+        for q_pos in 0..q_n.len() {
+            for (idx, &shape) in SHAPE_3_NTERM.iter().enumerate() {
+                if let Some(key) = hc_nterm_3mer_key_at(q_n, q_pos, shape) {
+                    self.process_cv_bucket(
+                        &ctx_hc3,
+                        self.nterm_hc_3mer[idx].bucket(key),
+                        q_pos,
+                        skip_target,
+                        scratch,
+                    );
+                }
+            }
+            for (idx, &shape) in SHAPE_4_EXACT.iter().enumerate() {
+                if let Some(key) = hc_nterm_4mer_key_at(q_n, q_pos, shape) {
+                    let ctx = if idx == 0 { &ctx_hc4 } else { &ctx_hc4_spaced };
+                    self.process_cv_bucket(
+                        ctx,
+                        self.nterm_hc_4mer[idx].bucket(key),
+                        q_pos,
+                        skip_target,
+                        scratch,
+                    );
+                }
+            }
+        }
+    }
+
+    fn verify_cv_full_shortlist(
+        &self,
+        query: &[Residue],
+        min_score: i32,
+        scratch: &mut LocalHomologScratch,
+        out_edges: &mut Vec<(usize, PairwiseCvEdgeKind)>,
+    ) {
+        if scratch.shortlist_full.is_empty() {
+            return;
+        }
+        scratch
+            .shortlist_full
+            .sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
+        let hoisted = HoistedPass1Profile::build_nonseg(query);
+        let spec = build_nonseg_sw_spec(min_score, hoisted.as_ref());
+        let mut idx = 0usize;
+        while idx < scratch.shortlist_full.len() {
+            let pos_j = scratch.shortlist_full[idx].1 as usize;
+            idx += 1;
+            let target = self.seq_at(pos_j);
+            if target.len() < FULL_MIN_ALN_LEN as usize
+                || !hoisted.passes_score_floor(
+                    target,
+                    min_score,
+                    &mut scratch.striped_h_i32,
+                    &mut scratch.striped_e_i32,
+                )
+            {
+                continue;
+            }
+            if eval_full_chain_sw(query, target, spec, &mut scratch.aligner).is_some() {
+                out_edges.push((pos_j, PairwiseCvEdgeKind::FullChain));
+            }
+        }
+    }
+
+    fn verify_cv_nterm_shortlist(
+        &self,
+        q_n: &[Residue],
+        min_score: i32,
+        scratch: &mut LocalHomologScratch,
+        out_edges: &mut Vec<(usize, PairwiseCvEdgeKind)>,
+    ) {
+        if scratch.shortlist_nterm.is_empty() || q_n.len() < NTERM_CV_MIN_ALN_LEN as usize {
+            return;
+        }
+        scratch
+            .shortlist_nterm
+            .sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
+        let hoisted = HoistedPass1Profile::build_nonseg(q_n);
+        let spec = build_nonseg_sw_spec(min_score, hoisted.as_ref());
+        let mut idx = 0usize;
+        while idx < scratch.shortlist_nterm.len() {
+            let pos_j = scratch.shortlist_nterm[idx].1 as usize;
+            idx += 1;
+            let t_n = self.nterm_at(pos_j);
+            if t_n.len() < NTERM_CV_MIN_ALN_LEN as usize
+                || !hoisted.passes_score_floor(
+                    t_n,
+                    min_score,
+                    &mut scratch.striped_h_i32,
+                    &mut scratch.striped_e_i32,
+                )
+            {
+                continue;
+            }
+            if eval_nterm_cv_sw(q_n, t_n, spec, &mut scratch.aligner).is_some() {
+                out_edges.push((pos_j, PairwiseCvEdgeKind::GatedNterm));
+            }
+        }
+    }
+}
+
 /// Flat 1D CSR multi-seed inverted index + exact non-SEG local SW verifier over all quarantined
 /// oracle sequences (`INV-TOPO-ZERO-LEAKAGE-1`, `INV-TOPO-V4-NONSEG-QUARANTINE-3`).
 #[derive(Clone, Debug, Default)]
@@ -769,6 +1480,14 @@ pub struct LocalHomologIndex {
     exact_4mer: [SeedCsrTable; 4],
     murphy10_6mer: [SeedCsrTable; 2],
     nterm_3mer: [SeedCsrTable; 4],
+}
+
+#[derive(Copy, Clone)]
+struct CvBucketScanCtx<'a> {
+    pos_i: usize,
+    query: &'a [Residue],
+    epoch: u32,
+    policy: &'a SeedScanPolicy,
 }
 
 struct SeedScanPolicy {

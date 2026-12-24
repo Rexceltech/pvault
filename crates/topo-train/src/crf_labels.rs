@@ -251,6 +251,36 @@ pub const fn compatible_sorting_states(
     }
 }
 
+/// Partial-label wildcard over all 8 mature non-sorting states
+/// (`Inside | Outside | AlphaTM* | OmpPeriplasm | OmpOutside | BetaOMP*`), used for
+/// partial-label gold `SP+TM` admission (`INV-TOPO-V5-PARTIAL-SPTM-AND-HARDNEG-1`).
+pub const ANY_MATURE_MASK: u16 = crf_state::LEGAL_END_MASK;
+
+/// Builds a verified, path-satisfiable partial-label gold `SP+TM` CRF mask vector
+/// (`INV-TOPO-V5-PARTIAL-SPTM-AND-HARDNEG-1`): supervises `0..cleavage_end_1based` strictly with
+/// gold `Sec/SPI` and masks `cleavage_end_1based..seq_len` as [`ANY_MATURE_MASK`] (`0` `ECO:0000255`
+/// TM boundaries). Returns `None` if `cleavage_end_1based` is out of bounds or unsatisfiable.
+#[must_use]
+pub fn build_partial_gold_sp_tm_masks(
+    seq_len: usize,
+    cleavage_end_1based: u16,
+    min_tm_duration_aa: u8,
+) -> Option<Vec<u16>> {
+    let cs = usize::from(cleavage_end_1based);
+    if seq_len < 2 || cs == 0 || cs >= seq_len {
+        return None;
+    }
+    let mut masks = vec![ANY_MATURE_MASK; seq_len];
+    for slot in &mut masks[..cs] {
+        *slot = crf_state::SEC_SPI;
+    }
+    let min_d = usize::from(min_tm_duration_aa.max(1));
+    if !verify_label_mask_satisfiable_with_min_tm_duration(&masks, min_d) {
+        return None;
+    }
+    Some(masks)
+}
+
 /// Builds a verified, path-satisfiable 13-state CRF `label_mask_u16` sequence.
 /// Returns `None` if no legal CRF path exists even after graceful conflict relaxation.
 #[must_use]
