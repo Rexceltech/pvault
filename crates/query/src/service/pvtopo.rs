@@ -46,9 +46,10 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// Canonical production `PVTOPO04` (`RM-194`, `A1-V2`, 79-ch + 23-state Latent-CS semi-Markov
-/// `D_min = 15` CRF, commercial-clean `CC-BY-4.0`) 5-fold ensemble filename.
-pub const CANONICAL_TOPO_MODEL_FILENAME: &str = "pvtopo04_5fold.pvtopo";
+/// Canonical production `PVTOPO05` (`RM-197`, `A1-V2-Loc10`, 87-ch + 23-state Latent-CS
+/// semi-Markov `D_min = 15` CRF + 18-state `*_CS` decode + `LOC10` + `MemAssoc4`, commercial-clean
+/// `CC-BY-4.0` training data / `CC-BY-NC-4.0` weights) 5-fold ensemble filename.
+pub const CANONICAL_TOPO_MODEL_FILENAME: &str = "pvtopo05_5fold.pvtopo";
 
 /// Environment variable overriding implicit `.pvtopo` model auto-discovery.
 pub const PVAULT_TOPO_MODEL_ENV: &str = "PVAULT_TOPO_MODEL";
@@ -399,9 +400,9 @@ fn read_env_topo_model() -> Option<PathBuf> {
 
 /// Builds the canonical deduplicated implicit `.pvtopo` probe path list for one or more base
 /// directories (`INV-VEP-TOPO-FAIL-CLOSED-1`):
-/// 1. `<dir>/models/pvtopo04_5fold.pvtopo`
-/// 2. `<dir>/topo-train-runs/v4-phase-d-5fold/pvtopo04_5fold.pvtopo`
-/// 3. `<dir>/pvtopo04_5fold.pvtopo`
+/// 1. `<dir>/models/pvtopo05_5fold.pvtopo`
+/// 2. `<dir>/topo-train-runs/v5-phase-d-5fold/pvtopo05_5fold.pvtopo`
+/// 3. `<dir>/pvtopo05_5fold.pvtopo`
 #[must_use]
 pub fn canonical_topo_probe_paths(base_dirs: &[PathBuf]) -> Vec<PathBuf> {
     let mut out = Vec::with_capacity(base_dirs.len() * 3);
@@ -414,7 +415,7 @@ pub fn canonical_topo_probe_paths(base_dirs: &[PathBuf]) -> Vec<PathBuf> {
         push_unique(dir.join("models").join(CANONICAL_TOPO_MODEL_FILENAME));
         push_unique(
             dir.join("topo-train-runs")
-                .join("v4-phase-d-5fold")
+                .join("v5-phase-d-5fold")
                 .join(CANONICAL_TOPO_MODEL_FILENAME),
         );
         push_unique(dir.join(CANONICAL_TOPO_MODEL_FILENAME));
@@ -477,7 +478,7 @@ pub fn resolve_topo_bundle_with_env_and_probe_paths(
         .map(|p| p.display().to_string())
         .collect();
     anyhow::bail!(
-        "Required PVTOPO04 model '{CANONICAL_TOPO_MODEL_FILENAME}' was not found in probed path(s) [{}]. \
+        "Required PVTOPO05 model '{CANONICAL_TOPO_MODEL_FILENAME}' was not found in probed path(s) [{}]. \
          Provide --topo-model <PATH>, set {PVAULT_TOPO_MODEL_ENV}=<PATH>, stage '{CANONICAL_TOPO_MODEL_FILENAME}' into <vault_dir>/models/, \
          or pass --allow-no-topo ({PVAULT_ALLOW_NO_TOPO_ENV}=1) to fall back to 1D topology heuristics.",
         tried.join(", ")
@@ -1452,9 +1453,9 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let probes = canonical_topo_probe_paths(&[dir.path().to_path_buf()]);
         assert_eq!(probes.len(), 3);
-        assert!(probes[0].ends_with("models/pvtopo04_5fold.pvtopo"));
-        assert!(probes[1].ends_with("topo-train-runs/v4-phase-d-5fold/pvtopo04_5fold.pvtopo"));
-        assert!(probes[2].ends_with("pvtopo04_5fold.pvtopo"));
+        assert!(probes[0].ends_with("models/pvtopo05_5fold.pvtopo"));
+        assert!(probes[1].ends_with("topo-train-runs/v5-phase-d-5fold/pvtopo05_5fold.pvtopo"));
+        assert!(probes[2].ends_with("pvtopo05_5fold.pvtopo"));
 
         let err = resolve_topo_bundle_with_env_and_probe_paths(
             None,

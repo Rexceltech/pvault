@@ -434,6 +434,15 @@ fn build_initial_chain_viability_dto(
     let construct_fitness = parts.stage2.fitness_outcome.scored().cloned();
     let (epistasis, epistasis_gating_mode, epistasis_contact_source, epistasis_contact_template) =
         resolve_chain_epistasis_wire_fields(parts, construct_fitness.as_ref());
+    let subcellular_localization = input.spine.pvtopo.as_ref().map(|pvtopo| {
+        let mut loc = pvtopo.to_subcellular_localization_dto();
+        super::frames::CargoToExpressedFrame::from_fusion(
+            input.builtin_fusion,
+            chain.residues.len(),
+        )
+        .rebase_subcellular_localization(&mut loc);
+        loc
+    });
     ChainViabilityDto {
         chain_id: u32::try_from(input.idx + 1).unwrap_or(1),
         identical_to_chain_id: None,
@@ -459,6 +468,7 @@ fn build_initial_chain_viability_dto(
                 raw_membrane_n_term_topology,
             )
         }),
+        subcellular_localization,
         coiled_coils: bio.coiled_coils,
         max_hydro_19: mature_bio.max_hydro_19,
         gravy: mature_bio.gravy,

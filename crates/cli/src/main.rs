@@ -391,7 +391,7 @@ struct Cli {
     /// Optional `PVVEP08` neural multimodal VEP model file (`.pvvep`; auto-discovered via `PVAULT_VEP_MODEL` or `<vault_dir>/models/pvvep08_v82_poe_c2_fold1.pvvep` when omitted)
     #[arg(long = "vep-model", global = true)]
     vep_model: Option<PathBuf>,
-    /// Optional `PVTOPO04` neural topology & signal-peptide model file (`.pvtopo`; auto-discovered via `PVAULT_TOPO_MODEL` or `<vault_dir>/models/pvtopo04_5fold.pvtopo` when omitted)
+    /// Optional `PVTOPO05` neural topology, trafficking & subcellular localization model file (`.pvtopo`; auto-discovered via `PVAULT_TOPO_MODEL` or `<vault_dir>/models/pvtopo05_5fold.pvtopo` when omitted)
     #[arg(long = "topo-model", global = true)]
     topo_model: Option<PathBuf>,
 
@@ -758,7 +758,7 @@ pub(crate) struct AuditArgs {
     /// Explicitly disable fail-closed `PVVEP08` neural VEP model loading (env: `PVAULT_ALLOW_NO_VEP=1`)
     #[arg(long)]
     pub(crate) allow_no_vep: bool,
-    /// Explicitly disable fail-closed `PVTOPO04` neural topology model loading (env: `PVAULT_ALLOW_NO_TOPO=1`)
+    /// Explicitly disable fail-closed `PVTOPO05` neural topology model loading (env: `PVAULT_ALLOW_NO_TOPO=1`)
     #[arg(long)]
     pub(crate) allow_no_topo: bool,
     #[command(flatten)]
@@ -1053,7 +1053,7 @@ pub(crate) struct ServeMcpArgs {
     /// Explicitly disable fail-closed `PVVEP08` neural VEP model loading (env: `PVAULT_ALLOW_NO_VEP=1`)
     #[arg(long)]
     pub(crate) allow_no_vep: bool,
-    /// Explicitly disable fail-closed `PVTOPO04` neural topology model loading (env: `PVAULT_ALLOW_NO_TOPO=1`)
+    /// Explicitly disable fail-closed `PVTOPO05` neural topology model loading (env: `PVAULT_ALLOW_NO_TOPO=1`)
     #[arg(long)]
     pub(crate) allow_no_topo: bool,
 }

@@ -57,9 +57,10 @@ pub use dto::{
     ConstructAuditReportDto, ConstructDomainSource, ConstructDomainSpanDto, ConstructNoveltyStatus,
     CovalentComplexBufferComponentDto, DiagnosticActionKind, DnaEmitMode, DomainCoverageTier,
     EpistasisContactSource, EpistasisResolutionInput, EvidenceCoverageDto, HomologyCoverageTier,
-    MAX_FINDING_SPANS, MsaSourceKind, PdbSubunitMappingDto, ProjectedDomainTemplateDto,
-    SharedPdbAssemblyDto, SkippedCheckDto, Structure3dCoverageTier, TmOrientation, VaultLabel,
-    opt_structure_source_wire,
+    MAX_FINDING_SPANS, MembraneAssociationKindDto, MembraneAssociationScoreDto, MsaSourceKind,
+    PdbSubunitMappingDto, ProjectedDomainTemplateDto, SharedPdbAssemblyDto, SkippedCheckDto,
+    Structure3dCoverageTier, SubcellularCompartmentDto, SubcellularCompartmentScoreDto,
+    SubcellularLocalizationDto, TmOrientation, VaultLabel, opt_structure_source_wire,
 };
 pub use fasta_input::{
     ChainDnaTranslationRecord, MAX_AUDIT_CHAINS, TolerantParsedChains, parse_audit_chains_tolerant,

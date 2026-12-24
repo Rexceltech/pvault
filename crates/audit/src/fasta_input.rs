@@ -2378,6 +2378,9 @@ fn project_chain_for_detail(
                 .as_ref()
                 .and_then(|s| s.template_accession.clone())
                 .or_else(|| chain.primary_template.take());
+            if let Some(ref mut loc) = chain.subcellular_localization {
+                loc.compact_to_summary();
+            }
             chain.cleavage_profile = None;
             chain.exact_mass = None;
             chain.buffer_audit = None;

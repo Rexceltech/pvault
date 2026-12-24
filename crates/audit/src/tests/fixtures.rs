@@ -649,7 +649,7 @@ pub(super) fn write_tiny_pvvep07_model(
     Arc::new(pvault_query::service::MappedPvvepModel::open(&path).expect("open synthetic pvvep08"))
 }
 
-pub(super) fn write_tiny_pvtopo01_model(
+pub(crate) fn write_tiny_pvtopo01_model(
     dir: &std::path::Path,
 ) -> Arc<pvault_query::service::MappedPvTopoModel> {
     use pvault_core::biophysics::pvtopo::build_synthetic_pvtopo05_buf;
@@ -658,9 +658,9 @@ pub(super) fn write_tiny_pvtopo01_model(
     let buf =
         build_synthetic_pvtopo05_buf(1, 32, 1, &[1], [1.0; 4]).expect("build synthetic pvtopo05");
     let path = models_dir.join(pvault_query::service::CANONICAL_TOPO_MODEL_FILENAME);
-    std::fs::write(&path, buf.as_bytes()).expect("write synthetic pvtopo04");
+    std::fs::write(&path, buf.as_bytes()).expect("write synthetic pvtopo05");
     Arc::new(
-        pvault_query::service::MappedPvTopoModel::open(&path).expect("open synthetic pvtopo04"),
+        pvault_query::service::MappedPvTopoModel::open(&path).expect("open synthetic pvtopo05"),
     )
 }
 
@@ -674,9 +674,9 @@ pub(super) fn make_deep_cluster_sto(
         .build()
 }
 
-pub(super) struct TestVaultHandle {
+pub(crate) struct TestVaultHandle {
     pub(super) _tmp: tempfile::TempDir,
-    pub(super) service: VaultService<LocalMmapStorage>,
+    pub(crate) service: VaultService<LocalMmapStorage>,
 }
 
 impl std::ops::Deref for TestVaultHandle {
@@ -687,7 +687,7 @@ impl std::ops::Deref for TestVaultHandle {
     }
 }
 
-pub(super) struct TestVaultBuilder {
+pub(crate) struct TestVaultBuilder {
     sto_chunks: Vec<String>,
     p3d_chains: Vec<pvault_storage::p3d::P3dChainInput>,
     pub(super) prewarm_p3d_join: bool,
@@ -695,7 +695,7 @@ pub(super) struct TestVaultBuilder {
 }
 
 impl TestVaultBuilder {
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             sto_chunks: Vec::new(),
             p3d_chains: Vec::new(),
@@ -714,7 +714,7 @@ impl TestVaultBuilder {
         self
     }
 
-    pub(super) fn single_seq_cluster(mut self, fam_id: &str, acc: &str, seq: &str) -> Self {
+    pub(crate) fn single_seq_cluster(mut self, fam_id: &str, acc: &str, seq: &str) -> Self {
         self.sto_chunks.push(format!(
             "# STOCKHOLM 1.0\n#=GF ID {fam_id}\n{acc} {seq}\n//\n"
         ));
@@ -761,7 +761,7 @@ impl TestVaultBuilder {
         self
     }
 
-    pub(super) fn build(self) -> TestVaultHandle {
+    pub(crate) fn build(self) -> TestVaultHandle {
         let tmp = tempfile::tempdir().expect("tempdir");
         let sto = self.sto_chunks.concat();
         let mut reader = write_stockholm_pvault(tmp.path(), "test", &sto).expect("write vault");

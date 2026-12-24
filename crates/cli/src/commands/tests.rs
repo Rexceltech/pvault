@@ -681,7 +681,7 @@ fn write_test_cli_synthetic_models(dir: &std::path::Path) -> (PathBuf, PathBuf) 
     let topo_path = models_dir.join(CANONICAL_TOPO_MODEL_FILENAME);
     let topo_buf =
         build_synthetic_pvtopo05_buf(1, 32, 1, &[1], [1.0; 4]).expect("build synthetic pvtopo05");
-    std::fs::write(&topo_path, topo_buf.as_bytes()).expect("write synthetic pvtopo04");
+    std::fs::write(&topo_path, topo_buf.as_bytes()).expect("write synthetic pvtopo05");
     (vep_path, topo_path)
 }
 
@@ -747,9 +747,9 @@ fn rm176_cli_audit_fail_closed_vep_topo_and_inspect_diagnostic() {
 
     args.allow_no_vep = true;
     let err_topo = build_cli_audit_report_and_json(&args, CliModelOverrides::default())
-        .expect_err("audit without PVTOPO04 must fail closed")
+        .expect_err("audit without PVTOPO05 must fail closed")
         .to_string();
-    assert!(err_topo.contains("pvtopo04_5fold.pvtopo") && err_topo.contains("--allow-no-topo"));
+    assert!(err_topo.contains("pvtopo05_5fold.pvtopo") && err_topo.contains("--allow-no-topo"));
 
     // 3. Contradictory explicit `--vep-model` + `--allow-no-vep` fails closed.
     let explicit_vep = tmp.path().join("explicit.pvvep");

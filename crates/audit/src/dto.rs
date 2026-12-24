@@ -1105,6 +1105,273 @@ pub struct ConstructDomainSpanDto {
     pub label: String,
 }
 
+/// Closed 1-byte `PVTOPO05` 10-compartment subcellular localization taxonomy (`E57` `PVLOC01` /
+/// `DeepLoc 2.0`; `size_of == 1`, `Option == 1`, `INV-TOPO-V5-LOC10-MEMASSOC-HEAD-5`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum SubcellularCompartmentDto {
+    Cytoplasm = 1,
+    Nucleus = 2,
+    Extracellular = 3,
+    CellMembrane = 4,
+    Mitochondrion = 5,
+    Plastid = 6,
+    Er = 7,
+    Golgi = 8,
+    LysosomeVacuole = 9,
+    Peroxisome = 10,
+}
+
+const _: () = assert!(core::mem::size_of::<SubcellularCompartmentDto>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<SubcellularCompartmentDto>>() == 1);
+
+impl SubcellularCompartmentDto {
+    /// Returns the canonical lowercase `snake_case` wire string for this compartment.
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Cytoplasm => "cytoplasm",
+            Self::Nucleus => "nucleus",
+            Self::Extracellular => "extracellular",
+            Self::CellMembrane => "cell_membrane",
+            Self::Mitochondrion => "mitochondrion",
+            Self::Plastid => "plastid",
+            Self::Er => "er",
+            Self::Golgi => "golgi",
+            Self::LysosomeVacuole => "lysosome_vacuole",
+            Self::Peroxisome => "peroxisome",
+        }
+    }
+}
+
+impl_str_backed_enum_traits!(SubcellularCompartmentDto);
+
+impl From<pvault_core::biophysics::pvtopo::SubcellularCompartment> for SubcellularCompartmentDto {
+    #[inline]
+    fn from(c: pvault_core::biophysics::pvtopo::SubcellularCompartment) -> Self {
+        use pvault_core::biophysics::pvtopo::SubcellularCompartment as C;
+        match c {
+            C::Cytoplasm => Self::Cytoplasm,
+            C::Nucleus => Self::Nucleus,
+            C::Extracellular => Self::Extracellular,
+            C::CellMembrane => Self::CellMembrane,
+            C::Mitochondrion => Self::Mitochondrion,
+            C::Plastid => Self::Plastid,
+            C::Er => Self::Er,
+            C::Golgi => Self::Golgi,
+            C::LysosomeVacuole => Self::LysosomeVacuole,
+            C::Peroxisome => Self::Peroxisome,
+        }
+    }
+}
+
+/// Closed 1-byte `PVTOPO05` 4-class `DeepLoc 2.1` membrane association taxonomy
+/// (`size_of == 1`, `Option == 1`, `INV-TOPO-V5-LOC10-MEMASSOC-HEAD-5`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum MembraneAssociationKindDto {
+    Soluble = 1,
+    Transmembrane = 2,
+    Peripheral = 3,
+    LipidAnchored = 4,
+}
+
+const _: () = assert!(core::mem::size_of::<MembraneAssociationKindDto>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<MembraneAssociationKindDto>>() == 1);
+
+impl MembraneAssociationKindDto {
+    /// Returns the canonical lowercase `snake_case` wire string for this membrane association kind.
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Soluble => "soluble",
+            Self::Transmembrane => "transmembrane",
+            Self::Peripheral => "peripheral",
+            Self::LipidAnchored => "lipid_anchored",
+        }
+    }
+}
+
+impl_str_backed_enum_traits!(MembraneAssociationKindDto);
+
+impl From<pvault_core::biophysics::pvtopo::MembraneAssociationKind> for MembraneAssociationKindDto {
+    #[inline]
+    fn from(k: pvault_core::biophysics::pvtopo::MembraneAssociationKind) -> Self {
+        use pvault_core::biophysics::pvtopo::MembraneAssociationKind as M;
+        match k {
+            M::Soluble => Self::Soluble,
+            M::Transmembrane => Self::Transmembrane,
+            M::Peripheral => Self::Peripheral,
+            M::LipidAnchored => Self::LipidAnchored,
+        }
+    }
+}
+
+/// Calibrated probability and optional expressed-frame 1-based closed attention motif span for one
+/// `PVTOPO05` subcellular compartment (`INV-TOPO-V5-LOC10-MEMASSOC-HEAD-5`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct SubcellularCompartmentScoreDto {
+    pub compartment: SubcellularCompartmentDto,
+    #[serde(serialize_with = "serialize_f32_3dp")]
+    pub probability: f32,
+    /// Optional deterministic top-attended motif span in 1-based closed expressed-construct
+    /// coordinates (`None` when taxonomy-masked or `probability < 0.30`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub motif_span: Option<ConstructSpan1>,
+}
+
+/// Calibrated probability for one `PVTOPO05` `DeepLoc 2.1` membrane association class.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct MembraneAssociationScoreDto {
+    pub kind: MembraneAssociationKindDto,
+    #[serde(serialize_with = "serialize_f32_3dp")]
+    pub probability: f32,
+}
+
+/// Factual calibrated `PVTOPO05` 10-compartment subcellular localization (`LOC10`) and `DeepLoc 2.1`
+/// 4-class membrane association (`MemAssoc4`) observation on [`ChainViabilityDto`]
+/// (`INV-TOPO-V5-LOC10-MEMASSOC-HEAD-5`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct SubcellularLocalizationDto {
+    /// Top predicted compartments sorted descending by calibrated probability (`probability >= 0.30`,
+    /// or single argmax compartment if none reach `0.30`; deterministic canonical tie-breaking).
+    pub top_compartments: Vec<SubcellularCompartmentScoreDto>,
+    /// Highest-probability `DeepLoc 2.1` membrane association class.
+    pub primary_membrane_association: MembraneAssociationKindDto,
+    /// Calibrated probability of `primary_membrane_association` in `[0.0, 1.0]`.
+    #[serde(serialize_with = "serialize_f32_3dp")]
+    pub primary_membrane_association_probability: f32,
+    /// Full 10-compartment calibrated probability vector in canonical `LOC10` order (including
+    /// all qualifying expressed-frame `motif_span`s); omitted on compact `Summary` / MCP inline trims.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub compartments: Vec<SubcellularCompartmentScoreDto>,
+    /// Full 4-class calibrated `MemAssoc4` probability vector in canonical order; omitted on
+    /// compact `Summary` / MCP inline trims.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub membrane_associations: Vec<MembraneAssociationScoreDto>,
+}
+
+impl SubcellularLocalizationDto {
+    /// Maximum `top_compartments` entries retained on compact `Summary` / MCP inline projections.
+    pub const MAX_COMPACT_TOP_COMPARTMENTS: usize = 2;
+
+    /// Constructs a full lossless [`Self`] from `PVTOPO05` `loc10` and `mem_assoc4` predictions
+    /// whose `motif_spans` are already validated in the target 1-based coordinate frame
+    /// (`1..=frame_len`).
+    #[must_use]
+    pub fn from_pvtopo_predictions(
+        loc10: &pvault_core::biophysics::pvtopo::Loc10Prediction,
+        mem_assoc4: &pvault_core::biophysics::pvtopo::MemAssoc4Prediction,
+        frame_len: usize,
+    ) -> Self {
+        use pvault_core::biophysics::pvtopo::{
+            MembraneAssociationKind, PVTOPO_LOC_MOTIF_THRESHOLD, SubcellularCompartment,
+        };
+
+        let clamp_prob = |raw: f32| -> f32 {
+            if raw.is_finite() {
+                raw.clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        };
+
+        let mut compartments = Vec::with_capacity(SubcellularCompartment::ALL.len());
+        for c in SubcellularCompartment::ALL {
+            let p = clamp_prob(loc10.prob(c));
+            let motif_span = if p >= PVTOPO_LOC_MOTIF_THRESHOLD {
+                loc10.motif_span(c).and_then(|ms| {
+                    let s1 = u16::try_from(ms.start_1based).ok()?;
+                    let e1 = u16::try_from(ms.end_1based).ok()?;
+                    if usize::from(e1) > frame_len {
+                        return None;
+                    }
+                    ConstructSpan1::from_raw_1based(s1, e1)
+                })
+            } else {
+                None
+            };
+            compartments.push(SubcellularCompartmentScoreDto {
+                compartment: SubcellularCompartmentDto::from(c),
+                probability: p,
+                motif_span,
+            });
+        }
+
+        let mut ranked = compartments.clone();
+        ranked.sort_by(|a, b| {
+            b.probability
+                .total_cmp(&a.probability)
+                .then_with(|| a.compartment.cmp(&b.compartment))
+        });
+        let mut top_compartments: Vec<SubcellularCompartmentScoreDto> = ranked
+            .iter()
+            .filter(|entry| entry.probability >= PVTOPO_LOC_MOTIF_THRESHOLD)
+            .cloned()
+            .collect();
+        if top_compartments.is_empty()
+            && let Some(best) = ranked.into_iter().next()
+        {
+            top_compartments.push(best);
+        }
+
+        let mut membrane_associations = Vec::with_capacity(MembraneAssociationKind::ALL.len());
+        let mut best_mem = MembraneAssociationKindDto::Soluble;
+        let mut best_mem_p = -1.0_f32;
+        for kind in MembraneAssociationKind::ALL {
+            let p = clamp_prob(mem_assoc4.prob(kind));
+            let dto_kind = MembraneAssociationKindDto::from(kind);
+            if p > best_mem_p {
+                best_mem_p = p;
+                best_mem = dto_kind;
+            }
+            membrane_associations.push(MembraneAssociationScoreDto {
+                kind: dto_kind,
+                probability: p,
+            });
+        }
+
+        Self {
+            top_compartments,
+            primary_membrane_association: best_mem,
+            primary_membrane_association_probability: best_mem_p.max(0.0),
+            compartments,
+            membrane_associations,
+        }
+    }
+
+    /// Compacts `self` in-place for `AuditDetailLevel::Summary` or MCP inline budget trimming:
+    /// caps `top_compartments` to at most [`Self::MAX_COMPACT_TOP_COMPARTMENTS`] (`2`), clears
+    /// full 10-compartment and 4-membrane-association arrays, and returns `true` iff any entries
+    /// were removed.
+    pub fn compact_to_summary(&mut self) -> bool {
+        let mut changed = false;
+        if self.top_compartments.len() > Self::MAX_COMPACT_TOP_COMPARTMENTS {
+            self.top_compartments
+                .truncate(Self::MAX_COMPACT_TOP_COMPARTMENTS);
+            changed = true;
+        }
+        if !self.compartments.is_empty() {
+            self.compartments.clear();
+            changed = true;
+        }
+        if !self.membrane_associations.is_empty() {
+            self.membrane_associations.clear();
+            changed = true;
+        }
+        changed
+    }
+}
+
 /// Per-chain factual biophysics, topology, 3D surface, and evolutionary fitness assessment.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -1149,6 +1416,13 @@ pub struct ChainViabilityDto {
     /// `INV-W11B-TOPO-SIDEDNESS-1`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tm_orientation: Option<TmOrientation>,
+    /// Factual calibrated `PVTOPO05` 10-compartment subcellular localization (`LOC10`),
+    /// `DeepLoc 2.1` 4-class membrane association (`MemAssoc4`), and expressed-frame top-attended
+    /// motif spans (`INV-TOPO-V5-LOC10-MEMASSOC-HEAD-5`). Omitted (`None`) on `--allow-no-topo`,
+    /// short chains (`< 19 aa`), invalid/short-circuited chains, `IdenticalCopy` homomer stubs,
+    /// and MCP batch/DMS parent inline trims.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subcellular_localization: Option<SubcellularLocalizationDto>,
     #[serde(default, skip_serializing_if = "is_zero_u8")]
     pub coiled_coils: u8,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1242,6 +1516,7 @@ impl ChainViabilityDto {
             signal_peptide_cleavage_pos: None,
             tm_helices: 0,
             tm_orientation: None,
+            subcellular_localization: None,
             coiled_coils: 0,
             max_hydro_19: None,
             gravy: None,
@@ -1291,6 +1566,14 @@ fn round_f32_to_f64_dp(val: f32, scale: f64) -> f64 {
     } else {
         0.0
     }
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde serialize_with requires &T signature"
+)]
+fn serialize_f32_3dp<S: serde::Serializer>(val: &f32, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_f64(round_f32_to_f64_dp(*val, 1000.0))
 }
 
 #[expect(

@@ -240,7 +240,7 @@ pub fn build_mcp_tools_payload() -> anyhow::Result<Value> {
         compile_tool_schema::<EvaluateConstructParams>(
             "pvault_evaluate_construct",
             "Evaluate & Audit Protein Construct",
-            "Run biophysical, PVTOPO04 topology, 3D template, and PVVEP08 mutational fitness audits on WT/mutant constructs, rank 1..=128 variants (batch_leaderboard), scan DMS windows, or emit codon-optimized DNA.",
+            "Run biophysical, PVTOPO05 topology/localization, 3D template, and PVVEP08 mutational fitness audits on WT/mutant constructs, rank 1..=128 variants (batch_leaderboard), scan DMS windows, or emit codon-optimized DNA.",
         )?,
         compile_tool_schema::<OptimizeConstructParams>(
             "pvault_optimize_construct",

@@ -623,3 +623,216 @@ fn lane_d_p0_2_sp_snap_posterior_floor_aligned_to_0_50() {
         "sub-0.50 posterior must not snap raw argmax"
     );
 }
+
+fn make_mock_subloc_cache() -> PvTopoSpineCache {
+    use pvault_core::biophysics::pvtopo::{
+        Loc10Prediction, LocMotifSpan, MemAssoc4Prediction, MembraneAssociationKind,
+        SubcellularCompartment,
+    };
+
+    let mut loc10 = Loc10Prediction::default();
+    loc10.probs[SubcellularCompartment::Nucleus.index()] = 0.88;
+    loc10.probs[SubcellularCompartment::Cytoplasm.index()] = 0.42;
+    loc10.probs[SubcellularCompartment::Er.index()] = 0.15;
+    loc10.motif_spans[SubcellularCompartment::Nucleus.index()] = Some(LocMotifSpan {
+        start_1based: 5,
+        end_1based: 19,
+        attention_mass: 0.71,
+    });
+    loc10.motif_spans[SubcellularCompartment::Cytoplasm.index()] = Some(LocMotifSpan {
+        start_1based: 40,
+        end_1based: 54,
+        attention_mass: 0.33,
+    });
+    // Sub-threshold compartment motif span must be omitted cleanly.
+    loc10.motif_spans[SubcellularCompartment::Er.index()] = Some(LocMotifSpan {
+        start_1based: 1,
+        end_1based: 15,
+        attention_mass: 0.12,
+    });
+    let mut mem4 = MemAssoc4Prediction::default();
+    mem4.probs[MembraneAssociationKind::Soluble.index()] = 0.94;
+    mem4.probs[MembraneAssociationKind::Peripheral.index()] = 0.11;
+
+    let mut pred = make_mock_pred(
+        80,
+        TopoProteinClass::Globular,
+        None,
+        Vec::new(),
+        Vec::new(),
+        vec![CrfState::Inside; 80],
+    );
+    pred.loc10 = loc10;
+    pred.mem_assoc4 = mem4;
+    // Small N-terminal tag (`His6-TEV`, cargo_offset_in_eval = 14) in 94-aa eval_chain.
+    PvTopoSpineCache::from_cargo_prediction(&pred, 14, 94, None)
+}
+
+#[test]
+fn rm197_subcellular_localization_expressed_frame_rebasing_and_compaction() {
+    use crate::chain_eval::frames::CargoToExpressedFrame;
+    use crate::dto::{
+        ChainViabilityDto, EvidenceCoverageDto, MembraneAssociationKindDto,
+        SubcellularCompartmentDto,
+    };
+    use pvault_core::biophysics::pvtopo::SubcellularCompartment;
+    use pvault_core::biophysics::{BuiltInFusionTagHit, BuiltInFusionTagKind, FusionTagTerminus};
+
+    let cache = make_mock_subloc_cache();
+    let mut dto = cache.to_subcellular_localization_dto();
+    assert_eq!(dto.top_compartments.len(), 2);
+    assert_eq!(
+        dto.top_compartments[0].compartment,
+        SubcellularCompartmentDto::Nucleus
+    );
+    assert_eq!(
+        dto.top_compartments[0].motif_span,
+        ConstructSpan1::from_raw_1based(19, 33)
+    );
+    assert_eq!(
+        dto.top_compartments[1].motif_span,
+        ConstructSpan1::from_raw_1based(54, 68)
+    );
+    assert_eq!(dto.compartments.len(), 10);
+    assert_eq!(dto.membrane_associations.len(), 4);
+    assert_eq!(
+        dto.primary_membrane_association,
+        MembraneAssociationKindDto::Soluble
+    );
+    assert!(
+        dto.compartments[SubcellularCompartment::Er.index()]
+            .motif_span
+            .is_none(),
+        "sub-0.30 compartment must not emit motif_span"
+    );
+
+    // Built-in N-terminal fusion (`SUMO`, eval_offset0 = 100) => total shift = +114 aa.
+    let fusion = BuiltInFusionTagHit {
+        kind: BuiltInFusionTagKind::Sumo,
+        tag_label: "N-term SUMO",
+        terminus: FusionTagTerminus::NTerm,
+        tag_span_1based: ConstructSpan1::from_raw_1based(1, 98).expect("tag"),
+        cargo_span_1based: ConstructSpan1::from_raw_1based(101, 194).expect("cargo"),
+        protease_label: "Ulp1",
+        scissile_cut_0based: 98,
+        motif_recognition_end_0based: 100,
+        identity_pct: 100,
+    };
+    CargoToExpressedFrame::from_fusion(Some(fusion), 194).rebase_subcellular_localization(&mut dto);
+    assert_eq!(
+        dto.top_compartments[0].motif_span,
+        ConstructSpan1::from_raw_1based(119, 133)
+    );
+    assert_eq!(
+        dto.top_compartments[1].motif_span,
+        ConstructSpan1::from_raw_1based(154, 168)
+    );
+    assert_eq!(
+        dto.compartments[SubcellularCompartment::Nucleus.index()].motif_span,
+        ConstructSpan1::from_raw_1based(119, 133)
+    );
+
+    // Out-of-bounds span after rebasing is dropped fail-closed.
+    let mut oob_dto = cache.to_subcellular_localization_dto();
+    CargoToExpressedFrame::from_fusion(Some(fusion), 150)
+        .rebase_subcellular_localization(&mut oob_dto);
+    assert!(oob_dto.top_compartments[1].motif_span.is_none());
+
+    // Compact summary clears full 10+4 vectors and caps top_compartments <= 2.
+    let mut compact = dto.clone();
+    assert!(compact.compact_to_summary());
+    assert!(compact.compartments.is_empty() && compact.membrane_associations.is_empty());
+    assert!(compact.top_compartments.len() <= 2);
+
+    // IdenticalCopy homomer stub omits subcellular_localization (`None`).
+    let mut rep_chain = ChainViabilityDto::new_stub(
+        2,
+        Some(1),
+        "COPY".to_owned(),
+        194,
+        EvidenceCoverageDto::none(),
+    );
+    rep_chain.subcellular_localization = Some(dto);
+    assert!(
+        rep_chain
+            .to_homomer_stub()
+            .subcellular_localization
+            .is_none()
+    );
+}
+
+#[test]
+fn rm197_subcellular_localization_end_to_end_abstentions_and_argmax_fallback() {
+    use crate::VaultAuditExt;
+    use crate::dto::{AuditDetailLevel, SubcellularCompartmentDto, SubcellularLocalizationDto};
+    use pvault_core::biophysics::pvtopo::{
+        Loc10Prediction, MemAssoc4Prediction, MembraneAssociationKind, SubcellularCompartment,
+    };
+
+    // All compartments < 0.30 still retains single argmax compartment with deterministic tie-break.
+    let mut low_loc = Loc10Prediction::default();
+    low_loc.probs[SubcellularCompartment::Mitochondrion.index()] = 0.22;
+    low_loc.probs[SubcellularCompartment::Golgi.index()] = 0.22;
+    let mut mem4 = MemAssoc4Prediction::default();
+    mem4.probs[MembraneAssociationKind::Soluble.index()] = 0.94;
+    let low_dto = SubcellularLocalizationDto::from_pvtopo_predictions(&low_loc, &mem4, 80);
+    assert_eq!(low_dto.top_compartments.len(), 1);
+    assert_eq!(
+        low_dto.top_compartments[0].compartment,
+        SubcellularCompartmentDto::Mitochondrion
+    );
+
+    // End-to-end vault audit: `--allow-no-topo` and short chains (< 19 aa) omit
+    // `subcellular_localization`, whereas loaded `PVTOPO05` emits it without adding
+    // compartment conflicts.
+    let seq50 = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSG";
+    let handle_no_topo = crate::tests::fixtures::TestVaultBuilder::new()
+        .single_seq_cluster("RM197_LOC", "S1", seq50)
+        .build();
+    let svc_no_topo = handle_no_topo.service.with_topo_disabled_by_flag();
+    let mut q_no_topo = crate::ConstructAuditQuery::new(seq50);
+    q_no_topo.detail = AuditDetailLevel::Standard;
+    let rep_no_topo = svc_no_topo
+        .audit_construct(&q_no_topo)
+        .expect("audit without topo");
+    assert!(
+        rep_no_topo.chains[0].subcellular_localization.is_none(),
+        "--allow-no-topo must omit subcellular_localization"
+    );
+    assert!(
+        rep_no_topo
+            .skipped
+            .iter()
+            .any(|s| s.code == crate::AuditSkippedCode::TopoDisabledByFlagSkipped),
+        "--allow-no-topo must preserve TOPO_DISABLED_BY_FLAG_SKIPPED"
+    );
+
+    let handle_with_topo = crate::tests::fixtures::TestVaultBuilder::new()
+        .single_seq_cluster("RM197_LOC", "S1", seq50)
+        .build();
+    let topo_dir = tempfile::tempdir().expect("tempdir");
+    let topo = crate::tests::fixtures::write_tiny_pvtopo01_model(topo_dir.path());
+    let svc_with_topo = handle_with_topo.service.with_topo_model(topo);
+    let rep_short = svc_with_topo
+        .audit_construct(&crate::ConstructAuditQuery::new("MKTAYIAKQRQISFV"))
+        .expect("short audit");
+    assert!(
+        rep_short.chains[0].subcellular_localization.is_none(),
+        "short chain (< 19 aa) must omit subcellular_localization"
+    );
+
+    let rep_with_topo = svc_with_topo
+        .audit_construct(&crate::ConstructAuditQuery::new(seq50))
+        .expect("full audit with synthetic PVTOPO05");
+    let subloc = rep_with_topo.chains[0]
+        .subcellular_localization
+        .as_ref()
+        .expect("loaded PVTOPO05 must populate subcellular_localization");
+    assert_eq!(subloc.compartments.len(), 10);
+    assert_eq!(subloc.membrane_associations.len(), 4);
+    assert!(!subloc.top_compartments.is_empty());
+    assert!(
+        !rep_with_topo.compartment_conflict,
+        "LOC10 surfacing must not inject new compartment_conflict triggers"
+    );
+}

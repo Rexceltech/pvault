@@ -6,7 +6,7 @@ Copyright (C) 2026 RexCelTech (`<support@rexceltech.com>`).
 
 This document governs **official pre-trained model weight files** (`*.pvvep`, `*.pvtopo`, `*.pt`, and companion exported weight binaries) published and distributed by **RexCelTech** for `pvault`:
 
-- **Official Pre-Trained Weights (`pvault-VEP` / `PVVEP*`, `pvault-Topo` / `PVTOPO*`, `*.pvvep`, `*.pvtopo`, `*.pt`)**: Non-commercial **`CC-BY-NC-4.0`** with commercial dual licensing available (Sections 1–2).
+- **Official Pre-Trained Weights (`pvault-VEP` / `PVVEP*` incl. `PVVEP08`, `pvault-Topo` / `PVTOPO*` incl. `PVTOPO05`, `*.pvvep`, `*.pvtopo`, `*.pt`)**: Non-commercial **`CC-BY-NC-4.0`** with commercial dual licensing available (Sections 1–2).
 - **Source Code**: Source code in this repository is licensed separately under the **GNU Affero General Public License v3.0 or later (`AGPL-3.0-or-later`)** — see [`LICENSE`](LICENSE).
 - **Third-Party Trained Weights**: If you train your own weights from scratch using the open-source training scripts in this repository on your own data, those weights are owned and controlled by you and are **not** subject to this Model Weights License.
 

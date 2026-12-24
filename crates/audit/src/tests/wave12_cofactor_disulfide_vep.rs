@@ -75,6 +75,8 @@ fn stub_pvtopo_cache(kind: TopoSortingKind, cleavage_end0: u16) -> PvTopoSpineCa
         p_sec_spi: 0.0,
         p_tm1: 0.0,
         sec_spi_marginals: Vec::new(),
+        loc10: pvault_core::biophysics::pvtopo::Loc10Prediction::default(),
+        mem_assoc4: pvault_core::biophysics::pvtopo::MemAssoc4Prediction::default(),
         expressed_leader_pred: None,
     }
 }

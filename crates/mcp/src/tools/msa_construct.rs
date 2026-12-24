@@ -5,8 +5,8 @@ use super::construct_wire::{
     MAX_MCP_EVIDENCE_INLINE_BYTES, McpAuditInlineResponse, McpAuditInlineTrimConfig,
     apply_default_mcp_inline_trim, build_executive_summary_under_budget,
     compact_dna_edits_for_inline_budget, compact_dna_report_for_inline_budget,
-    compact_mass_spec_report_for_inline_budget, maybe_register_audit_handle,
-    report_has_evidence_terms, serialize_normalized_audit_json,
+    compact_mass_spec_report_for_inline_budget, compact_subcellular_localization_for_inline_budget,
+    maybe_register_audit_handle, report_has_evidence_terms, serialize_normalized_audit_json,
     strip_evidence_terms_for_inline_budget, strip_exact_mass_for_inline_budget,
     write_atomic_audit_report_file,
 };
@@ -1208,9 +1208,47 @@ fn try_stage1_and_stage2_inline_compaction(
         }
     }
 
+    // Stage-2l (`INV-TOPO-V5-LOC10-MEMASSOC-HEAD-5`, `INV-5.1`): compact full 10-compartment +
+    // 4-membrane-association vectors down to compact inline summary (<= 2 top compartments)
+    // strictly on Buffer 2 after lossless `canonical_raw` spill (`@<handle>/chain/{id}`).
+    if let Some(subloc_payload) =
+        try_stage2l_subloc_inline_compaction(&mut compacted, has_dna, evidence_stripped, req_id)?
+    {
+        return Ok(Some(subloc_payload));
+    }
+
     // Stage-3 (`INV-EXACT-MASS-MCP-BUDGET-2`, `INV-5.1`): strip `chains[].exact_mass` only if
-    // Stage-1 and Stage-2a/2b still exceed budget, before degrading to `< 8,192 B` ExecutiveSummary.
+    // Stage-1 and Stage-2a/2b/2l still exceed budget, before degrading to `< 8,192 B` ExecutiveSummary.
     try_stage3_exact_mass_inline_compaction(&mut compacted, has_dna, evidence_stripped, req_id)
+}
+
+fn try_stage2l_subloc_inline_compaction(
+    compacted: &mut McpAuditInlineResponse,
+    has_dna: bool,
+    evidence_stripped: bool,
+    req_id: &Value,
+) -> anyhow::Result<Option<ConstructAuditWirePayload>> {
+    if compact_subcellular_localization_for_inline_budget(&mut compacted.report) == 0 {
+        return Ok(None);
+    }
+    let (val, _) = serialize_normalized_audit_json(compacted)?;
+    let budget = if has_dna {
+        MAX_MCP_DNA_INLINE_BYTES
+    } else if evidence_stripped {
+        MAX_MCP_EVIDENCE_INLINE_BYTES
+    } else {
+        MAX_MCP_CONSTRUCT_AUDIT_BYTES
+    };
+    if wrap_lossless_tool_call_response(req_id.clone(), val.clone(), budget)?.is_some() {
+        return Ok(Some(if has_dna {
+            ConstructAuditWirePayload::InlineDnaBounded(val)
+        } else if evidence_stripped {
+            ConstructAuditWirePayload::InlineEvidenceTrimmed(val)
+        } else {
+            ConstructAuditWirePayload::Inline(val)
+        }));
+    }
+    Ok(None)
 }
 
 fn try_stage3_exact_mass_inline_compaction(

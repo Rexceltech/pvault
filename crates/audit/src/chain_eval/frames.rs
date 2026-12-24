@@ -1402,6 +1402,30 @@ impl CargoToExpressedFrame {
             cof.binding_span = cof.binding_span.map(|sp| self.shift_span(sp));
         }
     }
+
+    /// Rebases `eval_chain`-framed `PVTOPO05` `motif_span` coordinates by `+self.offset0` into
+    /// 1-based closed expressed-construct coordinates (`1..=self.expressed_len`), dropping any
+    /// out-of-bounds or overflowing span fail-closed (`INV-TOPO-V5-LOC10-MEMASSOC-HEAD-5`).
+    pub(super) fn rebase_subcellular_localization(
+        self,
+        loc: &mut crate::dto::SubcellularLocalizationDto,
+    ) {
+        let rebase_opt = |span_opt: Option<ConstructSpan1>| -> Option<ConstructSpan1> {
+            let sp = span_opt?;
+            let shifted = if self.offset0 == 0 {
+                sp
+            } else {
+                sp.checked_shift(self.offset0)?
+            };
+            (usize::from(shifted.end_1based()) <= self.expressed_len).then_some(shifted)
+        };
+        for entry in &mut loc.top_compartments {
+            entry.motif_span = rebase_opt(entry.motif_span);
+        }
+        for entry in &mut loc.compartments {
+            entry.motif_span = rebase_opt(entry.motif_span);
+        }
+    }
 }
 
 /// Read-only reviewed Swiss-Prot reference metadata resolved via exact-sequence lookup against

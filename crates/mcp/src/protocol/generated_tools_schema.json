@@ -316,7 +316,7 @@
         "openWorldHint": false,
         "readOnlyHint": true
       },
-      "description": "Run biophysical, PVTOPO04 topology, 3D template, and PVVEP08 mutational fitness audits on WT/mutant constructs, rank 1..=128 variants (batch_leaderboard), scan DMS windows, or emit codon-optimized DNA.",
+      "description": "Run biophysical, PVTOPO05 topology/localization, 3D template, and PVVEP08 mutational fitness audits on WT/mutant constructs, rank 1..=128 variants (batch_leaderboard), scan DMS windows, or emit codon-optimized DNA.",
       "inputSchema": {
         "properties": {
           "cluster": {

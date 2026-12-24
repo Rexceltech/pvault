@@ -302,7 +302,7 @@ fn p1_2b_live_corpus_q8ng41_npb_human_retains_sp_no_odd_cys() {
         p.join("uniref30_2601.pvault").exists()
             && p.join("structures.p3d").exists()
             && p.join("pfam_a.pdom").exists()
-            && p.join("models/pvtopo04_5fold.pvtopo").exists()
+            && p.join("models/pvtopo05_5fold.pvtopo").exists()
     }) else {
         return;
     };
@@ -321,7 +321,7 @@ fn p1_2b_live_corpus_q8ng41_npb_human_retains_sp_no_odd_cys() {
     );
     let topo = Arc::new(
         pvault_query::service::MappedPvTopoModel::open(
-            &data_dir.join("models/pvtopo04_5fold.pvtopo"),
+            &data_dir.join("models/pvtopo05_5fold.pvtopo"),
         )
         .expect("open pvtopo"),
     );
@@ -1332,7 +1332,7 @@ fn open_live_sprot_audit_service() -> Option<(
         p.join("sprot2503.pvault").exists()
             && p.join("structures.p3d").exists()
             && p.join("pfam_a.pdom").exists()
-            && p.join("models/pvtopo04_5fold.pvtopo").exists()
+            && p.join("models/pvtopo05_5fold.pvtopo").exists()
             && p.join("models/pvvep08_v82_poe_c2_fold1.pvvep").exists()
     })?;
     let reader = Arc::new(
@@ -1349,7 +1349,7 @@ fn open_live_sprot_audit_service() -> Option<(
     );
     let topo = Arc::new(
         pvault_query::service::MappedPvTopoModel::open(
-            &data_dir.join("models/pvtopo04_5fold.pvtopo"),
+            &data_dir.join("models/pvtopo05_5fold.pvtopo"),
         )
         .expect("open pvtopo"),
     );

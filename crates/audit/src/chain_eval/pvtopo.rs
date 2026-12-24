@@ -12,9 +12,10 @@ use core::cell::RefCell;
 use core::num::NonZeroU16;
 use pvault_3d::MembraneSlabClass;
 use pvault_core::biophysics::pvtopo::{
-    CrfState, LineageTax6, ModalityRegime, PVTOPO_NUM_CRF_STATES, PvTopo3dInput, PvTopoInput,
-    PvTopoMsaInput, PvTopoPrediction, PvTopoScratch, PvTopoSortingSignal, PvTopoSpan,
-    TopoProteinClass, TopoSortingKind, infer_pvtopo,
+    CrfState, LineageTax6, Loc10Prediction, LocMotifSpan, MemAssoc4Prediction, ModalityRegime,
+    PVTOPO_NUM_CRF_STATES, PvTopo3dInput, PvTopoInput, PvTopoMsaInput, PvTopoPrediction,
+    PvTopoScratch, PvTopoSortingSignal, PvTopoSpan, TopoProteinClass, TopoSortingKind,
+    infer_pvtopo,
 };
 use pvault_core::biophysics::{
     BiophysicsSummaryDto, DecisionCostProfile, LipoboxGuardMode, MembraneNTermTopology,
@@ -684,7 +685,43 @@ pub(crate) struct PvTopoSpineCache {
     pub(crate) p_sec_spi: f32,
     pub(crate) p_tm1: f32,
     pub(crate) sec_spi_marginals: Vec<f32>,
+    /// Native cargo `PVTOPO05` 10-compartment localization with `motif_spans` rebased into
+    /// `eval_chain` 1-based closed coordinates (`+cargo_offset_in_eval`, validated `1..=eval_len`).
+    pub(crate) loc10: Loc10Prediction,
+    /// Native cargo `PVTOPO05` 4-class `DeepLoc 2.1` membrane association posteriors.
+    pub(crate) mem_assoc4: MemAssoc4Prediction,
     pub(crate) expressed_leader_pred: Option<ExpressedLeaderPvTopoSummary>,
+}
+
+fn rebase_loc10_to_eval_frame(
+    cargo_loc10: &Loc10Prediction,
+    cargo_offset_in_eval: u16,
+    eval_len: usize,
+) -> Loc10Prediction {
+    let offset_u32 = u32::from(cargo_offset_in_eval);
+    let eval_len_u32 = u32::try_from(eval_len).unwrap_or(u32::MAX);
+    let mut motif_spans = [None; pvault_core::biophysics::pvtopo::PVTOPO_NUM_LOC_CLASSES];
+    for (dst, src_opt) in motif_spans.iter_mut().zip(cargo_loc10.motif_spans.iter()) {
+        *dst = src_opt.and_then(|ms| {
+            if ms.start_1based == 0 || ms.end_1based < ms.start_1based {
+                return None;
+            }
+            let start_1based = ms.start_1based.checked_add(offset_u32)?;
+            let end_1based = ms.end_1based.checked_add(offset_u32)?;
+            if end_1based > eval_len_u32 || u16::try_from(end_1based).is_err() {
+                return None;
+            }
+            Some(LocMotifSpan {
+                start_1based,
+                end_1based,
+                attention_mass: ms.attention_mass,
+            })
+        });
+    }
+    Loc10Prediction {
+        probs: cargo_loc10.probs,
+        motif_spans,
+    }
 }
 
 fn rebase_pvtopo_state_path(
@@ -791,6 +828,8 @@ impl PvTopoSpineCache {
             }
         }
 
+        let loc10 = rebase_loc10_to_eval_frame(&pred.loc10, cargo_offset_in_eval, eval_len);
+
         Self {
             eval_len,
             cargo_offset_in_eval,
@@ -807,8 +846,21 @@ impl PvTopoSpineCache {
             p_sec_spi,
             p_tm1,
             sec_spi_marginals,
+            loc10,
+            mem_assoc4: pred.mem_assoc4,
             expressed_leader_pred,
         }
+    }
+
+    /// Materializes the factual `eval_chain`-framed [`crate::dto::SubcellularLocalizationDto`]
+    /// from multimodal cargo `PVTOPO05` predictions (`INV-TOPO-V5-LOC10-MEMASSOC-HEAD-5`).
+    #[must_use]
+    pub(crate) fn to_subcellular_localization_dto(&self) -> crate::dto::SubcellularLocalizationDto {
+        crate::dto::SubcellularLocalizationDto::from_pvtopo_predictions(
+            &self.loc10,
+            &self.mem_assoc4,
+            self.eval_len,
+        )
     }
 
     /// Convenience constructor for synthetic tests lacking cargo amino-acid residues.

@@ -23,6 +23,7 @@ use pvault_audit::AuditDetailLevel;
 use pvault_audit::{
     AuditCheckModality, AuditChecksLedgerDto, AuditConflictCode, AuditObservationCode, AuditScope,
     AuditSkippedCode, ConstructAuditReportDto, ConstructNoveltyStatus, EvidenceCoverageDto,
+    MembraneAssociationKindDto, SubcellularCompartmentDto, SubcellularLocalizationDto,
     TemplateCaveatKind,
 };
 use pvault_core::biophysics::ConstructCompartmentIntent;
@@ -31,7 +32,7 @@ use pvault_core::epistasis::{
     BatchLeaderboardMeta, BatchVariantStatus, ConstructFitnessSummary, MutationalEffectClass,
     WindowedDmsReport,
 };
-use pvault_core::types::ConstructPos1;
+use pvault_core::types::{ConstructPos1, ConstructSpan1};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -113,6 +114,45 @@ impl CompactChainFitnessSummaryDto {
     }
 }
 
+/// Compact compartment probability pair emitted on [`CompactSubcellularLocalizationDto`].
+#[derive(Copy, Clone, Debug, PartialEq, Serialize)]
+pub(crate) struct CompactCompartmentProbDto {
+    pub(crate) compartment: SubcellularCompartmentDto,
+    pub(crate) probability: f32,
+}
+
+/// Compact `<= ~120 B` per-chain `PVTOPO05` subcellular localization summary surfaced inside
+/// [`AuditChainSummaryDto`] (`INV-TOPO-V5-LOC10-MEMASSOC-HEAD-5`, `INV-MCP-AUDIT-8K-COMPACT-3`).
+/// Full 10-compartment + 4-membrane-association probability vectors and all qualifying motif
+/// spans page losslessly via `pvault://audit/@<handle>/chain/{id}`.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub(crate) struct CompactSubcellularLocalizationDto {
+    pub(crate) top_compartments: Vec<CompactCompartmentProbDto>,
+    pub(crate) membrane_association: MembraneAssociationKindDto,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) motif_span: Option<ConstructSpan1>,
+}
+
+impl CompactSubcellularLocalizationDto {
+    fn from_full(loc: &SubcellularLocalizationDto) -> Self {
+        let top_compartments: Vec<CompactCompartmentProbDto> = loc
+            .top_compartments
+            .iter()
+            .take(SubcellularLocalizationDto::MAX_COMPACT_TOP_COMPARTMENTS)
+            .map(|c| CompactCompartmentProbDto {
+                compartment: c.compartment,
+                probability: (c.probability * 1000.0).round() / 1000.0,
+            })
+            .collect();
+        let motif_span = loc.top_compartments.first().and_then(|c| c.motif_span);
+        Self {
+            top_compartments,
+            membrane_association: loc.primary_membrane_association,
+            motif_span,
+        }
+    }
+}
+
 /// Compact 1-line per-chain overview emitted on [`McpAuditExecutiveSummaryResponse`].
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub(crate) struct AuditChainSummaryDto {
@@ -134,6 +174,8 @@ pub(crate) struct AuditChainSummaryDto {
     pub(crate) top_observation_codes: Vec<AuditObservationCode>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) vep_fitness: Option<CompactChainFitnessSummaryDto>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) subcellular_localization: Option<CompactSubcellularLocalizationDto>,
 }
 
 /// Lossless inline MCP response flattening the single-source canonical [`ConstructAuditReportDto`].
@@ -446,7 +488,8 @@ pub(crate) fn apply_default_mcp_inline_trim(
         }
         stripped_parent |= ch.buffer_audit.take().is_some()
             | ch.cleavage_profile.take().is_some()
-            | ch.exact_mass.take().is_some();
+            | ch.exact_mass.take().is_some()
+            | ch.subcellular_localization.take().is_some();
         stripped_parent |= !ch.domains.is_empty()
             | !ch.unmodeled_3d_spans.is_empty()
             | !ch.nglyc_sequon_spans.is_empty()
@@ -614,6 +657,16 @@ fn build_chain_summaries(report: &ConstructAuditReportDto) -> Vec<AuditChainSumm
                 .construct_fitness
                 .as_ref()
                 .map(CompactChainFitnessSummaryDto::from_summary);
+            let subcellular_localization = ch
+                .identical_to_chain_id
+                .is_none()
+                .then(|| {
+                    resolved
+                        .subcellular_localization
+                        .as_ref()
+                        .map(CompactSubcellularLocalizationDto::from_full)
+                })
+                .flatten();
             AuditChainSummaryDto {
                 chain_id: ch.chain_id,
                 header: truncate_header_utf8(&ch.header, MAX_SUMMARY_HEADER_CHARS),
@@ -634,6 +687,7 @@ fn build_chain_summaries(report: &ConstructAuditReportDto) -> Vec<AuditChainSumm
                     MAX_CHAIN_TOP_ISSUE_CODES,
                 ),
                 vep_fitness,
+                subcellular_localization,
             }
         })
         .collect()
@@ -700,6 +754,11 @@ fn build_compact_leaderboard_rows(
 }
 
 fn trim_one_executive_summary_entry(summary: &mut McpAuditExecutiveSummaryResponse) -> bool {
+    for ch in summary.chains.iter_mut().rev() {
+        if ch.subcellular_localization.take().is_some() {
+            return true;
+        }
+    }
     for ch in summary.chains.iter_mut().rev() {
         if ch.vep_fitness.take().is_some() {
             return true;
@@ -973,6 +1032,24 @@ pub(crate) fn strip_evidence_terms_for_inline_budget(
         obs.evidence_terms.clear();
     }
     removed
+}
+
+/// Stage-2l MCP compaction (`INV-TOPO-V5-LOC10-MEMASSOC-HEAD-5`, `INV-5.1`): compacts full
+/// 10-compartment + 4-membrane-association probability vectors on Buffer 2 down to top-2
+/// compartments + primary membrane association while preserving lossless full vectors in Buffer 1
+/// (`pvault://audit/@<handle>/chain/{id}`).
+pub(crate) fn compact_subcellular_localization_for_inline_budget(
+    report: &mut ConstructAuditReportDto,
+) -> usize {
+    let mut compacted = 0usize;
+    for chain in &mut report.chains {
+        if let Some(ref mut loc) = chain.subcellular_localization
+            && loc.compact_to_summary()
+        {
+            compacted = compacted.saturating_add(1);
+        }
+    }
+    compacted
 }
 
 /// Stage-3 MCP compaction (`INV-EXACT-MASS-MCP-BUDGET-2`, `INV-5.1`): strips `chains[].exact_mass`
@@ -2281,6 +2358,145 @@ mod tests {
                 .as_array()
                 .map(Vec::len),
             Some(MAX_REPORTED_CYS_AUDIT_ENTRIES)
+        );
+    }
+
+    fn make_synthetic_subloc_report() -> ConstructAuditReportDto {
+        use pvault_core::biophysics::pvtopo::{
+            Loc10Prediction, LocMotifSpan, MemAssoc4Prediction, MembraneAssociationKind,
+            SubcellularCompartment,
+        };
+
+        let mut loc10 = Loc10Prediction::default();
+        loc10.probs[SubcellularCompartment::Nucleus.index()] = 0.91;
+        loc10.probs[SubcellularCompartment::Cytoplasm.index()] = 0.44;
+        loc10.probs[SubcellularCompartment::Mitochondrion.index()] = 0.35;
+        loc10.motif_spans[SubcellularCompartment::Nucleus.index()] = Some(LocMotifSpan {
+            start_1based: 18,
+            end_1based: 32,
+            attention_mass: 0.78,
+        });
+        loc10.motif_spans[SubcellularCompartment::Cytoplasm.index()] = Some(LocMotifSpan {
+            start_1based: 60,
+            end_1based: 74,
+            attention_mass: 0.31,
+        });
+        let mut mem4 = MemAssoc4Prediction::default();
+        mem4.probs[MembraneAssociationKind::Soluble.index()] = 0.96;
+        mem4.probs[MembraneAssociationKind::Peripheral.index()] = 0.08;
+
+        let full_subloc = SubcellularLocalizationDto::from_pvtopo_predictions(&loc10, &mem4, 250);
+        assert_eq!(full_subloc.top_compartments.len(), 3);
+        assert_eq!(full_subloc.compartments.len(), 10);
+        assert_eq!(full_subloc.membrane_associations.len(), 4);
+
+        let mut rep = make_synthetic_report(1, 32);
+        rep.chains[0].subcellular_localization = Some(full_subloc);
+        rep
+    }
+
+    #[test]
+    fn rm197_mcp_subcellular_localization_batch_strip_and_stage2l_compaction() {
+        let rep = make_synthetic_subloc_report();
+
+        // 1. Batch/DMS parent trim strips subcellular_localization completely.
+        let mut batch_clone = rep.clone();
+        let stripped = apply_default_mcp_inline_trim(
+            &mut batch_clone,
+            McpAuditInlineTrimConfig {
+                explicit_include_epistasis: false,
+                compact_batch_or_dms_parent: true,
+            },
+        );
+        assert!(stripped);
+        assert!(batch_clone.chains[0].subcellular_localization.is_none());
+
+        // 2. Stage-2l inline compaction reduces full 10+4 vectors to compact <= 2 top_compartments.
+        let mut stage2l_clone = rep;
+        assert_eq!(
+            compact_subcellular_localization_for_inline_budget(&mut stage2l_clone),
+            1
+        );
+        let stage2l_loc = stage2l_clone.chains[0]
+            .subcellular_localization
+            .as_ref()
+            .expect("compacted subloc retained");
+        assert_eq!(stage2l_loc.top_compartments.len(), 2);
+        assert!(stage2l_loc.compartments.is_empty());
+        assert!(stage2l_loc.membrane_associations.is_empty());
+    }
+
+    #[test]
+    fn rm197_mcp_subcellular_localization_executive_summary_and_lossless_chain_view() {
+        let rep = make_synthetic_subloc_report();
+        let canonical = McpAuditInlineResponse {
+            cluster_id: Some(10),
+            report_handle: None,
+            report_path: None,
+            download_url: None,
+            report_bytes: None,
+            drill_down: BTreeMap::new(),
+            report: rep.clone(),
+        };
+        let (_, canonical_raw) =
+            serialize_normalized_audit_json(&canonical).expect("ser canonical");
+        let mut store = AuditReportStore::new();
+        let handle = maybe_register_audit_handle(
+            AuditHandlePolicy::Enabled,
+            &mut store,
+            &rep,
+            Some(10),
+            Arc::from(canonical_raw.clone()),
+        )
+        .expect("handle registered");
+
+        let summary_val = build_executive_summary_under_budget(
+            &rep,
+            Some(10),
+            AuditSummaryReason::PayloadExceededBudget,
+            AuditSpillPointers {
+                report_handle: Some(handle),
+                report_path: None,
+                download_url: None,
+                report_bytes: canonical_raw.len(),
+            },
+            &json!(1),
+        )
+        .expect("summary under budget");
+        let sl = &summary_val["chains"][0]["subcellular_localization"];
+        assert_eq!(
+            sl["top_compartments"].as_array().map(Vec::len),
+            Some(2),
+            "Executive Summary caps top_compartments at 2"
+        );
+        assert_eq!(sl["membrane_association"], json!("soluble"));
+        assert_eq!(sl["motif_span"], json!({"start": 18, "end": 32}));
+        let sl_bytes = serde_json::to_string(sl).expect("sl json").len();
+        assert!(
+            sl_bytes <= 220,
+            "compact Executive Summary subcellular_localization must stay compact, got {sl_bytes} B: {sl}"
+        );
+
+        let chain_uri = format!("pvault://audit/@{handle}/chain/1");
+        let chain_res = crate::resources::read_audit_resource_payload(&mut store, &chain_uri)
+            .expect("chain view");
+        let chain_text = chain_res["contents"][0]["text"]
+            .as_str()
+            .expect("chain resource text");
+        let chain_doc: Value = serde_json::from_str(chain_text).expect("parse chain json");
+        let full_loc = &chain_doc["chain"]["subcellular_localization"];
+        assert_eq!(full_loc["compartments"].as_array().map(Vec::len), Some(10));
+        assert_eq!(
+            full_loc["membrane_associations"].as_array().map(Vec::len),
+            Some(4)
+        );
+        assert_eq!(
+            full_loc["compartments"][1]["motif_span"],
+            json!({"start": 18, "end": 32})
+        );
+        assert_eq!(
+            full_loc["compartments"][0]["motif_span"],
+            json!({"start": 60, "end": 74})
         );
     }
 }

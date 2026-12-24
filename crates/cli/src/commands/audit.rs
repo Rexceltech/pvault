@@ -1144,6 +1144,29 @@ fn append_audit_chain_text(out: &mut String, ch: &ChainViabilityDto, multi_chain
         ch.tm_helices,
         ch.coiled_coils,
     );
+    if let Some(ref loc) = ch.subcellular_localization {
+        let comps = loc
+            .top_compartments
+            .iter()
+            .map(|c| {
+                let span_suffix = c.motif_span.map_or_else(String::new, |sp| {
+                    format!(" [motif {}..={}]", sp.start_1based(), sp.end_1based())
+                });
+                format!(
+                    "{} ({:.1}%){span_suffix}",
+                    c.compartment.as_str(),
+                    f64::from(c.probability) * 100.0
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let _ = writeln!(
+            out,
+            "  Subcellular Localization: {comps} | Membrane: {} ({:.1}%)",
+            loc.primary_membrane_association.as_str(),
+            f64::from(loc.primary_membrane_association_probability) * 100.0,
+        );
+    }
     if !ch.unmodeled_3d_spans.is_empty() {
         let spans = ch
             .unmodeled_3d_spans
@@ -1938,5 +1961,35 @@ mod tests {
                 "{lbl} must render primary_edit=-, got: {line}"
             );
         }
+    }
+
+    #[test]
+    fn rm197_cli_audit_text_renders_factual_subcellular_localization() {
+        use pvault_core::biophysics::pvtopo::{
+            Loc10Prediction, LocMotifSpan, MemAssoc4Prediction, MembraneAssociationKind,
+            SubcellularCompartment,
+        };
+
+        let mut loc10 = Loc10Prediction::default();
+        loc10.probs[SubcellularCompartment::Nucleus.index()] = 0.875;
+        loc10.probs[SubcellularCompartment::Cytoplasm.index()] = 0.340;
+        loc10.motif_spans[SubcellularCompartment::Nucleus.index()] = Some(LocMotifSpan {
+            start_1based: 12,
+            end_1based: 26,
+            attention_mass: 0.65,
+        });
+        let mut mem4 = MemAssoc4Prediction::default();
+        mem4.probs[MembraneAssociationKind::Soluble.index()] = 0.960;
+
+        let mut ch = make_wave5a_test_chain();
+        ch.subcellular_localization = Some(
+            pvault_audit::SubcellularLocalizationDto::from_pvtopo_predictions(&loc10, &mem4, 100),
+        );
+        let mut out = String::new();
+        append_audit_chain_text(&mut out, &ch, false);
+        assert!(
+            out.contains("Subcellular Localization: nucleus (87.5%) [motif 12..=26], cytoplasm (34.0%) | Membrane: soluble (96.0%)"),
+            "CLI audit text must render factual localization and expressed-frame motif span:\n{out}"
+        );
     }
 }
