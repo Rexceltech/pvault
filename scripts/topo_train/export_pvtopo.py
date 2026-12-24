@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Zero-copy 64B-aligned PVTOPO04 binary weight exporter, mmap reader, pure-NumPy verifier, and golden parity fixture generator.
+"""Zero-copy 64B-aligned PVTOPO05 (512 B header) binary exporter, mmap reader, pure-NumPy verifier, and golden parity fixture generator.
 
 Module top-level imports strictly avoid PyTorch so MmapPvtopoModel, build_features_numpy,
 and numpy_infer_pvtopo execute as a standalone pure-NumPy zero-PyTorch reference matching Rust.
@@ -15,6 +15,7 @@ import math
 import mmap
 import os
 import struct
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -22,53 +23,73 @@ from typing import Any
 import numpy as np
 import numpy.typing as npt
 
-from .biophys_1d import compute_biophys_1d_features
+from .biophys_1d import compute_biophys_1d_features, compute_pssm_profile_features
 from .constants import (
-    FEATURE_DIM_V4,
+    FEATURE_DIM_V5,
     IDX_HAS_MSA,
-    LATENT23_TO_CANON13,
+    LATENT23_TO_STATE18,
     LINEAGE_TAX6_CHANNELS,
+    LOC10_TAX_MASK,
     MSA_PROFILE_CHANNELS,
     NUM_AA_TOKENS,
     NUM_CRF_STATES,
+    NUM_CS_STATES,
     NUM_LATENT_CRF_STATES,
+    NUM_STATE18_STATES,
+    PVTOPO05_HEADER_FORMAT,
+    PVTOPO05_HEADER_STRUCT,
     PVTOPO_ALIGN,
+    PVTOPO_DEFAULT_LOC_HEAD_BOTTLENECK,
     PVTOPO_DEFAULT_MIN_TM_DURATION_AA,
     PVTOPO_HEADER_BYTES,
+    PVTOPO_HEADER_CRC_END,
+    PVTOPO_HEADER_CRC_OFFSET,
+    PVTOPO_LOC_MOTIF_THRESHOLD,
     PVTOPO_MAGIC,
+    PVTOPO_MAX_BIGRU_HIDDEN,
     PVTOPO_MAX_BLOCKS,
+    PVTOPO_MAX_CHANNELS,
     PVTOPO_MAX_MEMBERS,
     PVTOPO_MAX_MIN_TM_DURATION_AA,
+    PVTOPO_MOTIF_WINDOW_AA,
+    PVTOPO_NUM_LOC_CLASSES,
+    PVTOPO_NUM_MEM_ASSOC,
     PVTOPO_TEMP_MAX,
     PVTOPO_TEMP_MIN,
-    PVTOPO_V4_CANONICAL_FLAGS,
-    PVTOPO_VERSION_V4,
+    PVTOPO_V5_CANONICAL_FLAGS,
+    PVTOPO_VERSION_V5,
     PVTOPO_WEIGHT_DTYPE_F32,
-    SLICE_3D,
-    SLICE_BIOPHYS_V4,
+    SLICE_3D_V5,
+    SLICE_BIOPHYS_V5,
     SLICE_MSA,
-    SLICE_POS_TAX6,
-    SLICE_TAX6,
+    SLICE_POS_V5,
+    SLICE_PSSM_V5,
+    SLICE_TAX6_V5,
     SORTING_STATE_TO_CLASS,
-    STRUCT_3D_CHANNELS_V3,
+    STATE18_CS_INDICES,
+    STATE18_LEGAL_END_MASK,
+    STATE18_LEGAL_START_MASK,
+    STATE18_NEXT_STATE_MASKS,
+    STATE18_TO_CANON13,
+    STRUCT_3D_CHANNELS_V4,
     UNKNOWN_AA_U8,
+    V5_FEATURE_CONFIG,
     ColFlags,
     CrfState,
-    FeatureConfig,
     LatentCrfState,
     LineageTax6,
     ModalityRegime,
     PvtopoArchId,
+    State18,
     TopoProteinClass,
     crc32c,
     neff_to_confidence,
 )
 
-# Exact 256-byte #[repr(C)] naturally aligned PVTOPO04 header (zero implicit padding).
-_PVTOPO_HEADER_STRUCT = struct.Struct("<8sIIQQQ4fII32sII23IfI8HHH11B21s")
-assert _PVTOPO_HEADER_STRUCT.size == PVTOPO_HEADER_BYTES
+# Verify byte-exact 512 B (8 x 64 B) header size (matches Rust #[repr(C, align(64))] RawPvTopo5Header).
+assert struct.calcsize(PVTOPO05_HEADER_FORMAT) == PVTOPO_HEADER_BYTES == 512
 
-_ZERO_RESERVED_21 = b"\x00" * 21
+_ZERO_RESERVED_48 = b"\x00" * 48
 
 # Canonical 23-state Latent Region Sub-State CRF grammar constants (pure-NumPy, zero-PyTorch).
 _CANONICAL_LATENT23_START_MASK = 2_658_815  # 0x2891FF
@@ -106,18 +127,24 @@ _LATENT_BETA_OMP_IN_TO_OUT = int(LatentCrfState.BETA_OMP_IN_TO_OUT)
 _LATENT_BETA_OMP_OUT_TO_IN = int(LatentCrfState.BETA_OMP_OUT_TO_IN)
 
 _NEG_INF_F32 = np.float32(-1.0e30)
+_POSTERIOR_LOG_FLOOR_F32 = np.float32(1.0e-30)
 _INV_SQRT2 = 1.0 / math.sqrt(2.0)
 _VEC_ERF = np.frompyfunc(math.erf, 1, 1)
 
-_CANON_ALPHA_TM_STATES = frozenset({int(CrfState.ALPHA_TM_IN_TO_OUT), int(CrfState.ALPHA_TM_OUT_TO_IN)})
-_CANON_BETA_OMP_STATES = frozenset({int(CrfState.BETA_OMP_IN_TO_OUT), int(CrfState.BETA_OMP_OUT_TO_IN)})
+_CANON_ALPHA_TM_STATES = frozenset(
+    {int(CrfState.ALPHA_TM_IN_TO_OUT), int(CrfState.ALPHA_TM_OUT_TO_IN)}
+)
+_CANON_BETA_OMP_STATES = frozenset(
+    {int(CrfState.BETA_OMP_IN_TO_OUT), int(CrfState.BETA_OMP_OUT_TO_IN)}
+)
 _CANON_SORTING_STATES = frozenset(int(s) for s in SORTING_STATE_TO_CLASS)
 
-_EXPECTED_V4_FEATURE_CONFIG = FeatureConfig(
-    use_slab_channels=False,
-    use_biophys_1d=True,
-    use_lineage_tax6=True,
-    use_continuous_neff=True,
+_DEFAULT_CRF_TEMPS: tuple[float, float, float, float] = (1.0, 1.0, 1.0, 1.0)
+_DEFAULT_LOC10_TEMPS: tuple[tuple[float, ...], ...] = tuple(
+    tuple(1.0 for _ in range(PVTOPO_NUM_LOC_CLASSES)) for _ in range(4)
+)
+_DEFAULT_MEMASSOC4_TEMPS: tuple[tuple[float, ...], ...] = tuple(
+    tuple(1.0 for _ in range(PVTOPO_NUM_MEM_ASSOC)) for _ in range(4)
 )
 
 
@@ -126,7 +153,7 @@ def align64(byte_len: int) -> int:
     return ((byte_len + PVTOPO_ALIGN - 1) // PVTOPO_ALIGN) * PVTOPO_ALIGN
 
 
-def _tensor_specs_for_a1_v2(
+def _tensor_specs_for_v5(
     *,
     input_dim: int,
     channels: int,
@@ -136,16 +163,21 @@ def _tensor_specs_for_a1_v2(
     num_blocks: int,
     expand_ratio: int,
     num_states: int,
+    num_loc_classes: int,
+    num_mem_assoc: int,
     global_ctx_block_mask: int,
     global_ctx_bottleneck: int,
+    bigru_hidden: int,
+    loc_head_bottleneck: int,
 ) -> tuple[tuple[str, tuple[int, ...]], ...]:
-    """Canonical ordered tensor (name, shape) specification for one pre-packed PVTOPO04 A1-V2 member."""
+    """Canonical ordered tensor (name, shape) spec for one 64B-aligned PVTOPO05 member."""
     half = channels // 2
     half_c_blocks = half // 16
     c_blocks = channels // 16
     exp_channels = channels * expand_ratio
     exp_blocks = exp_channels // 16
     bn = global_ctx_bottleneck
+    trunk_dim = 2 * bigru_hidden if bigru_hidden > 0 else channels
 
     specs: list[tuple[str, tuple[int, ...]]] = [
         ("stem_k3.weight", (stem_k1, half_c_blocks, input_dim, 16)),
@@ -179,15 +211,44 @@ def _tensor_specs_for_a1_v2(
                     (f"blocks.{b}.global_ctx.fc2.bias", (2 * channels,)),
                 ]
             )
+    if bigru_hidden > 0:
+        h = bigru_hidden
+        specs.extend(
+            [
+                ("gru.weight_ih_l0", (3 * h, channels)),
+                ("gru.weight_hh_l0", (3 * h, h)),
+                ("gru.bias_ih_l0", (3 * h,)),
+                ("gru.bias_hh_l0", (3 * h,)),
+                ("gru.weight_ih_l0_reverse", (3 * h, channels)),
+                ("gru.weight_hh_l0_reverse", (3 * h, h)),
+                ("gru.bias_ih_l0_reverse", (3 * h,)),
+                ("gru.bias_hh_l0_reverse", (3 * h,)),
+            ]
+        )
     specs.extend(
         [
-            ("out_ln.weight", (channels,)),
-            ("out_ln.bias", (channels,)),
-            ("head.weight", (num_states, channels)),
+            ("out_ln.weight", (trunk_dim,)),
+            ("out_ln.bias", (trunk_dim,)),
+            ("head.weight", (num_states, trunk_dim)),
             ("head.bias", (num_states,)),
             ("crf.start_scores", (num_states,)),
             ("crf.end_scores", (num_states,)),
             ("crf.transitions", (num_states, num_states)),
+            ("crf.tax_crf_bias", (LINEAGE_TAX6_CHANNELS, num_states)),
+            ("loc_head.attn_proj.weight", (num_loc_classes, trunk_dim)),
+            ("loc_head.attn_proj.bias", (num_loc_classes,)),
+            ("loc_head.loc_fc1.weight", (loc_head_bottleneck, trunk_dim + LINEAGE_TAX6_CHANNELS)),
+            ("loc_head.loc_fc1.bias", (loc_head_bottleneck,)),
+            ("loc_head.loc_ln.weight", (loc_head_bottleneck,)),
+            ("loc_head.loc_ln.bias", (loc_head_bottleneck,)),
+            ("loc_head.loc_out_weight", (num_loc_classes, loc_head_bottleneck)),
+            ("loc_head.loc_out_bias", (num_loc_classes,)),
+            ("loc_head.mem_fc1.weight", (loc_head_bottleneck, 2 * trunk_dim + LINEAGE_TAX6_CHANNELS)),
+            ("loc_head.mem_fc1.bias", (loc_head_bottleneck,)),
+            ("loc_head.mem_ln.weight", (loc_head_bottleneck,)),
+            ("loc_head.mem_ln.bias", (loc_head_bottleneck,)),
+            ("loc_head.mem_fc2.weight", (num_mem_assoc, loc_head_bottleneck)),
+            ("loc_head.mem_fc2.bias", (num_mem_assoc,)),
         ]
     )
     return tuple(specs)
@@ -195,7 +256,7 @@ def _tensor_specs_for_a1_v2(
 
 def compute_member_stride_bytes(
     *,
-    input_dim: int = FEATURE_DIM_V4,
+    input_dim: int = FEATURE_DIM_V5,
     channels: int = 128,
     stem_k1: int = 3,
     stem_k2: int = 9,
@@ -203,12 +264,16 @@ def compute_member_stride_bytes(
     num_blocks: int = 6,
     expand_ratio: int = 2,
     num_states: int = NUM_LATENT_CRF_STATES,
+    num_loc_classes: int = PVTOPO_NUM_LOC_CLASSES,
+    num_mem_assoc: int = PVTOPO_NUM_MEM_ASSOC,
     global_ctx_block_mask: int = 0x2A,
     global_ctx_bottleneck: int = 16,
+    bigru_hidden: int = 0,
+    loc_head_bottleneck: int = PVTOPO_DEFAULT_LOC_HEAD_BOTTLENECK,
 ) -> int:
-    """Computes exact 64B-aligned byte stride for one PVTOPO04 A1-V2 member from header dimensions."""
+    """Computes exact 64B-aligned byte stride for one PVTOPO05 member from header dimensions."""
     total = 0
-    for _name, shape in _tensor_specs_for_a1_v2(
+    for _name, shape in _tensor_specs_for_v5(
         input_dim=input_dim,
         channels=channels,
         stem_k1=stem_k1,
@@ -217,8 +282,12 @@ def compute_member_stride_bytes(
         num_blocks=num_blocks,
         expand_ratio=expand_ratio,
         num_states=num_states,
+        num_loc_classes=num_loc_classes,
+        num_mem_assoc=num_mem_assoc,
         global_ctx_block_mask=global_ctx_block_mask,
         global_ctx_bottleneck=global_ctx_bottleneck,
+        bigru_hidden=bigru_hidden,
+        loc_head_bottleneck=loc_head_bottleneck,
     ):
         numel = 1
         for dim in shape:
@@ -235,31 +304,40 @@ def _validate_grammar_masks(
 ) -> None:
     valid_mask = (1 << num_states) - 1
     if legal_start_mask == 0 or (legal_start_mask & ~valid_mask) != 0:
-        raise ValueError(f"PVTOPO04 invalid legal_start_mask: {legal_start_mask:#x}")
+        raise ValueError(f"PVTOPO05 invalid legal_start_mask: {legal_start_mask:#x}")
     if legal_end_mask == 0 or (legal_end_mask & ~valid_mask) != 0:
-        raise ValueError(f"PVTOPO04 invalid legal_end_mask: {legal_end_mask:#x}")
+        raise ValueError(f"PVTOPO05 invalid legal_end_mask: {legal_end_mask:#x}")
     if len(next_state_masks) != num_states:
         raise ValueError(
-            f"PVTOPO04 next_state_masks length {len(next_state_masks)} != {num_states}"
+            f"PVTOPO05 next_state_masks length {len(next_state_masks)} != {num_states}"
         )
     for idx, mask in enumerate(next_state_masks):
         if mask == 0 or (mask & ~valid_mask) != 0:
-            raise ValueError(f"PVTOPO04 invalid next_state_masks[{idx}]: {mask:#x}")
+            raise ValueError(f"PVTOPO05 invalid next_state_masks[{idx}]: {mask:#x}")
+
+
+def _validate_temp(name: str, val: float) -> None:
+    if not math.isfinite(val) or val < PVTOPO_TEMP_MIN or val > PVTOPO_TEMP_MAX:
+        raise ValueError(
+            f"PVTOPO05 {name}={val!r} outside [{PVTOPO_TEMP_MIN}, {PVTOPO_TEMP_MAX}]"
+        )
 
 
 @dataclass(frozen=True)
 class PvtopoHeader:
-    """Typed mirror of the 256-byte PVTOPO04 binary header with strict fail-closed validation."""
+    """Typed mirror of the 512-byte PVTOPO05 binary header with strict fail-closed validation."""
 
     version: int
     arch_id: PvtopoArchId
     payload_offset: int
     payload_bytes: int
     member_stride_bytes: int
-    temperatures_f32: tuple[float, float, float, float]
     payload_crc32c: int
     header_crc32c: int
     payload_sha256: bytes
+    crf_temperatures_f32: tuple[float, float, float, float]
+    loc10_temperatures_f32: tuple[tuple[float, ...], ...]
+    memassoc4_temperatures_f32: tuple[tuple[float, ...], ...]
     legal_start_mask: int
     legal_end_mask: int
     next_state_masks: tuple[int, ...]
@@ -268,8 +346,11 @@ class PvtopoHeader:
     dilations: tuple[int, ...]
     input_dim: int
     channels: int
+    bigru_hidden: int
     num_members: int
     num_states: int
+    num_loc_classes: int
+    num_mem_assoc: int
     stem_k1: int
     stem_k2: int
     kernel_size: int
@@ -278,103 +359,146 @@ class PvtopoHeader:
     min_tm_duration_aa: int
     global_ctx_block_mask: int
     global_ctx_bottleneck: int
+    loc_head_bottleneck: int = PVTOPO_DEFAULT_LOC_HEAD_BOTTLENECK
     weight_dtype: int = PVTOPO_WEIGHT_DTYPE_F32
 
+    @property
+    def temperatures_f32(self) -> tuple[float, float, float, float]:
+        """Alias for crf_temperatures_f32."""
+        return self.crf_temperatures_f32
+
     def __post_init__(self) -> None:
-        if self.version != PVTOPO_VERSION_V4:
+        if self.version != PVTOPO_VERSION_V5:
             raise ValueError(
-                f"PVTOPO04 unsupported version {self.version} (expected {PVTOPO_VERSION_V4})"
+                f"PVTOPO05 unsupported version {self.version} (expected {PVTOPO_VERSION_V5})"
             )
-        if self.arch_id is not PvtopoArchId.A1_V2:
+        if self.arch_id not in (PvtopoArchId.A1_V2_LOC10, PvtopoArchId.A1_V2_BIGRU_LOC10):
             raise ValueError(
-                f"PVTOPO04 unsupported arch_id {self.arch_id!r} (expected {PvtopoArchId.A1_V2!r})"
+                f"PVTOPO05 unsupported arch_id {self.arch_id!r} "
+                f"(expected {PvtopoArchId.A1_V2_LOC10!r} or {PvtopoArchId.A1_V2_BIGRU_LOC10!r})"
             )
-        if self.flags != PVTOPO_V4_CANONICAL_FLAGS:
+        if self.arch_id is PvtopoArchId.A1_V2_LOC10 and self.bigru_hidden != 0:
             raise ValueError(
-                f"PVTOPO04 invalid flags {self.flags:#x} (expected {PVTOPO_V4_CANONICAL_FLAGS:#x})"
+                f"PVTOPO05 A1V2Loc10 requires bigru_hidden == 0, got {self.bigru_hidden}"
+            )
+        if self.arch_id is PvtopoArchId.A1_V2_BIGRU_LOC10 and (
+            self.bigru_hidden < 1 or self.bigru_hidden > PVTOPO_MAX_BIGRU_HIDDEN
+        ):
+            raise ValueError(
+                f"PVTOPO05 A1V2BiGruLoc10 requires 1 <= bigru_hidden <= {PVTOPO_MAX_BIGRU_HIDDEN}, "
+                f"got {self.bigru_hidden}"
+            )
+        if self.flags != PVTOPO_V5_CANONICAL_FLAGS:
+            raise ValueError(
+                f"PVTOPO05 invalid flags {self.flags:#x} (expected {PVTOPO_V5_CANONICAL_FLAGS:#x})"
             )
         if self.weight_dtype != PVTOPO_WEIGHT_DTYPE_F32:
             raise ValueError(
-                f"PVTOPO04 unsupported weight_dtype {self.weight_dtype} "
-                f"(only {PVTOPO_WEIGHT_DTYPE_F32}=f32 supported in v4.0)"
+                f"PVTOPO05 unsupported weight_dtype {self.weight_dtype} "
+                f"(only {PVTOPO_WEIGHT_DTYPE_F32}=f32 supported)"
             )
-        if self.input_dim != FEATURE_DIM_V4:
-            raise ValueError(f"PVTOPO04 input_dim {self.input_dim} != {FEATURE_DIM_V4}")
+        if self.input_dim != FEATURE_DIM_V5:
+            raise ValueError(f"PVTOPO05 input_dim {self.input_dim} != {FEATURE_DIM_V5}")
         if self.num_states != NUM_LATENT_CRF_STATES:
             raise ValueError(
-                f"PVTOPO04 num_states {self.num_states} != {NUM_LATENT_CRF_STATES}"
+                f"PVTOPO05 num_states {self.num_states} != {NUM_LATENT_CRF_STATES}"
             )
-        if self.channels < 32 or (self.channels % 32) != 0:
+        if self.num_loc_classes != PVTOPO_NUM_LOC_CLASSES:
             raise ValueError(
-                f"PVTOPO04 channels {self.channels} must be >= 32 and a multiple of 32 "
-                "(so half = channels // 2 is a multiple of 16)"
+                f"PVTOPO05 num_loc_classes {self.num_loc_classes} != {PVTOPO_NUM_LOC_CLASSES}"
+            )
+        if self.num_mem_assoc != PVTOPO_NUM_MEM_ASSOC:
+            raise ValueError(
+                f"PVTOPO05 num_mem_assoc {self.num_mem_assoc} != {PVTOPO_NUM_MEM_ASSOC}"
+            )
+        if self.channels < 32 or self.channels > PVTOPO_MAX_CHANNELS or (self.channels % 32) != 0:
+            raise ValueError(
+                f"PVTOPO05 channels {self.channels} must be in 32..={PVTOPO_MAX_CHANNELS} "
+                "and a multiple of 32"
             )
         if self.stem_k1 < 1 or (self.stem_k1 % 2) == 0:
-            raise ValueError(f"PVTOPO04 stem_k1 {self.stem_k1} must be odd >= 1")
+            raise ValueError(f"PVTOPO05 stem_k1 {self.stem_k1} must be odd >= 1")
         if self.stem_k2 < 1 or (self.stem_k2 % 2) == 0:
-            raise ValueError(f"PVTOPO04 stem_k2 {self.stem_k2} must be odd >= 1")
+            raise ValueError(f"PVTOPO05 stem_k2 {self.stem_k2} must be odd >= 1")
         if self.kernel_size < 1 or (self.kernel_size % 2) == 0:
-            raise ValueError(f"PVTOPO04 kernel_size {self.kernel_size} must be odd >= 1")
+            raise ValueError(f"PVTOPO05 kernel_size {self.kernel_size} must be odd >= 1")
         if self.num_blocks < 1 or self.num_blocks > PVTOPO_MAX_BLOCKS:
             raise ValueError(
-                f"PVTOPO04 num_blocks {self.num_blocks} out of 1..={PVTOPO_MAX_BLOCKS}"
+                f"PVTOPO05 num_blocks {self.num_blocks} out of 1..={PVTOPO_MAX_BLOCKS}"
             )
         if self.expand_ratio < 1:
-            raise ValueError(f"PVTOPO04 expand_ratio {self.expand_ratio} must be >= 1")
+            raise ValueError(f"PVTOPO05 expand_ratio {self.expand_ratio} must be >= 1")
         if (
             self.min_tm_duration_aa < 1
             or self.min_tm_duration_aa > PVTOPO_MAX_MIN_TM_DURATION_AA
         ):
             raise ValueError(
-                f"PVTOPO04 min_tm_duration_aa {self.min_tm_duration_aa} "
+                f"PVTOPO05 min_tm_duration_aa {self.min_tm_duration_aa} "
                 f"out of 1..={PVTOPO_MAX_MIN_TM_DURATION_AA}"
             )
         valid_blk_mask = (1 << self.num_blocks) - 1
         if self.global_ctx_block_mask < 0 or (self.global_ctx_block_mask & ~valid_blk_mask) != 0:
             raise ValueError(
-                f"PVTOPO04 global_ctx_block_mask {self.global_ctx_block_mask:#x} "
+                f"PVTOPO05 global_ctx_block_mask {self.global_ctx_block_mask:#x} "
                 f"sets bits outside 0..{self.num_blocks - 1}"
             )
         if self.global_ctx_block_mask != 0 and self.global_ctx_bottleneck < 1:
             raise ValueError(
-                f"PVTOPO04 global_ctx_bottleneck must be >= 1 when global_ctx_block_mask != 0, "
-                f"got {self.global_ctx_bottleneck}"
+                "PVTOPO05 global_ctx_bottleneck must be >= 1 when global_ctx_block_mask != 0"
             )
         if self.global_ctx_bottleneck < 0 or self.global_ctx_bottleneck > 255:
             raise ValueError(
-                f"PVTOPO04 global_ctx_bottleneck {self.global_ctx_bottleneck} out of u8 range"
+                f"PVTOPO05 global_ctx_bottleneck {self.global_ctx_bottleneck} out of u8 range"
+            )
+        if self.loc_head_bottleneck < 1 or self.loc_head_bottleneck > 255:
+            raise ValueError(
+                f"PVTOPO05 loc_head_bottleneck {self.loc_head_bottleneck} out of 1..=255"
             )
         if len(self.dilations) != PVTOPO_MAX_BLOCKS:
-            raise ValueError(f"PVTOPO04 dilations must have length {PVTOPO_MAX_BLOCKS}")
+            raise ValueError(f"PVTOPO05 dilations must have length {PVTOPO_MAX_BLOCKS}")
         for idx in range(self.num_blocks):
             if self.dilations[idx] < 1:
                 raise ValueError(
-                    f"PVTOPO04 active dilation[{idx}] must be >= 1, got {self.dilations[idx]}"
+                    f"PVTOPO05 active dilation[{idx}] must be >= 1, got {self.dilations[idx]}"
                 )
         for idx in range(self.num_blocks, PVTOPO_MAX_BLOCKS):
             if self.dilations[idx] != 0:
                 raise ValueError(
-                    f"PVTOPO04 inactive dilation[{idx}] must be 0, got {self.dilations[idx]}"
+                    f"PVTOPO05 inactive dilation[{idx}] must be 0, got {self.dilations[idx]}"
                 )
         if not math.isfinite(self.layer_norm_eps) or self.layer_norm_eps <= 0.0:
             raise ValueError(
-                f"PVTOPO04 layer_norm_eps must be finite > 0, got {self.layer_norm_eps!r}"
+                f"PVTOPO05 layer_norm_eps must be finite > 0, got {self.layer_norm_eps!r}"
             )
         if self.num_members < 1 or self.num_members > PVTOPO_MAX_MEMBERS:
             raise ValueError(
-                f"PVTOPO04 num_members {self.num_members} out of 1..={PVTOPO_MAX_MEMBERS}"
+                f"PVTOPO05 num_members {self.num_members} out of 1..={PVTOPO_MAX_MEMBERS}"
             )
-        if len(self.temperatures_f32) != 4:
-            raise ValueError("PVTOPO04 temperatures_f32 must contain exactly 4 regime values")
-        for idx, t_val in enumerate(self.temperatures_f32):
-            if not math.isfinite(t_val) or t_val < PVTOPO_TEMP_MIN or t_val > PVTOPO_TEMP_MAX:
+        if len(self.crf_temperatures_f32) != 4:
+            raise ValueError("PVTOPO05 crf_temperatures_f32 must contain exactly 4 regime values")
+        for r_i, t_val in enumerate(self.crf_temperatures_f32):
+            _validate_temp(f"crf_temperatures_f32[{r_i}]", t_val)
+        if len(self.loc10_temperatures_f32) != 4:
+            raise ValueError("PVTOPO05 loc10_temperatures_f32 must have 4 regimes")
+        for r_i, row in enumerate(self.loc10_temperatures_f32):
+            if len(row) != PVTOPO_NUM_LOC_CLASSES:
                 raise ValueError(
-                    f"PVTOPO04 temperatures_f32[{idx}]={t_val!r} outside "
-                    f"[{PVTOPO_TEMP_MIN}, {PVTOPO_TEMP_MAX}]"
+                    f"PVTOPO05 loc10_temperatures_f32[{r_i}] length != {PVTOPO_NUM_LOC_CLASSES}"
                 )
+            for c_i, t_val in enumerate(row):
+                _validate_temp(f"loc10_temperatures_f32[{r_i}][{c_i}]", t_val)
+        if len(self.memassoc4_temperatures_f32) != 4:
+            raise ValueError("PVTOPO05 memassoc4_temperatures_f32 must have 4 regimes")
+        for r_i, row in enumerate(self.memassoc4_temperatures_f32):
+            if len(row) != PVTOPO_NUM_MEM_ASSOC:
+                raise ValueError(
+                    f"PVTOPO05 memassoc4_temperatures_f32[{r_i}] length != {PVTOPO_NUM_MEM_ASSOC}"
+                )
+            for m_i, t_val in enumerate(row):
+                _validate_temp(f"memassoc4_temperatures_f32[{r_i}][{m_i}]", t_val)
         if len(self.payload_sha256) != 32:
             raise ValueError(
-                f"PVTOPO04 payload_sha256 must be 32 bytes, got {len(self.payload_sha256)}"
+                f"PVTOPO05 payload_sha256 must be 32 bytes, got {len(self.payload_sha256)}"
             )
         _validate_grammar_masks(
             self.legal_start_mask,
@@ -384,17 +508,17 @@ class PvtopoHeader:
         )
         if self.payload_offset != PVTOPO_HEADER_BYTES or (self.payload_offset % PVTOPO_ALIGN) != 0:
             raise ValueError(
-                f"PVTOPO04 payload_offset {self.payload_offset} != {PVTOPO_HEADER_BYTES}"
+                f"PVTOPO05 payload_offset {self.payload_offset} != {PVTOPO_HEADER_BYTES}"
             )
         expected_stride = self.expected_member_stride()
         if self.member_stride_bytes != expected_stride or (self.member_stride_bytes % PVTOPO_ALIGN) != 0:
             raise ValueError(
-                f"PVTOPO04 member_stride_bytes {self.member_stride_bytes} != expected {expected_stride}"
+                f"PVTOPO05 member_stride_bytes {self.member_stride_bytes} != expected {expected_stride}"
             )
         expected_payload = self.num_members * self.member_stride_bytes
         if self.payload_bytes != expected_payload or (self.payload_bytes % PVTOPO_ALIGN) != 0:
             raise ValueError(
-                f"PVTOPO04 payload_bytes {self.payload_bytes} != expected {expected_payload}"
+                f"PVTOPO05 payload_bytes {self.payload_bytes} != expected {expected_payload}"
             )
 
     @property
@@ -411,23 +535,31 @@ class PvtopoHeader:
             num_blocks=self.num_blocks,
             expand_ratio=self.expand_ratio,
             num_states=self.num_states,
+            num_loc_classes=self.num_loc_classes,
+            num_mem_assoc=self.num_mem_assoc,
             global_ctx_block_mask=self.global_ctx_block_mask,
             global_ctx_bottleneck=self.global_ctx_bottleneck,
+            bigru_hidden=self.bigru_hidden,
+            loc_head_bottleneck=self.loc_head_bottleneck,
         )
 
     def pack(self) -> bytes:
-        """Serializes the 256-byte PVTOPO04 header and populates exact Castagnoli header_crc32c."""
-        raw_zero_crc = _PVTOPO_HEADER_STRUCT.pack(
+        """Serializes the 512-byte PVTOPO05 header and populates exact Castagnoli header_crc32c."""
+        loc10_flat = [t for row in self.loc10_temperatures_f32 for t in row]
+        mem4_flat = [t for row in self.memassoc4_temperatures_f32 for t in row]
+        raw_zero_crc = PVTOPO05_HEADER_STRUCT.pack(
             PVTOPO_MAGIC,
             self.version,
             int(self.arch_id),
             self.payload_offset,
             self.payload_bytes,
             self.member_stride_bytes,
-            *self.temperatures_f32,
             self.payload_crc32c,
             0,
             self.payload_sha256,
+            *self.crf_temperatures_f32,
+            *loc10_flat,
+            *mem4_flat,
             self.legal_start_mask,
             self.legal_end_mask,
             *self.next_state_masks,
@@ -436,8 +568,11 @@ class PvtopoHeader:
             *self.dilations,
             self.input_dim,
             self.channels,
+            self.bigru_hidden,
             self.num_members,
             self.num_states,
+            self.num_loc_classes,
+            self.num_mem_assoc,
             self.stem_k1,
             self.stem_k2,
             self.kernel_size,
@@ -446,69 +581,96 @@ class PvtopoHeader:
             self.min_tm_duration_aa,
             self.global_ctx_block_mask,
             self.global_ctx_bottleneck,
+            self.loc_head_bottleneck,
             self.weight_dtype,
-            _ZERO_RESERVED_21,
+            _ZERO_RESERVED_48,
         )
-        hdr_crc = crc32c(raw_zero_crc[64:256], init=crc32c(raw_zero_crc[0:60]))
-        return raw_zero_crc[0:60] + struct.pack("<I", hdr_crc) + raw_zero_crc[64:256]
+        hdr_crc = crc32c(
+            raw_zero_crc[PVTOPO_HEADER_CRC_END:PVTOPO_HEADER_BYTES],
+            init=crc32c(raw_zero_crc[0:PVTOPO_HEADER_CRC_OFFSET]),
+        )
+        return (
+            raw_zero_crc[0:PVTOPO_HEADER_CRC_OFFSET]
+            + struct.pack("<I", hdr_crc)
+            + raw_zero_crc[PVTOPO_HEADER_CRC_END:PVTOPO_HEADER_BYTES]
+        )
 
     @classmethod
     def from_bytes(cls, buf: bytes | bytearray | memoryview) -> PvtopoHeader:
-        """Fail-closed deserialization and validation of a 256-byte PVTOPO04 header."""
+        """Fail-closed deserialization and validation of a 512-byte PVTOPO05 header."""
         if len(buf) < PVTOPO_HEADER_BYTES:
             raise ValueError(
-                f"PVTOPO04 buffer too short: {len(buf)} B (< {PVTOPO_HEADER_BYTES} B)"
+                f"PVTOPO05 buffer too short: {len(buf)} B (< {PVTOPO_HEADER_BYTES} B)"
             )
-        fields = _PVTOPO_HEADER_STRUCT.unpack_from(buf, 0)
+        fields = PVTOPO05_HEADER_STRUCT.unpack_from(buf, 0)
         magic = bytes(fields[0])
         if magic != PVTOPO_MAGIC:
             raise ValueError(
-                f"PVTOPO04 invalid magic {magic!r} (expected {PVTOPO_MAGIC!r}; "
-                "legacy PVTOPO01 files are rejected fail-closed)"
+                f"PVTOPO05 invalid magic {magic!r} (expected {PVTOPO_MAGIC!r}; "
+                "legacy PVTOPO01..PVTOPO04 files are rejected fail-closed)"
             )
         version = int(fields[1])
         arch_raw = int(fields[2])
         try:
             arch_id = PvtopoArchId(arch_raw)
         except ValueError as err:
-            raise ValueError(f"PVTOPO04 unsupported arch_id {arch_raw}") from err
+            raise ValueError(f"PVTOPO05 unsupported arch_id {arch_raw}") from err
 
         payload_offset = int(fields[3])
         payload_bytes = int(fields[4])
         member_stride_bytes = int(fields[5])
-        temperatures = (float(fields[6]), float(fields[7]), float(fields[8]), float(fields[9]))
-        payload_crc = int(fields[10])
-        stored_hdr_crc = int(fields[11])
-        payload_sha256 = bytes(fields[12])
-        legal_start_mask = int(fields[13])
-        legal_end_mask = int(fields[14])
-        next_state_masks = tuple(int(v) for v in fields[15:38])
-        layer_norm_eps = float(fields[38])
-        flags = int(fields[39])
-        dilations = tuple(int(v) for v in fields[40:48])
-        input_dim = int(fields[48])
-        channels = int(fields[49])
-        num_members = int(fields[50])
-        num_states = int(fields[51])
-        stem_k1 = int(fields[52])
-        stem_k2 = int(fields[53])
-        kernel_size = int(fields[54])
-        num_blocks = int(fields[55])
-        expand_ratio = int(fields[56])
-        min_tm_duration_aa = int(fields[57])
-        global_ctx_block_mask = int(fields[58])
-        global_ctx_bottleneck = int(fields[59])
-        weight_dtype = int(fields[60])
-        reserved = bytes(fields[61])
+        payload_crc = int(fields[6])
+        stored_hdr_crc = int(fields[7])
+        payload_sha256 = bytes(fields[8])
 
-        actual_hdr_crc = crc32c(buf[64:256], init=crc32c(buf[0:60]))
+        crf_temps = (float(fields[9]), float(fields[10]), float(fields[11]), float(fields[12]))
+        loc10_flat = [float(v) for v in fields[13:53]]
+        loc10_temps = tuple(
+            tuple(loc10_flat[r * PVTOPO_NUM_LOC_CLASSES : (r + 1) * PVTOPO_NUM_LOC_CLASSES])
+            for r in range(4)
+        )
+        mem4_flat = [float(v) for v in fields[53:69]]
+        mem4_temps = tuple(
+            tuple(mem4_flat[r * PVTOPO_NUM_MEM_ASSOC : (r + 1) * PVTOPO_NUM_MEM_ASSOC])
+            for r in range(4)
+        )
+
+        legal_start_mask = int(fields[69])
+        legal_end_mask = int(fields[70])
+        next_state_masks = tuple(int(v) for v in fields[71:94])
+        layer_norm_eps = float(fields[94])
+        flags = int(fields[95])
+        dilations = tuple(int(v) for v in fields[96:104])
+        input_dim = int(fields[104])
+        channels = int(fields[105])
+        bigru_hidden = int(fields[106])
+        num_members = int(fields[107])
+        num_states = int(fields[108])
+        num_loc_classes = int(fields[109])
+        num_mem_assoc = int(fields[110])
+        stem_k1 = int(fields[111])
+        stem_k2 = int(fields[112])
+        kernel_size = int(fields[113])
+        num_blocks = int(fields[114])
+        expand_ratio = int(fields[115])
+        min_tm_duration_aa = int(fields[116])
+        global_ctx_block_mask = int(fields[117])
+        global_ctx_bottleneck = int(fields[118])
+        loc_head_bottleneck = int(fields[119])
+        weight_dtype = int(fields[120])
+        reserved = bytes(fields[121])
+
+        actual_hdr_crc = crc32c(
+            buf[PVTOPO_HEADER_CRC_END:PVTOPO_HEADER_BYTES],
+            init=crc32c(buf[0:PVTOPO_HEADER_CRC_OFFSET]),
+        )
         if actual_hdr_crc != stored_hdr_crc:
             raise ValueError(
-                f"PVTOPO04 header CRC32C mismatch "
+                f"PVTOPO05 header CRC32C mismatch "
                 f"(stored {stored_hdr_crc:#010x}, actual {actual_hdr_crc:#010x})"
             )
-        if reserved != _ZERO_RESERVED_21:
-            raise ValueError("PVTOPO04 header reserved[21] bytes must all be zero")
+        if reserved != _ZERO_RESERVED_48:
+            raise ValueError("PVTOPO05 header reserved[48] bytes must all be zero")
 
         return cls(
             version=version,
@@ -516,10 +678,12 @@ class PvtopoHeader:
             payload_offset=payload_offset,
             payload_bytes=payload_bytes,
             member_stride_bytes=member_stride_bytes,
-            temperatures_f32=temperatures,
             payload_crc32c=payload_crc,
             header_crc32c=stored_hdr_crc,
             payload_sha256=payload_sha256,
+            crf_temperatures_f32=crf_temps,
+            loc10_temperatures_f32=loc10_temps,
+            memassoc4_temperatures_f32=mem4_temps,
             legal_start_mask=legal_start_mask,
             legal_end_mask=legal_end_mask,
             next_state_masks=next_state_masks,
@@ -528,8 +692,11 @@ class PvtopoHeader:
             dilations=dilations,
             input_dim=input_dim,
             channels=channels,
+            bigru_hidden=bigru_hidden,
             num_members=num_members,
             num_states=num_states,
+            num_loc_classes=num_loc_classes,
+            num_mem_assoc=num_mem_assoc,
             stem_k1=stem_k1,
             stem_k2=stem_k2,
             kernel_size=kernel_size,
@@ -538,6 +705,7 @@ class PvtopoHeader:
             min_tm_duration_aa=min_tm_duration_aa,
             global_ctx_block_mask=global_ctx_block_mask,
             global_ctx_bottleneck=global_ctx_bottleneck,
+            loc_head_bottleneck=loc_head_bottleneck,
             weight_dtype=weight_dtype,
         )
 
@@ -549,8 +717,11 @@ class PvtopoHeader:
             "arch_name": self.arch_id.name,
             "num_members": self.num_members,
             "num_states": self.num_states,
+            "num_loc_classes": self.num_loc_classes,
+            "num_mem_assoc": self.num_mem_assoc,
             "input_dim": self.input_dim,
             "channels": self.channels,
+            "bigru_hidden": self.bigru_hidden,
             "stem_k1": self.stem_k1,
             "stem_k2": self.stem_k2,
             "kernel_size": self.kernel_size,
@@ -559,11 +730,14 @@ class PvtopoHeader:
             "min_tm_duration_aa": self.min_tm_duration_aa,
             "global_ctx_block_mask": self.global_ctx_block_mask,
             "global_ctx_bottleneck": self.global_ctx_bottleneck,
+            "loc_head_bottleneck": self.loc_head_bottleneck,
             "weight_dtype": self.weight_dtype,
             "dilations": list(self.dilations),
             "layer_norm_eps": self.layer_norm_eps,
             "flags": self.flags,
-            "temperatures_f32": list(self.temperatures_f32),
+            "crf_temperatures_f32": list(self.crf_temperatures_f32),
+            "loc10_temperatures_f32": [list(r) for r in self.loc10_temperatures_f32],
+            "memassoc4_temperatures_f32": [list(r) for r in self.memassoc4_temperatures_f32],
             "legal_start_mask": self.legal_start_mask,
             "legal_end_mask": self.legal_end_mask,
             "next_state_masks": list(self.next_state_masks),
@@ -604,8 +778,42 @@ class PvtopoBlockView:
 
 
 @dataclass(frozen=True)
+class PvtopoBiGruView:
+    """Zero-copy read-only views for an optional 1-layer bidirectional GRU."""
+
+    weight_ih_l0: npt.NDArray[np.float32]  # [3H, C]
+    weight_hh_l0: npt.NDArray[np.float32]  # [3H, H]
+    bias_ih_l0: npt.NDArray[np.float32]  # [3H]
+    bias_hh_l0: npt.NDArray[np.float32]  # [3H]
+    weight_ih_l0_reverse: npt.NDArray[np.float32]  # [3H, C]
+    weight_hh_l0_reverse: npt.NDArray[np.float32]  # [3H, H]
+    bias_ih_l0_reverse: npt.NDArray[np.float32]  # [3H]
+    bias_hh_l0_reverse: npt.NDArray[np.float32]  # [3H]
+
+
+@dataclass(frozen=True)
+class PvtopoLocHeadView:
+    """Zero-copy read-only views for the decoupled LOC10 + MemAssoc4 head."""
+
+    attn_proj_weight: npt.NDArray[np.float32]  # [10, D]
+    attn_proj_bias: npt.NDArray[np.float32]  # [10]
+    loc_fc1_weight: npt.NDArray[np.float32]  # [bn, D + 6]
+    loc_fc1_bias: npt.NDArray[np.float32]  # [bn]
+    loc_ln_weight: npt.NDArray[np.float32]  # [bn]
+    loc_ln_bias: npt.NDArray[np.float32]  # [bn]
+    loc_out_weight: npt.NDArray[np.float32]  # [10, bn]
+    loc_out_bias: npt.NDArray[np.float32]  # [10]
+    mem_fc1_weight: npt.NDArray[np.float32]  # [bn, 2*D + 6]
+    mem_fc1_bias: npt.NDArray[np.float32]  # [bn]
+    mem_ln_weight: npt.NDArray[np.float32]  # [bn]
+    mem_ln_bias: npt.NDArray[np.float32]  # [bn]
+    mem_fc2_weight: npt.NDArray[np.float32]  # [4, bn]
+    mem_fc2_bias: npt.NDArray[np.float32]  # [4]
+
+
+@dataclass(frozen=True)
 class PvtopoMemberView:
-    """Zero-copy read-only views for one complete PVTOPO04 A1-V2 member inside a mmap."""
+    """Zero-copy read-only views for one complete PVTOPO05 member inside a mmap."""
 
     stem_k3_weight: npt.NDArray[np.float32]  # [stem_k1, C//32, in_dim, 16]
     stem_k3_bias: npt.NDArray[np.float32]  # [C//2]
@@ -614,18 +822,21 @@ class PvtopoMemberView:
     stem_ln_weight: npt.NDArray[np.float32]  # [C]
     stem_ln_bias: npt.NDArray[np.float32]  # [C]
     blocks: tuple[PvtopoBlockView, ...]
-    out_ln_weight: npt.NDArray[np.float32]  # [C]
-    out_ln_bias: npt.NDArray[np.float32]  # [C]
-    head_weight: npt.NDArray[np.float32]  # [23, C]
+    gru: PvtopoBiGruView | None
+    out_ln_weight: npt.NDArray[np.float32]  # [D]
+    out_ln_bias: npt.NDArray[np.float32]  # [D]
+    head_weight: npt.NDArray[np.float32]  # [23, D]
     head_bias: npt.NDArray[np.float32]  # [23]
     crf_start_scores: npt.NDArray[np.float32]  # [23]
     crf_end_scores: npt.NDArray[np.float32]  # [23]
     crf_transitions: npt.NDArray[np.float32]  # [23, 23]
+    crf_tax_bias: npt.NDArray[np.float32]  # [6, 23]
+    loc_head: PvtopoLocHeadView
     tensor_offsets: dict[str, int]
 
 
 class MmapPvtopoModel:
-    """Zero-copy read-only mmap view over a validated PVTOPO04 binary weight file."""
+    """Zero-copy read-only mmap view over a validated PVTOPO05 binary weight file."""
 
     def __init__(self, path: Path) -> None:
         self.path = Path(path)
@@ -662,7 +873,7 @@ class MmapPvtopoModel:
                         f"{self.path.name}: payload SHA-256 mismatch "
                         f"(stored {header.payload_sha256.hex()}, actual {actual_sha.hex()})"
                     )
-                specs = _tensor_specs_for_a1_v2(
+                specs = _tensor_specs_for_v5(
                     input_dim=header.input_dim,
                     channels=header.channels,
                     stem_k1=header.stem_k1,
@@ -671,8 +882,12 @@ class MmapPvtopoModel:
                     num_blocks=header.num_blocks,
                     expand_ratio=header.expand_ratio,
                     num_states=header.num_states,
+                    num_loc_classes=header.num_loc_classes,
+                    num_mem_assoc=header.num_mem_assoc,
                     global_ctx_block_mask=header.global_ctx_block_mask,
                     global_ctx_bottleneck=header.global_ctx_bottleneck,
+                    bigru_hidden=header.bigru_hidden,
+                    loc_head_bottleneck=header.loc_head_bottleneck,
                 )
                 members_list: list[PvtopoMemberView] = []
                 for m_idx in range(header.num_members):
@@ -742,6 +957,36 @@ class MmapPvtopoModel:
                                 global_ctx=gctx,
                             )
                         )
+                    gru_view: PvtopoBiGruView | None = (
+                        PvtopoBiGruView(
+                            weight_ih_l0=tensors["gru.weight_ih_l0"],
+                            weight_hh_l0=tensors["gru.weight_hh_l0"],
+                            bias_ih_l0=tensors["gru.bias_ih_l0"],
+                            bias_hh_l0=tensors["gru.bias_hh_l0"],
+                            weight_ih_l0_reverse=tensors["gru.weight_ih_l0_reverse"],
+                            weight_hh_l0_reverse=tensors["gru.weight_hh_l0_reverse"],
+                            bias_ih_l0_reverse=tensors["gru.bias_ih_l0_reverse"],
+                            bias_hh_l0_reverse=tensors["gru.bias_hh_l0_reverse"],
+                        )
+                        if header.bigru_hidden > 0
+                        else None
+                    )
+                    loc_view = PvtopoLocHeadView(
+                        attn_proj_weight=tensors["loc_head.attn_proj.weight"],
+                        attn_proj_bias=tensors["loc_head.attn_proj.bias"],
+                        loc_fc1_weight=tensors["loc_head.loc_fc1.weight"],
+                        loc_fc1_bias=tensors["loc_head.loc_fc1.bias"],
+                        loc_ln_weight=tensors["loc_head.loc_ln.weight"],
+                        loc_ln_bias=tensors["loc_head.loc_ln.bias"],
+                        loc_out_weight=tensors["loc_head.loc_out_weight"],
+                        loc_out_bias=tensors["loc_head.loc_out_bias"],
+                        mem_fc1_weight=tensors["loc_head.mem_fc1.weight"],
+                        mem_fc1_bias=tensors["loc_head.mem_fc1.bias"],
+                        mem_ln_weight=tensors["loc_head.mem_ln.weight"],
+                        mem_ln_bias=tensors["loc_head.mem_ln.bias"],
+                        mem_fc2_weight=tensors["loc_head.mem_fc2.weight"],
+                        mem_fc2_bias=tensors["loc_head.mem_fc2.bias"],
+                    )
                     members_list.append(
                         PvtopoMemberView(
                             stem_k3_weight=tensors["stem_k3.weight"],
@@ -751,6 +996,7 @@ class MmapPvtopoModel:
                             stem_ln_weight=tensors["stem_ln.weight"],
                             stem_ln_bias=tensors["stem_ln.bias"],
                             blocks=tuple(blocks_list),
+                            gru=gru_view,
                             out_ln_weight=tensors["out_ln.weight"],
                             out_ln_bias=tensors["out_ln.bias"],
                             head_weight=tensors["head.weight"],
@@ -758,6 +1004,8 @@ class MmapPvtopoModel:
                             crf_start_scores=tensors["crf.start_scores"],
                             crf_end_scores=tensors["crf.end_scores"],
                             crf_transitions=tensors["crf.transitions"],
+                            crf_tax_bias=tensors["crf.tax_crf_bias"],
+                            loc_head=loc_view,
                             tensor_offsets=offsets,
                         )
                     )
@@ -786,7 +1034,7 @@ class MmapPvtopoModel:
 
 
 # ---------------------------------------------------------------------------
-# BLIS & Tap-First Weight Packing (matches PVMPNN01 v2 matmul_nt_packed)
+# BLIS & Tap-First Weight Packing
 # ---------------------------------------------------------------------------
 
 
@@ -827,7 +1075,7 @@ def pack_dwconv_tap_first(weight: npt.NDArray[Any]) -> npt.NDArray[np.float32]:
 
 
 # ---------------------------------------------------------------------------
-# Pure-NumPy Zero-PyTorch 79-ch Feature Builder, A1-V2 Backbone & 23-State CRF
+# Pure-NumPy Zero-PyTorch 87-ch Feature Builder, Trunk, BiGRU, 18-State CRF & LOC10 Head
 # ---------------------------------------------------------------------------
 
 
@@ -843,16 +1091,17 @@ def build_features_numpy(
     regime: ModalityRegime = ModalityRegime.SEQ_1D_MSA_3D,
     adversarial_mask_nterm_3d_aa: int = 0,
 ) -> npt.NDArray[np.float32]:
-    """Pure-NumPy [L, 79] float32 feature builder matching dataset.build_protein_sample_with_targets.
+    """Pure-NumPy [L, 87] float32 feature builder matching dataset.build_protein_sample_with_targets.
 
-    Layout (79 channels):
+    Layout (87 channels, PVTOPO05):
       [0..21)  21 AA one-hot (0..19 canonical + 20 Unknown)
       [21..43) 22 MSA profile (20 AA freqs + Ekeberg gap_frac + norm_entropy)
       [43]      1 continuous MSA confidence has_msa_col * clamp(log2(1 + max(n_eff, 0)) / 6, 0, 1)
-      [44..50)  6 non-slab 3D features (dssp_h, dssp_e, dssp_c, hse_up_norm, plddt_norm, has_3d_col)
-      [50..56)  6 LineageTax6 one-hot (Unknown, EukNonPlastid, EukPlastid, BacGramNeg, BacGramPos, Arc)
-      [56..61)  5 length-invariant N/C-term positional encodings
-      [61..79) 18 deterministic pure-Rust-portable 1D biophysical channels (biophys_1d)
+      [44..47)  3 partial-missingness-safe PSSM profile channels (Hessa dG, beta-moment, dH_msa cliff)
+      [47..53)  6 non-slab 3D features (dssp_h, dssp_e, dssp_c, hse_up_norm, plddt_norm, has_3d_col)
+      [53..59)  6 LineageTax6 one-hot (Unknown, EukNonPlastid, EukPlastid, BacGramNeg, BacGramPos, Arc)
+      [59..64)  5 length-invariant N/C-term positional encodings
+      [64..87) 23 deterministic pure-Rust-portable 1D biophysical channels (18 v4 + 5 v5 motifs)
     """
     aa = np.asarray(aa_u8, dtype=np.int64)
     if aa.ndim != 1:
@@ -875,44 +1124,46 @@ def build_features_numpy(
         raise ValueError(
             f"MSA feature shape mismatch: msa={msa.shape}, has_msa={h_msa.shape} for L={seq_len}"
         )
-    if s3d.shape != (seq_len, STRUCT_3D_CHANNELS_V3) or h_3d.shape != (seq_len,):
+    if s3d.shape != (seq_len, STRUCT_3D_CHANNELS_V4) or h_3d.shape != (seq_len,):
         raise ValueError(
             f"3D feature shape mismatch: s3d={s3d.shape}, has_3d={h_3d.shape} for L={seq_len}"
         )
 
-    feats = np.zeros((seq_len, FEATURE_DIM_V4), dtype=np.float32)
+    feats = np.zeros((seq_len, FEATURE_DIM_V5), dtype=np.float32)
     feats[np.arange(seq_len), aa] = np.float32(1.0)
 
     if regime.use_msa:
         mask_m = (h_msa > 0.5).astype(np.float32)
         feats[:, SLICE_MSA] = msa * mask_m[:, None]
         feats[:, IDX_HAS_MSA] = mask_m * np.float32(neff_to_confidence(n_eff))
+        feats[:, SLICE_PSSM_V5] = compute_pssm_profile_features(
+            feats[:, SLICE_MSA], feats[:, IDX_HAS_MSA] > 0.0
+        )
 
     if regime.use_3d:
         mask_3d = (h_3d > 0.5).astype(np.float32)
-        feats[:, SLICE_3D] = s3d * mask_3d[:, None]
-        feats[:, SLICE_3D.start + 5] = mask_3d
+        feats[:, SLICE_3D_V5] = s3d * mask_3d[:, None]
+        feats[:, SLICE_3D_V5.start + 5] = mask_3d
         if adversarial_mask_nterm_3d_aa > 0:
             k = min(adversarial_mask_nterm_3d_aa, seq_len)
-            feats[:k, SLICE_3D] = np.float32(0.0)
+            feats[:k, SLICE_3D_V5] = np.float32(0.0)
 
-    feats[:, SLICE_TAX6.start + int(lineage_tax6)] = np.float32(1.0)
+    feats[:, SLICE_TAX6_V5.start + int(lineage_tax6)] = np.float32(1.0)
 
     pos = np.arange(seq_len, dtype=np.float32)
-    feats[:, SLICE_POS_TAX6.start + 0] = np.minimum(pos / np.float32(80.0), np.float32(1.0))
-    feats[:, SLICE_POS_TAX6.start + 1] = np.exp(-pos / np.float32(20.0))
-    feats[:, SLICE_POS_TAX6.start + 2] = np.exp(-pos / np.float32(60.0))
-    feats[0, SLICE_POS_TAX6.start + 3] = np.float32(1.0)
-    feats[:, SLICE_POS_TAX6.start + 4] = np.exp(-(np.float32(seq_len - 1) - pos) / np.float32(20.0))
+    feats[:, SLICE_POS_V5.start + 0] = np.minimum(pos / np.float32(80.0), np.float32(1.0))
+    feats[:, SLICE_POS_V5.start + 1] = np.exp(-pos / np.float32(20.0))
+    feats[:, SLICE_POS_V5.start + 2] = np.exp(-pos / np.float32(60.0))
+    feats[0, SLICE_POS_V5.start + 3] = np.float32(1.0)
+    feats[:, SLICE_POS_V5.start + 4] = np.exp(-(np.float32(seq_len - 1) - pos) / np.float32(20.0))
 
-    feats[:, SLICE_BIOPHYS_V4] = compute_biophys_1d_features(aa)
+    feats[:, SLICE_BIOPHYS_V5] = compute_biophys_1d_features(aa, include_v5_motifs=True)
 
     if not bool(np.all(np.isfinite(feats))):
-        raise ValueError("Constructed 79-ch input features contain non-finite values")
+        raise ValueError("Constructed 87-ch input features contain non-finite values")
     return feats
 
 
-# Backwards-convenient alias for callers referencing the previous symbol name.
 build_features_from_raw_numpy = build_features_numpy
 
 
@@ -949,7 +1200,6 @@ def _numpy_matmul_blis(
     w_packed: npt.NDArray[np.float32],
     bias: npt.NDArray[np.float32],
 ) -> npt.NDArray[np.float32]:
-    """Channel-last linear projection directly consuming BLIS [N/16, K, 16] view."""
     out = np.tensordot(x, w_packed, axes=([1], [1])).reshape(x.shape[0], -1)
     return np.asarray(out + bias, dtype=np.float32)
 
@@ -959,7 +1209,6 @@ def _numpy_stem_conv_blis(
     w_packed: npt.NDArray[np.float32],
     bias: npt.NDArray[np.float32],
 ) -> npt.NDArray[np.float32]:
-    """Zero-padded Conv1d directly consuming tap-first BLIS [K_stem, C_out/16, C_in, 16] panels."""
     seq_len = int(features.shape[0])
     stem_k = int(w_packed.shape[0])
     c_out = int(bias.shape[0])
@@ -988,31 +1237,154 @@ def _numpy_global_ctx_film(
     gctx: PvtopoGlobalCtxView,
     eps: float,
 ) -> npt.NDArray[np.float32]:
-    """Pure-NumPy MaskedGlobalContextGate FiLM matching models.MaskedGlobalContextGate in fp32."""
     channels = int(h.shape[1])
     g_mean = h.mean(axis=0, dtype=np.float32)
     g_max = h.max(axis=0).astype(np.float32, copy=False)
-    ctx = np.concatenate([g_mean, g_max], axis=0)  # [2*C]
-    u = np.asarray(ctx @ gctx.fc1_weight.T + gctx.fc1_bias, dtype=np.float32)  # [bn]
+    ctx = np.concatenate([g_mean, g_max], axis=0)
+    u = np.asarray(ctx @ gctx.fc1_weight.T + gctx.fc1_bias, dtype=np.float32)
     u = _numpy_layer_norm(u[None, :], gctx.ln_weight, gctx.ln_bias, eps)[0]
     u = _numpy_gelu_exact(u)
-    gb = np.asarray(u @ gctx.fc2_weight.T + gctx.fc2_bias, dtype=np.float32)  # [2*C]
+    gb = np.asarray(u @ gctx.fc2_weight.T + gctx.fc2_bias, dtype=np.float32)
     gamma_raw = gb[:channels]
     beta = gb[channels:]
     gate = np.float32(2.0) * _numpy_sigmoid_f32(gamma_raw)
     return np.asarray(h * gate[None, :] + beta[None, :], dtype=np.float32)
 
 
+def _numpy_gru_one_dir(
+    x: npt.NDArray[np.float32],
+    w_ih: npt.NDArray[np.float32],
+    w_hh: npt.NDArray[np.float32],
+    b_ih: npt.NDArray[np.float32],
+    b_hh: npt.NDArray[np.float32],
+    *,
+    reverse: bool,
+) -> npt.NDArray[np.float32]:
+    """Exact fp32 1-layer unidirectional GRU matching PyTorch nn.GRU gate order [r, z, n]."""
+    seq_len = int(x.shape[0])
+    h_dim = int(w_hh.shape[1])
+    gi_all = np.asarray(x @ w_ih.T + b_ih, dtype=np.float32)  # [L, 3H]
+    out = np.empty((seq_len, h_dim), dtype=np.float32)
+    h = np.zeros((h_dim,), dtype=np.float32)
+    steps = range(seq_len - 1, -1, -1) if reverse else range(seq_len)
+    for t in steps:
+        gi = gi_all[t]
+        gh = np.asarray(h @ w_hh.T + b_hh, dtype=np.float32)
+        r = _numpy_sigmoid_f32(gi[:h_dim] + gh[:h_dim])
+        z = _numpy_sigmoid_f32(gi[h_dim : 2 * h_dim] + gh[h_dim : 2 * h_dim])
+        n = np.tanh(gi[2 * h_dim :] + r * gh[2 * h_dim :]).astype(np.float32, copy=False)
+        h = np.asarray((np.float32(1.0) - z) * n + z * h, dtype=np.float32)
+        out[t] = h
+    return out
+
+
+def _numpy_bidir_gru(
+    x: npt.NDArray[np.float32],
+    gru: PvtopoBiGruView,
+) -> npt.NDArray[np.float32]:
+    y_fwd = _numpy_gru_one_dir(
+        x, gru.weight_ih_l0, gru.weight_hh_l0, gru.bias_ih_l0, gru.bias_hh_l0, reverse=False
+    )
+    y_bwd = _numpy_gru_one_dir(
+        x,
+        gru.weight_ih_l0_reverse,
+        gru.weight_hh_l0_reverse,
+        gru.bias_ih_l0_reverse,
+        gru.bias_hh_l0_reverse,
+        reverse=True,
+    )
+    return np.concatenate([y_fwd, y_bwd], axis=1)
+
+
+def _numpy_loc10_head(
+    h: npt.NDArray[np.float32],
+    loc_head: PvtopoLocHeadView,
+    lineage_tax6: int,
+    eps: float,
+) -> tuple[npt.NDArray[np.float32], npt.NDArray[np.float32], npt.NDArray[np.float32]]:
+    """Pure-NumPy decoupled LOC10 + MemAssoc4 head returning (loc10_logits[10], mem4_logits[4], attn[L, 10])."""
+    attn_logits = np.asarray(
+        h @ loc_head.attn_proj_weight.T + loc_head.attn_proj_bias, dtype=np.float32
+    )  # [L, 10]
+    shifted = attn_logits - np.max(attn_logits, axis=0, keepdims=True)
+    exp_w = np.exp(shifted).astype(np.float32, copy=False)
+    attn = np.asarray(exp_w / np.maximum(np.sum(exp_w, axis=0, keepdims=True), np.float32(1.0e-38)), dtype=np.float32)
+
+    pooled = np.asarray(attn.T @ h, dtype=np.float32)  # [10, D]
+    tax6_oh = np.zeros((LINEAGE_TAX6_CHANNELS,), dtype=np.float32)
+    tax6_oh[int(lineage_tax6)] = np.float32(1.0)
+    tax_mat = np.broadcast_to(tax6_oh, (PVTOPO_NUM_LOC_CLASSES, LINEAGE_TAX6_CHANNELS))
+    loc_in = np.concatenate([pooled, tax_mat], axis=1)  # [10, D + 6]
+    loc_lin = np.asarray(loc_in @ loc_head.loc_fc1_weight.T + loc_head.loc_fc1_bias, dtype=np.float32)
+    loc_h = _numpy_gelu_exact(
+        _numpy_layer_norm(loc_lin, loc_head.loc_ln_weight, loc_head.loc_ln_bias, eps)
+    )
+    loc10_logits = np.asarray(
+        np.sum(loc_h * loc_head.loc_out_weight, axis=1) + loc_head.loc_out_bias, dtype=np.float32
+    )
+
+    g_mean = h.mean(axis=0, dtype=np.float32)
+    g_max = h.max(axis=0).astype(np.float32, copy=False)
+    mem_in = np.concatenate([g_mean, g_max, tax6_oh], axis=0)
+    mem_lin = np.asarray(mem_in @ loc_head.mem_fc1_weight.T + loc_head.mem_fc1_bias, dtype=np.float32)
+    mem_h = _numpy_gelu_exact(
+        _numpy_layer_norm(mem_lin[None, :], loc_head.mem_ln_weight, loc_head.mem_ln_bias, eps)[0]
+    )
+    mem4_logits = np.asarray(
+        mem_h @ loc_head.mem_fc2_weight.T + loc_head.mem_fc2_bias, dtype=np.float32
+    )
+    return loc10_logits, mem4_logits, attn
+
+
+def compute_loc10_motif_spans_numpy(
+    attn_weights: npt.NDArray[np.float32],
+    loc10_probs: npt.NDArray[np.float32],
+    lineage_tax6: int,
+    *,
+    window_aa: int = PVTOPO_MOTIF_WINDOW_AA,
+    threshold: float = PVTOPO_LOC_MOTIF_THRESHOLD,
+) -> list[tuple[int, int] | None]:
+    """Pure-NumPy deterministic W_eff = min(15, L) 1-based closed motif spans (smallest-index tie break)."""
+    seq_len = int(attn_weights.shape[0])
+    tax_row = LOC10_TAX_MASK[int(lineage_tax6)]
+    if seq_len == 0:
+        return [None] * PVTOPO_NUM_LOC_CLASSES
+    w_eff = min(int(window_aa), seq_len)
+    spans: list[tuple[int, int] | None] = []
+    for c in range(PVTOPO_NUM_LOC_CLASSES):
+        if tax_row[c] == 0 or float(loc10_probs[c]) < threshold:
+            spans.append(None)
+            continue
+        col = attn_weights[:, c].astype(np.float64, copy=False)
+        cs = np.empty(seq_len + 1, dtype=np.float64)
+        cs[0] = 0.0
+        np.cumsum(col, out=cs[1:])
+        best_i = 0
+        best_sum = float(cs[w_eff] - cs[0])
+        for i in range(1, seq_len - w_eff + 1):
+            win_sum = float(cs[i + w_eff] - cs[i])
+            if win_sum > best_sum:
+                best_sum = win_sum
+                best_i = i
+        spans.append((best_i + 1, best_i + w_eff))
+    return spans
+
+
 def _numpy_forward_member(
     member: PvtopoMemberView,
     features: npt.NDArray[np.float32],
     header: PvtopoHeader,
-) -> npt.NDArray[np.float32]:
-    """Pure-NumPy fp32 forward pass of one pre-packed PVTOPO04 A1-V2 member over [L, 79] -> [L, 23]."""
+    lineage_tax6: int,
+) -> tuple[
+    npt.NDArray[np.float32],
+    npt.NDArray[np.float32],
+    npt.NDArray[np.float32],
+    npt.NDArray[np.float32],
+]:
+    """Pure-NumPy fp32 forward pass returning (emissions[L,23], loc10_logits[10], mem4_logits[4], attn[L,10])."""
     seq_len = int(features.shape[0])
     channels = header.channels
 
-    # 1. Parallel multi-scale stem (k=3 || k=9) -> LayerNorm -> GELU
     x_k3 = _numpy_stem_conv_blis(features, member.stem_k3_weight, member.stem_k3_bias)
     x_k9 = _numpy_stem_conv_blis(features, member.stem_k9_weight, member.stem_k9_bias)
     x = np.concatenate([x_k3, x_k9], axis=1)
@@ -1020,7 +1392,6 @@ def _numpy_forward_member(
         _numpy_layer_norm(x, member.stem_ln_weight, member.stem_ln_bias, header.layer_norm_eps)
     )
 
-    # 2. Dilated depthwise-separable residual blocks + optional MaskedGlobalContextGate FiLM
     k_blk = header.kernel_size
     half_k = (k_blk - 1) // 2
     for block, dilation in zip(member.blocks, header.active_dilations, strict=True):
@@ -1044,9 +1415,15 @@ def _numpy_forward_member(
             h = _numpy_global_ctx_film(h, block.global_ctx, header.layer_norm_eps)
         x = x + h
 
-    # 3. Output LayerNorm + head [23, C]
-    x = _numpy_layer_norm(x, member.out_ln_weight, member.out_ln_bias, header.layer_norm_eps)
-    return np.asarray(x @ member.head_weight.T + member.head_bias, dtype=np.float32)
+    if member.gru is not None:
+        x = _numpy_bidir_gru(x, member.gru)
+
+    trunk_h = _numpy_layer_norm(x, member.out_ln_weight, member.out_ln_bias, header.layer_norm_eps)
+    emissions = np.asarray(trunk_h @ member.head_weight.T + member.head_bias, dtype=np.float32)
+    loc10_logits, mem4_logits, attn = _numpy_loc10_head(
+        trunk_h, member.loc_head, lineage_tax6, header.layer_norm_eps
+    )
+    return emissions, loc10_logits, mem4_logits, attn
 
 
 def _numpy_masked_lse_axis(
@@ -1092,7 +1469,7 @@ def _numpy_expand_crf_spec(
     npt.NDArray[np.bool_],
     npt.NDArray[np.bool_],
 ]:
-    """Expands 23-state Latent-CS CRF into duration-tied semi-Markov state space for AlphaTM D_min."""
+    """Expands 13-, 18-, or 23-state CRF into duration-tied semi-Markov state space for AlphaTM D_min."""
     num_base = int(start_allowed.shape[0])
     if min_tm_duration_aa <= 1:
         return np.arange(num_base, dtype=np.int64), start_allowed, end_allowed, trans_allowed
@@ -1101,11 +1478,15 @@ def _numpy_expand_crf_spec(
     if num_base == NUM_CRF_STATES:
         tm_a = int(CrfState.ALPHA_TM_IN_TO_OUT)
         tm_b = int(CrfState.ALPHA_TM_OUT_TO_IN)
+    elif num_base == NUM_STATE18_STATES:
+        tm_a = int(State18.ALPHA_TM_IN_TO_OUT)
+        tm_b = int(State18.ALPHA_TM_OUT_TO_IN)
     elif num_base == NUM_LATENT_CRF_STATES:
         tm_a = _LATENT_ALPHA_TM_IN_TO_OUT
         tm_b = _LATENT_ALPHA_TM_OUT_TO_IN
     else:
         raise ValueError(f"Unsupported CRF state count for duration expansion: {num_base}")
+
     exp_to_base = list(range(num_base))
     tm_a_steps = [tm_a]
     for _ in range(1, d_min):
@@ -1158,7 +1539,6 @@ def _numpy_crf_viterbi(
     *,
     min_tm_duration_aa: int = 1,
 ) -> list[int]:
-    """Exact fp32 legal-path Viterbi decoding in 23-state Latent-CS semi-Markov space."""
     exp_to_base, s_al, e_al, t_al = _numpy_expand_crf_spec(
         start_allowed, end_allowed, trans_allowed, min_tm_duration_aa
     )
@@ -1213,7 +1593,6 @@ def _numpy_crf_marginals(
     temperature: float,
     min_tm_duration_aa: int = 1,
 ) -> tuple[npt.NDArray[np.float32], float]:
-    """Exact fp32 Forward-Backward marginals [L, 23] and log Z(x) at Gibbs temperature T."""
     num_base = int(emissions.shape[1])
     exp_to_base, s_al, e_al, t_al = _numpy_expand_crf_spec(
         start_allowed, end_allowed, trans_allowed, min_tm_duration_aa
@@ -1283,15 +1662,66 @@ def _numpy_crf_marginals(
     return post_base, log_z
 
 
-def _numpy_collapse_marginals_latent23_to_canon13(
+def _numpy_collapse_marginals_latent23_to_state18(
     post_23: npt.NDArray[np.float32],
 ) -> npt.NDArray[np.float32]:
-    """Collapses [L, 23] latent posteriors surjectively onto canonical [L, 13] simplex posteriors."""
     seq_len = int(post_23.shape[0])
-    out = np.zeros((seq_len, NUM_CRF_STATES), dtype=np.float32)
-    for l23_idx, c13_idx in enumerate(LATENT23_TO_CANON13):
-        out[:, c13_idx] += post_23[:, l23_idx]
+    out = np.zeros((seq_len, NUM_STATE18_STATES), dtype=np.float32)
+    for l23_idx, s18_idx in enumerate(LATENT23_TO_STATE18):
+        out[:, s18_idx] += post_23[:, l23_idx]
     return out
+
+
+def _numpy_collapse_marginals_state18_to_canon13(
+    post_18: npt.NDArray[np.float32],
+) -> tuple[npt.NDArray[np.float32], npt.NDArray[np.float32]]:
+    seq_len = int(post_18.shape[0])
+    c13 = np.zeros((seq_len, NUM_CRF_STATES), dtype=np.float32)
+    for s18_idx, c13_idx in enumerate(STATE18_TO_CANON13):
+        c13[:, c13_idx] += post_18[:, s18_idx]
+    cs5 = np.ascontiguousarray(post_18[:, list(STATE18_CS_INDICES)], dtype=np.float32)
+    assert cs5.shape == (seq_len, NUM_CS_STATES)
+    return c13, cs5
+
+
+def _numpy_posterior_viterbi_state18(
+    posteriors_s18: npt.NDArray[np.float32],
+    *,
+    min_tm_duration_aa: int,
+) -> tuple[list[int], list[int]]:
+    """Gauge-invariant 18-state (*_CS-preserving) semi-Markov Posterior-Viterbi -> (canon13_path, state18_path)."""
+    start_al = np.array(
+        [((STATE18_LEGAL_START_MASK >> s) & 1) != 0 for s in range(NUM_STATE18_STATES)],
+        dtype=np.bool_,
+    )
+    end_al = np.array(
+        [((STATE18_LEGAL_END_MASK >> s) & 1) != 0 for s in range(NUM_STATE18_STATES)],
+        dtype=np.bool_,
+    )
+    trans_al = np.array(
+        [
+            [((STATE18_NEXT_STATE_MASKS[u] >> v) & 1) != 0 for v in range(NUM_STATE18_STATES)]
+            for u in range(NUM_STATE18_STATES)
+        ],
+        dtype=np.bool_,
+    )
+    log_post = np.log(np.maximum(posteriors_s18, _POSTERIOR_LOG_FLOOR_F32)).astype(
+        np.float32, copy=False
+    )
+    zeros_s = np.zeros((NUM_STATE18_STATES,), dtype=np.float32)
+    zeros_ss = np.zeros((NUM_STATE18_STATES, NUM_STATE18_STATES), dtype=np.float32)
+    path18 = _numpy_crf_viterbi(
+        log_post,
+        zeros_s,
+        zeros_s,
+        zeros_ss,
+        start_al,
+        end_al,
+        trans_al,
+        min_tm_duration_aa=min_tm_duration_aa,
+    )
+    path13 = [STATE18_TO_CANON13[s] for s in path18]
+    return path13, path18
 
 
 def _numpy_forward_log_z_only(
@@ -1341,8 +1771,6 @@ def _numpy_class_automaton_spec_latent23(
     npt.NDArray[np.bool_],
     npt.NDArray[np.bool_],
 ]:
-    """Exact zero-subtraction 23-state class automaton matching crf._build_class_automaton_spec."""
-
     def _subset(
         states: list[int], allowed_starts: set[int]
     ) -> tuple[
@@ -1445,7 +1873,6 @@ def _numpy_class_automaton_spec_latent23(
                 t_m[u_i, tm_b_idx[0]] = True
         return np.asarray(e2b, dtype=np.int64), s_m, e_m, t_m
 
-    # TopoProteinClass.BETA_OMP: 1-bit has_seen_beta product automaton
     pre_beta_bases = [2, 3, int(s.SP_N), int(s.SP_H), int(s.SP_C), int(s.SP_CS)]
     e2b = [*pre_beta_bases, beta_a, beta_b, 2, 3]
     pre_idx = {b: i for i, b in enumerate(pre_beta_bases)}
@@ -1501,7 +1928,7 @@ def _numpy_crf_class_posteriors(
 ) -> npt.NDArray[np.float32]:
     if not _numpy_is_canonical_latent23_subgraph(header):
         raise ValueError(
-            "Pure-NumPy PVTOPO04 class posteriors require a graph-disjoint subgraph of CrfGrammar.latent23()"
+            "Pure-NumPy PVTOPO05 class posteriors require a graph-disjoint subgraph of CrfGrammar.latent23()"
         )
     inv_t = np.float32(1.0 / temperature)
     emit_b = (emissions * inv_t).astype(np.float32, copy=False)
@@ -1552,76 +1979,25 @@ def _predict_primary_class_from_canon13_path(path: list[int]) -> TopoProteinClas
 
 @dataclass(frozen=True)
 class EnsembleInferenceOutput:
-    """Complete deterministic output of single-member or multi-member PVTOPO04 inference."""
+    """Complete deterministic output of single-member or multi-member PVTOPO05 inference."""
 
     emissions_f32: npt.NDArray[np.float32]  # [L, 23]
     viterbi_path: list[int]  # [L] canonical 13-state path (0..12)
-    viterbi_path_latent23: list[int]  # [L] raw 23-state latent path (0..22)
+    viterbi_path_state18: list[int]  # [L] gauge-invariant 18-state path (0..17)
+    viterbi_path_latent23: list[int]  # [L] raw 23-state latent path (only populated for K=1)
     log_z: float
-    state_posteriors_f32: npt.NDArray[np.float32]  # [L, 13] collapsed canonical posteriors
+    state_posteriors_f32: npt.NDArray[np.float32]  # [L, 13] canonical posteriors (re-collapsed *_Body + *_CS)
+    cs_posteriors_f32: npt.NDArray[np.float32]  # [L, 5] separate *_CS posteriors
+    state_posteriors_state18_f32: npt.NDArray[np.float32]  # [L, 18] gauge-invariant 18-state posteriors
     state_posteriors_latent23_f32: npt.NDArray[np.float32]  # [L, 23] raw latent posteriors
     predicted_class: TopoProteinClass
     temperature: float
     class_posteriors_f32: npt.NDArray[np.float32]  # [8]
     class_confidence: float
-
-
-_CANON13_LEGAL_START_MASK = 8191
-_CANON13_LEGAL_END_MASK = 7695
-_CANON13_NEXT_STATE_MASKS = (
-    513,
-    1026,
-    2052,
-    4104,
-    3094,
-    34,
-    66,
-    1667,
-    1795,
-    514,
-    1025,
-    2056,
-    4100,
-)
-_POSTERIOR_LOG_FLOOR_F32 = np.float32(1.0e-30)
-
-
-def _numpy_posterior_viterbi_canon13(
-    posteriors_c13: npt.NDArray[np.float32],
-    *,
-    min_tm_duration_aa: int,
-) -> list[int]:
-    """Gauge-invariant SignalP 6.0 / MBR Posterior-Viterbi over canonical 13-state semi-Markov grammar."""
-    start_al = np.array(
-        [((_CANON13_LEGAL_START_MASK >> s) & 1) != 0 for s in range(NUM_CRF_STATES)],
-        dtype=np.bool_,
-    )
-    end_al = np.array(
-        [((_CANON13_LEGAL_END_MASK >> s) & 1) != 0 for s in range(NUM_CRF_STATES)],
-        dtype=np.bool_,
-    )
-    trans_al = np.array(
-        [
-            [((_CANON13_NEXT_STATE_MASKS[u] >> v) & 1) != 0 for v in range(NUM_CRF_STATES)]
-            for u in range(NUM_CRF_STATES)
-        ],
-        dtype=np.bool_,
-    )
-    log_post = np.log(np.maximum(posteriors_c13, _POSTERIOR_LOG_FLOOR_F32)).astype(
-        np.float32, copy=False
-    )
-    zeros_s = np.zeros((NUM_CRF_STATES,), dtype=np.float32)
-    zeros_ss = np.zeros((NUM_CRF_STATES, NUM_CRF_STATES), dtype=np.float32)
-    return _numpy_crf_viterbi(
-        log_post,
-        zeros_s,
-        zeros_s,
-        zeros_ss,
-        start_al,
-        end_al,
-        trans_al,
-        min_tm_duration_aa=min_tm_duration_aa,
-    )
+    loc10_probs_f32: npt.NDArray[np.float32]  # [10] calibrated & taxonomy-masked sigmoids
+    mem_assoc4_probs_f32: npt.NDArray[np.float32]  # [4] calibrated sigmoids
+    loc10_attn_weights_f32: npt.NDArray[np.float32]  # [L, 10] ensemble-averaged attention maps
+    motif_spans: list[tuple[int, int] | None]  # [10] 1-based closed [start, end] or None
 
 
 def numpy_infer_pvtopo(
@@ -1629,13 +2005,9 @@ def numpy_infer_pvtopo(
     features: npt.NDArray[Any],
     *,
     regime_index: int,
+    lineage_tax6: int | None = None,
 ) -> EnsembleInferenceOutput:
-    """Standalone pure-NumPy zero-PyTorch PVTOPO04 inference directly over a validated MmapPvtopoModel.
-
-    Ensembles K members in gauge-invariant probability space (averaging per-member collapsed 13-state
-    marginals and exact 8-class posteriors, followed by canonical 13-state semi-Markov Posterior-Viterbi)
-    to eliminate destructive interference across non-identifiable latent sub-state boundaries (SP_n/h/c).
-    """
+    """Standalone pure-NumPy zero-PyTorch PVTOPO05 inference directly over a validated MmapPvtopoModel."""
     header = model.header
     feats = np.ascontiguousarray(features, dtype=np.float32)
     if feats.ndim != 2 or feats.shape[0] < 1 or feats.shape[1] != header.input_dim:
@@ -1647,50 +2019,77 @@ def numpy_infer_pvtopo(
     if regime_index < 0 or regime_index >= 4:
         raise ValueError(f"regime_index must be in 0..3, got {regime_index}")
 
+    inferred_tax6 = int(np.argmax(feats[0, SLICE_TAX6_V5]))
+    eff_tax6 = inferred_tax6 if lineage_tax6 is None else int(lineage_tax6)
+    if eff_tax6 < 0 or eff_tax6 >= LINEAGE_TAX6_CHANNELS:
+        raise ValueError(f"lineage_tax6 out of range: {eff_tax6}")
+
     k_members = len(model.members)
     inv_k = np.float32(1.0 / float(k_members))
     seq_len = int(feats.shape[0])
     start_allowed, end_allowed, trans_allowed = _numpy_grammar_bools(header)
-    temperature = float(header.temperatures_f32[regime_index])
+    crf_temp = float(header.crf_temperatures_f32[regime_index])
+    loc_temps = np.asarray(header.loc10_temperatures_f32[regime_index], dtype=np.float32)
+    mem_temps = np.asarray(header.memassoc4_temperatures_f32[regime_index], dtype=np.float32)
+    tax_mask = np.asarray(LOC10_TAX_MASK[eff_tax6], dtype=np.float32)
 
     emissions_sum = np.zeros((seq_len, header.num_states), dtype=np.float32)
     post_l23_sum = np.zeros((seq_len, header.num_states), dtype=np.float32)
+    post_s18_sum = np.zeros((seq_len, NUM_STATE18_STATES), dtype=np.float32)
     cls_post_sum = np.zeros((8,), dtype=np.float32)
+    loc10_prob_sum = np.zeros((PVTOPO_NUM_LOC_CLASSES,), dtype=np.float32)
+    mem4_prob_sum = np.zeros((PVTOPO_NUM_MEM_ASSOC,), dtype=np.float32)
+    attn_sum = np.zeros((seq_len, PVTOPO_NUM_LOC_CLASSES), dtype=np.float32)
     log_z_sum = 0.0
     viterbi_path_l23: list[int] = []
 
     for member in model.members:
-        m_emit = _numpy_forward_member(member, feats, header)
+        m_emit, m_loc_z, m_mem_z, m_attn = _numpy_forward_member(member, feats, header, eff_tax6)
         emissions_sum += m_emit
+
+        # O(1) learned 6x23 LineageTax6 bias added strictly to CRF start potentials (scaled by 1/T inside DP).
+        start_eff = np.where(
+            start_allowed,
+            member.crf_start_scores + member.crf_tax_bias[eff_tax6],
+            np.float32(0.0),
+        ).astype(np.float32, copy=False)
+
         m_post_l23, m_log_z = _numpy_crf_marginals(
             m_emit,
-            member.crf_start_scores,
+            start_eff,
             member.crf_end_scores,
             member.crf_transitions,
             start_allowed,
             end_allowed,
             trans_allowed,
-            temperature=temperature,
+            temperature=crf_temp,
             min_tm_duration_aa=header.min_tm_duration_aa,
         )
         post_l23_sum += m_post_l23
+        post_s18_sum += _numpy_collapse_marginals_latent23_to_state18(m_post_l23)
         log_z_sum += m_log_z
+
         m_cls_post = _numpy_crf_class_posteriors(
             m_emit,
-            member.crf_start_scores,
+            start_eff,
             member.crf_end_scores,
             member.crf_transitions,
             start_allowed,
             end_allowed,
             trans_allowed,
             header=header,
-            temperature=temperature,
+            temperature=crf_temp,
         )
         cls_post_sum += m_cls_post
+
+        loc10_prob_sum += _numpy_sigmoid_f32(m_loc_z / loc_temps)
+        mem4_prob_sum += _numpy_sigmoid_f32(m_mem_z / mem_temps)
+        attn_sum += m_attn
+
         if k_members == 1:
             viterbi_path_l23 = _numpy_crf_viterbi(
                 m_emit,
-                member.crf_start_scores,
+                start_eff,
                 member.crf_end_scores,
                 member.crf_transitions,
                 start_allowed,
@@ -1701,31 +2100,46 @@ def numpy_infer_pvtopo(
 
     emissions = (emissions_sum * inv_k).astype(np.float32, copy=False)
     posteriors_l23 = (post_l23_sum * inv_k).astype(np.float32, copy=False)
-    posteriors_c13 = _numpy_collapse_marginals_latent23_to_canon13(posteriors_l23)
+    posteriors_s18 = (post_s18_sum * inv_k).astype(np.float32, copy=False)
+    posteriors_c13, cs_posteriors = _numpy_collapse_marginals_state18_to_canon13(posteriors_s18)
     class_posteriors = (cls_post_sum * inv_k).astype(np.float32, copy=False)
     log_z = float(log_z_sum / float(k_members))
 
-    viterbi_path_c13 = _numpy_posterior_viterbi_canon13(
-        posteriors_c13,
+    # Gauge-invariant 18-state (*_CS-preserving) Posterior-Viterbi -> re-collapsed canonical 13-state path.
+    viterbi_path_c13, viterbi_path_s18 = _numpy_posterior_viterbi_state18(
+        posteriors_s18,
         min_tm_duration_aa=header.min_tm_duration_aa,
     )
     pred_class = _predict_primary_class_from_canon13_path(viterbi_path_c13)
+
+    loc10_probs = ((loc10_prob_sum * inv_k) * tax_mask).astype(np.float32, copy=False)
+    mem_assoc4_probs = (mem4_prob_sum * inv_k).astype(np.float32, copy=False)
+    attn_mean = (attn_sum * inv_k).astype(np.float32, copy=False)
+    motif_spans = compute_loc10_motif_spans_numpy(attn_mean, loc10_probs, eff_tax6)
+
     return EnsembleInferenceOutput(
         emissions_f32=emissions,
         viterbi_path=viterbi_path_c13,
+        viterbi_path_state18=viterbi_path_s18,
         viterbi_path_latent23=viterbi_path_l23,
         log_z=log_z,
         state_posteriors_f32=posteriors_c13,
+        cs_posteriors_f32=cs_posteriors,
+        state_posteriors_state18_f32=posteriors_s18,
         state_posteriors_latent23_f32=posteriors_l23,
         predicted_class=pred_class,
-        temperature=temperature,
+        temperature=crf_temp,
         class_posteriors_f32=class_posteriors,
         class_confidence=float(class_posteriors[int(pred_class)]),
+        loc10_probs_f32=loc10_probs,
+        mem_assoc4_probs_f32=mem_assoc4_probs,
+        loc10_attn_weights_f32=attn_mean,
+        motif_spans=motif_spans,
     )
 
 
 # ---------------------------------------------------------------------------
-# Atomic PVTOPO04 Exporter (Lazy PyTorch Import)
+# Atomic PVTOPO05 Exporter (Lazy PyTorch Import)
 # ---------------------------------------------------------------------------
 
 
@@ -1749,26 +2163,32 @@ def _atomic_write_json(path: Path, payload: Any) -> None:
     _atomic_write_bytes(path, encoded)
 
 
-def _extract_packed_a1_v2_member_tensors(
+def _extract_packed_v5_member_tensors(
     model: Any,
 ) -> tuple[dict[str, npt.NDArray[np.float32]], dict[str, Any]]:
-    """Extracts and BLIS/tap-first packs all inference tensors of an A1-V2 TopoCrfModel.
+    """Extracts and BLIS/tap-first packs all inference tensors of a PVTOPO05 TopoCrfModel.
 
     Training-only aux_cleavage_head and lupi_heads are strictly stripped (0 bytes exported).
     """
     from .constants import ArchKind
     from .models import DilatedConvBackbone, DilatedDepthwiseBlock
 
-    if model.arch is not ArchKind.A1_V2 or not isinstance(model.backbone, DilatedConvBackbone):
+    if model.arch not in (
+        ArchKind.A1_V2,
+        ArchKind.A1_V2_LOC10,
+        ArchKind.A1_V2_BIGRU_LOC10,
+    ) or not isinstance(model.backbone, DilatedConvBackbone):
         raise ValueError(
-            f"PVTOPO04 export supports only A1-V2 DilatedConvBackbone, got {model.arch!r}"
+            f"PVTOPO05 export supports A1-V2-Loc10 / A1-V2-BiGRU-Loc10 DilatedConvBackbone, got {model.arch!r}"
         )
 
     bb = model.backbone
     if not bb.use_multiscale_stem or bb.stem_k3 is None or bb.stem_k9 is None or bb.stem_conv is not None:
-        raise ValueError(
-            "PVTOPO04 export requires multi-scale parallel stem (stem_k3 + stem_k9)"
-        )
+        raise ValueError("PVTOPO05 export requires multi-scale parallel stem (stem_k3 + stem_k9)")
+    if model.loc_head is None:
+        raise ValueError("PVTOPO05 export requires decoupled Loc10MemAssocHead (use_loc10_head=True)")
+    if model.crf.tax_crf_bias is None:
+        raise ValueError("PVTOPO05 export requires O(1) 6x23 tax_crf_bias (use_tax_crf_bias=True)")
 
     blocks_typed: list[DilatedDepthwiseBlock] = []
     for raw_blk in bb.blocks:
@@ -1776,25 +2196,29 @@ def _extract_packed_a1_v2_member_tensors(
             raise ValueError(f"Unexpected block type: {type(raw_blk).__name__}")
         blocks_typed.append(raw_blk)
     if any(blk.se is not None for blk in blocks_typed):
-        raise ValueError("PVTOPO04 arch_id=2 (A1-V2) forbids legacy SE gates")
+        raise ValueError("PVTOPO05 forbids legacy SE gates")
 
     input_dim = int(bb.stem_k3.in_channels)
-    if int(bb.stem_k9.in_channels) != input_dim or input_dim != FEATURE_DIM_V4:
+    if int(bb.stem_k9.in_channels) != input_dim or input_dim != FEATURE_DIM_V5:
         raise ValueError(
-            f"PVTOPO04 requires input_dim={FEATURE_DIM_V4}, got "
+            f"PVTOPO05 requires input_dim={FEATURE_DIM_V5}, got "
             f"stem_k3.in={bb.stem_k3.in_channels}, stem_k9.in={bb.stem_k9.in_channels}"
         )
     half_k3 = int(bb.stem_k3.out_channels)
     half_k9 = int(bb.stem_k9.out_channels)
     if half_k3 != half_k9:
         raise ValueError(
-            f"PVTOPO04 requires symmetric multi-scale stem channels, got {half_k3} vs {half_k9}"
+            f"PVTOPO05 requires symmetric multi-scale stem channels, got {half_k3} vs {half_k9}"
         )
     channels = half_k3 + half_k9
-    if channels < 32 or (channels % 32) != 0:
-        raise ValueError(f"PVTOPO04 requires channels >= 32 and multiple of 32, got {channels}")
+    if channels < 32 or channels > PVTOPO_MAX_CHANNELS or (channels % 32) != 0:
+        raise ValueError(
+            f"PVTOPO05 requires channels in 32..={PVTOPO_MAX_CHANNELS} multiple of 32, got {channels}"
+        )
     stem_k1 = int(bb.stem_k3.kernel_size[0])
     stem_k2 = int(bb.stem_k9.kernel_size[0])
+    bigru_hidden = int(bb.bigru_hidden)
+    arch_id = PvtopoArchId.A1_V2_BIGRU_LOC10 if bigru_hidden > 0 else PvtopoArchId.A1_V2_LOC10
 
     num_blocks = len(blocks_typed)
     if num_blocks < 1 or num_blocks > PVTOPO_MAX_BLOCKS:
@@ -1811,9 +2235,9 @@ def _extract_packed_a1_v2_member_tensors(
     global_ctx_bottleneck: int | None = None
     for b_idx, blk in enumerate(blocks_typed):
         if int(blk.dwconv.kernel_size[0]) != kernel_size:
-            raise ValueError("All A1-V2 blocks must share identical kernel_size")
+            raise ValueError("All blocks must share identical kernel_size")
         if int(blk.pw1.out_features) != expand_channels:
-            raise ValueError("All A1-V2 blocks must share identical expand_ratio")
+            raise ValueError("All blocks must share identical expand_ratio")
         if float(blk.ln.eps) != ln_eps:
             raise ValueError("All LayerNorm modules must share identical eps")
         if blk.global_ctx is not None:
@@ -1822,29 +2246,28 @@ def _extract_packed_a1_v2_member_tensors(
             if global_ctx_bottleneck is None:
                 global_ctx_bottleneck = bn
             elif bn != global_ctx_bottleneck:
-                raise ValueError(
-                    f"Block {b_idx} global_ctx.bottleneck={bn} != {global_ctx_bottleneck}"
-                )
+                raise ValueError(f"Block {b_idx} global_ctx.bottleneck={bn} != {global_ctx_bottleneck}")
             if float(blk.global_ctx.ln.eps) != ln_eps:
                 raise ValueError(f"Block {b_idx} global_ctx.ln.eps != stem_ln.eps")
     if float(bb.out_ln.eps) != ln_eps:
         raise ValueError("out_ln.eps must match stem_ln.eps")
+    if float(model.loc_head.loc_ln.eps) != ln_eps or float(model.loc_head.mem_ln.eps) != ln_eps:
+        raise ValueError("loc_head LayerNorm eps must match stem_ln.eps")
 
     grammar = model.crf.grammar
     if grammar.num_states != NUM_LATENT_CRF_STATES:
         raise ValueError(
-            f"PVTOPO04 requires 23-state Latent-CS CRF grammar, got {grammar.num_states} states"
+            f"PVTOPO05 requires 23-state Latent-CS CRF grammar, got {grammar.num_states} states"
         )
 
     sd: dict[str, npt.NDArray[np.float32]] = {
-        k: v.detach().cpu().to(dtype=bb.stem_k3.weight.dtype).numpy()
-        for k, v in model.state_dict().items()
+        k: v.detach().cpu().float().numpy() for k, v in model.state_dict().items()
     }
 
-    # Zero illegal CRF scores before serialization so dead entries never carry stale floats.
-    start_s = np.ascontiguousarray(model.crf.start_scores.detach().cpu().numpy(), dtype="<f4").copy()
-    end_s = np.ascontiguousarray(model.crf.end_scores.detach().cpu().numpy(), dtype="<f4").copy()
-    trans_s = np.ascontiguousarray(model.crf.transitions.detach().cpu().numpy(), dtype="<f4").copy()
+    start_s = np.ascontiguousarray(sd["crf.start_scores"], dtype="<f4").copy()
+    end_s = np.ascontiguousarray(sd["crf.end_scores"], dtype="<f4").copy()
+    trans_s = np.ascontiguousarray(sd["crf.transitions"], dtype="<f4").copy()
+    tax_bias = np.ascontiguousarray(sd["crf.tax_crf_bias"], dtype="<f4").copy()
     start_allowed = np.array(
         [bool((grammar.legal_start_mask >> i) & 1) for i in range(grammar.num_states)]
     )
@@ -1860,6 +2283,7 @@ def _extract_packed_a1_v2_member_tensors(
     start_s[~start_allowed] = np.float32(0.0)
     end_s[~end_allowed] = np.float32(0.0)
     trans_s[~trans_allowed] = np.float32(0.0)
+    tax_bias[:, ~start_allowed] = np.float32(0.0)
 
     packed: dict[str, npt.NDArray[np.float32]] = {
         "stem_k3.weight": pack_stem_conv_blis(sd["backbone.stem_k3.weight"]),
@@ -1909,6 +2333,19 @@ def _extract_packed_a1_v2_member_tensors(
             packed[f"blocks.{b}.global_ctx.fc2.bias"] = np.ascontiguousarray(
                 sd[f"backbone.blocks.{b}.global_ctx.fc2.bias"], dtype="<f4"
             )
+    if bigru_hidden > 0:
+        for g_name in (
+            "weight_ih_l0",
+            "weight_hh_l0",
+            "bias_ih_l0",
+            "bias_hh_l0",
+            "weight_ih_l0_reverse",
+            "weight_hh_l0_reverse",
+            "bias_ih_l0_reverse",
+            "bias_hh_l0_reverse",
+        ):
+            packed[f"gru.{g_name}"] = np.ascontiguousarray(sd[f"backbone.gru.{g_name}"], dtype="<f4")
+
     packed["out_ln.weight"] = np.ascontiguousarray(sd["backbone.out_ln.weight"], dtype="<f4")
     packed["out_ln.bias"] = np.ascontiguousarray(sd["backbone.out_ln.bias"], dtype="<f4")
     packed["head.weight"] = np.ascontiguousarray(sd["backbone.head.weight"], dtype="<f4")
@@ -1916,16 +2353,35 @@ def _extract_packed_a1_v2_member_tensors(
     packed["crf.start_scores"] = start_s
     packed["crf.end_scores"] = end_s
     packed["crf.transitions"] = trans_s
+    packed["crf.tax_crf_bias"] = tax_bias
+
+    for loc_key in (
+        "attn_proj.weight",
+        "attn_proj.bias",
+        "loc_fc1.weight",
+        "loc_fc1.bias",
+        "loc_ln.weight",
+        "loc_ln.bias",
+        "loc_out_weight",
+        "loc_out_bias",
+        "mem_fc1.weight",
+        "mem_fc1.bias",
+        "mem_ln.weight",
+        "mem_ln.bias",
+        "mem_fc2.weight",
+        "mem_fc2.bias",
+    ):
+        packed[f"loc_head.{loc_key}"] = np.ascontiguousarray(sd[f"loc_head.{loc_key}"], dtype="<f4")
 
     for name, arr in packed.items():
         if not bool(np.all(np.isfinite(arr))):
-            raise ValueError(
-                f"Non-finite weight detected in tensor '{name}' prior to PVTOPO04 export"
-            )
+            raise ValueError(f"Non-finite weight detected in tensor '{name}' prior to PVTOPO05 export")
 
     meta = {
+        "arch_id": arch_id,
         "input_dim": input_dim,
         "channels": channels,
+        "bigru_hidden": bigru_hidden,
         "stem_k1": stem_k1,
         "stem_k2": stem_k2,
         "kernel_size": kernel_size,
@@ -1939,34 +2395,65 @@ def _extract_packed_a1_v2_member_tensors(
         ),
         "global_ctx_block_mask": global_ctx_block_mask,
         "global_ctx_bottleneck": 0 if global_ctx_bottleneck is None else global_ctx_bottleneck,
+        "loc_head_bottleneck": int(model.loc_head.bottleneck),
     }
     return packed, meta
+
+
+def _normalize_2d_temps(
+    raw: Sequence[Sequence[float]] | None,
+    default: tuple[tuple[float, ...], ...],
+    cols: int,
+    name: str,
+) -> tuple[tuple[float, ...], ...]:
+    if raw is None:
+        return default
+    if len(raw) != 4:
+        raise ValueError(f"{name} must have 4 regimes, got {len(raw)}")
+    out: list[tuple[float, ...]] = []
+    for r_i, row in enumerate(raw):
+        if len(row) != cols:
+            raise ValueError(f"{name}[{r_i}] length {len(row)} != {cols}")
+        vals = tuple(float(v) for v in row)
+        for c_i, t_val in enumerate(vals):
+            _validate_temp(f"{name}[{r_i}][{c_i}]", t_val)
+        out.append(vals)
+    return tuple(out)
 
 
 def export_pvtopo_from_models(
     models: list[Any],
     out_path: Path,
     *,
-    temperatures_f32: tuple[float, float, float, float] = (1.0, 1.0, 1.0, 1.0),
+    temperatures_f32: tuple[float, float, float, float] = _DEFAULT_CRF_TEMPS,
+    loc10_temperatures_f32: Sequence[Sequence[float]] | None = None,
+    memassoc4_temperatures_f32: Sequence[Sequence[float]] | None = None,
 ) -> dict[str, Any]:
-    """Serializes 1..=5 A1-V2 79-ch Latent23 TopoCrfModels into an atomic, 64B-aligned PVTOPO04 file."""
+    """Serializes 1..=5 PVTOPO05 models into an atomic, 64B-aligned 512 B-header .pvtopo file."""
     if not models or len(models) > PVTOPO_MAX_MEMBERS:
         raise ValueError(
-            f"PVTOPO04 requires 1..={PVTOPO_MAX_MEMBERS} ensemble members, got {len(models)}"
+            f"PVTOPO05 requires 1..={PVTOPO_MAX_MEMBERS} ensemble members, got {len(models)}"
         )
     temps = tuple(float(t) for t in temperatures_f32)
     if len(temps) != 4:
-        raise ValueError(f"Expected 4 regime temperatures, got {len(temps)}")
+        raise ValueError(f"Expected 4 CRF regime temperatures, got {len(temps)}")
     for idx, t_val in enumerate(temps):
-        if not math.isfinite(t_val) or t_val < PVTOPO_TEMP_MIN or t_val > PVTOPO_TEMP_MAX:
-            raise ValueError(
-                f"temperatures_f32[{idx}]={t_val!r} outside [{PVTOPO_TEMP_MIN}, {PVTOPO_TEMP_MAX}]"
-            )
+        _validate_temp(f"crf_temperatures_f32[{idx}]", t_val)
+
+    loc10_temps = _normalize_2d_temps(
+        loc10_temperatures_f32, _DEFAULT_LOC10_TEMPS, PVTOPO_NUM_LOC_CLASSES, "loc10_temperatures_f32"
+    )
+    mem4_temps = _normalize_2d_temps(
+        memassoc4_temperatures_f32,
+        _DEFAULT_MEMASSOC4_TEMPS,
+        PVTOPO_NUM_MEM_ASSOC,
+        "memassoc4_temperatures_f32",
+    )
 
     member_packs: list[dict[str, npt.NDArray[np.float32]]] = []
     ref_meta: dict[str, Any] | None = None
     for idx, model in enumerate(models):
-        packed, meta = _extract_packed_a1_v2_member_tensors(model)
+        packed, meta = _extract_packed_v5_member_tensors(model)
         if ref_meta is None:
             ref_meta = meta
         elif meta != ref_meta:
@@ -1977,7 +2464,7 @@ def export_pvtopo_from_models(
 
     assert ref_meta is not None
     grammar = ref_meta["grammar"]
-    specs = _tensor_specs_for_a1_v2(
+    specs = _tensor_specs_for_v5(
         input_dim=ref_meta["input_dim"],
         channels=ref_meta["channels"],
         stem_k1=ref_meta["stem_k1"],
@@ -1986,8 +2473,12 @@ def export_pvtopo_from_models(
         num_blocks=ref_meta["num_blocks"],
         expand_ratio=ref_meta["expand_ratio"],
         num_states=grammar.num_states,
+        num_loc_classes=PVTOPO_NUM_LOC_CLASSES,
+        num_mem_assoc=PVTOPO_NUM_MEM_ASSOC,
         global_ctx_block_mask=ref_meta["global_ctx_block_mask"],
         global_ctx_bottleneck=ref_meta["global_ctx_bottleneck"],
+        bigru_hidden=ref_meta["bigru_hidden"],
+        loc_head_bottleneck=ref_meta["loc_head_bottleneck"],
     )
     stride = compute_member_stride_bytes(
         input_dim=ref_meta["input_dim"],
@@ -1998,8 +2489,12 @@ def export_pvtopo_from_models(
         num_blocks=ref_meta["num_blocks"],
         expand_ratio=ref_meta["expand_ratio"],
         num_states=grammar.num_states,
+        num_loc_classes=PVTOPO_NUM_LOC_CLASSES,
+        num_mem_assoc=PVTOPO_NUM_MEM_ASSOC,
         global_ctx_block_mask=ref_meta["global_ctx_block_mask"],
         global_ctx_bottleneck=ref_meta["global_ctx_bottleneck"],
+        bigru_hidden=ref_meta["bigru_hidden"],
+        loc_head_bottleneck=ref_meta["loc_head_bottleneck"],
     )
     num_members = len(member_packs)
     payload_bytes = num_members * stride
@@ -2019,25 +2514,30 @@ def export_pvtopo_from_models(
     payload_crc = crc32c(payload_buf)
     payload_sha = hashlib.sha256(payload_buf).digest()
     header = PvtopoHeader(
-        version=PVTOPO_VERSION_V4,
-        arch_id=PvtopoArchId.A1_V2,
+        version=PVTOPO_VERSION_V5,
+        arch_id=ref_meta["arch_id"],
         payload_offset=PVTOPO_HEADER_BYTES,
         payload_bytes=payload_bytes,
         member_stride_bytes=stride,
-        temperatures_f32=(temps[0], temps[1], temps[2], temps[3]),
         payload_crc32c=payload_crc,
         header_crc32c=0,
         payload_sha256=payload_sha,
+        crf_temperatures_f32=(temps[0], temps[1], temps[2], temps[3]),
+        loc10_temperatures_f32=loc10_temps,
+        memassoc4_temperatures_f32=mem4_temps,
         legal_start_mask=grammar.legal_start_mask,
         legal_end_mask=grammar.legal_end_mask,
         next_state_masks=grammar.next_state_masks,
         layer_norm_eps=ref_meta["layer_norm_eps"],
-        flags=PVTOPO_V4_CANONICAL_FLAGS,
+        flags=PVTOPO_V5_CANONICAL_FLAGS,
         dilations=ref_meta["dilations"],
         input_dim=ref_meta["input_dim"],
         channels=ref_meta["channels"],
+        bigru_hidden=int(ref_meta["bigru_hidden"]),
         num_members=num_members,
         num_states=grammar.num_states,
+        num_loc_classes=PVTOPO_NUM_LOC_CLASSES,
+        num_mem_assoc=PVTOPO_NUM_MEM_ASSOC,
         stem_k1=ref_meta["stem_k1"],
         stem_k2=ref_meta["stem_k2"],
         kernel_size=ref_meta["kernel_size"],
@@ -2046,6 +2546,7 @@ def export_pvtopo_from_models(
         min_tm_duration_aa=int(ref_meta["min_tm_duration_aa"]),
         global_ctx_block_mask=int(ref_meta["global_ctx_block_mask"]),
         global_ctx_bottleneck=int(ref_meta["global_ctx_bottleneck"]),
+        loc_head_bottleneck=int(ref_meta["loc_head_bottleneck"]),
         weight_dtype=PVTOPO_WEIGHT_DTYPE_F32,
     )
     header_bytes = header.pack()
@@ -2056,7 +2557,6 @@ def export_pvtopo_from_models(
     out_path = Path(out_path)
     _atomic_write_bytes(out_path, full_bytes)
 
-    # Fail-closed post-write roundtrip verification via zero-copy mmap.
     with MmapPvtopoModel(out_path) as verified:
         meta_out = verified.header.to_metadata_dict()
         meta_out["path"] = str(out_path)
@@ -2069,21 +2569,29 @@ def export_pvtopo_from_checkpoints(
     checkpoint_paths: list[Path],
     out_path: Path,
     *,
-    temperatures_f32: tuple[float, float, float, float] = (1.0, 1.0, 1.0, 1.0),
+    temperatures_f32: tuple[float, float, float, float] = _DEFAULT_CRF_TEMPS,
+    loc10_temperatures_f32: Sequence[Sequence[float]] | None = None,
+    memassoc4_temperatures_f32: Sequence[Sequence[float]] | None = None,
 ) -> dict[str, Any]:
-    """Loads 1..=5 checkpoints on CPU, validates PVTOPO04 feature semantics, and exports a validated binary."""
+    """Loads 1..=5 checkpoints on CPU, validates PVTOPO05 feature semantics, and exports a validated binary."""
     from .evaluate import infer_feature_config_from_checkpoint, load_checkpoint
 
     models: list[Any] = []
     for p in checkpoint_paths:
         model, raw = load_checkpoint(Path(p))
         fc = infer_feature_config_from_checkpoint(raw)
-        if fc != _EXPECTED_V4_FEATURE_CONFIG:
+        if fc != V5_FEATURE_CONFIG:
             raise ValueError(
-                f"Checkpoint {p} feature_config {fc} != required PVTOPO04 {_EXPECTED_V4_FEATURE_CONFIG}"
+                f"Checkpoint {p} feature_config {fc} != required PVTOPO05 {V5_FEATURE_CONFIG}"
             )
         models.append(model)
-    return export_pvtopo_from_models(models, out_path, temperatures_f32=temperatures_f32)
+    return export_pvtopo_from_models(
+        models,
+        out_path,
+        temperatures_f32=temperatures_f32,
+        loc10_temperatures_f32=loc10_temperatures_f32,
+        memassoc4_temperatures_f32=memassoc4_temperatures_f32,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -2096,21 +2604,33 @@ def pytorch_infer_ensemble(
     features: npt.NDArray[Any],
     *,
     temperature: float,
+    loc10_temperatures: Sequence[float] | None = None,
+    memassoc4_temperatures: Sequence[float] | None = None,
+    lineage_tax6: int | None = None,
 ) -> EnsembleInferenceOutput:
-    """Exact fp32 PyTorch Mean-Potential Product-of-Experts ensemble inference reference."""
+    """Exact fp32 PyTorch ensemble inference reference for PVTOPO05."""
     import torch
 
     from .crf import (
-        collapse_marginals_to_canon13,
+        collapse_marginals_to_state18,
+        collapse_state18_marginals_to_canon13,
         crf_class_posteriors_from_potentials,
         crf_marginals_from_potentials,
         crf_viterbi_from_potentials,
     )
+    from .models import compute_loc10_motif_spans
 
     if not models:
         raise ValueError("models list must be non-empty")
-    feats_t = torch.from_numpy(np.ascontiguousarray(features, dtype=np.float32)).unsqueeze(0)
-    lengths_t = torch.tensor([features.shape[0]], dtype=torch.int64)
+    feats_np = np.ascontiguousarray(features, dtype=np.float32)
+    eff_tax6 = (
+        int(np.argmax(feats_np[0, SLICE_TAX6_V5]))
+        if lineage_tax6 is None
+        else int(lineage_tax6)
+    )
+    feats_t = torch.from_numpy(feats_np).unsqueeze(0)
+    lengths_t = torch.tensor([feats_np.shape[0]], dtype=torch.int64)
+    tax_t = torch.tensor([eff_tax6], dtype=torch.int64)
     grammar = models[0].crf.grammar
     min_tm_duration_aa = int(getattr(models[0], "min_tm_duration_aa", 1))
     for idx, model in enumerate(models[1:], start=1):
@@ -2119,20 +2639,43 @@ def pytorch_infer_ensemble(
                 f"Ensemble member {idx} min_tm_duration_aa disagrees with member 0 ({min_tm_duration_aa})"
             )
 
+    loc_t_vec = torch.tensor(
+        [1.0] * PVTOPO_NUM_LOC_CLASSES
+        if loc10_temperatures is None
+        else [float(v) for v in loc10_temperatures],
+        dtype=torch.float32,
+    )
+    mem_t_vec = torch.tensor(
+        [1.0] * PVTOPO_NUM_MEM_ASSOC
+        if memassoc4_temperatures is None
+        else [float(v) for v in memassoc4_temperatures],
+        dtype=torch.float32,
+    )
+    tax_mask_t = torch.tensor(LOC10_TAX_MASK[eff_tax6], dtype=torch.float32)
+
     k_members = len(models)
     with torch.no_grad():
-        emit_sum = torch.zeros((1, features.shape[0], grammar.num_states), dtype=torch.float32)
-        post_raw_sum = torch.zeros((1, features.shape[0], grammar.num_states), dtype=torch.float32)
+        emit_sum = torch.zeros((1, feats_np.shape[0], grammar.num_states), dtype=torch.float32)
+        post_raw_sum = torch.zeros((1, feats_np.shape[0], grammar.num_states), dtype=torch.float32)
+        post_s18_sum = torch.zeros((1, feats_np.shape[0], NUM_STATE18_STATES), dtype=torch.float32)
         cls_post_sum = torch.zeros((1, 8), dtype=torch.float32)
+        loc10_prob_sum = torch.zeros((PVTOPO_NUM_LOC_CLASSES,), dtype=torch.float32)
+        mem4_prob_sum = torch.zeros((PVTOPO_NUM_MEM_ASSOC,), dtype=torch.float32)
+        attn_sum = torch.zeros((feats_np.shape[0], PVTOPO_NUM_LOC_CLASSES), dtype=torch.float32)
         log_z_sum = 0.0
         viterbi_path_l23: list[int] = []
 
         for model in models:
             model.eval()
-            m_emit = model.emit(feats_t, lengths_t).to(torch.float32)
+            m_emit, _, _, loc_out = model.forward_trunk_and_heads(
+                feats_t, lengths_t, tax_t, compute_aux=False
+            )
+            m_emit = m_emit.to(torch.float32)
+            assert loc_out is not None
             m_start = model.crf.start_scores.detach().to(torch.float32)
             m_end = model.crf.end_scores.detach().to(torch.float32)
             m_trans = model.crf.transitions.detach().to(torch.float32)
+            m_bias = model.crf.resolve_start_bias(1, feats_t.device, tax_t)
             emit_sum += m_emit
 
             m_post_raw, m_log_z = crf_marginals_from_potentials(
@@ -2144,8 +2687,10 @@ def pytorch_infer_ensemble(
                 grammar,
                 temperature=temperature,
                 min_tm_duration_aa=min_tm_duration_aa,
+                start_bias=m_bias,
             )
             post_raw_sum += m_post_raw
+            post_s18_sum += collapse_marginals_to_state18(m_post_raw, grammar)
             log_z_sum += float(m_log_z[0].item())
 
             m_cls_post = crf_class_posteriors_from_potentials(
@@ -2157,8 +2702,13 @@ def pytorch_infer_ensemble(
                 grammar,
                 temperature=temperature,
                 min_tm_duration_aa=min_tm_duration_aa,
+                start_bias=m_bias,
             )
             cls_post_sum += m_cls_post
+
+            loc10_prob_sum += torch.sigmoid(loc_out.loc10_logits[0] / loc_t_vec)
+            mem4_prob_sum += torch.sigmoid(loc_out.mem_assoc4_logits[0] / mem_t_vec)
+            attn_sum += loc_out.attn_weights[0]
 
             if k_members == 1:
                 viterbi_path_l23 = crf_viterbi_from_potentials(
@@ -2169,32 +2719,47 @@ def pytorch_infer_ensemble(
                     lengths_t,
                     grammar,
                     min_tm_duration_aa=min_tm_duration_aa,
+                    start_bias=m_bias,
                 )[0]
 
         inv_k = 1.0 / float(k_members)
         emit_bar = emit_sum * inv_k
         post_raw_bar = post_raw_sum * inv_k
-        post_c13_bar = collapse_marginals_to_canon13(post_raw_bar, grammar)
+        post_s18_bar = post_s18_sum * inv_k
+        post_c13_bar, cs5_bar = collapse_state18_marginals_to_canon13(post_s18_bar)
         cls_post_bar = cls_post_sum * inv_k
+        loc10_probs_np = ((loc10_prob_sum * inv_k) * tax_mask_t).cpu().numpy().astype(np.float32)
+        mem4_probs_np = (mem4_prob_sum * inv_k).cpu().numpy().astype(np.float32)
+        attn_mean_np = (attn_sum * inv_k).cpu().numpy().astype(np.float32)
 
+    post_s18_np = post_s18_bar[0].cpu().numpy().astype(np.float32, copy=True)
     post_c13_np = post_c13_bar[0].cpu().numpy().astype(np.float32, copy=True)
-    viterbi_path_c13 = _numpy_posterior_viterbi_canon13(
-        post_c13_np,
+    cs5_np = cs5_bar[0].cpu().numpy().astype(np.float32, copy=True)
+    viterbi_path_c13, viterbi_path_s18 = _numpy_posterior_viterbi_state18(
+        post_s18_np,
         min_tm_duration_aa=min_tm_duration_aa,
     )
     pred_class = _predict_primary_class_from_canon13_path(viterbi_path_c13)
     cls_post_np = cls_post_bar[0].cpu().numpy().astype(np.float32, copy=True)
+    motif_spans = compute_loc10_motif_spans(attn_mean_np, loc10_probs_np, eff_tax6)
     return EnsembleInferenceOutput(
         emissions_f32=emit_bar[0].cpu().numpy().astype(np.float32, copy=True),
         viterbi_path=viterbi_path_c13,
+        viterbi_path_state18=viterbi_path_s18,
         viterbi_path_latent23=viterbi_path_l23,
         log_z=float(log_z_sum * inv_k),
         state_posteriors_f32=post_c13_np,
+        cs_posteriors_f32=cs5_np,
+        state_posteriors_state18_f32=post_s18_np,
         state_posteriors_latent23_f32=post_raw_bar[0].cpu().numpy().astype(np.float32, copy=True),
         predicted_class=pred_class,
         temperature=float(temperature),
         class_posteriors_f32=cls_post_np,
         class_confidence=float(cls_post_np[int(pred_class)]),
+        loc10_probs_f32=loc10_probs_np,
+        mem_assoc4_probs_f32=mem4_probs_np,
+        loc10_attn_weights_f32=attn_mean_np,
+        motif_spans=motif_spans,
     )
 
 
@@ -2203,14 +2768,21 @@ def _encode_ref_output(out: EnsembleInferenceOutput) -> dict[str, Any]:
         "temperature": out.temperature,
         "emissions": out.emissions_f32.tolist(),
         "viterbi_path": out.viterbi_path,
+        "viterbi_path_state18": out.viterbi_path_state18,
         "viterbi_path_latent23": out.viterbi_path_latent23,
         "log_z": out.log_z,
         "state_posteriors": out.state_posteriors_f32.tolist(),
+        "cs_posteriors": out.cs_posteriors_f32.tolist(),
+        "state_posteriors_state18": out.state_posteriors_state18_f32.tolist(),
         "state_posteriors_latent23": out.state_posteriors_latent23_f32.tolist(),
         "predicted_class": int(out.predicted_class),
         "predicted_class_name": out.predicted_class.display_name,
         "class_posteriors": out.class_posteriors_f32.tolist(),
         "class_confidence": out.class_confidence,
+        "loc10_probs": out.loc10_probs_f32.tolist(),
+        "mem_assoc4_probs": out.mem_assoc4_probs_f32.tolist(),
+        "loc10_attn_weights": out.loc10_attn_weights_f32.tolist(),
+        "motif_spans": [list(sp) if sp is not None else None for sp in out.motif_spans],
     }
 
 
@@ -2227,11 +2799,13 @@ def _make_synthetic_case_inputs(
     rng = np.random.default_rng(seed)
     aa_u8 = rng.integers(0, NUM_AA_TOKENS, size=seq_len, dtype=np.uint8)
     if seq_len >= 5:
-        aa_u8[0] = 10  # initiator Met index
-        aa_u8[-1] = UNKNOWN_AA_U8  # exercise unknown AA token
+        aa_u8[0] = 10
+        aa_u8[-1] = UNKNOWN_AA_U8
 
     raw_msa = rng.random((seq_len, MSA_PROFILE_CHANNELS), dtype=np.float32)
     raw_msa[:, :20] /= np.maximum(raw_msa[:, :20].sum(axis=1, keepdims=True), np.float32(1e-6))
+    raw_msa[:, 20] = rng.uniform(0.0, 0.5, size=seq_len).astype(np.float32)
+    raw_msa[:, 21] = rng.uniform(0.1, 0.9, size=seq_len).astype(np.float32)
     has_msa = np.ones((seq_len,), dtype=np.uint8)
     if seq_len >= 8:
         has_msa[2:4] = 0
@@ -2239,7 +2813,7 @@ def _make_synthetic_case_inputs(
         has_msa[:] = 0
     msa_profile = raw_msa * has_msa[:, None].astype(np.float32)
 
-    raw_3d = np.zeros((seq_len, STRUCT_3D_CHANNELS_V3), dtype=np.float32)
+    raw_3d = np.zeros((seq_len, STRUCT_3D_CHANNELS_V4), dtype=np.float32)
     ss_idx = rng.integers(0, 3, size=seq_len)
     raw_3d[np.arange(seq_len), ss_idx] = 1.0
     raw_3d[:, 3] = rng.uniform(0.0, 1.0, size=seq_len).astype(np.float32)
@@ -2274,7 +2848,6 @@ def _select_fold0_case_inputs(
     *,
     verify_sha256: bool = True,
 ) -> list[dict[str, Any]]:
-    """Selects 4 deterministic compact non-oracle Fold-0 val chains covering all 4 regimes + N-term mask."""
     from .constants import PresenceFlags
     from .dataset import TopoShardCorpus
 
@@ -2283,7 +2856,7 @@ def _select_fold0_case_inputs(
     ) as corpus:
         _, val_refs = corpus.split_train_val(val_fold=0, recompute_transitive_folds=True)
         compact_refs = sorted(
-            [r for r in val_refs if 40 <= r.seq_len <= 180],
+            [r for r in val_refs if r.has_topology_crf and 40 <= r.seq_len <= 180],
             key=lambda r: (r.seq_len, r.shard_idx, r.rec_idx),
         )
         has_both = [
@@ -2333,8 +2906,8 @@ def _select_fold0_case_inputs(
             msa_clean = np.ascontiguousarray(msa_f32, dtype=np.float32) * has_msa[:, None].astype(
                 np.float32
             )
-            s3d_v3 = s3d_f32[:, :STRUCT_3D_CHANNELS_V3]
-            s3d_clean = np.ascontiguousarray(s3d_v3, dtype=np.float32) * has_3d[:, None].astype(
+            s3d_v4 = s3d_f32[:, :STRUCT_3D_CHANNELS_V4]
+            s3d_clean = np.ascontiguousarray(s3d_v4, dtype=np.float32) * has_3d[:, None].astype(
                 np.float32
             )
             s3d_clean[:, 5] = has_3d.astype(np.float32)
@@ -2367,13 +2940,13 @@ def generate_golden_parity_fixture(
     shards_dir: Path | None = None,
     verify_sha256: bool = True,
 ) -> dict[str, Any]:
-    """Generates 8 deterministic PVTOPO04 golden parity cases (PyTorch refs) and verifies pure-NumPy parity."""
+    """Generates 8 deterministic PVTOPO05 golden parity cases (PyTorch refs) and verifies pure-NumPy parity."""
     from .evaluate import load_checkpoint
 
     models = [load_checkpoint(Path(p))[0] for p in fold_checkpoints]
     with MmapPvtopoModel(fold0_pvtopo_path) as m0, MmapPvtopoModel(ensemble_pvtopo_path) as m5:
-        temps_0 = m0.header.temperatures_f32
-        temps_5 = m5.header.temperatures_f32
+        hdr0 = m0.header
+        hdr5 = m5.header
 
     raw_cases: list[dict[str, Any]] = [
         _make_synthetic_case_inputs(
@@ -2455,6 +3028,7 @@ def generate_golden_parity_fixture(
     for raw in raw_cases:
         regime = ModalityRegime(raw["regime"])
         r_idx = int(raw["regime_index"])
+        tax6 = int(raw["lineage_tax6"])
         assert np.array_equal(raw["struct_3d_f32"][:, 5], raw["has_3d_col"].astype(np.float32))
         feats = build_features_numpy(
             raw["aa_u8"],
@@ -2462,16 +3036,35 @@ def generate_golden_parity_fixture(
             raw["has_msa_col"],
             raw["struct_3d_f32"],
             raw["has_3d_col"],
-            int(raw["lineage_tax6"]),
+            tax6,
             n_eff=float(raw["n_eff"]),
             regime=regime,
             adversarial_mask_nterm_3d_aa=int(raw["adversarial_mask_nterm_3d_aa"]),
         )
-        ref_0 = pytorch_infer_ensemble([models[0]], feats, temperature=float(temps_0[r_idx]))
+        ref_0 = pytorch_infer_ensemble(
+            [models[0]],
+            feats,
+            temperature=float(hdr0.crf_temperatures_f32[r_idx]),
+            loc10_temperatures=hdr0.loc10_temperatures_f32[r_idx],
+            memassoc4_temperatures=hdr0.memassoc4_temperatures_f32[r_idx],
+            lineage_tax6=tax6,
+        )
         ref_5 = (
             ref_0
-            if len(models) == 1 and temps_0 == temps_5
-            else pytorch_infer_ensemble(models, feats, temperature=float(temps_5[r_idx]))
+            if (
+                len(models) == 1
+                and hdr0.crf_temperatures_f32 == hdr5.crf_temperatures_f32
+                and hdr0.loc10_temperatures_f32 == hdr5.loc10_temperatures_f32
+                and hdr0.memassoc4_temperatures_f32 == hdr5.memassoc4_temperatures_f32
+            )
+            else pytorch_infer_ensemble(
+                models,
+                feats,
+                temperature=float(hdr5.crf_temperatures_f32[r_idx]),
+                loc10_temperatures=hdr5.loc10_temperatures_f32[r_idx],
+                memassoc4_temperatures=hdr5.memassoc4_temperatures_f32[r_idx],
+                lineage_tax6=tax6,
+            )
         )
         serialized_cases.append(
             {
@@ -2480,7 +3073,7 @@ def generate_golden_parity_fixture(
                 "regime": raw["regime"],
                 "regime_index": r_idx,
                 "seq_len": int(raw["seq_len"]),
-                "lineage_tax6": int(raw["lineage_tax6"]),
+                "lineage_tax6": tax6,
                 "n_eff": float(raw["n_eff"]),
                 "adversarial_mask_nterm_3d_aa": int(raw["adversarial_mask_nterm_3d_aa"]),
                 "aa_u8": raw["aa_u8"].tolist(),
@@ -2494,7 +3087,7 @@ def generate_golden_parity_fixture(
         )
 
     fixture_payload = {
-        "format": "PVTOPO04_GOLDEN_PARITY_V1",
+        "format": "PVTOPO05_GOLDEN_PARITY_V1",
         "fold0_pvtopo": str(fold0_pvtopo_path.name),
         "ensemble_5fold_pvtopo": str(ensemble_pvtopo_path.name),
         "num_cases": len(serialized_cases),
@@ -2515,12 +3108,12 @@ def verify_golden_parity_fixture_numpy(
     ensemble_pvtopo_path: Path,
     max_tol: float = 1.0e-4,
 ) -> dict[str, Any]:
-    """Standalone pure-NumPy verifier asserting < 1e-4 parity vs PyTorch golden fixture."""
+    """Standalone pure-NumPy verifier asserting < 1e-4 parity vs PyTorch PVTOPO05 golden fixture."""
     fixture = json.loads(Path(fixture_path).read_text(encoding="utf-8"))
-    if fixture.get("format") != "PVTOPO04_GOLDEN_PARITY_V1":
+    if fixture.get("format") != "PVTOPO05_GOLDEN_PARITY_V1":
         raise ValueError(
             f"Unsupported golden parity fixture format {fixture.get('format')!r} "
-            "(expected 'PVTOPO04_GOLDEN_PARITY_V1')"
+            "(expected 'PVTOPO05_GOLDEN_PARITY_V1')"
         )
     cases = fixture["cases"]
 
@@ -2528,16 +3121,25 @@ def verify_golden_parity_fixture_numpy(
         "fold0_max_abs_emissions": 0.0,
         "fold0_max_abs_log_z": 0.0,
         "fold0_max_abs_posteriors": 0.0,
+        "fold0_max_abs_posteriors_state18": 0.0,
+        "fold0_max_abs_cs_posteriors": 0.0,
         "fold0_max_abs_posteriors_latent23": 0.0,
         "fold0_max_abs_class_posteriors": 0.0,
+        "fold0_max_abs_loc10_probs": 0.0,
+        "fold0_max_abs_mem_assoc4_probs": 0.0,
         "ensemble_max_abs_emissions": 0.0,
         "ensemble_max_abs_log_z": 0.0,
         "ensemble_max_abs_posteriors": 0.0,
+        "ensemble_max_abs_posteriors_state18": 0.0,
+        "ensemble_max_abs_cs_posteriors": 0.0,
         "ensemble_max_abs_posteriors_latent23": 0.0,
         "ensemble_max_abs_class_posteriors": 0.0,
+        "ensemble_max_abs_loc10_probs": 0.0,
+        "ensemble_max_abs_mem_assoc4_probs": 0.0,
         "num_cases": len(cases),
         "all_viterbi_exact": True,
-        "all_viterbi_latent23_exact": True,
+        "all_viterbi_state18_exact": True,
+        "all_motif_spans_exact": True,
     }
 
     with MmapPvtopoModel(fold0_pvtopo_path) as m0, MmapPvtopoModel(ensemble_pvtopo_path) as m5:
@@ -2545,6 +3147,7 @@ def verify_golden_parity_fixture_numpy(
             cid = str(case["case_id"])
             regime = ModalityRegime(case["regime"])
             r_idx = int(case["regime_index"])
+            tax6 = int(case["lineage_tax6"])
             s3d = np.asarray(case["struct_3d_f32"], dtype=np.float32)
             h3d = np.asarray(case["has_3d_col"], dtype=np.float32)
             if not np.array_equal(s3d[:, 5], h3d):
@@ -2556,7 +3159,7 @@ def verify_golden_parity_fixture_numpy(
                 np.asarray(case["has_msa_col"], dtype=np.uint8),
                 s3d,
                 np.asarray(case["has_3d_col"], dtype=np.uint8),
-                int(case["lineage_tax6"]),
+                tax6,
                 n_eff=float(case["n_eff"]),
                 regime=regime,
                 adversarial_mask_nterm_3d_aa=int(case["adversarial_mask_nterm_3d_aa"]),
@@ -2567,21 +3170,29 @@ def verify_golden_parity_fixture_numpy(
                 ("ensemble", m5, "ensemble_5fold_ref"),
             ):
                 ref = case[ref_key]
-                got = numpy_infer_pvtopo(model, feats, regime_index=r_idx)
+                got = numpy_infer_pvtopo(model, feats, regime_index=r_idx, lineage_tax6=tax6)
                 ref_emit = np.asarray(ref["emissions"], dtype=np.float32)
                 ref_post = np.asarray(ref["state_posteriors"], dtype=np.float32)
+                ref_post18 = np.asarray(ref["state_posteriors_state18"], dtype=np.float32)
+                ref_cs = np.asarray(ref["cs_posteriors"], dtype=np.float32)
                 ref_post_l23 = np.asarray(ref["state_posteriors_latent23"], dtype=np.float32)
                 ref_cls = np.asarray(ref["class_posteriors"], dtype=np.float32)
+                ref_loc10 = np.asarray(ref["loc10_probs"], dtype=np.float32)
+                ref_mem4 = np.asarray(ref["mem_assoc4_probs"], dtype=np.float32)
                 ref_log_z = float(ref["log_z"])
 
                 d_emit = float(np.max(np.abs(got.emissions_f32 - ref_emit)))
                 d_log_z = abs(got.log_z - ref_log_z)
                 d_post = float(np.max(np.abs(got.state_posteriors_f32 - ref_post)))
+                d_post18 = float(np.max(np.abs(got.state_posteriors_state18_f32 - ref_post18)))
+                d_cs = float(np.max(np.abs(got.cs_posteriors_f32 - ref_cs)))
                 d_post_l23 = float(
                     np.max(np.abs(got.state_posteriors_latent23_f32 - ref_post_l23))
                 )
                 d_cls = float(np.max(np.abs(got.class_posteriors_f32 - ref_cls)))
                 d_conf = abs(got.class_confidence - float(ref["class_confidence"]))
+                d_loc10 = float(np.max(np.abs(got.loc10_probs_f32 - ref_loc10)))
+                d_mem4 = float(np.max(np.abs(got.mem_assoc4_probs_f32 - ref_mem4)))
 
                 worst[f"{prefix}_max_abs_emissions"] = max(
                     float(worst[f"{prefix}_max_abs_emissions"]), d_emit
@@ -2592,37 +3203,61 @@ def verify_golden_parity_fixture_numpy(
                 worst[f"{prefix}_max_abs_posteriors"] = max(
                     float(worst[f"{prefix}_max_abs_posteriors"]), d_post
                 )
+                worst[f"{prefix}_max_abs_posteriors_state18"] = max(
+                    float(worst[f"{prefix}_max_abs_posteriors_state18"]), d_post18
+                )
+                worst[f"{prefix}_max_abs_cs_posteriors"] = max(
+                    float(worst[f"{prefix}_max_abs_cs_posteriors"]), d_cs
+                )
                 worst[f"{prefix}_max_abs_posteriors_latent23"] = max(
                     float(worst[f"{prefix}_max_abs_posteriors_latent23"]), d_post_l23
                 )
                 worst[f"{prefix}_max_abs_class_posteriors"] = max(
                     float(worst[f"{prefix}_max_abs_class_posteriors"]), d_cls
                 )
+                worst[f"{prefix}_max_abs_loc10_probs"] = max(
+                    float(worst[f"{prefix}_max_abs_loc10_probs"]), d_loc10
+                )
+                worst[f"{prefix}_max_abs_mem_assoc4_probs"] = max(
+                    float(worst[f"{prefix}_max_abs_mem_assoc4_probs"]), d_mem4
+                )
 
                 if (
                     d_emit >= max_tol
                     or d_log_z >= max_tol
                     or d_post >= max_tol
+                    or d_post18 >= max_tol
+                    or d_cs >= max_tol
                     or d_post_l23 >= max_tol
                     or d_cls >= max_tol
                     or d_conf >= max_tol
+                    or d_loc10 >= max_tol
+                    or d_mem4 >= max_tol
                 ):
                     raise AssertionError(
                         f"Parity tolerance {max_tol} exceeded on {cid} ({prefix}): "
                         f"d_emit={d_emit:.3e}, d_log_z={d_log_z:.3e}, d_post={d_post:.3e}, "
-                        f"d_post_l23={d_post_l23:.3e}, d_cls={d_cls:.3e}, d_conf={d_conf:.3e}"
+                        f"d_post18={d_post18:.3e}, d_cs={d_cs:.3e}, d_cls={d_cls:.3e}, "
+                        f"d_loc10={d_loc10:.3e}, d_mem4={d_mem4:.3e}"
                     )
                 if got.viterbi_path != list(ref["viterbi_path"]):
                     raise AssertionError(f"Canonical 13-state Viterbi path mismatch on {cid} ({prefix})")
+                if got.viterbi_path_state18 != list(ref["viterbi_path_state18"]):
+                    raise AssertionError(f"State18 Viterbi path mismatch on {cid} ({prefix})")
                 if got.viterbi_path_latent23 != list(ref["viterbi_path_latent23"]):
                     raise AssertionError(f"Latent 23-state Viterbi path mismatch on {cid} ({prefix})")
                 if int(got.predicted_class) != int(ref["predicted_class"]):
                     raise AssertionError(f"Predicted class mismatch on {cid} ({prefix})")
+                got_spans = [list(sp) if sp is not None else None for sp in got.motif_spans]
+                if got_spans != list(ref["motif_spans"]):
+                    raise AssertionError(
+                        f"Motif spans mismatch on {cid} ({prefix}): {got_spans} != {ref['motif_spans']}"
+                    )
     return worst
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Export and verify 64B-aligned PVTOPO04 weights.")
+    parser = argparse.ArgumentParser(description="Export and verify 64B-aligned PVTOPO05 weights (512 B header).")
     parser.add_argument(
         "--checkpoints",
         type=Path,
@@ -2634,17 +3269,17 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--out-fold0", type=Path, help="Optional single-member fold_0 .pvtopo path")
     parser.add_argument("--out-golden-json", type=Path, help="Optional 8-case golden parity JSON path")
     parser.add_argument("--out-summary-json", type=Path, help="Optional export + parity summary JSON")
-    parser.add_argument("--shards-dir", type=Path, help="Optional PVTSHD03 shards dir for Fold-0 golden cases")
+    parser.add_argument("--shards-dir", type=Path, help="Optional PVTSHD04 shards dir for Fold-0 golden cases")
     parser.add_argument(
         "--oof-json",
         type=Path,
-        help="Optional OOF calibration JSON containing temperatures_f32[4]",
+        help="Optional OOF calibration JSON containing temperatures_f32[4], loc10_temperatures_f32[4][10], memassoc4_temperatures_f32[4][4]",
     )
     parser.add_argument(
         "--temperatures",
         type=float,
         nargs=4,
-        help="Explicit 4-regime temperatures [1D, 1D+MSA, 1D+3D, 1D+MSA+3D]",
+        help="Explicit 4-regime CRF temperatures [1D, 1D+MSA, 1D+3D, 1D+MSA+3D]",
     )
     parser.add_argument("--skip-sha256", action="store_true")
     return parser.parse_args(argv)
@@ -2652,6 +3287,8 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> None:
     args = _parse_args(argv)
+    loc10_temps: list[list[float]] | None = None
+    mem4_temps: list[list[float]] | None = None
     if args.temperatures is not None:
         raw_arg_t = [float(t) for t in args.temperatures]
         temps: tuple[float, float, float, float] = (
@@ -2664,19 +3301,31 @@ def main(argv: list[str] | None = None) -> None:
         oof_data = json.loads(args.oof_json.read_text(encoding="utf-8"))
         raw_t = oof_data["temperatures_f32"]
         temps = (float(raw_t[0]), float(raw_t[1]), float(raw_t[2]), float(raw_t[3]))
+        if "loc10_temperatures_f32" in oof_data:
+            loc10_temps = oof_data["loc10_temperatures_f32"]
+        if "memassoc4_temperatures_f32" in oof_data:
+            mem4_temps = oof_data["memassoc4_temperatures_f32"]
     else:
-        temps = (1.0, 1.0, 1.0, 1.0)
+        temps = _DEFAULT_CRF_TEMPS
 
     summary: dict[str, Any] = {
-        "temperatures_f32": list(temps),
+        "crf_temperatures_f32": list(temps),
         "ensemble": export_pvtopo_from_checkpoints(
-            args.checkpoints, args.out_ensemble, temperatures_f32=temps
+            args.checkpoints,
+            args.out_ensemble,
+            temperatures_f32=temps,
+            loc10_temperatures_f32=loc10_temps,
+            memassoc4_temperatures_f32=mem4_temps,
         ),
     }
     fold0_path: Path | None = None
     if args.out_fold0 is not None:
         summary["fold0"] = export_pvtopo_from_checkpoints(
-            [args.checkpoints[0]], args.out_fold0, temperatures_f32=temps
+            [args.checkpoints[0]],
+            args.out_fold0,
+            temperatures_f32=temps,
+            loc10_temperatures_f32=loc10_temps,
+            memassoc4_temperatures_f32=mem4_temps,
         )
         fold0_path = args.out_fold0
     elif len(args.checkpoints) == 1:

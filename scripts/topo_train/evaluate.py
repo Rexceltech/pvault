@@ -19,7 +19,7 @@ from .augment import (
     apply_synthetic_nterm_tag,
     subsample_shallow_msa,
 )
-from .biophys_1d import compute_biophys_1d_features
+from .biophys_1d import compute_biophys_1d_features, compute_pssm_profile_features
 from .constants import (
     ALL_SORTING_PRESENCE_FLAGS,
     DEFAULT_FEATURE_CONFIG,
@@ -29,7 +29,10 @@ from .constants import (
     FEATURE_DIM_V2_BIOPHYS,
     FEATURE_DIM_V4,
     FEATURE_DIM_V4_NO_BIOPHYS,
+    FEATURE_DIM_V5,
+    FEATURE_DIM_V5_NO_BIOPHYS,
     IDX_HAS_MSA,
+    PVTOPO_DEFAULT_LOC_HEAD_BOTTLENECK,
     SLICE_MSA,
     STRUCT_3D_CHANNELS_V2,
     ArchKind,
@@ -196,11 +199,29 @@ def infer_feature_config_from_checkpoint(raw_ckpt: Mapping[str, Any]) -> Feature
         return FeatureConfig(use_slab_channels=False, use_biophys_1d=False, use_lineage_tax6=True, use_continuous_neff=True)
     if in_ch == FEATURE_DIM_V4:
         return FeatureConfig(use_slab_channels=False, use_biophys_1d=True, use_lineage_tax6=True, use_continuous_neff=True)
+    if in_ch == FEATURE_DIM_V5_NO_BIOPHYS:
+        return FeatureConfig(
+            use_slab_channels=False,
+            use_biophys_1d=False,
+            use_lineage_tax6=True,
+            use_continuous_neff=True,
+            use_pssm_profile_feats=True,
+            use_v5_motifs=False,
+        )
+    if in_ch == FEATURE_DIM_V5:
+        return FeatureConfig(
+            use_slab_channels=False,
+            use_biophys_1d=True,
+            use_lineage_tax6=True,
+            use_continuous_neff=True,
+            use_pssm_profile_feats=True,
+            use_v5_motifs=True,
+        )
     return DEFAULT_FEATURE_CONFIG
 
 
 def load_checkpoint(ckpt_path: Path) -> tuple[TopoCrfModel, dict[str, Any]]:
-    """Loads a trained v1, v2, or PVTOPO04 TopoCrfModel checkpoint on CPU in eval mode."""
+    """Loads a trained v1, v2, PVTOPO04, or PVTOPO05 TopoCrfModel checkpoint on CPU in eval mode."""
     raw = cast(dict[str, Any], torch.load(ckpt_path, map_location="cpu", weights_only=False))
     arch = ArchKind(str(raw["arch"]))
     grammar = CrfGrammar.from_manifest_dict(raw["grammar"])
@@ -211,6 +232,12 @@ def load_checkpoint(ckpt_path: Path) -> tuple[TopoCrfModel, dict[str, Any]]:
     use_aux_head = bool(raw.get("use_aux_cleavage_head", False))
     use_lupi_heads = bool(raw.get("use_lupi_aux_heads", False))
     use_multiscale_stem = bool(raw.get("use_multiscale_stem", False))
+    use_tax_crf_bias = bool(raw.get("use_tax_crf_bias", False))
+    use_loc10_head = bool(raw.get("use_loc10_head", False))
+    bigru_hidden = int(raw.get("bigru_hidden", 0))
+    loc_head_bottleneck = int(raw.get("loc_head_bottleneck", PVTOPO_DEFAULT_LOC_HEAD_BOTTLENECK))
+    if loc_head_bottleneck < 1:
+        loc_head_bottleneck = PVTOPO_DEFAULT_LOC_HEAD_BOTTLENECK
     cfg_raw = raw.get("config", {})
     min_tm_val = raw.get("min_tm_duration_aa")
     if min_tm_val is None and isinstance(cfg_raw, Mapping):
@@ -226,6 +253,10 @@ def load_checkpoint(ckpt_path: Path) -> tuple[TopoCrfModel, dict[str, Any]]:
         use_aux_cleavage_head=use_aux_head,
         use_lupi_aux_heads=use_lupi_heads,
         min_tm_duration_aa=min_tm_duration_aa,
+        use_tax_crf_bias=use_tax_crf_bias,
+        use_loc10_head=use_loc10_head,
+        bigru_hidden=bigru_hidden,
+        loc_head_bottleneck=loc_head_bottleneck,
     )
     model.load_state_dict(raw["model_state_dict"])
     model.eval()
@@ -243,9 +274,11 @@ def _decode_refs(
     mask_slab_channels: bool = False,
     adversarial_mask_nterm_3d_aa: int = 0,
     max_tokens_per_batch: int = 16384,
+    use_state18_decode: bool = False,
 ) -> list[EvaluatedSample]:
     model.eval()
-    batches = make_eval_batches(refs, max_tokens_per_batch=max_tokens_per_batch, max_batch_size=32)
+    topo_refs = [r for r in refs if r.has_topology_crf]
+    batches = make_eval_batches(topo_refs, max_tokens_per_batch=max_tokens_per_batch, max_batch_size=32)
     samples: list[EvaluatedSample] = []
     for batch_refs in batches:
         batch = collate_protein_batch(
@@ -258,7 +291,14 @@ def _decode_refs(
             active_grammar=model.crf.grammar,
         )
         emissions = model.emit(batch.features, batch.lengths)
-        paths = model.crf.viterbi_decode_canon13(emissions, batch.lengths)
+        if use_state18_decode and model.use_latent_cs_crf:
+            paths, _, _, _ = model.crf.posterior_viterbi_decode_state18(
+                emissions, batch.lengths, lineage_tax6=batch.lineage_tax6
+            )
+        else:
+            paths = model.crf.viterbi_decode_canon13(
+                emissions, batch.lengths, lineage_tax6=batch.lineage_tax6
+            )
         for ref, path in zip(batch.refs, paths, strict=True):
             aa_u8, lmask, _, _, _ = corpus.slice_protein_views(ref)
             samples.append(
@@ -296,11 +336,14 @@ def evaluate_fold0_shallow_msa_flip_probe(
     if not msa_refs:
         return {"n_msa_proteins": 0, "mean_flip_rate": 0.0, "by_depth": {}}
 
-    feat_dim, _eff_s3d, _s3d, slice_tax, slice_pos, slice_biophys = (
-        feature_cfg.resolve_for_shard_channels(
-            corpus.struct3d_channels, format_version=corpus.format_version
-        )
+    layout = feature_cfg.resolve_layout(
+        corpus.struct3d_channels, format_version=corpus.format_version
     )
+    feat_dim = layout.feature_dim
+    slice_pssm = layout.slice_pssm
+    slice_tax = layout.slice_tax
+    slice_pos = layout.slice_pos
+    slice_biophys = layout.slice_biophys
     eval_grammar = CrfGrammar.canonical()
     by_depth: dict[str, ShallowMsaDepthProbeDict] = {}
     flip_rates: list[float] = []
@@ -321,16 +364,21 @@ def evaluate_fold0_shallow_msa_flip_probe(
             feats[np.arange(seq_len, dtype=np.intp), aa_u8] = 1.0
             feats[:, SLICE_MSA] = msa_sub
             feats[:, IDX_HAS_MSA] = conf_sub
+            if slice_pssm is not None:
+                feats[:, slice_pssm] = compute_pssm_profile_features(msa_sub, conf_sub > 0.0)
             tax_code = ref.lineage_tax6 if feature_cfg.use_lineage_tax6 else ref.coarse_tax
             feats[:, slice_tax.start + tax_code] = 1.0
             feats[:, slice_pos] = compute_length_invariant_pos_features(seq_len)
             if slice_biophys is not None:
-                feats[:, slice_biophys] = compute_biophys_1d_features(aa_u8)
+                feats[:, slice_biophys] = compute_biophys_1d_features(
+                    aa_u8, include_v5_motifs=feature_cfg.use_v5_motifs
+                )
 
             x_t = torch.from_numpy(feats).unsqueeze(0)
             len_t = torch.tensor([seq_len], dtype=torch.int64)
+            tax_t = torch.tensor([ref.lineage_tax6], dtype=torch.int64)
             em = model.emit(x_t, len_t)
-            path = model.crf.viterbi_decode_canon13(em, len_t)[0]
+            path = model.crf.viterbi_decode_canon13(em, len_t, lineage_tax6=tax_t)[0]
             pred_cls, _ = predict_primary_class(path)
             if base_cls_by_key.get((ref.shard_idx, ref.rec_idx)) != pred_cls:
                 n_flipped += 1
@@ -392,11 +440,13 @@ def evaluate_fold0_his6_tev_tag_fpr_probe(
             "delta_fpr": 0.0,
         }
 
-    feat_dim, _eff_s3d, _s3d, slice_tax, slice_pos, slice_biophys = (
-        feature_cfg.resolve_for_shard_channels(
-            corpus.struct3d_channels, format_version=corpus.format_version
-        )
+    layout = feature_cfg.resolve_layout(
+        corpus.struct3d_channels, format_version=corpus.format_version
     )
+    feat_dim = layout.feature_dim
+    slice_tax = layout.slice_tax
+    slice_pos = layout.slice_pos
+    slice_biophys = layout.slice_biophys
     rng = np.random.default_rng(0)
     untagged_fps = 0
     tagged_fps = 0
@@ -428,12 +478,15 @@ def evaluate_fold0_his6_tev_tag_fpr_probe(
         feats[:, slice_tax.start + tax_code] = 1.0
         feats[:, slice_pos] = compute_length_invariant_pos_features(t_len)
         if slice_biophys is not None:
-            feats[:, slice_biophys] = compute_biophys_1d_features(tagged.aa_u8)
+            feats[:, slice_biophys] = compute_biophys_1d_features(
+                tagged.aa_u8, include_v5_motifs=feature_cfg.use_v5_motifs
+            )
 
         x_t = torch.from_numpy(feats).unsqueeze(0)
         len_t = torch.tensor([t_len], dtype=torch.int64)
+        tax_t = torch.tensor([ref.lineage_tax6], dtype=torch.int64)
         em = model.emit(x_t, len_t)
-        path = model.crf.viterbi_decode_canon13(em, len_t)[0]
+        path = model.crf.viterbi_decode_canon13(em, len_t, lineage_tax6=tax_t)[0]
         pred_cls, _ = predict_primary_class(path)
         if pred_cls != TopoProteinClass.GLOBULAR:
             tagged_fps += 1

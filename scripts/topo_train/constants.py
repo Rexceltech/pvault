@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Closed domain ADTs and byte-exact PVTSHD01/02/03 & PVTOPO01/04 layout constants."""
+"""Closed domain ADTs and byte-exact PVTSHD01/02/03/04 & PVTOPO05 layout constants."""
 
 from __future__ import annotations
 
 import math
+import struct
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum, IntEnum, IntFlag
@@ -18,6 +19,8 @@ PVTSHD_V2_MAGIC = b"PVTSHD02"
 PVTSHD_V2_VERSION = 2
 PVTSHD_V3_MAGIC = b"PVTSHD03"
 PVTSHD_V3_VERSION = 3
+PVTSHD_V4_MAGIC = b"PVTSHD04"
+PVTSHD_V4_VERSION = 4
 
 PVTSHD_MAGIC = PVTSHD_V1_MAGIC
 PVTSHD_VERSION = PVTSHD_V1_VERSION
@@ -27,16 +30,27 @@ PVTSHD_SECTION_ALIGN = 64
 PVTSHD_NUM_SECTIONS = 8
 PVTSHD_SECTION_DESC_BYTES = 24
 
-PVTOPO_MAGIC = b"PVTOPO04"
+PVTOPO_MAGIC = b"PVTOPO05"
 PVTOPO_LEGACY_V1_MAGIC = b"PVTOPO01"
+PVTOPO_LEGACY_V4_MAGIC = b"PVTOPO04"
 PVTOPO_VERSION_V4 = 4
-PVTOPO_VERSION = PVTOPO_VERSION_V4
+PVTOPO_VERSION_V5 = 5
+PVTOPO_VERSION = PVTOPO_VERSION_V5
 PVTOPO_DEFAULT_MIN_TM_DURATION_AA = 15
 PVTOPO_MAX_MIN_TM_DURATION_AA = 32
-PVTOPO_HEADER_BYTES = 256
+PVTOPO_HEADER_BYTES = 512
+PVTOPO_HEADER_CRC_OFFSET = 44
+PVTOPO_HEADER_CRC_END = 48
 PVTOPO_ALIGN = 64
 PVTOPO_MAX_MEMBERS = 5
 PVTOPO_MAX_BLOCKS = 8
+PVTOPO_MAX_CHANNELS = 512
+PVTOPO_MAX_BIGRU_HIDDEN = 256
+PVTOPO_NUM_LOC_CLASSES = 10
+PVTOPO_NUM_MEM_ASSOC = 4
+PVTOPO_DEFAULT_LOC_HEAD_BOTTLENECK = 24
+PVTOPO_MOTIF_WINDOW_AA = 15
+PVTOPO_LOC_MOTIF_THRESHOLD = 0.30
 PVTOPO_TEMP_MIN = 0.5
 PVTOPO_TEMP_MAX = 4.0
 PVTOPO_DEFAULT_LN_EPS = 1.0e-5
@@ -46,6 +60,12 @@ PVTOPO_FLAG_LATENT23_CRF = 1 << 1
 PVTOPO_FLAG_BIOPHYS_1D = 1 << 2
 PVTOPO_FLAG_LINEAGE_TAX6 = 1 << 3
 PVTOPO_FLAG_CONTINUOUS_NEFF = 1 << 4
+PVTOPO_FLAG_PSSM_PROFILE_3CH = 1 << 5
+PVTOPO_FLAG_V5_MOTIFS_23CH = 1 << 6
+PVTOPO_FLAG_TAX_CRF_START_BIAS = 1 << 7
+PVTOPO_FLAG_STATE18_CS_DECODE = 1 << 8
+PVTOPO_FLAG_LOC10_MEMASSOC4 = 1 << 9
+
 PVTOPO_V4_CANONICAL_FLAGS = (
     PVTOPO_FLAG_MULTISCALE_STEM
     | PVTOPO_FLAG_LATENT23_CRF
@@ -53,9 +73,105 @@ PVTOPO_V4_CANONICAL_FLAGS = (
     | PVTOPO_FLAG_LINEAGE_TAX6
     | PVTOPO_FLAG_CONTINUOUS_NEFF
 )
+PVTOPO_V5_CANONICAL_FLAGS = (
+    PVTOPO_V4_CANONICAL_FLAGS
+    | PVTOPO_FLAG_PSSM_PROFILE_3CH
+    | PVTOPO_FLAG_V5_MOTIFS_23CH
+    | PVTOPO_FLAG_TAX_CRF_START_BIAS
+    | PVTOPO_FLAG_STATE18_CS_DECODE
+    | PVTOPO_FLAG_LOC10_MEMASSOC4
+)
 
 PVTOPO_WEIGHT_DTYPE_F32 = 0
 PVTOPO_WEIGHT_DTYPE_INT8_PER_CHANNEL = 1
+
+# Exact 512-byte (8 x 64 B) naturally aligned #[repr(C, align(64))] PVTOPO05 binary header.
+# Zero implicit C/Rust padding; shared byte-for-byte with Rust RawPvTopo5Header (Lane 3A).
+# Format fields:
+#   0..8     magic: [u8; 8] = b"PVTOPO05"
+#   8..12    version: u32 = 5
+#   12..16   arch_id: u32 (3=A1V2Loc10, 4=A1V2BiGruLoc10)
+#   16..24   payload_offset: u64 = 512
+#   24..32   payload_bytes: u64 = num_members * member_stride_bytes
+#   32..40   member_stride_bytes: u64 (64B-aligned)
+#   40..44   payload_crc32c: u32
+#   44..48   header_crc32c: u32 (CRC32C over [0..44) || [48..512))
+#   48..80   payload_sha256: [u8; 32]
+#   80..96   crf_temperatures_f32: [f32; 4]
+#   96..256  loc10_temperatures_f32: [[f32; 10]; 4] (row-major [regime][compartment])
+#   256..320 memassoc4_temperatures_f32: [[f32; 4]; 4] (row-major [regime][class])
+#   320..324 legal_start_mask: u32
+#   324..328 legal_end_mask: u32
+#   328..420 next_state_masks: [u32; 23]
+#   420..424 layer_norm_eps: f32
+#   424..428 flags: u32
+#   428..444 dilations: [u16; 8]
+#   444..446 input_dim: u16 = 87
+#   446..448 channels: u16 = 128
+#   448..450 bigru_hidden: u16 (0 for A1V2Loc10, 1..=256 for A1V2BiGruLoc10)
+#   450      num_members: u8 (1..=5)
+#   451      num_states: u8 = 23
+#   452      num_loc_classes: u8 = 10
+#   453      num_mem_assoc: u8 = 4
+#   454      stem_k1: u8 = 3
+#   455      stem_k2: u8 = 9
+#   456      kernel_size: u8 = 7
+#   457      num_blocks: u8 = 6
+#   458      expand_ratio: u8 = 2
+#   459      min_tm_duration_aa: u8 = 15
+#   460      global_ctx_block_mask: u8 = 0x2A
+#   461      global_ctx_bottleneck: u8 = 16
+#   462      loc_head_bottleneck: u8 = 24
+#   463      weight_dtype: u8 = 0 (f32)
+#   464..512 reserved: [u8; 48] (all zero)
+PVTOPO05_HEADER_FORMAT = "<8sIIQQQII32s4f40f16fII23IfI8HHHH14B48s"
+PVTOPO05_HEADER_STRUCT = struct.Struct(PVTOPO05_HEADER_FORMAT)
+assert struct.calcsize(PVTOPO05_HEADER_FORMAT) == PVTOPO_HEADER_BYTES == 512
+
+PVTOPO05_HEADER_FIELD_OFFSETS: tuple[tuple[str, int, int, str], ...] = (
+    ("magic", 0, 8, "[u8; 8]"),
+    ("version", 8, 4, "u32"),
+    ("arch_id", 12, 4, "u32"),
+    ("payload_offset", 16, 8, "u64"),
+    ("payload_bytes", 24, 8, "u64"),
+    ("member_stride_bytes", 32, 8, "u64"),
+    ("payload_crc32c", 40, 4, "u32"),
+    ("header_crc32c", 44, 4, "u32"),
+    ("payload_sha256", 48, 32, "[u8; 32]"),
+    ("crf_temperatures_f32", 80, 16, "[f32; 4]"),
+    ("loc10_temperatures_f32", 96, 160, "[[f32; 10]; 4]"),
+    ("memassoc4_temperatures_f32", 256, 64, "[[f32; 4]; 4]"),
+    ("legal_start_mask", 320, 4, "u32"),
+    ("legal_end_mask", 324, 4, "u32"),
+    ("next_state_masks", 328, 92, "[u32; 23]"),
+    ("layer_norm_eps", 420, 4, "f32"),
+    ("flags", 424, 4, "u32"),
+    ("dilations", 428, 16, "[u16; 8]"),
+    ("input_dim", 444, 2, "u16"),
+    ("channels", 446, 2, "u16"),
+    ("bigru_hidden", 448, 2, "u16"),
+    ("num_members", 450, 1, "u8"),
+    ("num_states", 451, 1, "u8"),
+    ("num_loc_classes", 452, 1, "u8"),
+    ("num_mem_assoc", 453, 1, "u8"),
+    ("stem_k1", 454, 1, "u8"),
+    ("stem_k2", 455, 1, "u8"),
+    ("kernel_size", 456, 1, "u8"),
+    ("num_blocks", 457, 1, "u8"),
+    ("expand_ratio", 458, 1, "u8"),
+    ("min_tm_duration_aa", 459, 1, "u8"),
+    ("global_ctx_block_mask", 460, 1, "u8"),
+    ("global_ctx_bottleneck", 461, 1, "u8"),
+    ("loc_head_bottleneck", 462, 1, "u8"),
+    ("weight_dtype", 463, 1, "u8"),
+    ("reserved", 464, 48, "[u8; 48]"),
+)
+assert sum(sz for _, _, sz, _ in PVTOPO05_HEADER_FIELD_OFFSETS) == PVTOPO_HEADER_BYTES
+assert all(
+    PVTOPO05_HEADER_FIELD_OFFSETS[i][1] + PVTOPO05_HEADER_FIELD_OFFSETS[i][2]
+    == PVTOPO05_HEADER_FIELD_OFFSETS[i + 1][1]
+    for i in range(len(PVTOPO05_HEADER_FIELD_OFFSETS) - 1)
+)
 
 
 def _build_crc32c_table() -> tuple[int, ...]:
@@ -88,14 +204,18 @@ NUM_AA_TOKENS = 21  # 0..19 canonical amino acids, 20 = unknown/non-canonical
 UNKNOWN_AA_U8 = 20
 MSA_PROFILE_CHANNELS = 22  # 20 AA freqs + Ekeberg gap_frac + norm_entropy
 HAS_MSA_CHANNELS = 1
+PSSM_PROFILE_CHANNELS = 3  # PSSM-Hessa dG, parity-balanced PSSM beta-moment, MSA conservation cliff
 STRUCT_3D_CHANNELS_V1 = 6  # dssp_h, dssp_e, dssp_c, hse_up_norm, plddt_norm, has_3d_col
 STRUCT_3D_CHANNELS_V2 = 10  # V1 + slab_z_abs_norm, slab_z_signed_norm, slab_alpha_conf, slab_beta_conf
 STRUCT_3D_CHANNELS_V3 = STRUCT_3D_CHANNELS_V1
+STRUCT_3D_CHANNELS_V4 = STRUCT_3D_CHANNELS_V1
 STRUCT_3D_CHANNELS = STRUCT_3D_CHANNELS_V1
 COARSE_TAX_CHANNELS = 4  # Unknown, Euk, Bac, Arc
 LINEAGE_TAX6_CHANNELS = 6  # Unknown, EukNonPlastid, EukPlastid, BacGramNeg, BacGramPos, Arc
 POS_ENC_CHANNELS = 5  # saturating N/C-term length-invariant encodings
-BIOPHYS_1D_CHANNELS = 18  # deterministic, pure-Rust-portable 1D biophysical channels
+BIOPHYS_1D_CHANNELS_V4 = 18  # v4.0 deterministic 1D biophysical channels
+BIOPHYS_1D_CHANNELS_V5 = 23  # v5.0: 18 v4.0 + 5 trafficking/cleavage motif channels
+BIOPHYS_1D_CHANNELS = BIOPHYS_1D_CHANNELS_V5
 NUM_STATE_3DI = 20  # State3Di-v2 structural alphabet size (0..=19)
 STATE_3DI_IGNORE_INDEX = -100
 STATE_3DI_FLAG_SHIFT = 2
@@ -118,8 +238,8 @@ FEATURE_DIM_V2 = (
     + COARSE_TAX_CHANNELS
     + POS_ENC_CHANNELS
 )  # 63
-FEATURE_DIM_V1_BIOPHYS = FEATURE_DIM_V1 + BIOPHYS_1D_CHANNELS  # 77
-FEATURE_DIM_V2_BIOPHYS = FEATURE_DIM_V2 + BIOPHYS_1D_CHANNELS  # 81
+FEATURE_DIM_V1_BIOPHYS = FEATURE_DIM_V1 + BIOPHYS_1D_CHANNELS_V4  # 77
+FEATURE_DIM_V2_BIOPHYS = FEATURE_DIM_V2 + BIOPHYS_1D_CHANNELS_V4  # 81
 FEATURE_DIM_V4_NO_BIOPHYS = (
     NUM_AA_TOKENS
     + MSA_PROFILE_CHANNELS
@@ -128,16 +248,19 @@ FEATURE_DIM_V4_NO_BIOPHYS = (
     + LINEAGE_TAX6_CHANNELS
     + POS_ENC_CHANNELS
 )  # 61
-FEATURE_DIM_V4 = FEATURE_DIM_V4_NO_BIOPHYS + BIOPHYS_1D_CHANNELS  # 79
+FEATURE_DIM_V4 = FEATURE_DIM_V4_NO_BIOPHYS + BIOPHYS_1D_CHANNELS_V4  # 79
+FEATURE_DIM_V5_NO_BIOPHYS = FEATURE_DIM_V4_NO_BIOPHYS + PSSM_PROFILE_CHANNELS  # 64
+FEATURE_DIM_V5 = FEATURE_DIM_V5_NO_BIOPHYS + BIOPHYS_1D_CHANNELS_V5  # 87
 FEATURE_DIM = FEATURE_DIM_V1
 
 PVTSHD_SUPPORTED_FORMATS: dict[tuple[bytes, int], int] = {
     (PVTSHD_V1_MAGIC, PVTSHD_V1_VERSION): STRUCT_3D_CHANNELS_V1,
     (PVTSHD_V2_MAGIC, PVTSHD_V2_VERSION): STRUCT_3D_CHANNELS_V2,
     (PVTSHD_V3_MAGIC, PVTSHD_V3_VERSION): STRUCT_3D_CHANNELS_V3,
+    (PVTSHD_V4_MAGIC, PVTSHD_V4_VERSION): STRUCT_3D_CHANNELS_V4,
 }
 
-# Feature channel slice boundaries (V1 = 59-dim, V2 = 63-dim, V4 = 79-dim)
+# Feature channel slice boundaries (V1 = 59-dim, V2 = 63-dim, V4 = 79-dim, V5 = 87-dim)
 SLICE_AA = slice(0, 21)
 SLICE_MSA = slice(21, 43)
 IDX_HAS_MSA = 43
@@ -149,6 +272,16 @@ SLICE_POS = slice(54, 59)
 SLICE_TAX6 = slice(50, 56)
 SLICE_POS_TAX6 = slice(56, 61)
 SLICE_BIOPHYS_V4 = slice(61, 79)
+
+# PVTOPO05 87-channel layout:
+# 21 AA [0..21) + 22 MSA [21..43) + 1 N_eff [43] + 3 PSSM [44..47) + 6 3D [47..53)
+# + 6 LineageTax6 [53..59) + 5 Pos [59..64) + 23 biophys_1d [64..87)
+SLICE_PSSM_V5 = slice(44, 47)
+SLICE_3D_V5 = slice(47, 53)
+IDX_HAS_3D_V5 = 52
+SLICE_TAX6_V5 = slice(53, 59)
+SLICE_POS_V5 = slice(59, 64)
+SLICE_BIOPHYS_V5 = slice(64, 87)
 
 SLICE_3D_V2 = slice(44, 54)
 SLICE_3D_SLAB_V2 = slice(50, 54)  # ch6..9: slab_z_abs, slab_z_signed, slab_alpha_conf, slab_beta_conf
@@ -176,16 +309,107 @@ class FeatureConfigDict(TypedDict):
     use_biophys_1d: bool
     use_lineage_tax6: bool
     use_continuous_neff: bool
+    use_pssm_profile_feats: bool
+    use_v5_motifs: bool
+
+
+@dataclass(frozen=True, slots=True)
+class FeatureLayout:
+    """Resolved channel slice layout for any FeatureConfig (59/61/63/77/79/81/87-ch)."""
+
+    feature_dim: int
+    effective_s3d_ch: int
+    slice_pssm: slice | None
+    slice_3d: slice
+    slice_tax: slice
+    slice_pos: slice
+    slice_biophys: slice | None
+    biophys_channels: int
 
 
 @dataclass(frozen=True, slots=True)
 class FeatureConfig:
-    """Closed feature-layout configuration supporting Arm 0 (59-ch), legacy V2, and PVTOPO04 (79-ch)."""
+    """Closed feature-layout configuration supporting Arm 0 (79-ch), legacy V1/V2, and PVTOPO05 (87-ch)."""
 
     use_slab_channels: bool = False
     use_biophys_1d: bool = False
     use_lineage_tax6: bool = False
     use_continuous_neff: bool = True
+    use_pssm_profile_feats: bool = False
+    use_v5_motifs: bool = False
+
+    def __post_init__(self) -> None:
+        if self.use_v5_motifs and not self.use_biophys_1d:
+            raise ValueError(
+                "FeatureConfig.use_v5_motifs=True requires use_biophys_1d=True"
+            )
+        if self.use_slab_channels and self.use_lineage_tax6:
+            raise ValueError(
+                "FeatureConfig cannot combine legacy slab channels (use_slab_channels=True) "
+                "with 6-bucket LineageTax6 (use_lineage_tax6=True)"
+            )
+        if self.use_slab_channels and (self.use_pssm_profile_feats or self.use_v5_motifs):
+            raise ValueError(
+                "FeatureConfig cannot combine legacy slab channels with PVTOPO05 PSSM/motif features"
+            )
+
+    def resolve_layout(
+        self,
+        shard_struct3d_channels: int,
+        *,
+        format_version: int = PVTSHD_V1_VERSION,
+    ) -> FeatureLayout:
+        """Resolves exact feature tensor channel slices and total width."""
+        if shard_struct3d_channels not in (STRUCT_3D_CHANNELS_V1, STRUCT_3D_CHANNELS_V2):
+            raise ValueError(
+                f"Unsupported shard struct3d_channels {shard_struct3d_channels} "
+                f"(expected {STRUCT_3D_CHANNELS_V1} or {STRUCT_3D_CHANNELS_V2})"
+            )
+        if format_version in (PVTSHD_V3_VERSION, PVTSHD_V4_VERSION) and self.use_slab_channels:
+            raise ValueError(
+                f"FeatureConfig.use_slab_channels=True is forbidden on PVTSHD0{format_version} shards "
+                "(INV-TOPO-V4-CLEAN-LABELS-1)"
+            )
+        effective_s3d = (
+            STRUCT_3D_CHANNELS_V2
+            if (shard_struct3d_channels == STRUCT_3D_CHANNELS_V2 and self.use_slab_channels)
+            else STRUCT_3D_CHANNELS_V1
+        )
+        cursor = IDX_HAS_MSA + 1  # 44
+        if self.use_pssm_profile_feats:
+            slice_pssm: slice | None = slice(cursor, cursor + PSSM_PROFILE_CHANNELS)
+            cursor += PSSM_PROFILE_CHANNELS
+        else:
+            slice_pssm = None
+
+        slice_3d = slice(cursor, cursor + effective_s3d)
+        cursor += effective_s3d
+
+        tax_ch = LINEAGE_TAX6_CHANNELS if self.use_lineage_tax6 else COARSE_TAX_CHANNELS
+        slice_tax = slice(cursor, cursor + tax_ch)
+        cursor += tax_ch
+
+        slice_pos = slice(cursor, cursor + POS_ENC_CHANNELS)
+        cursor += POS_ENC_CHANNELS
+
+        if self.use_biophys_1d:
+            bio_ch = BIOPHYS_1D_CHANNELS_V5 if self.use_v5_motifs else BIOPHYS_1D_CHANNELS_V4
+            slice_biophys: slice | None = slice(cursor, cursor + bio_ch)
+            cursor += bio_ch
+        else:
+            bio_ch = 0
+            slice_biophys = None
+
+        return FeatureLayout(
+            feature_dim=cursor,
+            effective_s3d_ch=effective_s3d,
+            slice_pssm=slice_pssm,
+            slice_3d=slice_3d,
+            slice_tax=slice_tax,
+            slice_pos=slice_pos,
+            slice_biophys=slice_biophys,
+            biophys_channels=bio_ch,
+        )
 
     def resolve_for_shard_channels(
         self,
@@ -194,46 +418,15 @@ class FeatureConfig:
         format_version: int = PVTSHD_V1_VERSION,
     ) -> tuple[int, int, slice, slice, slice, slice | None]:
         """Returns (feature_dim, effective_s3d_ch, slice_3d, slice_tax, slice_pos, slice_biophys)."""
-        if shard_struct3d_channels not in (STRUCT_3D_CHANNELS_V1, STRUCT_3D_CHANNELS_V2):
-            raise ValueError(
-                f"Unsupported shard struct3d_channels {shard_struct3d_channels} "
-                f"(expected {STRUCT_3D_CHANNELS_V1} or {STRUCT_3D_CHANNELS_V2})"
-            )
-        if format_version == PVTSHD_V3_VERSION and self.use_slab_channels:
-            raise ValueError(
-                "FeatureConfig.use_slab_channels=True is forbidden on PVTSHD03 shards "
-                "(INV-TOPO-V4-CLEAN-LABELS-1)"
-            )
-        if self.use_slab_channels and self.use_lineage_tax6:
-            raise ValueError(
-                "FeatureConfig cannot combine legacy slab channels (use_slab_channels=True) "
-                "with 6-bucket LineageTax6 (use_lineage_tax6=True)"
-            )
-        effective_s3d = (
-            STRUCT_3D_CHANNELS_V2
-            if (shard_struct3d_channels == STRUCT_3D_CHANNELS_V2 and self.use_slab_channels)
-            else STRUCT_3D_CHANNELS_V1
+        layout = self.resolve_layout(shard_struct3d_channels, format_version=format_version)
+        return (
+            layout.feature_dim,
+            layout.effective_s3d_ch,
+            layout.slice_3d,
+            layout.slice_tax,
+            layout.slice_pos,
+            layout.slice_biophys,
         )
-        if self.use_lineage_tax6:
-            base_dim = FEATURE_DIM_V4_NO_BIOPHYS
-            slice_3d = SLICE_3D
-            slice_tax = SLICE_TAX6
-            slice_pos = SLICE_POS_TAX6
-        else:
-            base_dim, slice_3d, slice_tax, slice_pos = feature_layout_for_struct3d_channels(
-                effective_s3d
-            )
-        if self.use_biophys_1d:
-            slice_biophys: slice | None = slice(base_dim, base_dim + BIOPHYS_1D_CHANNELS)
-            return (
-                base_dim + BIOPHYS_1D_CHANNELS,
-                effective_s3d,
-                slice_3d,
-                slice_tax,
-                slice_pos,
-                slice_biophys,
-            )
-        return base_dim, effective_s3d, slice_3d, slice_tax, slice_pos, None
 
     def to_dict(self) -> FeatureConfigDict:
         return {
@@ -241,6 +434,8 @@ class FeatureConfig:
             "use_biophys_1d": self.use_biophys_1d,
             "use_lineage_tax6": self.use_lineage_tax6,
             "use_continuous_neff": self.use_continuous_neff,
+            "use_pssm_profile_feats": self.use_pssm_profile_feats,
+            "use_v5_motifs": self.use_v5_motifs,
         }
 
     @classmethod
@@ -250,10 +445,28 @@ class FeatureConfig:
             use_biophys_1d=bool(raw.get("use_biophys_1d", False)),
             use_lineage_tax6=bool(raw.get("use_lineage_tax6", False)),
             use_continuous_neff=bool(raw.get("use_continuous_neff", True)),
+            use_pssm_profile_feats=bool(raw.get("use_pssm_profile_feats", False)),
+            use_v5_motifs=bool(raw.get("use_v5_motifs", False)),
         )
 
 
 DEFAULT_FEATURE_CONFIG = FeatureConfig()
+V4_FEATURE_CONFIG = FeatureConfig(
+    use_slab_channels=False,
+    use_biophys_1d=True,
+    use_lineage_tax6=True,
+    use_continuous_neff=True,
+    use_pssm_profile_feats=False,
+    use_v5_motifs=False,
+)
+V5_FEATURE_CONFIG = FeatureConfig(
+    use_slab_channels=False,
+    use_biophys_1d=True,
+    use_lineage_tax6=True,
+    use_continuous_neff=True,
+    use_pssm_profile_feats=True,
+    use_v5_motifs=True,
+)
 
 
 def feature_layout_for_struct3d_channels(
@@ -275,8 +488,95 @@ NO_AFDB_PLDDT_SENTINEL = 255
 NUM_CV_FOLDS = 5
 NUM_CRF_STATES = 13
 ALL_VALID_CRF_MASK = (1 << NUM_CRF_STATES) - 1  # 0x1FFF
+NUM_STATE18_STATES = 18
+NUM_CS_STATES = 5
+ALL_VALID_STATE18_MASK = (1 << NUM_STATE18_STATES) - 1  # 0x3FFFF
 NUM_LATENT_CRF_STATES = 23
 ALL_VALID_LATENT_CRF_MASK = (1 << NUM_LATENT_CRF_STATES) - 1  # 0x7FFFFF
+
+
+class SubcellularCompartment(IntEnum):
+    """Closed 10-compartment biological localization taxonomy (E57 PVLOC01 / DeepLoc 2.0)."""
+
+    CYTOPLASM = 0
+    NUCLEUS = 1
+    EXTRACELLULAR = 2
+    CELL_MEMBRANE = 3
+    MITOCHONDRION = 4
+    PLASTID = 5
+    ER = 6
+    GOLGI = 7
+    LYSOSOME_VACUOLE = 8
+    PEROXISOME = 9
+
+    @property
+    def display_name(self) -> str:
+        return _LOC10_DISPLAY_NAMES[self]
+
+
+_LOC10_DISPLAY_NAMES: dict[SubcellularCompartment, str] = {
+    SubcellularCompartment.CYTOPLASM: "Cytoplasm",
+    SubcellularCompartment.NUCLEUS: "Nucleus",
+    SubcellularCompartment.EXTRACELLULAR: "Extracellular",
+    SubcellularCompartment.CELL_MEMBRANE: "CellMembrane",
+    SubcellularCompartment.MITOCHONDRION: "Mitochondrion",
+    SubcellularCompartment.PLASTID: "Plastid",
+    SubcellularCompartment.ER: "Er",
+    SubcellularCompartment.GOLGI: "Golgi",
+    SubcellularCompartment.LYSOSOME_VACUOLE: "LysosomeVacuole",
+    SubcellularCompartment.PEROXISOME: "Peroxisome",
+}
+LOC10_VALID_BITMASK = (1 << PVTOPO_NUM_LOC_CLASSES) - 1  # 0x03FF
+
+
+class MembraneAssociationKind(IntEnum):
+    """Closed 4-class DeepLoc 2.1 membrane association taxonomy."""
+
+    SOLUBLE = 0
+    TRANSMEMBRANE = 1
+    PERIPHERAL = 2
+    LIPID_ANCHORED = 3
+
+    @property
+    def display_name(self) -> str:
+        return _MEM_ASSOC4_DISPLAY_NAMES[self]
+
+
+_MEM_ASSOC4_DISPLAY_NAMES: dict[MembraneAssociationKind, str] = {
+    MembraneAssociationKind.SOLUBLE: "Soluble",
+    MembraneAssociationKind.TRANSMEMBRANE: "Transmembrane",
+    MembraneAssociationKind.PERIPHERAL: "Peripheral",
+    MembraneAssociationKind.LIPID_ANCHORED: "LipidAnchored",
+}
+MEM_ASSOC4_VALID_BITMASK = (1 << PVTOPO_NUM_MEM_ASSOC) - 1  # 0x0F
+
+
+class V5SupervisionFlags(IntFlag):
+    """Per-protein PVTSHD04 supervision provenance flags at RawTopoRecord byte offset 59."""
+
+    HAS_TOPOLOGY_CRF_LABEL = 1 << 0
+    HAS_LOC10_LABEL = 1 << 1
+    HAS_MEM_ASSOC4_LABEL = 1 << 2
+    IS_PARTIAL_GOLD_SP_TM = 1 << 3
+    IS_HARD_NEG_SOLENOID = 1 << 4
+
+
+V5_SUPERVISION_VALID_BITMASK = 0x1F
+
+# Exact 6 x 10 biological taxonomy feasibility mask (INV-TOPO-V5-LOC10-MEMASSOC-HEAD-5):
+# Rows: LineageTax6 (0=Unknown, 1=EukNonPlastid, 2=EukPlastid, 3=BacGramNeg, 4=BacGramPos, 5=Arc)
+# Cols: SubcellularCompartment (0=Cyt, 1=Nuc, 2=Ext, 3=CM, 4=Mito, 5=Plastid, 6=ER, 7=Golgi, 8=Lyso, 9=Perox)
+LOC10_TAX_MASK: tuple[tuple[int, ...], ...] = (
+    (1, 1, 1, 1, 1, 1, 1, 1, 1, 1),  # 0: Unknown (abstain zero-masks)
+    (1, 1, 1, 1, 1, 0, 1, 1, 1, 1),  # 1: EukNonPlastid (Plastid = 0)
+    (1, 1, 1, 1, 1, 1, 1, 1, 1, 1),  # 2: EukPlastid (all 10)
+    (1, 0, 1, 1, 0, 0, 0, 0, 0, 0),  # 3: BacGramNeg (Cyt, Ext, CM)
+    (1, 0, 1, 1, 0, 0, 0, 0, 0, 0),  # 4: BacGramPos (Cyt, Ext, CM)
+    (1, 0, 1, 1, 0, 0, 0, 0, 0, 0),  # 5: Arc (Cyt, Ext, CM)
+)
+LOC10_TAX_MASK_NP: npt.NDArray[np.float32] = np.array(LOC10_TAX_MASK, dtype=np.float32)
+LOC10_TAX_MASK_NP.flags.writeable = False
+assert LOC10_TAX_MASK_NP.shape == (LINEAGE_TAX6_CHANNELS, PVTOPO_NUM_LOC_CLASSES)
 
 
 class TopoProteinClass(IntEnum):
@@ -645,11 +945,150 @@ assert (
 ) == ALL_VALID_CRF_MASK
 
 
+class State18(IntEnum):
+    """Gauge-invariant 18-state ensemble decode space (13 canonical states + 5 pinned *_CS states).
+
+    Preserves exact 1-residue cleavage-site spikes (INV-TOPO-V5-STATE18-CS-DECODE-4) while
+    summing non-identifiable latent sub-states (SP_N/H/C, LIPO_N/H, TAT_N/H/C) before
+    semi-Markov Posterior-Viterbi decoding and final re-collapse onto canonical 13 states.
+    """
+
+    INSIDE = 0
+    OUTSIDE = 1
+    OMP_PERIPLASM = 2
+    OMP_OUTSIDE = 3
+    SEC_SPI_BODY = 4
+    SEC_SPII_BODY = 5
+    TAT_BODY = 6
+    MTP_BODY = 7
+    CTP_BODY = 8
+    ALPHA_TM_IN_TO_OUT = 9
+    ALPHA_TM_OUT_TO_IN = 10
+    BETA_OMP_IN_TO_OUT = 11
+    BETA_OMP_OUT_TO_IN = 12
+    SEC_SPI_CS = 13
+    SEC_SPII_CS = 14
+    TAT_CS = 15
+    MTP_CS = 16
+    CTP_CS = 17
+
+
+LATENT23_TO_STATE18: tuple[int, ...] = (
+    int(State18.INSIDE),
+    int(State18.OUTSIDE),
+    int(State18.OMP_PERIPLASM),
+    int(State18.OMP_OUTSIDE),
+    int(State18.ALPHA_TM_IN_TO_OUT),
+    int(State18.ALPHA_TM_OUT_TO_IN),
+    int(State18.BETA_OMP_IN_TO_OUT),
+    int(State18.BETA_OMP_OUT_TO_IN),
+    int(State18.SEC_SPI_BODY),
+    int(State18.SEC_SPI_BODY),
+    int(State18.SEC_SPI_BODY),
+    int(State18.SEC_SPI_CS),
+    int(State18.SEC_SPII_BODY),
+    int(State18.SEC_SPII_BODY),
+    int(State18.SEC_SPII_CS),
+    int(State18.TAT_BODY),
+    int(State18.TAT_BODY),
+    int(State18.TAT_BODY),
+    int(State18.TAT_CS),
+    int(State18.MTP_BODY),
+    int(State18.MTP_CS),
+    int(State18.CTP_BODY),
+    int(State18.CTP_CS),
+)
+assert len(LATENT23_TO_STATE18) == NUM_LATENT_CRF_STATES
+
+STATE18_TO_CANON13: tuple[int, ...] = (
+    int(CrfState.INSIDE),
+    int(CrfState.OUTSIDE),
+    int(CrfState.OMP_PERIPLASM),
+    int(CrfState.OMP_OUTSIDE),
+    int(CrfState.SEC_SPI),
+    int(CrfState.SEC_SPII),
+    int(CrfState.TAT),
+    int(CrfState.MTP),
+    int(CrfState.CTP),
+    int(CrfState.ALPHA_TM_IN_TO_OUT),
+    int(CrfState.ALPHA_TM_OUT_TO_IN),
+    int(CrfState.BETA_OMP_IN_TO_OUT),
+    int(CrfState.BETA_OMP_OUT_TO_IN),
+    int(CrfState.SEC_SPI),
+    int(CrfState.SEC_SPII),
+    int(CrfState.TAT),
+    int(CrfState.MTP),
+    int(CrfState.CTP),
+)
+assert len(STATE18_TO_CANON13) == NUM_STATE18_STATES
+assert tuple(STATE18_TO_CANON13[s18] for s18 in LATENT23_TO_STATE18) == LATENT23_TO_CANON13
+
+STATE18_CS_INDICES: tuple[int, ...] = (
+    int(State18.SEC_SPI_CS),
+    int(State18.SEC_SPII_CS),
+    int(State18.TAT_CS),
+    int(State18.MTP_CS),
+    int(State18.CTP_CS),
+)
+assert len(STATE18_CS_INDICES) == NUM_CS_STATES
+
+# Canonical 18-state semi-Markov grammar bitmasks (Body -> CS [1 aa] -> Mature).
+STATE18_LEGAL_START_MASK = ALL_VALID_CRF_MASK  # bits 0..12 legal starts; *_CS (13..17) forbidden
+STATE18_LEGAL_END_MASK = (
+    (1 << int(State18.INSIDE))
+    | (1 << int(State18.OUTSIDE))
+    | (1 << int(State18.OMP_PERIPLASM))
+    | (1 << int(State18.OMP_OUTSIDE))
+    | (1 << int(State18.ALPHA_TM_IN_TO_OUT))
+    | (1 << int(State18.ALPHA_TM_OUT_TO_IN))
+    | (1 << int(State18.BETA_OMP_IN_TO_OUT))
+    | (1 << int(State18.BETA_OMP_OUT_TO_IN))
+)
+STATE18_NEXT_STATE_MASKS: tuple[int, ...] = (
+    (1 << int(State18.INSIDE)) | (1 << int(State18.ALPHA_TM_IN_TO_OUT)),  # 0: INSIDE
+    (1 << int(State18.OUTSIDE)) | (1 << int(State18.ALPHA_TM_OUT_TO_IN)),  # 1: OUTSIDE
+    (1 << int(State18.OMP_PERIPLASM)) | (1 << int(State18.BETA_OMP_IN_TO_OUT)),  # 2: OMP_PERIPLASM
+    (1 << int(State18.OMP_OUTSIDE)) | (1 << int(State18.BETA_OMP_OUT_TO_IN)),  # 3: OMP_OUTSIDE
+    (1 << int(State18.SEC_SPI_BODY)) | (1 << int(State18.SEC_SPI_CS)),  # 4: SEC_SPI_BODY
+    (1 << int(State18.SEC_SPII_BODY)) | (1 << int(State18.SEC_SPII_CS)),  # 5: SEC_SPII_BODY
+    (1 << int(State18.TAT_BODY)) | (1 << int(State18.TAT_CS)),  # 6: TAT_BODY
+    (1 << int(State18.MTP_BODY)) | (1 << int(State18.MTP_CS)),  # 7: MTP_BODY
+    (1 << int(State18.CTP_BODY)) | (1 << int(State18.CTP_CS)),  # 8: CTP_BODY
+    (1 << int(State18.ALPHA_TM_IN_TO_OUT)) | (1 << int(State18.OUTSIDE)),  # 9: ALPHA_TM_IN_TO_OUT
+    (1 << int(State18.ALPHA_TM_OUT_TO_IN)) | (1 << int(State18.INSIDE)),  # 10: ALPHA_TM_OUT_TO_IN
+    (1 << int(State18.BETA_OMP_IN_TO_OUT)) | (1 << int(State18.OMP_OUTSIDE)),  # 11: BETA_OMP_IN_TO_OUT
+    (1 << int(State18.BETA_OMP_OUT_TO_IN)) | (1 << int(State18.OMP_PERIPLASM)),  # 12: BETA_OMP_OUT_TO_IN
+    (
+        (1 << int(State18.OUTSIDE))
+        | (1 << int(State18.OMP_PERIPLASM))
+        | (1 << int(State18.ALPHA_TM_OUT_TO_IN))
+        | (1 << int(State18.BETA_OMP_IN_TO_OUT))
+    ),  # 13: SEC_SPI_CS (1 aa)
+    (1 << int(State18.OUTSIDE)),  # 14: SEC_SPII_CS (1 aa)
+    (1 << int(State18.OUTSIDE)),  # 15: TAT_CS (1 aa)
+    (
+        (1 << int(State18.INSIDE))
+        | (1 << int(State18.OUTSIDE))
+        | (1 << int(State18.ALPHA_TM_IN_TO_OUT))
+        | (1 << int(State18.ALPHA_TM_OUT_TO_IN))
+    ),  # 16: MTP_CS (1 aa)
+    (
+        (1 << int(State18.INSIDE))
+        | (1 << int(State18.OUTSIDE))
+        | (1 << int(State18.ALPHA_TM_IN_TO_OUT))
+        | (1 << int(State18.ALPHA_TM_OUT_TO_IN))
+    ),  # 17: CTP_CS (1 aa)
+)
+assert len(STATE18_NEXT_STATE_MASKS) == NUM_STATE18_STATES
+
+
 class PvtopoArchId(IntEnum):
-    """Closed neural architecture discriminant serialized in PVTOPO04 headers."""
+    """Closed neural architecture discriminant serialized in PVTOPO05 headers."""
 
     A1 = 1
     A1_V2 = 2
+    A1_V2_LOC10 = 3
+    A1_V2_BIGRU_LOC10 = 4
 
 
 SORTING_STATE_TO_CLASS: dict[CrfState, TopoProteinClass] = {
@@ -695,7 +1134,7 @@ class ModalityRegime(Enum):
 
 
 class ArchKind(Enum):
-    """Closed candidate architecture taxonomy (v1, v2 Tier B-lite, and PVTOPO04 ConvBiGRU)."""
+    """Closed candidate architecture taxonomy (v1, v2, v4, and PVTOPO05 Loc10 / BiGRU-Loc10)."""
 
     A1 = "A1"
     A2 = "A2"
@@ -703,6 +1142,8 @@ class ArchKind(Enum):
     A2_LARGE = "A2-Large"
     A1_V2 = "A1-V2"
     CONV_BIGRU = "ConvBiGRU"
+    A1_V2_LOC10 = "A1-V2-Loc10"
+    A1_V2_BIGRU_LOC10 = "A1-V2-BiGRU-Loc10"
 
 
 def _require_positive_finite(name: str, value: float) -> None:
@@ -789,6 +1230,8 @@ DEFAULT_CLASS_WEIGHTS = ClassLossWeights()
 
 
 # Byte-exact 64-byte little-endian NumPy structured dtype matching #[repr(C)] RawTopoRecord
+# Offsets 0..56 are identical across PVTSHD01/02/03/04; offsets 56..64 carry PVTSHD04 LOC10/MemAssoc4
+# & v5 supervision flags (all zero in PVTSHD01/02/03).
 RAW_TOPO_RECORD_DTYPE = np.dtype(
     [
         ("res_offset", "<u8"),
@@ -811,7 +1254,10 @@ RAW_TOPO_RECORD_DTYPE = np.dtype(
         ("slab_source", "u1"),
         ("cluster_source", "u1"),
         ("lineage_tax6", "u1"),
-        ("reserved", "u1", (8,)),
+        ("loc10_mask", "<u2"),
+        ("mem_assoc4_mask", "u1"),
+        ("v5_supervision_flags", "u1"),
+        ("reserved_v4", "u1", (4,)),
     ],
     align=False,
 )
@@ -824,4 +1270,16 @@ assert RAW_TOPO_RECORD_DTYPE.fields["slab_orientation_score"][1] == 36, (
 )
 assert RAW_TOPO_RECORD_DTYPE.fields["lineage_tax6"][1] == 55, (
     "lineage_tax6 must reside at byte offset 55 in RawTopoRecord"
+)
+assert RAW_TOPO_RECORD_DTYPE.fields["loc10_mask"][1] == 56, (
+    "loc10_mask must reside at byte offset 56 in RawTopoRecord"
+)
+assert RAW_TOPO_RECORD_DTYPE.fields["mem_assoc4_mask"][1] == 58, (
+    "mem_assoc4_mask must reside at byte offset 58 in RawTopoRecord"
+)
+assert RAW_TOPO_RECORD_DTYPE.fields["v5_supervision_flags"][1] == 59, (
+    "v5_supervision_flags must reside at byte offset 59 in RawTopoRecord"
+)
+assert RAW_TOPO_RECORD_DTYPE.fields["reserved_v4"][1] == 60, (
+    "reserved_v4 must reside at byte offset 60 in RawTopoRecord"
 )

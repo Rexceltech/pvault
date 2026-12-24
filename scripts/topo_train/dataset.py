@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Zero-copy mmap PVTSHD01/02/03 shard loader, integrity verifier, feature builder, and balanced sampler."""
+"""Zero-copy mmap PVTSHD01/02/03/04 shard loader, integrity verifier, feature builder, and balanced sampler."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ import math
 import mmap
 import os
 import struct
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TypedDict, cast
@@ -25,8 +26,9 @@ from .augment import (
     RawProteinSample,
     apply_construct_augmentations,
     apply_msa_augmentations,
+    apply_nterm_3d_jitter_or_dropout,
 )
-from .biophys_1d import compute_biophys_1d_features
+from .biophys_1d import compute_biophys_1d_features, compute_pssm_profile_features
 from .constants import (
     ALL_SORTING_MASK,
     ALL_VALID_CRF_MASK,
@@ -38,10 +40,14 @@ from .constants import (
     DEFAULT_FEATURE_CONFIG,
     DEFAULT_TIER_WEIGHTS,
     IDX_HAS_MSA,
+    LOC10_VALID_BITMASK,
+    MEM_ASSOC4_VALID_BITMASK,
     MSA_PROFILE_CHANNELS,
     NUM_CV_FOLDS,
     NUM_STATE_3DI,
     OMP_LOOP_MASK,
+    PVTOPO_NUM_LOC_CLASSES,
+    PVTOPO_NUM_MEM_ASSOC,
     PVTSHD_HEADER_BYTES,
     PVTSHD_NUM_SECTIONS,
     PVTSHD_RECORD_BYTES,
@@ -50,6 +56,7 @@ from .constants import (
     PVTSHD_SUPPORTED_FORMATS,
     PVTSHD_V1_VERSION,
     PVTSHD_V3_VERSION,
+    PVTSHD_V4_VERSION,
     RAW_TOPO_RECORD_DTYPE,
     SLICE_3D_SLAB_CONF_V2,
     SLICE_3D_SLAB_V2,
@@ -61,6 +68,7 @@ from .constants import (
     STRUCT_3D_CHANNELS_V2,
     UNKNOWN_AA_U8,
     UNMAPPED_CLUSTER_ID,
+    V5_SUPERVISION_VALID_BITMASK,
     ClassLossWeights,
     ClusterSourceKind,
     CoarseTaxonomy,
@@ -74,6 +82,7 @@ from .constants import (
     SlabSourceKind,
     TierLossWeights,
     TopoProteinClass,
+    V5SupervisionFlags,
     coarse_tax_to_lineage_tax6,
     crc32c,
     feature_layout_for_struct3d_channels,
@@ -133,17 +142,20 @@ def _require_pos_float(name: str, value: float) -> None:
 
 @dataclass(frozen=True, slots=True)
 class ModalityDropoutConfig:
-    """Structured training-time modality dropout, contiguous 3D span masking & slab dropout."""
+    """Structured training-time modality dropout, contiguous 3D span masking, N-term 3D jitter & slab dropout."""
 
     p_drop_msa: float = 0.50
     p_drop_3d: float = 0.50
     p_span_mask_3d: float = 0.30
     p_nterm_mask_3d: float = 0.0
+    p_nterm_3d_jitter: float = 0.0
     p_drop_tax: float = 0.10
     p_drop_slab: float = 0.0
     silver_slab_mask_slab_conf_prob: float = 0.0
     nterm_span_min: int = 10
     nterm_span_max: int = 60
+    nterm_3d_jitter_min: int = 1
+    nterm_3d_jitter_max: int = 45
     internal_span_min: int = 10
     internal_span_max: int = 80
 
@@ -152,12 +164,17 @@ class ModalityDropoutConfig:
         _require_prob("p_drop_3d", self.p_drop_3d)
         _require_prob("p_span_mask_3d", self.p_span_mask_3d)
         _require_prob("p_nterm_mask_3d", self.p_nterm_mask_3d)
+        _require_prob("p_nterm_3d_jitter", self.p_nterm_3d_jitter)
         _require_prob("p_drop_tax", self.p_drop_tax)
         _require_prob("p_drop_slab", self.p_drop_slab)
         _require_prob("silver_slab_mask_slab_conf_prob", self.silver_slab_mask_slab_conf_prob)
         if self.nterm_span_min < 1 or self.nterm_span_min > self.nterm_span_max:
             raise ValueError(
                 f"Invalid nterm_span range [{self.nterm_span_min}, {self.nterm_span_max}]"
+            )
+        if self.nterm_3d_jitter_min < 1 or self.nterm_3d_jitter_min > self.nterm_3d_jitter_max:
+            raise ValueError(
+                f"Invalid nterm_3d_jitter range [{self.nterm_3d_jitter_min}, {self.nterm_3d_jitter_max}]"
             )
         if self.internal_span_min < 1 or self.internal_span_min > self.internal_span_max:
             raise ValueError(
@@ -170,6 +187,7 @@ class SamplerConfig:
     """Cluster-stratified temperature-balanced epoch sampler & token-budgeted batcher."""
 
     epoch_samples: int = 4096
+    loc_only_epoch_samples: int = 0
     class_temp_alpha: float = 0.35
     alpha_tm_curated_cluster_boost: float = 3.0
     euk_oriented_alpha_tm_cluster_boost: float = 1.0
@@ -177,6 +195,7 @@ class SamplerConfig:
     beta_omp_curated_cluster_boost: float = 1.0
     tat_curated_cluster_boost: float = 1.0
     beta_omp_quota_boost: float = 1.0
+    beta_omp_oversample: float = 1.0
     tat_quota_boost: float = 1.0
     mtp_quota_boost: float = 1.0
     max_tokens_per_batch: int = 12288
@@ -186,6 +205,10 @@ class SamplerConfig:
     def __post_init__(self) -> None:
         if self.epoch_samples < 1:
             raise ValueError(f"epoch_samples must be >= 1, got {self.epoch_samples}")
+        if self.loc_only_epoch_samples < 0:
+            raise ValueError(
+                f"loc_only_epoch_samples must be >= 0, got {self.loc_only_epoch_samples}"
+            )
         if not math.isfinite(self.class_temp_alpha) or self.class_temp_alpha < 0.0:
             raise ValueError(
                 f"class_temp_alpha must be finite and >= 0.0, got {self.class_temp_alpha!r}"
@@ -198,6 +221,7 @@ class SamplerConfig:
         _require_pos_float("beta_omp_curated_cluster_boost", self.beta_omp_curated_cluster_boost)
         _require_pos_float("tat_curated_cluster_boost", self.tat_curated_cluster_boost)
         _require_pos_float("beta_omp_quota_boost", self.beta_omp_quota_boost)
+        _require_pos_float("beta_omp_oversample", self.beta_omp_oversample)
         _require_pos_float("tat_quota_boost", self.tat_quota_boost)
         _require_pos_float("mtp_quota_boost", self.mtp_quota_boost)
         if self.max_tokens_per_batch < 1 or self.max_batch_size < 1:
@@ -363,20 +387,77 @@ def _validate_shard_relational_invariants(
         if bool(np.any(u30_bad)) or bool(np.any(sp_bad)):
             raise ValueError(f"{shard_label}: unmapped cluster_id for mapped cluster_source")
 
+        if format_version == PVTSHD_V4_VERSION:
+            loc10_m = records["loc10_mask"]
+            mem4_m = records["mem_assoc4_mask"]
+            v5_f = records["v5_supervision_flags"]
+            if bool(np.any((loc10_m & (~LOC10_VALID_BITMASK & 0xFFFF)) != 0)):
+                raise ValueError(f"{shard_label}: PVTSHD04 loc10_mask sets reserved bits 10..15")
+            if bool(np.any((mem4_m & (~MEM_ASSOC4_VALID_BITMASK & 0xFF)) != 0)):
+                raise ValueError(
+                    f"{shard_label}: PVTSHD04 mem_assoc4_mask sets reserved bits 4..7"
+                )
+            if bool(np.any((v5_f & (~V5_SUPERVISION_VALID_BITMASK & 0xFF)) != 0)):
+                raise ValueError(
+                    f"{shard_label}: PVTSHD04 v5_supervision_flags sets reserved bits 5..7"
+                )
+            if bool(np.any(records["reserved_v4"] != 0)):
+                raise ValueError(f"{shard_label}: PVTSHD04 reserved_v4 bytes must all be zero")
+            any_sup = (
+                v5_f
+                & np.uint8(
+                    int(
+                        V5SupervisionFlags.HAS_TOPOLOGY_CRF_LABEL
+                        | V5SupervisionFlags.HAS_LOC10_LABEL
+                        | V5SupervisionFlags.HAS_MEM_ASSOC4_LABEL
+                    )
+                )
+            ) != 0
+            if not bool(np.all(any_sup)):
+                raise ValueError(
+                    f"{shard_label}: PVTSHD04 record has zero supervision flags "
+                    "(requires at least one of CRF/LOC10/MemAssoc4)"
+                )
+            has_loc = (v5_f & np.uint8(int(V5SupervisionFlags.HAS_LOC10_LABEL))) != 0
+            if bool(np.any(has_loc & (loc10_m == 0))) or bool(np.any((~has_loc) & (loc10_m != 0))):
+                raise ValueError(
+                    f"{shard_label}: PVTSHD04 HAS_LOC10_LABEL flag inconsistent with loc10_mask"
+                )
+            has_mem = (v5_f & np.uint8(int(V5SupervisionFlags.HAS_MEM_ASSOC4_LABEL))) != 0
+            if bool(np.any(has_mem & (mem4_m == 0))) or bool(np.any((~has_mem) & (mem4_m != 0))):
+                raise ValueError(
+                    f"{shard_label}: PVTSHD04 HAS_MEM_ASSOC4_LABEL flag inconsistent with mem_assoc4_mask"
+                )
+
     if total_residues > 0:
         if bool(np.any(aa_u8 > UNKNOWN_AA_U8)):
             raise ValueError(f"{shard_label}: aa_u8 contains values > {UNKNOWN_AA_U8}")
-        if bool(np.any(label_mask_u16 == 0)) or bool(
-            np.any((label_mask_u16 & (~ALL_VALID_CRF_MASK & 0xFFFF)) != 0)
-        ):
-            raise ValueError(f"{shard_label}: invalid label_mask_u16 (zero or bits >= 13 set)")
-        if format_version == PVTSHD_V3_VERSION:
+        if bool(np.any((label_mask_u16 & (~ALL_VALID_CRF_MASK & 0xFFFF)) != 0)):
+            raise ValueError(f"{shard_label}: invalid label_mask_u16 (bits >= 13 set)")
+        if format_version == PVTSHD_V4_VERSION:
+            if bool(np.any(label_mask_u16 == 0)):
+                # Only records with HAS_TOPOLOGY_CRF_LABEL == 0 (LOC10-only rows) may carry 0 masks.
+                crf_flag = int(V5SupervisionFlags.HAS_TOPOLOGY_CRF_LABEL)
+                for r_idx in range(records.size):
+                    if (int(records[r_idx]["v5_supervision_flags"]) & crf_flag) != 0:
+                        s_off = int(records[r_idx]["res_offset"])
+                        e_off = s_off + int(records[r_idx]["seq_len"])
+                        if bool(np.any(label_mask_u16[s_off:e_off] == 0)):
+                            raise ValueError(
+                                f"{shard_label}: PVTSHD04 record {r_idx} with HAS_TOPOLOGY_CRF_LABEL "
+                                "contains zero label_mask_u16"
+                            )
+        elif bool(np.any(label_mask_u16 == 0)):
+            raise ValueError(f"{shard_label}: invalid label_mask_u16 (zero mask)")
+        if format_version in (PVTSHD_V3_VERSION, PVTSHD_V4_VERSION):
             if bool(np.any((col_flags_u8 & COL_FLAGS_RESERVED_BIT7) != 0)):
-                raise ValueError(f"{shard_label}: PVTSHD03 col_flags_u8 bit 7 must be 0")
+                raise ValueError(
+                    f"{shard_label}: PVTSHD0{format_version} col_flags_u8 bit 7 must be 0"
+                )
             s3di_plus1 = (col_flags_u8 >> STATE_3DI_FLAG_SHIFT) & STATE_3DI_FLAG_MASK
             if bool(np.any(s3di_plus1 > NUM_STATE_3DI)):
                 raise ValueError(
-                    f"{shard_label}: PVTSHD03 col_flags_u8 state_3di_plus1 > {NUM_STATE_3DI}"
+                    f"{shard_label}: PVTSHD0{format_version} col_flags_u8 state_3di_plus1 > {NUM_STATE_3DI}"
                 )
         if not bool(np.all(np.isfinite(msa_profile_f32))):
             raise ValueError(f"{shard_label}: non-finite value in msa_profile_f32")
@@ -414,7 +495,7 @@ def _parse_mapped_shard(
         if expected_s3d_ch is None:
             raise ValueError(
                 f"{path.name}: unsupported (magic={magic!r}, version={version}) "
-                "(expected PVTSHD01 v1, PVTSHD02 v2, or PVTSHD03 v3)"
+                "(expected PVTSHD01 v1, PVTSHD02 v2, PVTSHD03 v3, or PVTSHD04 v4)"
             )
         if msa_ch != MSA_PROFILE_CHANNELS or s3d_ch != expected_s3d_ch:
             raise ValueError(
@@ -581,7 +662,7 @@ def open_pvtshd_shard(
 
 @dataclass(frozen=True, slots=True)
 class ProteinIndexRef:
-    """Compact flat reference to one protein inside a loaded PVTSHD01/02/03 shard corpus."""
+    """Compact flat reference to one protein inside a loaded PVTSHD01/02/03/04 shard corpus."""
 
     shard_idx: int
     rec_idx: int
@@ -599,6 +680,29 @@ class ProteinIndexRef:
     slab_orientation_score: float = 0.0
     n_eff: float = 1.0
     lineage_tax6: int = 0
+    loc10_mask: int = 0
+    mem_assoc4_mask: int = 0
+    v5_supervision_flags: int = int(V5SupervisionFlags.HAS_TOPOLOGY_CRF_LABEL)
+
+    @property
+    def has_topology_crf(self) -> bool:
+        return (self.v5_supervision_flags & int(V5SupervisionFlags.HAS_TOPOLOGY_CRF_LABEL)) != 0
+
+    @property
+    def has_loc10(self) -> bool:
+        return (self.v5_supervision_flags & int(V5SupervisionFlags.HAS_LOC10_LABEL)) != 0
+
+    @property
+    def has_mem_assoc4(self) -> bool:
+        return (self.v5_supervision_flags & int(V5SupervisionFlags.HAS_MEM_ASSOC4_LABEL)) != 0
+
+    @property
+    def is_partial_gold_sp_tm(self) -> bool:
+        return (self.v5_supervision_flags & int(V5SupervisionFlags.IS_PARTIAL_GOLD_SP_TM)) != 0
+
+    @property
+    def is_hard_neg_solenoid(self) -> bool:
+        return (self.v5_supervision_flags & int(V5SupervisionFlags.IS_HARD_NEG_SOLENOID)) != 0
 
 
 _LATENT23_MIN_CLEAVAGE_BY_CLASS: dict[int, int] = {
@@ -862,6 +966,14 @@ class TopoShardCorpus:
                     lin_tax6 = _resolve_lineage_tax6(
                         int(rec["lineage_tax6"]), c_tax, shard.format_version
                     )
+                    if shard.format_version >= PVTSHD_V4_VERSION:
+                        loc10_m = int(rec["loc10_mask"])
+                        mem4_m = int(rec["mem_assoc4_mask"])
+                        v5_flags = int(rec["v5_supervision_flags"])
+                    else:
+                        loc10_m = 0
+                        mem4_m = 0
+                        v5_flags = int(V5SupervisionFlags.HAS_TOPOLOGY_CRF_LABEL)
                     self.refs.append(
                         ProteinIndexRef(
                             shard_idx=s_idx,
@@ -880,6 +992,9 @@ class TopoShardCorpus:
                             slab_orientation_score=float(rec["slab_orientation_score"]),
                             n_eff=float(rec["n_eff"]),
                             lineage_tax6=lin_tax6,
+                            loc10_mask=loc10_m,
+                            mem_assoc4_mask=mem4_m,
+                            v5_supervision_flags=v5_flags,
                         )
                     )
         except Exception:
@@ -928,6 +1043,9 @@ class TopoShardCorpus:
                     slab_orientation_score=r.slab_orientation_score,
                     n_eff=r.n_eff,
                     lineage_tax6=r.lineage_tax6,
+                    loc10_mask=r.loc10_mask,
+                    mem_assoc4_mask=r.mem_assoc4_mask,
+                    v5_supervision_flags=r.v5_supervision_flags,
                 )
                 for r, tf, tk in zip(self.refs, t_folds, t_keys, strict=True)
             ]
@@ -1047,7 +1165,7 @@ def apply_contiguous_3d_span_mask(
 
 @dataclass(frozen=True, slots=True)
 class BuiltProteinSample:
-    """Feature tensor + post-augmentation metadata + LUPI privileged targets for one protein."""
+    """Feature tensor + post-augmentation metadata + LUPI & LOC10/MemAssoc4 targets for one protein."""
 
     features: npt.NDArray[np.float32]
     label_mask_u16: npt.NDArray[np.uint16]
@@ -1057,6 +1175,14 @@ class BuiltProteinSample:
     hse_targets: npt.NDArray[np.float32]
     state3di_targets: npt.NDArray[np.int64]
     lupi_mask: npt.NDArray[np.bool_]
+    lineage_tax6: int = 0
+    primary_class: int = 0
+    has_topology_crf: bool = True
+    loc10_mask: int = 0
+    mem_assoc4_mask: int = 0
+    loc10_loss_mask: bool = False
+    mem_assoc4_loss_mask: bool = False
+    is_synthetic_chimera: bool = False
 
 
 def build_protein_sample_with_targets(
@@ -1071,11 +1197,13 @@ def build_protein_sample_with_targets(
     feature_cfg: FeatureConfig = DEFAULT_FEATURE_CONFIG,
     mask_slab_channels: bool = False,
     min_tm_duration_aa: int = 1,
+    chimera_donor_ref: ProteinIndexRef | None = None,
 ) -> BuiltProteinSample:
-    """Constructs [L, 59|61|63|77|79|81] float32 features, uint16 masks, and LUPI targets.
+    """Constructs [L, 59|61|63|77|79|81|87] float32 features, uint16 masks, LUPI & LOC10/MemAssoc4 targets.
 
-    Construct augmentations (mature cropping, synthetic tags, benign point jitter) execute
-    strictly BEFORE pos_enc, biophys_1d, nterm_orient_targets, and LUPI target extraction (INV-B5).
+    Construct augmentations (chimera splicing, mature cropping, synthetic tags, benign point jitter)
+    execute strictly BEFORE pos_enc, PSSM profile features, biophys_1d, nterm_orient_targets, and
+    LUPI target extraction (INV-B5, INV-TOPO-V5-PARTIAL-SPTM-AND-HARDNEG-1).
     """
     aa_v, mask_v, flags_v, msa_v, s3d_v = corpus.slice_protein_views(ref)
     raw_sample = RawProteinSample(
@@ -1088,10 +1216,35 @@ def build_protein_sample_with_targets(
         cleavage_pos=ref.cleavage_pos,
         presence_flags=ref.presence_flags,
         primary_class=ref.primary_class,
+        loc10_mask=ref.loc10_mask,
+        mem_assoc4_mask=ref.mem_assoc4_mask,
+        v5_supervision_flags=ref.v5_supervision_flags,
+        is_synthetic_chimera=False,
     )
     if regime is None and augment_cfg is not None and augment_cfg.any_enabled and rng is not None:
+        donor_raw: RawProteinSample | None = None
+        if chimera_donor_ref is not None and augment_cfg.p_chimera > 0.0:
+            d_aa, d_mask, d_flags, d_msa, d_s3d = corpus.slice_protein_views(chimera_donor_ref)
+            donor_raw = RawProteinSample(
+                aa_u8=d_aa,
+                label_mask_u16=d_mask,
+                col_flags_u8=d_flags,
+                msa_f32=d_msa,
+                s3d_f32=d_s3d,
+                n_eff=chimera_donor_ref.n_eff,
+                cleavage_pos=chimera_donor_ref.cleavage_pos,
+                presence_flags=chimera_donor_ref.presence_flags,
+                primary_class=chimera_donor_ref.primary_class,
+                loc10_mask=chimera_donor_ref.loc10_mask,
+                mem_assoc4_mask=chimera_donor_ref.mem_assoc4_mask,
+                v5_supervision_flags=chimera_donor_ref.v5_supervision_flags,
+            )
         raw_sample = apply_construct_augmentations(
-            raw_sample, augment_cfg, rng, min_tm_duration_aa=min_tm_duration_aa
+            raw_sample,
+            augment_cfg,
+            rng,
+            min_tm_duration_aa=min_tm_duration_aa,
+            chimera_donor=donor_raw,
         )
 
     aa_u8 = raw_sample.aa_u8
@@ -1101,11 +1254,16 @@ def build_protein_sample_with_targets(
     s3d_f32 = raw_sample.s3d_f32
     seq_len = int(aa_u8.shape[0])
 
-    feat_dim, effective_s3d, slice_3d, slice_tax, slice_pos, slice_biophys = (
-        feature_cfg.resolve_for_shard_channels(
-            corpus.struct3d_channels, format_version=corpus.format_version
-        )
+    layout = feature_cfg.resolve_layout(
+        corpus.struct3d_channels, format_version=corpus.format_version
     )
+    feat_dim = layout.feature_dim
+    effective_s3d = layout.effective_s3d_ch
+    slice_pssm = layout.slice_pssm
+    slice_3d = layout.slice_3d
+    slice_tax = layout.slice_tax
+    slice_pos = layout.slice_pos
+    slice_biophys = layout.slice_biophys
     has_slab_layout = effective_s3d == STRUCT_3D_CHANNELS_V2
     feats = np.zeros((seq_len, feat_dim), dtype=np.float32)
 
@@ -1119,6 +1277,7 @@ def build_protein_sample_with_targets(
         use_3d = regime.use_3d
         drop_tax = False
         nterm_mask_3d = False
+        nterm_3d_jitter = False
         span_mask_3d = False
         drop_slab = False
         mask_silver_slab_conf = False
@@ -1130,6 +1289,11 @@ def build_protein_sample_with_targets(
             use_3d
             and dropout_cfg.p_nterm_mask_3d > 0.0
             and bool(rng.random() < dropout_cfg.p_nterm_mask_3d)
+        )
+        nterm_3d_jitter = (
+            use_3d
+            and dropout_cfg.p_nterm_3d_jitter > 0.0
+            and bool(rng.random() < dropout_cfg.p_nterm_3d_jitter)
         )
         span_mask_3d = (
             use_3d
@@ -1155,11 +1319,12 @@ def build_protein_sample_with_targets(
         use_3d = True
         drop_tax = False
         nterm_mask_3d = False
+        nterm_3d_jitter = False
         span_mask_3d = False
         drop_slab = False
         mask_silver_slab_conf = False
 
-    # 2. 22-ch MSA + 1-ch continuous N_eff confidence (or binary if use_continuous_neff=False)
+    # 2. 22-ch MSA + 1-ch continuous N_eff confidence + optional 3-ch PSSM profile features
     if use_msa:
         if regime is None and augment_cfg is not None and rng is not None:
             msa_aug, conf_aug = apply_msa_augmentations(
@@ -1182,8 +1347,12 @@ def build_protein_sample_with_targets(
                 else np.float32(1.0)
             )
             feats[:, IDX_HAS_MSA] = has_msa * scale_msa
+        if slice_pssm is not None:
+            feats[:, slice_pssm] = compute_pssm_profile_features(
+                feats[:, SLICE_MSA], feats[:, IDX_HAS_MSA] > 0.0
+            )
 
-    # 3. 6-ch (v1/v3) or 10-ch (v2 slab-enabled) 3D + LUPI dropped-3D mask tracking (INV-B4)
+    # 3. 6-ch (v1/v3/v4) or 10-ch (v2 slab-enabled) 3D + LUPI dropped-3D mask tracking (INV-B4)
     has_3d_bool = (col_flags_u8 & int(ColFlags.HAS_3D_COL)) != 0
     s3d_dropped_at = np.zeros((seq_len,), dtype=np.bool_)
     if use_3d:
@@ -1192,6 +1361,16 @@ def build_protein_sample_with_targets(
         if nterm_mask_3d and dropout_cfg is not None and rng is not None:
             s_i, e_i = apply_nterm_3d_prefix_mask(feats[:, slice_3d], rng, dropout_cfg)
             s3d_dropped_at[s_i:e_i] = True
+        if nterm_3d_jitter and dropout_cfg is not None and rng is not None:
+            s_i, e_i, dropped_j = apply_nterm_3d_jitter_or_dropout(
+                feats[:, slice_3d],
+                has_3d_bool,
+                rng,
+                min_width=dropout_cfg.nterm_3d_jitter_min,
+                max_width=dropout_cfg.nterm_3d_jitter_max,
+            )
+            if dropped_j:
+                s3d_dropped_at[s_i:e_i] = True
         if span_mask_3d and dropout_cfg is not None and rng is not None:
             s_i, e_i = apply_contiguous_3d_span_mask(
                 feats[:, slice_3d],
@@ -1227,16 +1406,34 @@ def build_protein_sample_with_targets(
     # 4. 4-ch CoarseTaxonomy OR 6-ch LineageTax6 one-hot
     if feature_cfg.use_lineage_tax6:
         tax_code = int(LineageTax6.UNKNOWN) if drop_tax else ref.lineage_tax6
+        effective_lineage_tax6 = tax_code
     else:
         tax_code = int(CoarseTaxonomy.UNKNOWN) if drop_tax else ref.coarse_tax
+        effective_lineage_tax6 = int(LineageTax6.UNKNOWN) if drop_tax else ref.lineage_tax6
     feats[:, slice_tax.start + tax_code] = 1.0
 
     # 5. 5-ch length-invariant N/C-terminal positional encodings
     feats[:, slice_pos] = compute_length_invariant_pos_features(seq_len)
 
-    # 6. Optional 18-ch deterministic pure-Rust-portable 1D biophysical channels at tail
+    # 6. Optional 18-ch or 23-ch deterministic pure-Rust-portable 1D biophysical channels at tail
     if slice_biophys is not None:
-        feats[:, slice_biophys] = compute_biophys_1d_features(aa_u8)
+        feats[:, slice_biophys] = compute_biophys_1d_features(
+            aa_u8, include_v5_motifs=feature_cfg.use_v5_motifs
+        )
+
+    has_topo_crf = (
+        raw_sample.v5_supervision_flags & int(V5SupervisionFlags.HAS_TOPOLOGY_CRF_LABEL)
+    ) != 0
+    has_loc10 = (
+        (not raw_sample.is_synthetic_chimera)
+        and (raw_sample.v5_supervision_flags & int(V5SupervisionFlags.HAS_LOC10_LABEL)) != 0
+        and raw_sample.loc10_mask != 0
+    )
+    has_mem4 = (
+        (not raw_sample.is_synthetic_chimera)
+        and (raw_sample.v5_supervision_flags & int(V5SupervisionFlags.HAS_MEM_ASSOC4_LABEL)) != 0
+        and raw_sample.mem_assoc4_mask != 0
+    )
 
     return BuiltProteinSample(
         features=feats,
@@ -1247,6 +1444,14 @@ def build_protein_sample_with_targets(
         hse_targets=hse_targets,
         state3di_targets=state3di_targets,
         lupi_mask=lupi_mask,
+        lineage_tax6=effective_lineage_tax6,
+        primary_class=raw_sample.primary_class,
+        has_topology_crf=has_topo_crf,
+        loc10_mask=0 if raw_sample.is_synthetic_chimera else raw_sample.loc10_mask,
+        mem_assoc4_mask=0 if raw_sample.is_synthetic_chimera else raw_sample.mem_assoc4_mask,
+        loc10_loss_mask=has_loc10,
+        mem_assoc4_loss_mask=has_mem4,
+        is_synthetic_chimera=raw_sample.is_synthetic_chimera,
     )
 
 
@@ -1359,7 +1564,7 @@ def _extract_nterm_orient_targets(
 
 @dataclass(frozen=True, slots=True)
 class PaddedBatch:
-    """Contiguous padded batch ready for model forward + fp32 partial-label CRF + LUPI aux heads."""
+    """Contiguous padded batch ready for model forward + fp32 partial-label CRF + LUPI + LOC10/MemAssoc4 heads."""
 
     features: Tensor  # [B, T_max, F] float32
     label_masks: Tensor  # [B, T_max] int32 (13-bit or 23-bit active CRF masks)
@@ -1373,6 +1578,12 @@ class PaddedBatch:
     lupi_hse_targets: Tensor  # [B, T_max] float32
     lupi_3di_targets: Tensor  # [B, T_max] int64 (-100 ignore, 0..=19)
     lupi_mask: Tensor  # [B, T_max] bool
+    lineage_tax6: Tensor  # [B] int64 (0..=5, respects training drop_tax)
+    has_topology_crf: Tensor  # [B] bool (False for LOC10-only rows -> skip CRF DP completely!)
+    loc10_targets: Tensor  # [B, 10] float32 (multi-hot 0.0/1.0)
+    loc10_loss_mask: Tensor  # [B] bool (False on synthetic chimeras & unlabeled rows)
+    mem_assoc4_targets: Tensor  # [B, 4] float32 (multi-hot 0.0/1.0)
+    mem_assoc4_loss_mask: Tensor  # [B] bool (False on synthetic chimeras & unlabeled rows)
 
 
 def collate_protein_batch(
@@ -1392,6 +1603,7 @@ def collate_protein_batch(
     min_tm_duration_aa: int = 1,
     euk_tm_orientation_weight: float = 1.0,
     active_grammar: CrfGrammar | None = None,
+    chimera_tm_pool: Sequence[ProteinIndexRef] | None = None,
 ) -> PaddedBatch:
     """Materializes a padded batch tensor directly from zero-copy shard views."""
     if not refs:
@@ -1400,21 +1612,36 @@ def collate_protein_batch(
     d_min = validate_min_tm_duration_aa(min_tm_duration_aa)
     grammar = active_grammar if active_grammar is not None else corpus.grammar
 
-    built_items: list[BuiltProteinSample] = [
-        build_protein_sample_with_targets(
-            corpus,
-            ref,
-            regime=regime,
-            dropout_cfg=dropout_cfg,
-            augment_cfg=augment_cfg,
-            rng=rng,
-            adversarial_mask_nterm_3d_aa=adversarial_mask_nterm_3d_aa,
-            feature_cfg=feature_cfg,
-            mask_slab_channels=mask_slab_channels,
-            min_tm_duration_aa=d_min,
+    n_donors = len(chimera_tm_pool) if chimera_tm_pool is not None else 0
+    built_items: list[BuiltProteinSample] = []
+    for ref in refs:
+        donor_ref: ProteinIndexRef | None = None
+        if (
+            n_donors > 0
+            and chimera_tm_pool is not None
+            and regime is None
+            and augment_cfg is not None
+            and augment_cfg.p_chimera > 0.0
+            and rng is not None
+            and ref.primary_class == int(TopoProteinClass.GLOBULAR)
+            and ref.has_topology_crf
+        ):
+            donor_ref = chimera_tm_pool[int(rng.integers(0, n_donors))]
+        built_items.append(
+            build_protein_sample_with_targets(
+                corpus,
+                ref,
+                regime=regime,
+                dropout_cfg=dropout_cfg,
+                augment_cfg=augment_cfg,
+                rng=rng,
+                adversarial_mask_nterm_3d_aa=adversarial_mask_nterm_3d_aa,
+                feature_cfg=feature_cfg,
+                mask_slab_channels=mask_slab_channels,
+                min_tm_duration_aa=d_min,
+                chimera_donor_ref=donor_ref,
+            )
         )
-        for ref in refs
-    ]
 
     batch_size = len(refs)
     t_max = max(int(item.features.shape[0]) for item in built_items)
@@ -1430,6 +1657,12 @@ def collate_protein_batch(
     lupi_hse_buf = np.zeros((batch_size, t_max), dtype=np.float32)
     lupi_3di_buf = np.full((batch_size, t_max), STATE_3DI_IGNORE_INDEX, dtype=np.int64)
     lupi_mask_buf = np.zeros((batch_size, t_max), dtype=np.bool_)
+    lineage_tax6_buf = np.zeros((batch_size,), dtype=np.int64)
+    has_topo_crf_buf = np.zeros((batch_size,), dtype=np.bool_)
+    loc10_targets_buf = np.zeros((batch_size, PVTOPO_NUM_LOC_CLASSES), dtype=np.float32)
+    loc10_mask_buf = np.zeros((batch_size,), dtype=np.bool_)
+    mem4_targets_buf = np.zeros((batch_size, PVTOPO_NUM_MEM_ASSOC), dtype=np.float32)
+    mem4_mask_buf = np.zeros((batch_size,), dtype=np.bool_)
 
     tier_lut = tier_weights_cfg.as_array()
     class_lut = class_weights_cfg.as_array()
@@ -1440,40 +1673,60 @@ def collate_protein_batch(
 
     for b, (ref, built) in enumerate(zip(refs, built_items, strict=True)):
         seq_len = int(built.features.shape[0])
-        lmask13 = built.label_mask_u16
-        nterm_orient_buf[b, :seq_len] = _extract_nterm_orient_targets(
-            lmask13, ref.primary_class, built.presence_flags
-        )
-        if mask_silver_slab_non_tm:
-            lmask13 = apply_silver_slab_non_tm_mask(lmask13, ref)
-        active_mask = prepare_nll_label_masks(
-            lmask13,
-            primary_class=ref.primary_class,
-            cleavage_pos=built.cleavage_pos,
-            presence_flags=built.presence_flags,
-            grammar=grammar,
-            min_tm_duration_aa=d_min,
-        )
         feat_buf[b, :seq_len, :] = built.features
-        mask_buf[b, :seq_len] = active_mask
         lengths_buf[b] = seq_len
         lupi_dssp_buf[b, :seq_len] = built.dssp_targets
         lupi_hse_buf[b, :seq_len] = built.hse_targets
         lupi_3di_buf[b, :seq_len] = built.state3di_targets
         lupi_mask_buf[b, :seq_len] = built.lupi_mask
+        lineage_tax6_buf[b] = built.lineage_tax6
+        has_topo_crf_buf[b] = built.has_topology_crf
 
-        row_w = float(tier_lut[ref.label_tier] * class_lut[ref.primary_class])
+        if built.has_topology_crf:
+            lmask13 = built.label_mask_u16
+            eff_primary_cls = built.primary_class
+            nterm_orient_buf[b, :seq_len] = _extract_nterm_orient_targets(
+                lmask13, eff_primary_cls, built.presence_flags
+            )
+            if mask_silver_slab_non_tm and not built.is_synthetic_chimera:
+                lmask13 = apply_silver_slab_non_tm_mask(lmask13, ref)
+            active_mask = prepare_nll_label_masks(
+                lmask13,
+                primary_class=eff_primary_cls,
+                cleavage_pos=built.cleavage_pos,
+                presence_flags=built.presence_flags,
+                grammar=grammar,
+                min_tm_duration_aa=d_min,
+            )
+            mask_buf[b, :seq_len] = active_mask
+            if (built.presence_flags & gold_flag) != 0 and 1 <= built.cleavage_pos <= seq_len:
+                gold_cleave_buf[b] = built.cleavage_pos - 1
+
+        if built.loc10_loss_mask:
+            loc10_mask_buf[b] = True
+            lm = built.loc10_mask
+            for c_idx in range(PVTOPO_NUM_LOC_CLASSES):
+                if (lm >> c_idx) & 1:
+                    loc10_targets_buf[b, c_idx] = 1.0
+
+        if built.mem_assoc4_loss_mask:
+            mem4_mask_buf[b] = True
+            mm = built.mem_assoc4_mask
+            for m_idx in range(PVTOPO_NUM_MEM_ASSOC):
+                if (mm >> m_idx) & 1:
+                    mem4_targets_buf[b, m_idx] = 1.0
+
+        row_w = float(tier_lut[ref.label_tier] * class_lut[built.primary_class])
         is_euk = ref.coarse_tax == int(CoarseTaxonomy.EUK)
         is_euk_buf[b] = is_euk
         if (
-            is_euk
-            and ref.primary_class == int(TopoProteinClass.ALPHA_TM)
+            built.has_topology_crf
+            and is_euk
+            and built.primary_class == int(TopoProteinClass.ALPHA_TM)
             and (built.presence_flags & orient_flag) != 0
         ):
             row_w *= float(euk_tm_orientation_weight)
         weights_buf[b] = row_w
-        if (built.presence_flags & gold_flag) != 0 and 1 <= built.cleavage_pos <= seq_len:
-            gold_cleave_buf[b] = built.cleavage_pos - 1
 
     return PaddedBatch(
         features=torch.from_numpy(feat_buf),
@@ -1488,11 +1741,22 @@ def collate_protein_batch(
         lupi_hse_targets=torch.from_numpy(lupi_hse_buf),
         lupi_3di_targets=torch.from_numpy(lupi_3di_buf),
         lupi_mask=torch.from_numpy(lupi_mask_buf),
+        lineage_tax6=torch.from_numpy(lineage_tax6_buf),
+        has_topology_crf=torch.from_numpy(has_topo_crf_buf),
+        loc10_targets=torch.from_numpy(loc10_targets_buf),
+        loc10_loss_mask=torch.from_numpy(loc10_mask_buf),
+        mem_assoc4_targets=torch.from_numpy(mem4_targets_buf),
+        mem_assoc4_loss_mask=torch.from_numpy(mem4_mask_buf),
     )
 
 
 class ClusterBalancedEpochSampler:
-    """Deterministic <30%-ID cluster-stratified, temperature-balanced, length-bucketed batch sampler."""
+    """Deterministic <30%-ID cluster-stratified, temperature-balanced, length-bucketed batch sampler.
+
+    Supports both topology CRF rows (HAS_TOPOLOGY_CRF_LABEL == 1) and LOC10-only rows
+    (HAS_TOPOLOGY_CRF_LABEL == 0) bucketed into homogeneous LOC10-only batches so training
+    skips CRF Forward-Backward DP completely on LOC10-only rows.
+    """
 
     def __init__(
         self,
@@ -1503,10 +1767,18 @@ class ClusterBalancedEpochSampler:
         self.config = config
         self.seed = seed
 
+        topo_refs = [r for r in train_refs if r.has_topology_crf]
+        loc_only_refs = [
+            r for r in train_refs if (not r.has_topology_crf) and (r.has_loc10 or r.has_mem_assoc4)
+        ]
+        self.chimera_tm_pool: tuple[ProteinIndexRef, ...] = tuple(
+            r for r in topo_refs if r.primary_class == int(TopoProteinClass.ALPHA_TM)
+        )
+
         by_class_clusters: dict[int, dict[tuple[int, int], list[ProteinIndexRef]]] = {
             int(c): {} for c in TopoProteinClass
         }
-        for ref in train_refs:
+        for ref in topo_refs:
             by_class_clusters[ref.primary_class].setdefault(ref.cluster_key, []).append(ref)
 
         self._class_clusters: dict[int, list[list[ProteinIndexRef]]] = {}
@@ -1529,7 +1801,7 @@ class ClusterBalancedEpochSampler:
             self._class_clusters[cls_id] = cluster_lists
             cls_weight = float(len(cluster_lists)) ** config.class_temp_alpha
             if cls_id == int(TopoProteinClass.BETA_OMP):
-                cls_weight *= config.beta_omp_quota_boost
+                cls_weight *= config.beta_omp_quota_boost * config.beta_omp_oversample
             elif cls_id == int(TopoProteinClass.TAT):
                 cls_weight *= config.tat_quota_boost
             elif cls_id == int(TopoProteinClass.MTP):
@@ -1563,50 +1835,64 @@ class ClusterBalancedEpochSampler:
             self._class_cluster_weights[cls_id] = c_weights
 
         total_w = sum(raw_weights.values())
-        if total_w <= 0.0:
-            raise ValueError("Training set contains zero clusters")
+        if total_w > 0.0:
+            allocated = 0
+            cls_ids = sorted(raw_weights.keys())
+            for cls_id in cls_ids:
+                q = max(1, round(config.epoch_samples * (raw_weights[cls_id] / total_w)))
+                self._class_quotas[cls_id] = q
+                allocated += q
+            largest_cls = max(cls_ids, key=lambda c: self._class_quotas[c])
+            self._class_quotas[largest_cls] = max(
+                1, self._class_quotas[largest_cls] + (config.epoch_samples - allocated)
+            )
 
-        allocated = 0
-        cls_ids = sorted(raw_weights.keys())
-        for cls_id in cls_ids:
-            q = max(1, round(config.epoch_samples * (raw_weights[cls_id] / total_w)))
-            self._class_quotas[cls_id] = q
-            allocated += q
-        largest_cls = max(cls_ids, key=lambda c: self._class_quotas[c])
-        self._class_quotas[largest_cls] = max(
-            1, self._class_quotas[largest_cls] + (config.epoch_samples - allocated)
-        )
+        # Optional cluster-balanced LOC10-only pool (for PVTSHD04 Arm 2+).
+        self._loc_only_clusters: list[list[ProteinIndexRef]] = []
+        self._loc_only_cluster_weights: npt.NDArray[np.float64] = np.empty(0, dtype=np.float64)
+        if loc_only_refs and config.loc_only_epoch_samples > 0:
+            loc_cmap: dict[tuple[int, int], list[ProteinIndexRef]] = {}
+            comp_counts = np.zeros(PVTOPO_NUM_LOC_CLASSES, dtype=np.float64)
+            for ref in loc_only_refs:
+                loc_cmap.setdefault(ref.cluster_key, []).append(ref)
+            ordered_loc_keys = sorted(loc_cmap.keys())
+            loc_lists = [loc_cmap[k] for k in ordered_loc_keys]
+            for members in loc_lists:
+                union_mask = 0
+                for m in members:
+                    union_mask |= m.loc10_mask
+                for c_idx in range(PVTOPO_NUM_LOC_CLASSES):
+                    if (union_mask >> c_idx) & 1:
+                        comp_counts[c_idx] += 1.0
+            inv_comp = np.where(comp_counts > 0.0, np.maximum(comp_counts, 1.0) ** (-0.5), 0.0)
+            lw = np.ones(len(loc_lists), dtype=np.float64)
+            for idx, members in enumerate(loc_lists):
+                union_mask = 0
+                for m in members:
+                    union_mask |= m.loc10_mask
+                best_w = 0.0
+                for c_idx in range(PVTOPO_NUM_LOC_CLASSES):
+                    if (union_mask >> c_idx) & 1:
+                        best_w = max(best_w, float(inv_comp[c_idx]))
+                lw[idx] = best_w if best_w > 0.0 else 1.0
+            lw /= lw.sum()
+            self._loc_only_clusters = loc_lists
+            self._loc_only_cluster_weights = lw
+
+        if not self._class_clusters and not self._loc_only_clusters:
+            raise ValueError("Training set contains zero clusters")
 
     @property
     def class_quotas(self) -> dict[int, int]:
         return dict(self._class_quotas)
 
-    def sample_epoch_batches(self, epoch: int) -> list[list[ProteinIndexRef]]:
-        """Generates deterministic length-bucketed batches for `epoch`."""
-        rng = np.random.default_rng(self.seed + 1009 * (epoch + 1))
-        selected: list[ProteinIndexRef] = []
-
-        for cls_id in sorted(self._class_clusters.keys()):
-            clusters = self._class_clusters[cls_id]
-            weights = self._class_cluster_weights[cls_id]
-            quota = self._class_quotas[cls_id]
-            n_clusters = len(clusters)
-
-            if quota <= n_clusters:
-                chosen_indices = rng.choice(n_clusters, size=quota, replace=False, p=weights)
-            else:
-                full_cycles = quota // n_clusters
-                rem = quota % n_clusters
-                parts = [rng.permutation(n_clusters) for _ in range(full_cycles)]
-                if rem > 0:
-                    parts.append(rng.choice(n_clusters, size=rem, replace=False, p=weights))
-                chosen_indices = np.concatenate(parts)
-
-            for c_idx in chosen_indices:
-                members = clusters[int(c_idx)]
-                m_idx = int(rng.integers(0, len(members)))
-                selected.append(members[m_idx])
-
+    def _bucket_selected_into_batches(
+        self,
+        selected: list[ProteinIndexRef],
+        rng: np.random.Generator,
+    ) -> list[list[ProteinIndexRef]]:
+        if not selected:
+            return []
         jitter = rng.integers(
             -self.config.length_jitter_aa,
             self.config.length_jitter_aa + 1,
@@ -1633,6 +1919,58 @@ class ClusterBalancedEpochSampler:
                 curr_max_len = next_max
         if curr_batch:
             batches.append(curr_batch)
+        return batches
+
+    def sample_epoch_batches(self, epoch: int) -> list[list[ProteinIndexRef]]:
+        """Generates deterministic length-bucketed batches for `epoch` (with homogeneous LOC10-only batches)."""
+        rng = np.random.default_rng(self.seed + 1009 * (epoch + 1))
+        selected_topo: list[ProteinIndexRef] = []
+
+        for cls_id in sorted(self._class_clusters.keys()):
+            clusters = self._class_clusters[cls_id]
+            weights = self._class_cluster_weights[cls_id]
+            quota = self._class_quotas[cls_id]
+            n_clusters = len(clusters)
+
+            if quota <= n_clusters:
+                chosen_indices = rng.choice(n_clusters, size=quota, replace=False, p=weights)
+            else:
+                full_cycles = quota // n_clusters
+                rem = quota % n_clusters
+                parts = [rng.permutation(n_clusters) for _ in range(full_cycles)]
+                if rem > 0:
+                    parts.append(rng.choice(n_clusters, size=rem, replace=False, p=weights))
+                chosen_indices = np.concatenate(parts)
+
+            for c_idx in chosen_indices:
+                members = clusters[int(c_idx)]
+                m_idx = int(rng.integers(0, len(members)))
+                selected_topo.append(members[m_idx])
+
+        batches = self._bucket_selected_into_batches(selected_topo, rng)
+
+        if self._loc_only_clusters and self.config.loc_only_epoch_samples > 0:
+            n_loc = len(self._loc_only_clusters)
+            loc_quota = self.config.loc_only_epoch_samples
+            if loc_quota <= n_loc:
+                chosen_loc = rng.choice(
+                    n_loc, size=loc_quota, replace=False, p=self._loc_only_cluster_weights
+                )
+            else:
+                full_cycles = loc_quota // n_loc
+                rem = loc_quota % n_loc
+                parts = [rng.permutation(n_loc) for _ in range(full_cycles)]
+                if rem > 0:
+                    parts.append(
+                        rng.choice(n_loc, size=rem, replace=False, p=self._loc_only_cluster_weights)
+                    )
+                chosen_loc = np.concatenate(parts)
+            selected_loc: list[ProteinIndexRef] = []
+            for c_idx in chosen_loc:
+                members = self._loc_only_clusters[int(c_idx)]
+                m_idx = int(rng.integers(0, len(members)))
+                selected_loc.append(members[m_idx])
+            batches.extend(self._bucket_selected_into_batches(selected_loc, rng))
 
         perm = rng.permutation(len(batches))
         return [batches[int(i)] for i in perm]

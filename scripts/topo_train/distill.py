@@ -1,0 +1,865 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+"""Leak-free per-fold OOF Phase D.5 distillation (teacher_f -> student_f, 1D/shallow-MSA only).
+
+Enforces INV-TOPO-V5-DISTILL-1D-6:
+- Teacher fold `f` (`teacher_f`) was trained strictly on folds != `f` (zero exposure to Fold `f`).
+- Unlabelled distillation pool for student fold `f` strictly excludes:
+  (1) Any sequence matching `seq_hash64`, `cluster_key`, `u30_cid`, or `sprot_cid` of Fold `f`'s
+      validation split OR the frozen blind-holdout exclusion set.
+  (2) Any sequence sharing >= 3 high-complexity (non-hydrophobic-run, non-homopolymer) 5-mers in
+      its N-terminal 70 aa OR >= 30% high-complexity 5-mer Jaccard overlap against Fold `f`'s
+      validation sequences or holdout sequences.
+- Student distillation batches strictly run 1D-only or shallow-MSA forward passes (`use_3d=False`,
+  zero 3D -> 3D circularity), supervising gauge-invariant 18-state marginals, cls8 posteriors,
+  taxonomy-masked LOC10 probabilities, and MemAssoc4 probabilities.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import json
+import math
+import os
+import time
+from collections.abc import Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, TypedDict
+
+import numpy as np
+import numpy.typing as npt
+import torch
+import torch.nn.functional as F
+from torch import Tensor
+
+from .augment import subsample_shallow_msa
+from .biophys_1d import AA_A, AA_F, AA_I, AA_L, AA_M, AA_V, compute_biophys_1d_features, compute_pssm_profile_features
+from .constants import (
+    IDX_HAS_MSA,
+    LATENT23_TO_STATE18,
+    LOC10_TAX_MASK,
+    MSA_PROFILE_CHANNELS,
+    NUM_STATE18_STATES,
+    PVTOPO_NUM_LOC_CLASSES,
+    PVTOPO_NUM_MEM_ASSOC,
+    SLICE_MSA,
+    V5_FEATURE_CONFIG,
+    ColFlags,
+    FeatureConfig,
+    ModalityRegime,
+    State18,
+    TopoProteinClass,
+)
+from .crf import collapse_marginals_to_state18
+from .dataset import (
+    ProteinIndexRef,
+    TopoShardCorpus,
+    collate_protein_batch,
+    compute_length_invariant_pos_features,
+    make_eval_batches,
+)
+from .evaluate import infer_feature_config_from_checkpoint, load_checkpoint
+from .models import (
+    TopoCrfModel,
+    compute_model_flops_and_budget,
+    count_parameters,
+    make_valid_mask,
+)
+from .train import (
+    CheckpointPayload,
+    TrainConfig,
+    atomic_save_checkpoint,
+    atomic_write_json,
+    build_optimizer,
+    compute_step_lr,
+    seed_everything,
+)
+
+_HYDROPHOBIC_RUN_AA = frozenset({AA_L, AA_I, AA_V, AA_A, AA_F, AA_M})
+_NTERM_HOMOLOGY_WINDOW_AA = 70
+_KMER_LEN = 5
+_NTERM_SHARED_KMER_CUTOFF = 3
+_FULL_JACCARD_CUTOFF = 0.30
+
+
+def extract_high_complexity_5mers(
+    aa_u8: npt.NDArray[np.uint8],
+    *,
+    max_len: int | None = None,
+) -> frozenset[int]:
+    """Extracts high-complexity 5-mer integer codes filtering hydrophobic-only & homopolymer runs."""
+    seq = aa_u8[:max_len] if max_len is not None else aa_u8
+    n = int(seq.size)
+    if n < _KMER_LEN:
+        return frozenset()
+    vals = [int(x) for x in seq.tolist()]
+    kmers: set[int] = set()
+    for i in range(n - _KMER_LEN + 1):
+        w = vals[i : i + _KMER_LEN]
+        # Filter non-canonical X, homopolymers, and pure hydrophobic {L,I,V,A,F,M} h-region runs.
+        if any(a >= 20 for a in w):
+            continue
+        if len(set(w)) <= 1:
+            continue
+        if all(a in _HYDROPHOBIC_RUN_AA for a in w):
+            continue
+        code = (((w[0] * 20 + w[1]) * 20 + w[2]) * 20 + w[3]) * 20 + w[4]
+        kmers.add(code)
+    return frozenset(kmers)
+
+
+@dataclass(frozen=True, slots=True)
+class FoldExclusionFilter:
+    """Fail-closed homolog & identifier exclusion index for Fold-f OOF distillation."""
+
+    fold_idx: int
+    excluded_seq_hashes: frozenset[int]
+    excluded_cluster_keys: frozenset[tuple[int, int]]
+    excluded_u30_cids: frozenset[int]
+    excluded_sprot_cids: frozenset[int]
+    nterm_kmer_to_seq_ids: dict[int, tuple[int, ...]]
+    full_kmer_to_seq_ids: dict[int, tuple[int, ...]]
+    full_seq_kmer_counts: tuple[int, ...]
+
+    @classmethod
+    def from_refs_and_sequences(
+        cls,
+        fold_idx: int,
+        excluded_refs: Sequence[ProteinIndexRef],
+        excluded_sequences: Sequence[npt.NDArray[np.uint8]] = (),
+        *,
+        extra_seq_hashes: Sequence[int] = (),
+        extra_cluster_keys: Sequence[tuple[int, int]] = (),
+        extra_u30_cids: Sequence[int] = (),
+        extra_sprot_cids: Sequence[int] = (),
+    ) -> FoldExclusionFilter:
+        seq_hashes = {r.seq_hash64 for r in excluded_refs} | set(extra_seq_hashes)
+        cluster_keys = {r.cluster_key for r in excluded_refs} | set(extra_cluster_keys)
+        u30_cids = {r.u30_cid for r in excluded_refs if r.u30_cid is not None} | set(extra_u30_cids)
+        sp_cids = {r.sprot_cid for r in excluded_refs if r.sprot_cid is not None} | set(extra_sprot_cids)
+
+        nterm_inv: dict[int, list[int]] = {}
+        full_inv: dict[int, list[int]] = {}
+        full_counts: list[int] = []
+        for sid, seq in enumerate(excluded_sequences):
+            nk = extract_high_complexity_5mers(seq, max_len=_NTERM_HOMOLOGY_WINDOW_AA)
+            for k in nk:
+                nterm_inv.setdefault(k, []).append(sid)
+            fk = extract_high_complexity_5mers(seq, max_len=None)
+            full_counts.append(len(fk))
+            for k in fk:
+                full_inv.setdefault(k, []).append(sid)
+
+        return cls(
+            fold_idx=fold_idx,
+            excluded_seq_hashes=frozenset(seq_hashes),
+            excluded_cluster_keys=frozenset(cluster_keys),
+            excluded_u30_cids=frozenset(u30_cids),
+            excluded_sprot_cids=frozenset(sp_cids),
+            nterm_kmer_to_seq_ids={k: tuple(v) for k, v in nterm_inv.items()},
+            full_kmer_to_seq_ids={k: tuple(v) for k, v in full_inv.items()},
+            full_seq_kmer_counts=tuple(full_counts),
+        )
+
+    def is_excluded(
+        self,
+        ref: ProteinIndexRef,
+        aa_u8: npt.NDArray[np.uint8] | None = None,
+    ) -> tuple[bool, str]:
+        """Returns (excluded, reason) if ref or its sequence overlaps Fold-f validation or holdout."""
+        if ref.seq_hash64 in self.excluded_seq_hashes:
+            return True, "seq_hash64"
+        if ref.cluster_key in self.excluded_cluster_keys:
+            return True, "cluster_key"
+        if ref.u30_cid is not None and ref.u30_cid in self.excluded_u30_cids:
+            return True, "u30_cid"
+        if ref.sprot_cid is not None and ref.sprot_cid in self.excluded_sprot_cids:
+            return True, "sprot_cid"
+        if aa_u8 is not None and (self.nterm_kmer_to_seq_ids or self.full_kmer_to_seq_ids):
+            nk = extract_high_complexity_5mers(aa_u8, max_len=_NTERM_HOMOLOGY_WINDOW_AA)
+            if nk and self.nterm_kmer_to_seq_ids:
+                hits_n: dict[int, int] = {}
+                for k in nk:
+                    sids = self.nterm_kmer_to_seq_ids.get(k)
+                    if sids is not None:
+                        for sid in sids:
+                            cnt = hits_n.get(sid, 0) + 1
+                            if cnt >= _NTERM_SHARED_KMER_CUTOFF:
+                                return True, "nterm_70aa_homology"
+                            hits_n[sid] = cnt
+            fk = extract_high_complexity_5mers(aa_u8, max_len=None)
+            if fk and self.full_kmer_to_seq_ids:
+                hits_f: dict[int, int] = {}
+                for k in fk:
+                    sids = self.full_kmer_to_seq_ids.get(k)
+                    if sids is not None:
+                        for sid in sids:
+                            hits_f[sid] = hits_f.get(sid, 0) + 1
+                n_fk = len(fk)
+                for sid, inter in hits_f.items():
+                    union = n_fk + self.full_seq_kmer_counts[sid] - inter
+                    if union > 0 and (float(inter) / float(union)) >= _FULL_JACCARD_CUTOFF:
+                        return True, "full_length_homology"
+        return False, ""
+
+
+class DistillTargetsReceiptDict(TypedDict):
+    """Typed JSON metadata emitted alongside a per-fold OOF distillation target cache."""
+
+    fold_idx: int
+    teacher_checkpoint: str
+    teacher_regime: str
+    num_candidates: int
+    num_kept: int
+    num_excluded: int
+    excluded_by_reason: dict[str, int]
+    total_residues: int
+    crf_temperature: float
+    loc10_temperatures: list[float]
+    memassoc4_temperatures: list[float]
+    npz_path: str
+
+
+@dataclass(frozen=True, slots=True)
+class DistillTargetCache:
+    """Flat CSR cache of leak-free per-fold OOF teacher soft targets."""
+
+    fold_idx: int
+    res_offsets: npt.NDArray[np.int64]  # [N + 1]
+    seq_lens: npt.NDArray[np.int32]  # [N]
+    aa_u8_slab: npt.NDArray[np.uint8]  # [total_res]
+    msa_slab: npt.NDArray[np.float32]  # [total_res, 22]
+    col_flags_slab: npt.NDArray[np.uint8]  # [total_res] (HAS_3D_COL strictly cleared!)
+    n_eff: npt.NDArray[np.float32]  # [N]
+    lineage_tax6: npt.NDArray[np.int64]  # [N]
+    seq_hash64: npt.NDArray[np.uint64]  # [N]
+    soft_state18_slab: npt.NDArray[np.float32]  # [total_res, 18]
+    soft_cls8: npt.NDArray[np.float32]  # [N, 8]
+    soft_loc10: npt.NDArray[np.float32]  # [N, 10]
+    soft_memassoc4: npt.NDArray[np.float32]  # [N, 4]
+
+    @property
+    def num_proteins(self) -> int:
+        return int(self.seq_lens.size)
+
+    def save_atomic(self, npz_path: Path) -> None:
+        npz_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = npz_path.with_name(f".tmp_{os.getpid()}_{npz_path.name}")
+        try:
+            with tmp_path.open("wb") as handle:
+                np.savez(
+                    handle,
+                    fold_idx=np.array([self.fold_idx], dtype=np.int64),
+                    res_offsets=self.res_offsets,
+                    seq_lens=self.seq_lens,
+                    aa_u8_slab=self.aa_u8_slab,
+                    msa_slab=self.msa_slab,
+                    col_flags_slab=self.col_flags_slab,
+                    n_eff=self.n_eff,
+                    lineage_tax6=self.lineage_tax6,
+                    seq_hash64=self.seq_hash64,
+                    soft_state18_slab=self.soft_state18_slab,
+                    soft_cls8=self.soft_cls8,
+                    soft_loc10=self.soft_loc10,
+                    soft_memassoc4=self.soft_memassoc4,
+                )
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_path, npz_path)
+        except Exception:
+            if tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
+            raise
+
+    @classmethod
+    def load(cls, npz_path: Path) -> DistillTargetCache:
+        with np.load(npz_path, allow_pickle=False) as data:
+            return cls(
+                fold_idx=int(data["fold_idx"][0]),
+                res_offsets=np.asarray(data["res_offsets"], dtype=np.int64),
+                seq_lens=np.asarray(data["seq_lens"], dtype=np.int32),
+                aa_u8_slab=np.asarray(data["aa_u8_slab"], dtype=np.uint8),
+                msa_slab=np.asarray(data["msa_slab"], dtype=np.float32),
+                col_flags_slab=np.asarray(data["col_flags_slab"], dtype=np.uint8),
+                n_eff=np.asarray(data["n_eff"], dtype=np.float32),
+                lineage_tax6=np.asarray(data["lineage_tax6"], dtype=np.int64),
+                seq_hash64=np.asarray(data["seq_hash64"], dtype=np.uint64),
+                soft_state18_slab=np.asarray(data["soft_state18_slab"], dtype=np.float32),
+                soft_cls8=np.asarray(data["soft_cls8"], dtype=np.float32),
+                soft_loc10=np.asarray(data["soft_loc10"], dtype=np.float32),
+                soft_memassoc4=np.asarray(data["soft_memassoc4"], dtype=np.float32),
+            )
+
+
+@torch.no_grad()
+def generate_fold_oof_teacher_targets(
+    teacher_ckpt_path: Path,
+    unlabelled_shards_dir: Path,
+    out_npz_path: Path,
+    *,
+    fold_idx: int,
+    exclusion_filter: FoldExclusionFilter,
+    teacher_regime: ModalityRegime = ModalityRegime.SEQ_1D_MSA_3D,
+    crf_temperature: float = 1.0,
+    loc10_temperatures: Sequence[float] | None = None,
+    memassoc4_temperatures: Sequence[float] | None = None,
+    max_proteins: int | None = None,
+    threads: int = 6,
+    verify_sha256: bool = True,
+) -> tuple[DistillTargetCache, DistillTargetsReceiptDict]:
+    """Generates leak-free per-fold OOF soft targets strictly excluding Fold-f validation & holdout homologs."""
+    if exclusion_filter.fold_idx != fold_idx:
+        raise ValueError(
+            f"exclusion_filter.fold_idx ({exclusion_filter.fold_idx}) != requested fold_idx ({fold_idx})"
+        )
+    torch.set_num_threads(threads)
+    teacher, raw_ckpt = load_checkpoint(Path(teacher_ckpt_path))
+    cfg_raw = raw_ckpt.get("config", {})
+    ckpt_fold = int(cfg_raw.get("val_fold", fold_idx)) if isinstance(cfg_raw, dict) else fold_idx
+    if ckpt_fold != fold_idx:
+        raise ValueError(
+            f"Leakage guard: teacher checkpoint {teacher_ckpt_path} has val_fold={ckpt_fold}, "
+            f"cannot generate OOF distillation targets for fold {fold_idx}"
+        )
+    feature_cfg = infer_feature_config_from_checkpoint(raw_ckpt)
+    teacher.eval()
+
+    loc_temps = (
+        [float(t) for t in loc10_temperatures]
+        if loc10_temperatures is not None
+        else [1.0] * PVTOPO_NUM_LOC_CLASSES
+    )
+    mem_temps = (
+        [float(t) for t in memassoc4_temperatures]
+        if memassoc4_temperatures is not None
+        else [1.0] * PVTOPO_NUM_MEM_ASSOC
+    )
+    if len(loc_temps) != PVTOPO_NUM_LOC_CLASSES or len(mem_temps) != PVTOPO_NUM_MEM_ASSOC:
+        raise ValueError("Invalid LOC10/MemAssoc4 temperature lengths")
+
+    loc_t_vec = torch.tensor(loc_temps, dtype=torch.float32)
+    mem_t_vec = torch.tensor(mem_temps, dtype=torch.float32)
+    tax_mask_lut = torch.tensor(LOC10_TAX_MASK, dtype=torch.float32)
+
+    excluded_by_reason: dict[str, int] = {}
+    kept_refs: list[ProteinIndexRef] = []
+
+    with TopoShardCorpus(unlabelled_shards_dir, verify_sha256=verify_sha256) as corpus:
+        for ref in corpus.refs:
+            aa_v, _, _, _, _ = corpus.slice_protein_views(ref)
+            is_excl, reason = exclusion_filter.is_excluded(ref, aa_v)
+            if is_excl:
+                excluded_by_reason[reason] = excluded_by_reason.get(reason, 0) + 1
+                continue
+            kept_refs.append(ref)
+            if max_proteins is not None and len(kept_refs) >= max_proteins:
+                break
+
+        if not kept_refs:
+            raise ValueError(
+                f"Zero unlabelled proteins survived Fold-{fold_idx} exclusion filter "
+                f"(excluded={excluded_by_reason})"
+            )
+
+        n_kept = len(kept_refs)
+        total_res = sum(r.seq_len for r in kept_refs)
+        res_offsets = np.empty((n_kept + 1,), dtype=np.int64)
+        seq_lens = np.empty((n_kept,), dtype=np.int32)
+        aa_slab = np.empty((total_res,), dtype=np.uint8)
+        msa_slab = np.empty((total_res, MSA_PROFILE_CHANNELS), dtype=np.float32)
+        flags_slab = np.empty((total_res,), dtype=np.uint8)
+        n_eff_arr = np.empty((n_kept,), dtype=np.float32)
+        tax6_arr = np.empty((n_kept,), dtype=np.int64)
+        hash_arr = np.empty((n_kept,), dtype=np.uint64)
+        soft_s18_slab = np.empty((total_res, NUM_STATE18_STATES), dtype=np.float32)
+        soft_cls8_arr = np.empty((n_kept, len(TopoProteinClass)), dtype=np.float32)
+        soft_loc10_arr = np.zeros((n_kept, PVTOPO_NUM_LOC_CLASSES), dtype=np.float32)
+        soft_mem4_arr = np.zeros((n_kept, PVTOPO_NUM_MEM_ASSOC), dtype=np.float32)
+
+        batches = make_eval_batches(kept_refs, max_tokens_per_batch=16384, max_batch_size=32)
+        prot_cur = 0
+        res_cur = 0
+        res_offsets[0] = 0
+        clear_3d_mask = np.uint8(~int(ColFlags.HAS_3D_COL) & 0xFF)
+
+        for batch_refs in batches:
+            batch = collate_protein_batch(
+                corpus,
+                batch_refs,
+                regime=teacher_regime,
+                feature_cfg=feature_cfg,
+                active_grammar=teacher.crf.grammar,
+                min_tm_duration_aa=teacher.min_tm_duration_aa,
+            )
+            emissions, _, _, loc_out = teacher.forward_trunk_and_heads(
+                batch.features, batch.lengths, batch.lineage_tax6, compute_aux=False
+            )
+            post_raw, _ = teacher.crf.marginal_posteriors(
+                emissions,
+                batch.lengths,
+                temperature=crf_temperature,
+                lineage_tax6=batch.lineage_tax6,
+            )
+            post18 = collapse_marginals_to_state18(post_raw, teacher.crf.grammar).cpu().numpy()
+            cls8 = (
+                teacher.crf.class_posteriors(
+                    emissions,
+                    batch.lengths,
+                    temperature=crf_temperature,
+                    lineage_tax6=batch.lineage_tax6,
+                )
+                .cpu()
+                .numpy()
+            )
+            if loc_out is not None:
+                valid_tax = tax_mask_lut.index_select(0, batch.lineage_tax6)
+                loc10_p = (torch.sigmoid(loc_out.loc10_logits / loc_t_vec) * valid_tax).cpu().numpy()
+                mem4_p = torch.sigmoid(loc_out.mem_assoc4_logits / mem_t_vec).cpu().numpy()
+            else:
+                loc10_p = np.zeros((len(batch.refs), PVTOPO_NUM_LOC_CLASSES), dtype=np.float32)
+                mem4_p = np.zeros((len(batch.refs), PVTOPO_NUM_MEM_ASSOC), dtype=np.float32)
+
+            for b, ref in enumerate(batch.refs):
+                slen = ref.seq_len
+                aa_v, _, flags_v, msa_v, _ = corpus.slice_protein_views(ref)
+                aa_slab[res_cur : res_cur + slen] = aa_v
+                msa_slab[res_cur : res_cur + slen] = msa_v
+                # Strictly strip HAS_3D_COL so student passes can NEVER read 3D features (INV-TOPO-V5-DISTILL-1D-6).
+                flags_slab[res_cur : res_cur + slen] = flags_v & clear_3d_mask
+                soft_s18_slab[res_cur : res_cur + slen] = post18[b, :slen]
+                n_eff_arr[prot_cur] = np.float32(ref.n_eff)
+                tax6_arr[prot_cur] = ref.lineage_tax6
+                hash_arr[prot_cur] = np.uint64(ref.seq_hash64)
+                soft_cls8_arr[prot_cur] = cls8[b]
+                soft_loc10_arr[prot_cur] = loc10_p[b]
+                soft_mem4_arr[prot_cur] = mem4_p[b]
+                seq_lens[prot_cur] = slen
+                res_cur += slen
+                prot_cur += 1
+                res_offsets[prot_cur] = res_cur
+
+        assert prot_cur == n_kept and res_cur == total_res
+        num_candidates = len(corpus.refs)
+
+    cache = DistillTargetCache(
+        fold_idx=fold_idx,
+        res_offsets=res_offsets,
+        seq_lens=seq_lens,
+        aa_u8_slab=aa_slab,
+        msa_slab=msa_slab,
+        col_flags_slab=flags_slab,
+        n_eff=n_eff_arr,
+        lineage_tax6=tax6_arr,
+        seq_hash64=hash_arr,
+        soft_state18_slab=soft_s18_slab,
+        soft_cls8=soft_cls8_arr,
+        soft_loc10=soft_loc10_arr,
+        soft_memassoc4=soft_mem4_arr,
+    )
+    out_npz_path = Path(out_npz_path)
+    cache.save_atomic(out_npz_path)
+    receipt: DistillTargetsReceiptDict = {
+        "fold_idx": fold_idx,
+        "teacher_checkpoint": str(teacher_ckpt_path),
+        "teacher_regime": teacher_regime.value,
+        "num_candidates": num_candidates,
+        "num_kept": n_kept,
+        "num_excluded": sum(excluded_by_reason.values()),
+        "excluded_by_reason": excluded_by_reason,
+        "total_residues": total_res,
+        "crf_temperature": float(crf_temperature),
+        "loc10_temperatures": loc_temps,
+        "memassoc4_temperatures": mem_temps,
+        "npz_path": str(out_npz_path),
+    }
+    atomic_write_json(out_npz_path.with_suffix(".json"), receipt)
+    return cache, receipt
+
+
+def build_student_1d_or_shallow_msa_batch(
+    cache: DistillTargetCache,
+    indices: Sequence[int],
+    *,
+    feature_cfg: FeatureConfig = V5_FEATURE_CONFIG,
+    p_shallow_msa: float = 0.5,
+    shallow_msa_depths: tuple[int, ...] = (2, 3, 5),
+    rng: np.random.Generator,
+) -> dict[str, Tensor]:
+    """Builds a strictly 3D-free (1D-only or shallow-MSA) student distillation batch."""
+    if not indices:
+        raise ValueError("Cannot build empty distillation batch")
+    layout = feature_cfg.resolve_layout(6, format_version=4)
+    feat_dim = layout.feature_dim
+    bsz = len(indices)
+    lens = [int(cache.seq_lens[i]) for i in indices]
+    t_max = max(lens)
+
+    feat_buf = np.zeros((bsz, t_max, feat_dim), dtype=np.float32)
+    soft_s18_buf = np.zeros((bsz, t_max, NUM_STATE18_STATES), dtype=np.float32)
+    soft_cls8_buf = np.empty((bsz, len(TopoProteinClass)), dtype=np.float32)
+    soft_loc10_buf = np.empty((bsz, PVTOPO_NUM_LOC_CLASSES), dtype=np.float32)
+    soft_mem4_buf = np.empty((bsz, PVTOPO_NUM_MEM_ASSOC), dtype=np.float32)
+    tax6_buf = np.empty((bsz,), dtype=np.int64)
+    lens_buf = np.asarray(lens, dtype=np.int64)
+
+    for b, idx in enumerate(indices):
+        s = int(cache.res_offsets[idx])
+        e = int(cache.res_offsets[idx + 1])
+        slen = e - s
+        aa = cache.aa_u8_slab[s:e]
+        flags = cache.col_flags_slab[s:e]
+        msa = cache.msa_slab[s:e]
+        tax = int(cache.lineage_tax6[idx])
+
+        feats = np.zeros((slen, feat_dim), dtype=np.float32)
+        feats[np.arange(slen, dtype=np.intp), aa] = 1.0
+
+        # Strictly 1D-only OR shallow-MSA (NEVER full deep MSA, NEVER 3D!).
+        has_msa_bool = (flags & int(ColFlags.HAS_MSA_COL)) != 0
+        if p_shallow_msa > 0.0 and bool(np.any(has_msa_bool)) and bool(rng.random() < p_shallow_msa):
+            depth = shallow_msa_depths[int(rng.integers(0, len(shallow_msa_depths)))]
+            msa_sub, conf_sub = subsample_shallow_msa(aa, msa, has_msa_bool, depth, rng)
+            if not feature_cfg.use_continuous_neff:
+                conf_sub = (conf_sub > 0.0).astype(np.float32)
+            feats[:, SLICE_MSA] = msa_sub
+            feats[:, IDX_HAS_MSA] = conf_sub
+            if layout.slice_pssm is not None:
+                feats[:, layout.slice_pssm] = compute_pssm_profile_features(msa_sub, conf_sub > 0.0)
+        # 3D channels remain strictly 0.0 (zero 3D -> 3D circularity).
+        assert not bool(np.any(feats[:, layout.slice_3d] != 0.0))
+
+        feats[:, layout.slice_tax.start + tax] = 1.0
+        feats[:, layout.slice_pos] = compute_length_invariant_pos_features(slen)
+        if layout.slice_biophys is not None:
+            feats[:, layout.slice_biophys] = compute_biophys_1d_features(
+                aa, include_v5_motifs=feature_cfg.use_v5_motifs
+            )
+
+        feat_buf[b, :slen] = feats
+        soft_s18_buf[b, :slen] = cache.soft_state18_slab[s:e]
+        soft_cls8_buf[b] = cache.soft_cls8[idx]
+        soft_loc10_buf[b] = cache.soft_loc10[idx]
+        soft_mem4_buf[b] = cache.soft_memassoc4[idx]
+        tax6_buf[b] = tax
+
+    return {
+        "features": torch.from_numpy(feat_buf),
+        "lengths": torch.from_numpy(lens_buf),
+        "lineage_tax6": torch.from_numpy(tax6_buf),
+        "soft_state18": torch.from_numpy(soft_s18_buf),
+        "soft_cls8": torch.from_numpy(soft_cls8_buf),
+        "soft_loc10": torch.from_numpy(soft_loc10_buf),
+        "soft_memassoc4": torch.from_numpy(soft_mem4_buf),
+    }
+
+
+def _collapse_log_probs_latent23_to_state18(log_p23: Tensor) -> Tensor:
+    """Exact log-space collapse log P_18(s18) = logsumexp_{s23 -> s18} log P_23(s23)."""
+    parts: list[Tensor] = []
+    for s18 in range(NUM_STATE18_STATES):
+        src = [s23 for s23, mapped in enumerate(LATENT23_TO_STATE18) if mapped == s18]
+        if len(src) == 1:
+            parts.append(log_p23[:, :, src[0]])
+        else:
+            parts.append(torch.logsumexp(log_p23[:, :, src], dim=-1))
+    return torch.stack(parts, dim=-1)
+
+
+def compute_distill_batch_loss(
+    student: TopoCrfModel,
+    distill_batch: dict[str, Tensor],
+    *,
+    state18_weight: float = 1.0,
+    cls8_weight: float = 0.25,
+    loc10_weight: float = 0.5,
+    memassoc4_weight: float = 0.25,
+) -> tuple[Tensor, dict[str, float]]:
+    """Exact fp32 1D/shallow-MSA distillation loss over 18-state marginals, cls8, LOC10, and MemAssoc4."""
+    features = distill_batch["features"]
+    lengths = distill_batch["lengths"]
+    lineage_tax6 = distill_batch["lineage_tax6"]
+    q_s18 = distill_batch["soft_state18"]
+    q_cls8 = distill_batch["soft_cls8"]
+    q_loc10 = distill_batch["soft_loc10"]
+    q_mem4 = distill_batch["soft_memassoc4"]
+
+    emissions, _, _, loc_out = student.forward_trunk_and_heads(
+        features, lengths, lineage_tax6, compute_aux=False
+    )
+
+    dev = emissions.device
+    with torch.amp.autocast(device_type=dev.type, enabled=False):
+        emit32 = emissions.to(torch.float32)
+        t_max = emit32.shape[1]
+        valid_mask = make_valid_mask(lengths.to(dev), t_max)
+        valid_f = valid_mask.to(torch.float32)
+
+        log_p23 = F.log_softmax(emit32, dim=-1)
+        log_p18 = _collapse_log_probs_latent23_to_state18(log_p23)  # [B, T, 18]
+
+        # 1. Per-residue 18-state soft CE (preserving *_CS spikes!)
+        tok_ce = -(q_s18.to(dev, dtype=torch.float32) * log_p18).sum(dim=-1) * valid_f
+        row_ce = tok_ce.sum(dim=1) / valid_f.sum(dim=1).clamp_min(1.0)
+        loss_s18 = row_ce.mean()
+
+        # 2. Sequence-level cls8 soft CE from differentiable state18 log-evidence
+        neg_fill = -1.0e9
+        masked_lp18 = log_p18.masked_fill(~valid_mask.unsqueeze(-1), neg_fill)
+        beta_ev = torch.logsumexp(
+            masked_lp18[:, :, [int(State18.BETA_OMP_IN_TO_OUT), int(State18.BETA_OMP_OUT_TO_IN)]],
+            dim=(1, 2),
+        )
+        alpha_ev = torch.logsumexp(
+            masked_lp18[:, :, [int(State18.ALPHA_TM_IN_TO_OUT), int(State18.ALPHA_TM_OUT_TO_IN)]],
+            dim=(1, 2),
+        )
+        sp_ev = log_p18[:, 0, int(State18.SEC_SPI_BODY)]
+        lipo_ev = log_p18[:, 0, int(State18.SEC_SPII_BODY)]
+        tat_ev = log_p18[:, 0, int(State18.TAT_BODY)]
+        mtp_ev = log_p18[:, 0, int(State18.MTP_BODY)]
+        ctp_ev = log_p18[:, 0, int(State18.CTP_BODY)]
+        glob_ev = torch.logsumexp(
+            log_p18[:, 0, [int(State18.INSIDE), int(State18.OUTSIDE), int(State18.OMP_PERIPLASM), int(State18.OMP_OUTSIDE)]],
+            dim=-1,
+        )
+        cls8_logits = torch.stack(
+            [glob_ev, sp_ev, lipo_ev, tat_ev, mtp_ev, ctp_ev, alpha_ev, beta_ev], dim=-1
+        )
+        log_p_cls8 = F.log_softmax(cls8_logits, dim=-1)
+        loss_cls8 = -(q_cls8.to(dev, dtype=torch.float32) * log_p_cls8).sum(dim=-1).mean()
+
+        total = state18_weight * loss_s18 + cls8_weight * loss_cls8
+        loc_val = 0.0
+        mem_val = 0.0
+        if loc_out is not None:
+            tax_lut = torch.tensor(LOC10_TAX_MASK, dtype=torch.float32, device=dev)
+            valid_tax = tax_lut.index_select(0, lineage_tax6.to(dev, dtype=torch.long))
+            loc_bce = F.binary_cross_entropy_with_logits(
+                loc_out.loc10_logits.to(torch.float32),
+                q_loc10.to(dev, dtype=torch.float32),
+                reduction="none",
+            )
+            loss_loc = (loc_bce * valid_tax).sum() / valid_tax.sum().clamp_min(1.0)
+            loss_mem = F.binary_cross_entropy_with_logits(
+                loc_out.mem_assoc4_logits.to(torch.float32),
+                q_mem4.to(dev, dtype=torch.float32),
+            )
+            total = total + loc10_weight * loss_loc + memassoc4_weight * loss_mem
+            loc_val = float(loss_loc.item())
+            mem_val = float(loss_mem.item())
+
+        return total, {
+            "loss_total": float(total.item()),
+            "loss_state18": float(loss_s18.item()),
+            "loss_cls8": float(loss_cls8.item()),
+            "loss_loc10": loc_val,
+            "loss_memassoc4": mem_val,
+        }
+
+
+def train_distilled_student_fold(
+    teacher_ckpt_path: Path,
+    distill_npz_path: Path,
+    out_dir: Path,
+    *,
+    fold_idx: int,
+    epochs: int = 5,
+    lr: float = 5.0e-4,
+    lr_min: float = 2.0e-5,
+    batch_size: int = 16,
+    p_shallow_msa: float = 0.5,
+    seed: int = 42,
+    threads: int = 6,
+) -> dict[str, Any]:
+    """Fine-tunes student_f strictly on Fold-f-excluded 1D/shallow-MSA teacher soft targets."""
+    torch.set_num_threads(threads)
+    seed_everything(seed + 31 * fold_idx)
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    cache = DistillTargetCache.load(Path(distill_npz_path))
+    if cache.fold_idx != fold_idx:
+        raise ValueError(
+            f"Leakage guard: distill cache fold_idx={cache.fold_idx} != student fold_idx={fold_idx}"
+        )
+
+    student, raw_ckpt = load_checkpoint(Path(teacher_ckpt_path))
+    cfg_raw = raw_ckpt.get("config", {})
+    ckpt_fold = int(cfg_raw.get("val_fold", fold_idx)) if isinstance(cfg_raw, dict) else fold_idx
+    if ckpt_fold != fold_idx:
+        raise ValueError(
+            f"Leakage guard: teacher/init checkpoint fold={ckpt_fold} != student fold_idx={fold_idx}"
+        )
+    feature_cfg = infer_feature_config_from_checkpoint(raw_ckpt)
+
+    t0 = time.perf_counter()
+    dummy_cfg = TrainConfig(
+        arch=student.arch,
+        val_fold=fold_idx,
+        max_epochs=epochs,
+        lr=lr,
+        lr_min=lr_min,
+        seed=seed,
+        threads=threads,
+        feature_config=feature_cfg,
+        use_latent_cs_crf=student.use_latent_cs_crf,
+        use_multiscale_stem=student.use_multiscale_stem,
+        use_tax_crf_bias=student.use_tax_crf_bias,
+        use_loc10_head=student.use_loc10_head,
+        bigru_hidden=student.bigru_hidden,
+        loc_head_bottleneck=max(1, student.loc_head_bottleneck),
+        min_tm_duration_aa=student.min_tm_duration_aa,
+    )
+    optimizer = build_optimizer(student, dummy_cfg)
+    n_prot = cache.num_proteins
+    steps_per_epoch = max(1, math.ceil(n_prot / max(1, batch_size)))
+    total_steps = steps_per_epoch * epochs
+    warmup_steps = max(1, steps_per_epoch // 2)
+    step = 0
+    history: list[dict[str, Any]] = []
+
+    student.train()
+    for ep in range(epochs):
+        rng = np.random.default_rng(seed + 1009 * (ep + 1) + 97 * fold_idx)
+        perm = rng.permutation(n_prot).tolist()
+        ep_loss = 0.0
+        n_b = 0
+        for start in range(0, n_prot, batch_size):
+            batch_idx = perm[start : start + batch_size]
+            cur_lr = compute_step_lr(step, total_steps, warmup_steps, lr, lr_min)
+            for grp in optimizer.param_groups:
+                grp["lr"] = cur_lr
+            d_batch = build_student_1d_or_shallow_msa_batch(
+                cache,
+                batch_idx,
+                feature_cfg=feature_cfg,
+                p_shallow_msa=p_shallow_msa,
+                rng=rng,
+            )
+            optimizer.zero_grad(set_to_none=True)
+            loss, stats = compute_distill_batch_loss(student, d_batch)
+            if not bool(torch.isfinite(loss).item()):
+                raise RuntimeError(f"Non-finite distillation loss at fold={fold_idx} ep={ep} step={step}")
+            loss.backward()  # type: ignore[no-untyped-call]
+            torch.nn.utils.clip_grad_norm_(student.parameters(), 1.0)
+            optimizer.step()
+            ep_loss += stats["loss_total"]
+            n_b += 1
+            step += 1
+        history.append({"epoch": ep + 1, "mean_distill_loss": ep_loss / max(1, n_b), "batches": n_b})
+
+    student.eval()
+    payload: CheckpointPayload = {
+        "arch": student.arch.value,
+        "in_channels": student.in_channels,
+        "feature_config": feature_cfg.to_dict(),
+        "dilations": list(student.dilations) if student.dilations else None,
+        "use_latent_cs_crf": student.use_latent_cs_crf,
+        "use_multiscale_stem": student.use_multiscale_stem,
+        "use_tax_crf_bias": student.use_tax_crf_bias,
+        "use_loc10_head": student.use_loc10_head,
+        "bigru_hidden": student.bigru_hidden,
+        "loc_head_bottleneck": student.loc_head_bottleneck,
+        "use_state18_decode": True,
+        "use_aux_cleavage_head": student.use_aux_cleavage_head,
+        "use_lupi_aux_heads": student.use_lupi_aux_heads,
+        "min_tm_duration_aa": student.min_tm_duration_aa,
+        "dropout": float(raw_ckpt.get("dropout", 0.1)),
+        "grammar": student.crf.grammar.to_manifest_dict(),
+        "model_state_dict": student.state_dict(),
+        "best_epoch": epochs,
+        "best_val_mean_macro_mcc": float(raw_ckpt.get("best_val_mean_macro_mcc", 0.0)),
+        "num_params": count_parameters(student),
+        "compute_budget": compute_model_flops_and_budget(student, seq_len=400).to_dict(),
+        "ema_decay": 0.0,
+        "ema_steps": 0,
+        "config": dummy_cfg.to_dict(),
+    }
+    ckpt_out = out_dir / "best.pt"
+    atomic_save_checkpoint(ckpt_out, payload)
+    summary: dict[str, Any] = {
+        "fold_idx": fold_idx,
+        "teacher_checkpoint": str(teacher_ckpt_path),
+        "distill_npz": str(distill_npz_path),
+        "student_checkpoint": str(ckpt_out),
+        "num_distill_proteins": n_prot,
+        "epochs": epochs,
+        "total_wall_secs": time.perf_counter() - t0,
+        "history": history,
+    }
+    atomic_write_json(out_dir / "distill_log.json", summary)
+    return summary
+
+
+def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Leak-free per-fold OOF Phase D.5 distillation (teacher_f -> student_f, 1D/shallow-MSA)."
+    )
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_gen = sub.add_parser("generate-targets", help="Generate leak-free per-fold OOF soft targets")
+    p_gen.add_argument("--teacher-ckpt", type=Path, required=True)
+    p_gen.add_argument("--labeled-shards-dir", type=Path, required=True, help="PVTSHD04 dir for Fold-f exclusion")
+    p_gen.add_argument("--unlabelled-shards-dir", type=Path, required=True)
+    p_gen.add_argument("--out-npz", type=Path, required=True)
+    p_gen.add_argument("--fold", type=int, required=True)
+    p_gen.add_argument("--crf-temperature", type=float, default=1.0)
+    p_gen.add_argument("--max-proteins", type=int, default=None)
+    p_gen.add_argument("--threads", type=int, default=6)
+    p_gen.add_argument("--skip-sha256", action="store_true")
+
+    p_trn = sub.add_parser("train-student", help="Distill teacher_f soft targets into 1D/shallow-MSA student_f")
+    p_trn.add_argument("--teacher-ckpt", type=Path, required=True)
+    p_trn.add_argument("--distill-npz", type=Path, required=True)
+    p_trn.add_argument("--out-dir", type=Path, required=True)
+    p_trn.add_argument("--fold", type=int, required=True)
+    p_trn.add_argument("--epochs", type=int, default=5)
+    p_trn.add_argument("--lr", type=float, default=5.0e-4)
+    p_trn.add_argument("--batch-size", type=int, default=16)
+    p_trn.add_argument("--p-shallow-msa", type=float, default=0.5)
+    p_trn.add_argument("--seed", type=int, default=42)
+    p_trn.add_argument("--threads", type=int, default=6)
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> None:
+    args = _parse_args(argv)
+    if args.cmd == "generate-targets":
+        with TopoShardCorpus(args.labeled_shards_dir, verify_sha256=not args.skip_sha256) as lab:
+            _, val_refs_f = lab.split_train_val(val_fold=args.fold, recompute_transitive_folds=True)
+            val_seqs_f = [lab.slice_protein_views(r)[0].copy() for r in val_refs_f]
+            excl = FoldExclusionFilter.from_refs_and_sequences(
+                args.fold, val_refs_f, val_seqs_f
+            )
+        _, receipt = generate_fold_oof_teacher_targets(
+            teacher_ckpt_path=args.teacher_ckpt,
+            unlabelled_shards_dir=args.unlabelled_shards_dir,
+            out_npz_path=args.out_npz,
+            fold_idx=args.fold,
+            exclusion_filter=excl,
+            crf_temperature=args.crf_temperature,
+            max_proteins=args.max_proteins,
+            threads=args.threads,
+            verify_sha256=not args.skip_sha256,
+        )
+        print(json.dumps(receipt, indent=2), flush=True)
+    else:
+        with contextlib.nullcontext():
+            summary = train_distilled_student_fold(
+                teacher_ckpt_path=args.teacher_ckpt,
+                distill_npz_path=args.distill_npz,
+                out_dir=args.out_dir,
+                fold_idx=args.fold,
+                epochs=args.epochs,
+                lr=args.lr,
+                batch_size=args.batch_size,
+                p_shallow_msa=args.p_shallow_msa,
+                seed=args.seed,
+                threads=args.threads,
+            )
+        print(json.dumps(summary, indent=2), flush=True)
+
+
+if __name__ == "__main__":
+    main()

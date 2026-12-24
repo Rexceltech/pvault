@@ -49,6 +49,7 @@ from topo_train.constants import (
     PresenceFlags,
     SlabSourceKind,
     TopoProteinClass,
+    V5SupervisionFlags,
     neff_to_confidence,
 )
 from topo_train.crf import CrfGrammar
@@ -126,6 +127,21 @@ def _write_synthetic_shard_dir(
         rec["slab_source"] = int(SlabSourceKind.NONE)
         rec["cluster_source"] = int(ClusterSourceKind.UNIREF30)
         rec["lineage_tax6"] = int(spec.get("lineage_tax6", 0))
+        rec["loc10_mask"] = int(spec.get("loc10_mask", 0))
+        rec["mem_assoc4_mask"] = int(spec.get("mem_assoc4_mask", 0))
+        if "v5_supervision_flags" in spec:
+            rec["v5_supervision_flags"] = int(spec["v5_supervision_flags"])
+        elif format_version >= 4:
+            v5_flags = int(V5SupervisionFlags.HAS_TOPOLOGY_CRF_LABEL)
+            if int(rec["loc10_mask"]) != 0:
+                v5_flags |= int(V5SupervisionFlags.HAS_LOC10_LABEL)
+            if int(rec["mem_assoc4_mask"]) != 0:
+                v5_flags |= int(V5SupervisionFlags.HAS_MEM_ASSOC4_LABEL)
+            rec["v5_supervision_flags"] = v5_flags
+        else:
+            rec["v5_supervision_flags"] = 0
+        if "reserved_v4" in spec:
+            rec["reserved_v4"] = np.asarray(spec["reserved_v4"], dtype=np.uint8)
 
         aa_custom = spec.get("aa_u8")
         if aa_custom is not None:

@@ -15,12 +15,17 @@ from .constants import (
     ALPHA_LOOP_MASK,
     ALPHA_TM_MASK,
     BETA_OMP_MASK,
+    LOC10_TAX_MASK,
     OMP_LOOP_MASK,
+    PVTOPO_NUM_LOC_CLASSES,
+    PVTOPO_NUM_MEM_ASSOC,
     SORTING_CLASS_TO_STATE_AND_FLAG,
     SORTING_STATE_TO_CLASS,
     CrfState,
     LabelSourceTier,
+    MembraneAssociationKind,
     PresenceFlags,
+    SubcellularCompartment,
     TopoProteinClass,
 )
 from .crf import CrfGrammar
@@ -560,4 +565,198 @@ def evaluate_stratified(
         "swissprot_curated": evaluate_predictions(curated_samples, grammar),
         "gold_and_non_rule": evaluate_predictions(gold_and_non_rule_samples, grammar),
         "long_chain_ge_1500": evaluate_predictions(long_samples, grammar),
+    }
+
+
+def compute_binary_auroc(
+    y_true: npt.NDArray[np.float64] | npt.NDArray[np.float32] | npt.NDArray[np.int64],
+    y_score: npt.NDArray[np.float64] | npt.NDArray[np.float32],
+) -> float:
+    """Exact rank-based Mann-Whitney U binary AUROC with tie averaging (0.0 if single class)."""
+    yt = np.asarray(y_true, dtype=np.float64) > 0.5
+    ys = np.asarray(y_score, dtype=np.float64)
+    n_pos = int(np.sum(yt))
+    n_neg = int(yt.size) - n_pos
+    if n_pos == 0 or n_neg == 0:
+        return 0.0
+    order = np.argsort(ys, kind="mergesort")
+    sorted_scores = ys[order]
+    sorted_true = yt[order]
+    n = int(yt.size)
+    ranks = np.empty(n, dtype=np.float64)
+    i = 0
+    while i < n:
+        j = i + 1
+        while j < n and sorted_scores[j] == sorted_scores[i]:
+            j += 1
+        avg_rank = 0.5 * (float(i + 1) + float(j))
+        ranks[i:j] = avg_rank
+        i = j
+    pos_rank_sum = float(np.sum(ranks[sorted_true]))
+    u_stat = pos_rank_sum - 0.5 * float(n_pos * (n_pos + 1))
+    return float(u_stat / float(n_pos * n_neg))
+
+
+def compute_binary_ece_15bin(
+    y_true: npt.NDArray[np.float64] | npt.NDArray[np.float32] | npt.NDArray[np.int64],
+    y_prob: npt.NDArray[np.float64] | npt.NDArray[np.float32],
+    *,
+    num_bins: int = 15,
+) -> float:
+    """Exact 15-bin equal-width binary Expected Calibration Error in [0, 1]."""
+    yt = (np.asarray(y_true, dtype=np.float64) > 0.5).astype(np.float64)
+    yp = np.clip(np.asarray(y_prob, dtype=np.float64), 0.0, 1.0)
+    n = int(yt.size)
+    if n == 0:
+        return 0.0
+    bin_idx = np.clip(np.floor(yp * float(num_bins)).astype(np.int64), 0, num_bins - 1)
+    ece = 0.0
+    for b in range(num_bins):
+        sel = bin_idx == b
+        cnt = int(np.sum(sel))
+        if cnt > 0:
+            ece += abs(float(np.sum(yt[sel])) - float(np.sum(yp[sel])))
+    return float(ece / float(n))
+
+
+class Loc10MetricsDict(TypedDict):
+    """Typed scientific evaluation summary for LOC10 + MemAssoc4 heads."""
+
+    n_loc10_proteins: int
+    n_memassoc4_proteins: int
+    loc10_macro_auroc: float
+    loc10_macro_mcc: float
+    loc10_jaccard: float
+    loc10_macro_ece_15bin: float
+    loc10_impossible_organelle_fpr: float
+    loc10_impossible_organelle_checked: int
+    loc10_per_compartment_auroc: dict[str, float]
+    loc10_per_compartment_mcc: dict[str, float]
+    loc10_per_compartment_ece: dict[str, float]
+    memassoc4_macro_f1: float
+    memassoc4_macro_auroc: float
+    memassoc4_macro_ece_15bin: float
+    memassoc4_per_class_f1: dict[str, float]
+
+
+def evaluate_loc10_memassoc(
+    loc10_probs: npt.NDArray[np.float32],
+    loc10_targets: npt.NDArray[np.float32],
+    loc10_mask: npt.NDArray[np.bool_],
+    lineage_tax6: npt.NDArray[np.int64],
+    mem4_probs: npt.NDArray[np.float32],
+    mem4_targets: npt.NDArray[np.float32],
+    mem4_mask: npt.NDArray[np.bool_],
+    *,
+    threshold: float = 0.5,
+) -> Loc10MetricsDict:
+    """Computes taxonomy-aware LOC10 + MemAssoc4 metrics (macro-AUROC, Jaccard, MCC, F1, ECE, impossible FPR)."""
+    tax_lut = np.asarray(LOC10_TAX_MASK, dtype=np.bool_)
+    loc_sel = np.asarray(loc10_mask, dtype=np.bool_)
+    mem_sel = np.asarray(mem4_mask, dtype=np.bool_)
+    tax_arr = np.asarray(lineage_tax6, dtype=np.int64)
+
+    per_auroc: dict[str, float] = {}
+    per_mcc: dict[str, float] = {}
+    per_ece: dict[str, float] = {}
+    aurocs: list[float] = []
+    mccs: list[float] = []
+    eces: list[float] = []
+
+    imp_checked = 0
+    imp_fp = 0
+    jaccards: list[float] = []
+
+    if bool(np.any(loc_sel)):
+        lp = np.asarray(loc10_probs[loc_sel], dtype=np.float64)
+        lt = np.asarray(loc10_targets[loc_sel], dtype=np.float64) > 0.5
+        tx = tax_arr[loc_sel]
+        valid_tax = tax_lut[tx]  # [M, 10]
+
+        for c in range(PVTOPO_NUM_LOC_CLASSES):
+            cname = SubcellularCompartment(c).display_name
+            unmasked = valid_tax[:, c]
+            masked = ~unmasked
+            if bool(np.any(masked)):
+                imp_checked += int(np.sum(masked))
+                imp_fp += int(np.sum(lp[masked, c] >= threshold))
+            if bool(np.any(unmasked)):
+                yt_c = lt[unmasked, c]
+                yp_c = lp[unmasked, c]
+                pred_c = yp_c >= threshold
+                tp = int(np.sum(yt_c & pred_c))
+                tn = int(np.sum((~yt_c) & (~pred_c)))
+                fp = int(np.sum((~yt_c) & pred_c))
+                fn = int(np.sum(yt_c & (~pred_c)))
+                mcc_c = compute_binary_mcc(tp, tn, fp, fn)
+                ece_c = compute_binary_ece_15bin(yt_c.astype(np.float64), yp_c)
+                per_mcc[cname] = mcc_c
+                per_ece[cname] = ece_c
+                mccs.append(mcc_c)
+                eces.append(ece_c)
+                if bool(np.any(yt_c)) and bool(np.any(~yt_c)):
+                    auroc_c = compute_binary_auroc(yt_c.astype(np.float64), yp_c)
+                    per_auroc[cname] = auroc_c
+                    aurocs.append(auroc_c)
+                else:
+                    per_auroc[cname] = 0.0
+            else:
+                per_auroc[cname] = 0.0
+                per_mcc[cname] = 0.0
+                per_ece[cname] = 0.0
+
+        pred_bin = (lp >= threshold) & valid_tax
+        true_bin = lt & valid_tax
+        for i in range(lp.shape[0]):
+            inter = int(np.sum(pred_bin[i] & true_bin[i]))
+            union = int(np.sum(pred_bin[i] | true_bin[i]))
+            jaccards.append(float(inter) / float(union) if union > 0 else 1.0)
+    else:
+        for c in range(PVTOPO_NUM_LOC_CLASSES):
+            cname = SubcellularCompartment(c).display_name
+            per_auroc[cname] = 0.0
+            per_mcc[cname] = 0.0
+            per_ece[cname] = 0.0
+
+    mem_per_f1: dict[str, float] = {}
+    mem_f1s: list[float] = []
+    mem_aurocs: list[float] = []
+    mem_eces: list[float] = []
+    if bool(np.any(mem_sel)):
+        mp = np.asarray(mem4_probs[mem_sel], dtype=np.float64)
+        mt = np.asarray(mem4_targets[mem_sel], dtype=np.float64) > 0.5
+        for m in range(PVTOPO_NUM_MEM_ASSOC):
+            mname = MembraneAssociationKind(m).display_name
+            yt_m = mt[:, m]
+            yp_m = mp[:, m]
+            pred_m = yp_m >= threshold
+            tp = int(np.sum(yt_m & pred_m))
+            _, _, f1_m = compute_f1(tp, int(np.sum(pred_m)), int(np.sum(yt_m)))
+            mem_per_f1[mname] = f1_m
+            mem_f1s.append(f1_m)
+            mem_eces.append(compute_binary_ece_15bin(yt_m.astype(np.float64), yp_m))
+            if bool(np.any(yt_m)) and bool(np.any(~yt_m)):
+                mem_aurocs.append(compute_binary_auroc(yt_m.astype(np.float64), yp_m))
+    else:
+        for m in range(PVTOPO_NUM_MEM_ASSOC):
+            mem_per_f1[MembraneAssociationKind(m).display_name] = 0.0
+
+    return {
+        "n_loc10_proteins": int(np.sum(loc_sel)),
+        "n_memassoc4_proteins": int(np.sum(mem_sel)),
+        "loc10_macro_auroc": float(np.mean(aurocs)) if aurocs else 0.0,
+        "loc10_macro_mcc": float(np.mean(mccs)) if mccs else 0.0,
+        "loc10_jaccard": float(np.mean(jaccards)) if jaccards else 0.0,
+        "loc10_macro_ece_15bin": float(np.mean(eces)) if eces else 0.0,
+        "loc10_impossible_organelle_fpr": (
+            float(imp_fp) / float(imp_checked) if imp_checked > 0 else 0.0
+        ),
+        "loc10_impossible_organelle_checked": imp_checked,
+        "loc10_per_compartment_auroc": per_auroc,
+        "loc10_per_compartment_mcc": per_mcc,
+        "loc10_per_compartment_ece": per_ece,
+        "memassoc4_macro_f1": float(np.mean(mem_f1s)) if mem_f1s else 0.0,
+        "memassoc4_macro_auroc": float(np.mean(mem_aurocs)) if mem_aurocs else 0.0,
+        "memassoc4_macro_ece_15bin": float(np.mean(mem_eces)) if mem_eces else 0.0,
+        "memassoc4_per_class_f1": mem_per_f1,
     }

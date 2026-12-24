@@ -24,6 +24,7 @@ from .constants import (
     ALL_SORTING_MASK,
     ALL_VALID_CRF_MASK,
     ALL_VALID_LATENT_CRF_MASK,
+    ALL_VALID_STATE18_MASK,
     ALPHA_LOOP_MASK,
     ALPHA_TM_MASK,
     ALPHA_WILDCARD_MASK,
@@ -34,11 +35,19 @@ from .constants import (
     LATENT23_BETA_OMP_MASK,
     LATENT23_OMP_LOOP_MASK,
     LATENT23_TO_CANON13,
+    LATENT23_TO_STATE18,
     LATENT_SORTING_FAMILIES,
+    LINEAGE_TAX6_CHANNELS,
     NUM_CRF_STATES,
     NUM_LATENT_CRF_STATES,
+    NUM_STATE18_STATES,
     OMP_LOOP_MASK,
     PVTOPO_MAX_MIN_TM_DURATION_AA,
+    STATE18_CS_INDICES,
+    STATE18_LEGAL_END_MASK,
+    STATE18_LEGAL_START_MASK,
+    STATE18_NEXT_STATE_MASKS,
+    STATE18_TO_CANON13,
     CrfState,
     LatentCrfState,
     PresenceFlags,
@@ -52,7 +61,8 @@ from .crf_native import (
 )
 
 _MASKED_SENTINEL = -1.0e30
-_SUPPORTED_CRF_STATE_COUNTS = (NUM_CRF_STATES, NUM_LATENT_CRF_STATES)
+_POSTERIOR_LOG_FLOOR = 1.0e-30
+_SUPPORTED_CRF_STATE_COUNTS = (NUM_CRF_STATES, NUM_STATE18_STATES, NUM_LATENT_CRF_STATES)
 
 
 class CrfGrammarDict(TypedDict):
@@ -95,7 +105,7 @@ class CrfGrammar:
     def __post_init__(self) -> None:
         if self.num_states not in _SUPPORTED_CRF_STATE_COUNTS:
             raise ValueError(
-                f"CrfGrammar expects {NUM_CRF_STATES} or {NUM_LATENT_CRF_STATES} states, "
+                f"CrfGrammar expects {NUM_CRF_STATES}, {NUM_STATE18_STATES}, or {NUM_LATENT_CRF_STATES} states, "
                 f"got {self.num_states}"
             )
         all_valid = self.all_valid_mask
@@ -116,8 +126,16 @@ class CrfGrammar:
         return self.num_states == NUM_LATENT_CRF_STATES
 
     @property
+    def is_state18(self) -> bool:
+        return self.num_states == NUM_STATE18_STATES
+
+    @property
     def all_valid_mask(self) -> int:
-        return ALL_VALID_LATENT_CRF_MASK if self.num_states == NUM_LATENT_CRF_STATES else ALL_VALID_CRF_MASK
+        if self.num_states == NUM_LATENT_CRF_STATES:
+            return ALL_VALID_LATENT_CRF_MASK
+        if self.num_states == NUM_STATE18_STATES:
+            return ALL_VALID_STATE18_MASK
+        return ALL_VALID_CRF_MASK
 
     @property
     def alpha_tm_in_to_out_idx(self) -> int:
@@ -208,6 +226,36 @@ class CrfGrammar:
                 2056,
                 4100,
             ),
+        )
+
+    @classmethod
+    def state18(cls) -> CrfGrammar:
+        """Gauge-invariant 18-state semi-Markov decode grammar preserving *_CS spikes (INV-TOPO-V5-STATE18-CS-DECODE-4)."""
+        return cls(
+            num_states=NUM_STATE18_STATES,
+            state_names=(
+                "Inside",
+                "Outside",
+                "OmpPeriplasm",
+                "OmpOutside",
+                "SecSpiBody",
+                "SecSpiiBody",
+                "TatBody",
+                "MtpBody",
+                "CtpBody",
+                "AlphaTmInToOut",
+                "AlphaTmOutToIn",
+                "BetaOmpInToOut",
+                "BetaOmpOutToIn",
+                "SecSpiCs",
+                "SecSpiiCs",
+                "TatCs",
+                "MtpCs",
+                "CtpCs",
+            ),
+            legal_start_mask=STATE18_LEGAL_START_MASK,
+            legal_end_mask=STATE18_LEGAL_END_MASK,
+            next_state_masks=STATE18_NEXT_STATE_MASKS,
         )
 
     @classmethod
@@ -377,14 +425,51 @@ class CrfGrammar:
 
 
 def collapse_path_to_canon13(path: Sequence[int], grammar: CrfGrammar) -> list[int]:
-    """Maps a 13-state or 23-state decoded path surjectively onto canonical 13-state CrfState indices."""
+    """Maps a 13-, 18-, or 23-state decoded path surjectively onto canonical 13-state CrfState indices."""
+    if grammar.is_latent23:
+        return [LATENT23_TO_CANON13[int(s)] for s in path]
+    if grammar.is_state18:
+        return [STATE18_TO_CANON13[int(s)] for s in path]
+    return [int(s) for s in path]
+
+
+def collapse_marginals_to_state18(post: Tensor, grammar: CrfGrammar) -> Tensor:
+    """Collapses [B, T, 23] latent posteriors onto gauge-invariant [B, T, 18] (*_CS-preserving) posteriors."""
+    if grammar.is_state18:
+        return post
     if not grammar.is_latent23:
-        return [int(s) for s in path]
-    return [LATENT23_TO_CANON13[int(s)] for s in path]
+        raise ValueError(
+            f"collapse_marginals_to_state18 requires 23-state latent or 18-state grammar, got {grammar.num_states}"
+        )
+    idx = torch.tensor(LATENT23_TO_STATE18, dtype=torch.long, device=post.device)
+    out = torch.zeros(
+        (post.shape[0], post.shape[1], NUM_STATE18_STATES),
+        dtype=post.dtype,
+        device=post.device,
+    )
+    out.index_add_(2, idx, post)
+    return out
+
+
+def collapse_state18_marginals_to_canon13(post18: Tensor) -> tuple[Tensor, Tensor]:
+    """Re-collapses [B, T, 18] posteriors onto canonical [B, T, 13] + separate [B, T, 5] *_CS posteriors."""
+    idx = torch.tensor(STATE18_TO_CANON13, dtype=torch.long, device=post18.device)
+    c13 = torch.zeros(
+        (post18.shape[0], post18.shape[1], NUM_CRF_STATES),
+        dtype=post18.dtype,
+        device=post18.device,
+    )
+    c13.index_add_(2, idx, post18)
+    cs_idx = torch.tensor(STATE18_CS_INDICES, dtype=torch.long, device=post18.device)
+    cs5 = post18.index_select(2, cs_idx).contiguous()
+    return c13, cs5
 
 
 def collapse_marginals_to_canon13(post: Tensor, grammar: CrfGrammar) -> Tensor:
     """Collapses [B, T, S] marginal posteriors onto canonical [B, T, 13] simplex posteriors."""
+    if grammar.is_state18:
+        c13, _ = collapse_state18_marginals_to_canon13(post)
+        return c13
     if not grammar.is_latent23:
         return post
     idx = torch.tensor(LATENT23_TO_CANON13, dtype=torch.long, device=post.device)
@@ -395,6 +480,32 @@ def collapse_marginals_to_canon13(post: Tensor, grammar: CrfGrammar) -> Tensor:
     )
     out.index_add_(2, idx, post)
     return out
+
+
+@torch.no_grad()
+def posterior_viterbi_decode_state18(
+    post18: Tensor,
+    lengths: Tensor,
+    *,
+    min_tm_duration_aa: int = 1,
+) -> tuple[list[list[int]], list[list[int]]]:
+    """Gauge-invariant 18-state semi-Markov Posterior-Viterbi returning (canon13_paths, state18_paths)."""
+    grammar18 = CrfGrammar.state18()
+    dev = post18.device
+    log_post = torch.log(post18.to(torch.float32).clamp_min(_POSTERIOR_LOG_FLOOR))
+    zeros_s = torch.zeros((NUM_STATE18_STATES,), dtype=torch.float32, device=dev)
+    zeros_ss = torch.zeros((NUM_STATE18_STATES, NUM_STATE18_STATES), dtype=torch.float32, device=dev)
+    paths18 = crf_viterbi_from_potentials(
+        log_post,
+        zeros_s,
+        zeros_s,
+        zeros_ss,
+        lengths,
+        grammar18,
+        min_tm_duration_aa=min_tm_duration_aa,
+    )
+    paths13 = [[STATE18_TO_CANON13[s] for s in p] for p in paths18]
+    return paths13, paths18
 
 
 _CANON13_NON_SORTING_TO_LATENT23: tuple[tuple[int, int], ...] = (
@@ -1229,6 +1340,22 @@ def _require_positive_temperature(temperature: float) -> float:
     return t_val
 
 
+def _apply_start_bias_t0(
+    emit_t: Tensor,
+    start_bias: Tensor | None,
+) -> Tensor:
+    """Applies O(1) per-sequence start potential bias [B, S] strictly at t=0 (never t>=1)."""
+    if start_bias is None:
+        return emit_t
+    if start_bias.ndim != 2 or start_bias.shape[0] != emit_t.shape[1] or start_bias.shape[1] != emit_t.shape[2]:
+        raise ValueError(
+            f"start_bias shape {tuple(start_bias.shape)} != expected ({emit_t.shape[1]}, {emit_t.shape[2]})"
+        )
+    out = emit_t.clone()
+    out[0] = out[0] + start_bias.to(device=emit_t.device, dtype=emit_t.dtype)
+    return out
+
+
 @torch.no_grad()
 def crf_viterbi_from_potentials(
     emissions: Tensor,
@@ -1239,11 +1366,14 @@ def crf_viterbi_from_potentials(
     grammar: CrfGrammar,
     *,
     min_tm_duration_aa: int = 1,
+    start_bias: Tensor | None = None,
 ) -> list[list[int]]:
     """Exact fp32 legal-path Viterbi decoding from explicit potential tensors."""
     d_min = validate_min_tm_duration_aa(min_tm_duration_aa)
     with torch.amp.autocast(device_type=emissions.device.type, enabled=False):
-        emit_t = emissions.to(torch.float32).transpose(0, 1).contiguous()
+        emit_t = _apply_start_bias_t0(
+            emissions.to(torch.float32).transpose(0, 1).contiguous(), start_bias
+        )
         t_max = emit_t.shape[0]
         if t_max == 0:
             raise ValueError("CRF cannot Viterbi-decode 0-length sequences")
@@ -1315,13 +1445,16 @@ def crf_marginals_from_potentials(
     *,
     temperature: float = 1.0,
     min_tm_duration_aa: int = 1,
+    start_bias: Tensor | None = None,
 ) -> tuple[Tensor, Tensor]:
     """Exact fp32 Forward-Backward collapsed base marginals [B, T, S] and log Z(x) [B] at temperature T."""
     t_val = _require_positive_temperature(temperature)
     d_min = validate_min_tm_duration_aa(min_tm_duration_aa)
     inv_t = 1.0 / t_val
     with torch.amp.autocast(device_type=emissions.device.type, enabled=False):
-        emit_t = emissions.to(torch.float32).transpose(0, 1).contiguous()
+        emit_t = _apply_start_bias_t0(
+            emissions.to(torch.float32).transpose(0, 1).contiguous(), start_bias
+        )
         t_max = emit_t.shape[0]
         if t_max == 0:
             raise ValueError("CRF cannot compute marginals on 0-length sequences")
@@ -1388,6 +1521,7 @@ def crf_class_log_partitions_from_potentials(
     *,
     temperature: float = 1.0,
     min_tm_duration_aa: int = 1,
+    start_bias: Tensor | None = None,
 ) -> tuple[Tensor, Tensor]:
     """Computes exact constrained forward log-partitions [B, 8] and validity mask [B, 8]."""
     if not grammar.is_canonical_subgraph():
@@ -1398,7 +1532,9 @@ def crf_class_log_partitions_from_potentials(
     d_min = validate_min_tm_duration_aa(min_tm_duration_aa)
     inv_t = 1.0 / t_val
     with torch.amp.autocast(device_type=emissions.device.type, enabled=False):
-        emit_t = emissions.to(torch.float32).transpose(0, 1).contiguous()
+        emit_t = _apply_start_bias_t0(
+            emissions.to(torch.float32).transpose(0, 1).contiguous(), start_bias
+        )
         t_max, batch_size, _ = emit_t.shape
         if t_max == 0:
             raise ValueError("CRF cannot compute class partitions on 0-length sequences")
@@ -1458,6 +1594,7 @@ def crf_class_posteriors_from_potentials(
     *,
     temperature: float = 1.0,
     min_tm_duration_aa: int = 1,
+    start_bias: Tensor | None = None,
 ) -> Tensor:
     """Computes exact sequence-level class posteriors P(class | x) [B, 8] via partition ratios."""
     class_log_z, class_valid = crf_class_log_partitions_from_potentials(
@@ -1469,6 +1606,7 @@ def crf_class_posteriors_from_potentials(
         grammar,
         temperature=temperature,
         min_tm_duration_aa=min_tm_duration_aa,
+        start_bias=start_bias,
     )
     if not bool(class_valid.any(dim=1).all().item()):
         raise ValueError("No legal CRF path exists during class posterior computation")
@@ -1600,17 +1738,31 @@ class PartialLabelCrf(nn.Module):
     end_allowed_exp: Tensor
     trans_allowed_exp: Tensor
 
-    def __init__(self, grammar: CrfGrammar, *, min_tm_duration_aa: int = 1) -> None:
+    def __init__(
+        self,
+        grammar: CrfGrammar,
+        *,
+        min_tm_duration_aa: int = 1,
+        use_tax_crf_bias: bool = False,
+    ) -> None:
         super().__init__()
         self.grammar = grammar
         self.num_states = grammar.num_states
         self.min_tm_duration_aa = validate_min_tm_duration_aa(min_tm_duration_aa)
+        self.use_tax_crf_bias = bool(use_tax_crf_bias)
 
         self.start_scores = nn.Parameter(torch.zeros(self.num_states, dtype=torch.float32))
         self.end_scores = nn.Parameter(torch.zeros(self.num_states, dtype=torch.float32))
         self.transitions = nn.Parameter(
             torch.zeros(self.num_states, self.num_states, dtype=torch.float32)
         )
+        # O(1) learned 6 x S LineageTax6 prior added strictly to CRF start potentials (INV-TOPO-V5-PROFILE-AND-MOTIF-FEATS-3).
+        if self.use_tax_crf_bias:
+            self.tax_crf_bias: nn.Parameter | None = nn.Parameter(
+                torch.zeros(LINEAGE_TAX6_CHANNELS, self.num_states, dtype=torch.float32)
+            )
+        else:
+            self.tax_crf_bias = None
 
         self.register_buffer("start_allowed", grammar.start_allowed_bool())
         self.register_buffer("end_allowed", grammar.end_allowed_bool())
@@ -1626,6 +1778,26 @@ class PartialLabelCrf(nn.Module):
             for s in range(self.num_states):
                 if bool(self.trans_allowed[s, s]):
                     self.transitions[s, s] = 1.0
+
+    def resolve_start_bias(
+        self,
+        batch_size: int,
+        device: torch.device,
+        lineage_tax6: Tensor | None,
+    ) -> Tensor | None:
+        """Resolves O(1) per-sequence start potential offset [B, S] masked strictly to legal starts."""
+        if self.tax_crf_bias is None:
+            return None
+        if lineage_tax6 is None:
+            tax_idx = torch.zeros((batch_size,), dtype=torch.long, device=device)
+        else:
+            tax_idx = lineage_tax6.to(device=device, dtype=torch.long)
+            if tax_idx.ndim != 1 or tax_idx.shape[0] != batch_size:
+                raise ValueError(
+                    f"lineage_tax6 shape {tuple(tax_idx.shape)} != expected ({batch_size},)"
+                )
+        raw_bias = self.tax_crf_bias.to(device=device, dtype=torch.float32).index_select(0, tax_idx)
+        return torch.where(self.start_allowed.to(device).unsqueeze(0), raw_bias, torch.zeros_like(raw_bias))
 
     def _expand_potentials(
         self,
@@ -1669,10 +1841,18 @@ class PartialLabelCrf(nn.Module):
         )
         return cast(Tensor, out)
 
-    def log_partition(self, emissions: Tensor, lengths: Tensor) -> Tensor:
+    def log_partition(
+        self,
+        emissions: Tensor,
+        lengths: Tensor,
+        *,
+        lineage_tax6: Tensor | None = None,
+    ) -> Tensor:
         """Exact unconstrained log Z(x) in fp32 for emissions [B, T, S]."""
         with torch.amp.autocast(device_type=emissions.device.type, enabled=False):
             emit_t = emissions.to(torch.float32).transpose(0, 1).contiguous()
+            bias = self.resolve_start_bias(emit_t.shape[1], emit_t.device, lineage_tax6)
+            emit_t = _apply_start_bias_t0(emit_t, bias)
             allowed_t = torch.ones_like(emit_t, dtype=torch.bool)
             return self._run_partition(emit_t, lengths, allowed_t)
 
@@ -1681,10 +1861,14 @@ class PartialLabelCrf(nn.Module):
         emissions: Tensor,
         label_masks: Tensor,
         lengths: Tensor,
+        *,
+        lineage_tax6: Tensor | None = None,
     ) -> Tensor:
         """Exact constrained partial-label log Z_allowed(x, M) in fp32."""
         with torch.amp.autocast(device_type=emissions.device.type, enabled=False):
             emit_t = emissions.to(torch.float32).transpose(0, 1).contiguous()
+            bias = self.resolve_start_bias(emit_t.shape[1], emit_t.device, lineage_tax6)
+            emit_t = _apply_start_bias_t0(emit_t, bias)
             allowed_t = unpack_label_mask_u16(label_masks, self.num_states).transpose(0, 1).contiguous()
             return self._run_partition(emit_t, lengths, allowed_t)
 
@@ -1693,17 +1877,21 @@ class PartialLabelCrf(nn.Module):
         emissions: Tensor,
         label_masks: Tensor,
         lengths: Tensor,
+        *,
+        lineage_tax6: Tensor | None = None,
     ) -> Tensor:
         """Computes exact per-sequence partial-label NLL = log Z(x) - log Z_allowed(x, M) in fp32."""
         with torch.amp.autocast(device_type=emissions.device.type, enabled=False):
             emit_t = emissions.to(torch.float32).transpose(0, 1).contiguous()
             t_max, batch_size, num_states = emit_t.shape
+            bias = self.resolve_start_bias(batch_size, emit_t.device, lineage_tax6)
+            emit_eff = _apply_start_bias_t0(emit_t, bias)
             allowed_constrained_t = (
                 unpack_label_mask_u16(label_masks, num_states).transpose(0, 1).contiguous()
             )
             ones_t = torch.ones((t_max, batch_size, num_states), dtype=torch.bool, device=emit_t.device)
 
-            emit_both = torch.cat([emit_t, emit_t], dim=1)
+            emit_both = torch.cat([emit_eff, emit_eff], dim=1)
             allowed_both = torch.cat([ones_t, allowed_constrained_t], dim=1)
             lengths_both = torch.cat([lengths, lengths], dim=0)
 
@@ -1718,6 +1906,7 @@ class PartialLabelCrf(nn.Module):
         lengths: Tensor,
         *,
         temperature: float = 1.0,
+        lineage_tax6: Tensor | None = None,
     ) -> Tensor:
         """Exact forward-only partial-label NLL = log Z_T(x) - log Z_{T,allowed}(x, M) in fp32."""
         t_val = _require_positive_temperature(temperature)
@@ -1729,12 +1918,14 @@ class PartialLabelCrf(nn.Module):
                 raise ValueError("CRF cannot evaluate 0-length sequences")
             if int(lengths.min().item()) <= 0 or int(lengths.max().item()) > t_max:
                 raise ValueError(f"Invalid CRF sequence lengths for T={t_max}")
+            bias = self.resolve_start_bias(batch_size, emit_t.device, lineage_tax6)
+            emit_eff = _apply_start_bias_t0(emit_t, bias)
 
             allowed_constrained_t = (
                 unpack_label_mask_u16(label_masks, num_states).transpose(0, 1).contiguous()
             )
             ones_t = torch.ones((t_max, batch_size, num_states), dtype=torch.bool, device=emit_t.device)
-            emit_both = torch.cat([emit_t, emit_t], dim=1)
+            emit_both = torch.cat([emit_eff, emit_eff], dim=1)
             allowed_both = torch.cat([ones_t, allowed_constrained_t], dim=1)
             lengths_both = torch.cat([lengths, lengths], dim=0)
             emit_exp, start_exp, end_exp, trans_exp, allowed_exp = self._expand_potentials(
@@ -1781,6 +1972,7 @@ class PartialLabelCrf(nn.Module):
         lengths: Tensor,
         *,
         temperature: float = 1.0,
+        lineage_tax6: Tensor | None = None,
     ) -> tuple[Tensor, Tensor]:
         """Exact fp32 Forward-Backward collapsed base marginals [B, T, S] and log Z_T(x) [B]."""
         t_val = _require_positive_temperature(temperature)
@@ -1792,9 +1984,11 @@ class PartialLabelCrf(nn.Module):
                 raise ValueError("CRF cannot compute marginals on 0-length sequences")
             if int(lengths.min().item()) <= 0 or int(lengths.max().item()) > t_max:
                 raise ValueError(f"Invalid CRF sequence lengths for T={t_max}")
-            ones_t = torch.ones_like(emit_t, dtype=torch.bool)
+            bias = self.resolve_start_bias(emit_t.shape[1], emit_t.device, lineage_tax6)
+            emit_eff = _apply_start_bias_t0(emit_t, bias)
+            ones_t = torch.ones_like(emit_eff, dtype=torch.bool)
             emit_exp, start_exp, end_exp, trans_exp, _ = self._expand_potentials(
-                emit_t, ones_t, inv_t=inv_t
+                emit_eff, ones_t, inv_t=inv_t
             )
             native_marg = crf_marginals_dp_native(
                 emit_exp,
@@ -1838,8 +2032,10 @@ class PartialLabelCrf(nn.Module):
         lengths: Tensor,
         *,
         temperature: float = 1.0,
+        lineage_tax6: Tensor | None = None,
     ) -> Tensor:
         """Exact sequence-level class posteriors P(class | x) [B, 8] via constrained forward ratios."""
+        bias = self.resolve_start_bias(emissions.shape[0], emissions.device, lineage_tax6)
         return crf_class_posteriors_from_potentials(
             emissions,
             self.start_scores,
@@ -1849,6 +2045,7 @@ class PartialLabelCrf(nn.Module):
             self.grammar,
             temperature=temperature,
             min_tm_duration_aa=self.min_tm_duration_aa,
+            start_bias=bias,
         )
 
     def weighted_loss(
@@ -1857,25 +2054,37 @@ class PartialLabelCrf(nn.Module):
         label_masks: Tensor,
         lengths: Tensor,
         tier_weights: Tensor,
+        *,
+        lineage_tax6: Tensor | None = None,
     ) -> Tensor:
         """Length-normalized, tier-weighted batch loss in nats/residue (fp32)."""
         with torch.amp.autocast(device_type=emissions.device.type, enabled=False):
-            nll = self.per_sequence_nll(emissions, label_masks, lengths)
+            nll = self.per_sequence_nll(
+                emissions, label_masks, lengths, lineage_tax6=lineage_tax6
+            )
             nll_per_res = nll / lengths.to(torch.float32)
             w = tier_weights.to(torch.float32)
             w_sum = w.sum().clamp_min(1.0e-8)
             return (w * nll_per_res).sum() / w_sum
 
     @torch.no_grad()
-    def viterbi_decode(self, emissions: Tensor, lengths: Tensor) -> list[list[int]]:
+    def viterbi_decode(
+        self,
+        emissions: Tensor,
+        lengths: Tensor,
+        *,
+        lineage_tax6: Tensor | None = None,
+    ) -> list[list[int]]:
         """Exact legal-path Viterbi decoding in fp32 (in grammar's native 13- or 23-state space)."""
         with torch.amp.autocast(device_type=emissions.device.type, enabled=False):
             emit_t = emissions.to(torch.float32).transpose(0, 1).contiguous()
             if emit_t.shape[0] == 0:
                 raise ValueError("CRF cannot Viterbi-decode 0-length sequences")
-            ones_t = torch.ones_like(emit_t, dtype=torch.bool)
-            emit_exp, start_exp, end_exp, trans_exp, _ = self._expand_potentials(emit_t, ones_t)
-            best_last, valid_end, backpointers = _viterbi_dp_script(
+            bias = self.resolve_start_bias(emit_t.shape[1], emit_t.device, lineage_tax6)
+            emit_eff = _apply_start_bias_t0(emit_t, bias)
+            ones_t = torch.ones_like(emit_eff, dtype=torch.bool)
+            emit_exp, start_exp, end_exp, trans_exp, _ = self._expand_potentials(emit_eff, ones_t)
+            native_vit = crf_viterbi_dp_native(
                 emit_exp,
                 start_exp,
                 end_exp,
@@ -1885,6 +2094,19 @@ class PartialLabelCrf(nn.Module):
                 self.end_allowed_exp,
                 self.trans_allowed_exp,
             )
+            if native_vit is not None:
+                best_last, valid_end, backpointers = native_vit
+            else:
+                best_last, valid_end, backpointers = _viterbi_dp_script(
+                    emit_exp,
+                    start_exp,
+                    end_exp,
+                    trans_exp,
+                    lengths,
+                    self.start_allowed_exp,
+                    self.end_allowed_exp,
+                    self.trans_allowed_exp,
+                )
             if not bool(valid_end.all().item()):
                 raise ValueError("No legal end state reachable during Viterbi decode")
             bp_cpu = backpointers.cpu().numpy()
@@ -1904,9 +2126,35 @@ class PartialLabelCrf(nn.Module):
             return paths
 
     @torch.no_grad()
-    def viterbi_decode_canon13(self, emissions: Tensor, lengths: Tensor) -> list[list[int]]:
+    def viterbi_decode_canon13(
+        self,
+        emissions: Tensor,
+        lengths: Tensor,
+        *,
+        lineage_tax6: Tensor | None = None,
+    ) -> list[list[int]]:
         """Decodes optimal legal paths and collapses 23-state latent paths onto canonical 13-state paths."""
-        raw_paths = self.viterbi_decode(emissions, lengths)
+        raw_paths = self.viterbi_decode(emissions, lengths, lineage_tax6=lineage_tax6)
         if not self.grammar.is_latent23:
             return raw_paths
         return [collapse_path_to_canon13(p, self.grammar) for p in raw_paths]
+
+    @torch.no_grad()
+    def posterior_viterbi_decode_state18(
+        self,
+        emissions: Tensor,
+        lengths: Tensor,
+        *,
+        temperature: float = 1.0,
+        lineage_tax6: Tensor | None = None,
+    ) -> tuple[list[list[int]], list[list[int]], Tensor, Tensor]:
+        """Gauge-invariant 18-state *_CS Posterior-Viterbi returning (paths13, paths18, post13, cs5)."""
+        post_raw, _ = self.marginal_posteriors(
+            emissions, lengths, temperature=temperature, lineage_tax6=lineage_tax6
+        )
+        post18 = collapse_marginals_to_state18(post_raw, self.grammar)
+        paths13, paths18 = posterior_viterbi_decode_state18(
+            post18, lengths, min_tm_duration_aa=self.min_tm_duration_aa
+        )
+        post13, cs5 = collapse_state18_marginals_to_canon13(post18)
+        return paths13, paths18, post13, cs5

@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Deterministic, pure-Rust-portable O(L) 1D biophysical feature channels from aa_u8 (0..=20).
+"""Deterministic, pure-Rust-portable O(L) 1D biophysical (23-ch) & PSSM profile (3-ch) features.
 
-All 18 channels are strictly finite float32, strictly bounded ([-1, 1] or [0, 1]), strictly
-length-invariant (zero padding leakage), and aligned bit-for-bit with pvault-core lookup tables
-(canonical Residue ordering 0..19 = A,C,D,E,F,G,H,I,K,L,M,N,P,Q,R,S,T,V,W,Y; 20 = Unknown X).
+All 23 1D channels and 3 PSSM profile channels use float64 accumulators cast to float32, are
+strictly finite, strictly bounded ([-1, 1] or [0, 1]), strictly length-invariant (zero padding
+leakage), and aligned bit-for-bit with pvault-core lookup tables (canonical Residue ordering
+0..19 = A,C,D,E,F,G,H,I,K,L,M,N,P,Q,R,S,T,V,W,Y; 20 = Unknown X).
 
 Peer-reviewed references:
 - Hessa, T. et al. (2007) Nature 450:1026-1030 (L=19 biological translocon insertion dG_app).
@@ -12,13 +13,23 @@ Peer-reviewed references:
   Eisenberg, D., Schwarz, E., Komaromy, M., & Wall, R. (1984) J. Mol. Biol. 179(1):125-142
   (normalized consensus hydrophobicity scale & alpha/beta hydrophobic moments).
 - von Heijne, G. (1986) EMBO J. 5(11):3021-3027; (1986) NAR 14(11):4683-4690;
-  (1992) J. Mol. Biol. 225:487-494 (positive-inside rule & [-3, -1, +1] SPase-I cleavage).
+  (1992) J. Mol. Biol. 225:487-494; Nilsson, I. & von Heijne, G. (1992) FEBS Lett. 299:243-246
+  (positive-inside rule, [-3, -1, +1] SPase-I cleavage, and +1 Proline blocker).
 - Claros, M. G. & Vincens, P. (1996) Eur. J. Biochem. 241:779-786; Fukasawa, Y. et al. (2015)
   Mol. Cell. Proteomics 14(4):1113-1126 (mitochondrial targeting peptide composition).
 - Berks, B. C. (1996) Mol. Microbiol. 22(3):393-404; Bendtsen, J. D. et al. (2005)
   BMC Bioinformatics 6:167 (TatP obligate twin-arginine [ST]-R-R-x-[FLIVM] motif).
 - Struyve, M. et al. (1991) J. Mol. Biol. 218:141-148; Kutik, S. et al. (2008) Cell 132:1011-1024
   (C-terminal outer-membrane BAM beta-signal).
+- Munro, S. & Pelham, H. R. B. (1987) Cell 48:899-907; Jackson, M. R. et al. (1990) EMBO J. 9:3153-3162
+  (C-terminal ER retention [KH]DEL / KKXX / KXKXX).
+- Neuberger, G. et al. (2003) J. Mol. Biol. 328:567-579; Swinkels, B. W. et al. (1991) EMBO J. 10:3255-3263
+  (peroxisomal PTS1 [SAC][KRH][LM]$ and N-terminal PTS2).
+- Kosugi, S. et al. (2009) J. Biol. Chem. 284:478-485; la Cour, T. et al. (2004) PEDS 17:527-536
+  (classical mono/bipartite cNLS and CRM1 leucine-rich NES).
+- Eisenhaber, B. et al. (1998) Protein Eng. 11:1155-1161; Gislason, M. H. et al. (2021)
+  Bioinformatics 37:3763-3769 (NetGPI C-terminal omega-site + hydrophobic propeptide tail).
+- Tsirigos, K. D. et al. (2015) NAR 43:W401-W407 (TOPCONS2 / BOCTOPUS2 profile-level biophysics).
 """
 
 from __future__ import annotations
@@ -26,8 +37,15 @@ from __future__ import annotations
 import math
 
 import numpy as np
+import numpy.typing as npt
 
-from .constants import BIOPHYS_1D_CHANNELS, UNKNOWN_AA_U8
+from .constants import (
+    BIOPHYS_1D_CHANNELS,
+    BIOPHYS_1D_CHANNELS_V4,
+    MSA_PROFILE_CHANNELS,
+    PSSM_PROFILE_CHANNELS,
+    UNKNOWN_AA_U8,
+)
 
 # Canonical amino acid indices (0..=19 = A..Y, 20 = Unknown) matching pvault-core::types::Residue.
 AA_A, AA_C, AA_D, AA_E, AA_F = 0, 1, 2, 3, 4
@@ -55,8 +73,20 @@ BIOPHYS_1D_CHANNEL_NAMES: tuple[str, ...] = (
     "lipobox_spii_motif",
     "tat_rr_motif",
     "cterm_beta_signal",
+    "er_retention_motif",
+    "peroxisomal_pts_motif",
+    "nls_nes_motif",
+    "gpi_anchor_cterm",
+    "spase_i_p1_pro_blocker",
 )
 assert len(BIOPHYS_1D_CHANNEL_NAMES) == BIOPHYS_1D_CHANNELS
+
+PSSM_PROFILE_CHANNEL_NAMES: tuple[str, ...] = (
+    "pssm_hessa_dg_norm",
+    "pssm_beta_moment",
+    "msa_conservation_cliff",
+)
+assert len(PSSM_PROFILE_CHANNEL_NAMES) == PSSM_PROFILE_CHANNELS
 
 # ---------------------------------------------------------------------------
 # Exact Lookup Tables Matching pvault-core
@@ -229,6 +259,55 @@ for _aa in (AA_F, AA_L, AA_I, AA_V, AA_M):
 _BETA_AROM_MASK = np.zeros(21, dtype=np.bool_)
 for _aa in (AA_Y, AA_W, AA_F, AA_L):
     _BETA_AROM_MASK[_aa] = True
+
+# PVTOPO05 trafficking motif boolean lookup tables (length 21).
+_PTS1_M3_MASK = np.zeros(21, dtype=np.bool_)
+for _aa in (AA_S, AA_A, AA_C):
+    _PTS1_M3_MASK[_aa] = True
+
+_PTS1_M2_MASK = np.zeros(21, dtype=np.bool_)
+for _aa in (AA_K, AA_R, AA_H):
+    _PTS1_M2_MASK[_aa] = True
+
+_PTS1_M1_MASK = np.zeros(21, dtype=np.bool_)
+for _aa in (AA_L, AA_M):
+    _PTS1_M1_MASK[_aa] = True
+
+_PTS2_P0_MASK = np.zeros(21, dtype=np.bool_)
+for _aa in (AA_R, AA_K):
+    _PTS2_P0_MASK[_aa] = True
+
+_PTS2_P1_MASK = np.zeros(21, dtype=np.bool_)
+for _aa in (AA_L, AA_V, AA_I, AA_Q):
+    _PTS2_P1_MASK[_aa] = True
+
+_PTS2_P7_MASK = np.zeros(21, dtype=np.bool_)
+for _aa in (AA_H, AA_Q):
+    _PTS2_P7_MASK[_aa] = True
+
+_PTS2_P8_MASK = np.zeros(21, dtype=np.bool_)
+for _aa in (AA_L, AA_A, AA_F):
+    _PTS2_P8_MASK[_aa] = True
+
+_BASIC_KR_MASK = np.zeros(21, dtype=np.bool_)
+for _aa in (AA_K, AA_R):
+    _BASIC_KR_MASK[_aa] = True
+
+_CHARGED_KRDE_MASK = np.zeros(21, dtype=np.bool_)
+for _aa in (AA_K, AA_R, AA_D, AA_E):
+    _CHARGED_KRDE_MASK[_aa] = True
+
+_NES_HYDRO_MASK = np.zeros(21, dtype=np.bool_)
+for _aa in (AA_L, AA_I, AA_V, AA_F, AA_M):
+    _NES_HYDRO_MASK[_aa] = True
+
+_GPI_OMEGA_MASK = np.zeros(21, dtype=np.bool_)
+for _aa in (AA_G, AA_A, AA_S, AA_N, AA_D, AA_C):
+    _GPI_OMEGA_MASK[_aa] = True
+
+_GPI_OMEGA_P2_MASK = np.zeros(21, dtype=np.bool_)
+for _aa in (AA_G, AA_A, AA_S, AA_T, AA_V, AA_D, AA_N):
+    _GPI_OMEGA_P2_MASK[_aa] = True
 
 _EMA_GAMMA_40 = math.exp(-1.0 / 40.0)
 _EMA_GAMMA_120 = math.exp(-1.0 / 120.0)
@@ -455,20 +534,146 @@ def _compute_motif_channels(
     return axa, vh_score, lipobox, tat, cterm_beta
 
 
-def compute_biophys_1d_features(aa_u8: np.ndarray) -> np.ndarray:
-    """Computes exact deterministic [L, 18] float32 biophysical features strictly from aa_u8 (0..=20)."""
+def _compute_v5_trafficking_motif_channels(
+    aa: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Computes PVTOPO05 channels 18..22 (ER retention, PTS1/PTS2, NLS/NES, GPI-anchor, SPase-I +1 Pro)."""
+    n = int(aa.size)
+    aa_list = [int(x) for x in aa.tolist()]
+
+    # Ch 18: C-term ER retention ([KH]DEL$ = 1.0, KKXX$ / KXKXX$ = 0.75)
+    er_ret = np.zeros(n, dtype=np.float64)
+    if n >= 4:
+        if (
+            aa_list[n - 4] in (AA_K, AA_H)
+            and aa_list[n - 3] == AA_D
+            and aa_list[n - 2] == AA_E
+            and aa_list[n - 1] == AA_L
+        ):
+            er_ret[n - 4 : n] = 1.0
+        if aa_list[n - 4] == AA_K and aa_list[n - 3] == AA_K:
+            er_ret[n - 4 : n] = np.maximum(er_ret[n - 4 : n], 0.75)
+    if n >= 5 and aa_list[n - 5] == AA_K and aa_list[n - 3] == AA_K:
+        er_ret[n - 5 : n] = np.maximum(er_ret[n - 5 : n], 0.75)
+
+    # Ch 19: Peroxisomal PTS1 ([SAC][KRH][LM]$ = 1.0) + N-term PTS2 ([RK][LVIQ]x{5}[HQ][LAF] = 0.75)
+    pts = np.zeros(n, dtype=np.float64)
+    if (
+        n >= 3
+        and bool(_PTS1_M3_MASK[aa_list[n - 3]])
+        and bool(_PTS1_M2_MASK[aa_list[n - 2]])
+        and bool(_PTS1_M1_MASK[aa_list[n - 1]])
+    ):
+        pts[n - 3 : n] = 1.0
+    pts2_limit = min(n, 45) - 8
+    for i in range(max(0, pts2_limit)):
+        if (
+            bool(_PTS2_P0_MASK[aa_list[i]])
+            and bool(_PTS2_P1_MASK[aa_list[i + 1]])
+            and bool(_PTS2_P7_MASK[aa_list[i + 7]])
+            and bool(_PTS2_P8_MASK[aa_list[i + 8]])
+        ):
+            pts[i : i + 9] = np.maximum(pts[i : i + 9], 0.75)
+
+    # Ch 20: Signed mono/bipartite cNLS (+1.0 / +0.75) minus CRM1 leucine-rich NES (-0.75) in [-1, 1]
+    nls = np.zeros(n, dtype=np.float64)
+    nes = np.zeros(n, dtype=np.float64)
+    basic_flags = _BASIC_KR_MASK[aa]
+    if n >= 4:
+        for i in range(n - 3):
+            b0 = bool(basic_flags[i])
+            b1 = bool(basic_flags[i + 1])
+            b2 = bool(basic_flags[i + 2])
+            b3 = bool(basic_flags[i + 3])
+            # Monopartite cNLS: K[KR]x[KR] or [KR]{4}
+            if (aa_list[i] == AA_K and b1 and b3) or (b0 and b1 and b2 and b3):
+                nls[i : i + 4] = 1.0
+            # Bipartite cNLS: [KR]{2} x{10..12} (>=3 [KR] in 5 aa)
+            if b0 and b1:
+                for spacer in (10, 11, 12):
+                    tail_s = i + 2 + spacer
+                    tail_e = tail_s + 5
+                    if tail_e <= n:
+                        kr_cnt = (
+                            int(basic_flags[tail_s])
+                            + int(basic_flags[tail_s + 1])
+                            + int(basic_flags[tail_s + 2])
+                            + int(basic_flags[tail_s + 3])
+                            + int(basic_flags[tail_s + 4])
+                        )
+                        if kr_cnt >= 3:
+                            nls[i:tail_e] = np.maximum(nls[i:tail_e], 0.75)
+
+    hydro_flags = _NES_HYDRO_MASK[aa]
+    if n >= 9:
+        for i in range(n - 8):
+            if not bool(hydro_flags[i]):
+                continue
+            for d1 in (3, 4):
+                p2 = i + d1
+                if p2 >= n or not bool(hydro_flags[p2]):
+                    continue
+                for d2 in (3, 4):
+                    p3 = p2 + d2
+                    p4 = p3 + 2
+                    if p4 < n and bool(hydro_flags[p3]) and bool(hydro_flags[p4]):
+                        leu_cnt = (
+                            int(aa_list[i] == AA_L)
+                            + int(aa_list[p2] == AA_L)
+                            + int(aa_list[p3] == AA_L)
+                            + int(aa_list[p4] == AA_L)
+                        )
+                        if leu_cnt >= 2:
+                            nes[i : p4 + 1] = np.maximum(nes[i : p4 + 1], 0.75)
+    nls_nes = np.clip(nls - nes, -1.0, 1.0)
+
+    # Ch 21: C-term GPI-anchor omega-site + hydrophobic C-tail (active strictly on C-term 35 aa, n >= 20)
+    gpi = np.zeros(n, dtype=np.float64)
+    if n >= 20:
+        tail_s = n - 15
+        tail_aa = aa[tail_s:n]
+        n_chg = int(np.sum(_CHARGED_KRDE_MASK[tail_aa]))
+        if n_chg <= 1:
+            kd_tail = float(np.mean(KYTE_DOOLITTLE_21[tail_aa]))
+            tail_score = min(max((kd_tail - 1.0) / 2.5, 0.0), 1.0)
+            if tail_score > 0.0:
+                gpi[tail_s:n] = 0.5 * tail_score
+                omega_lo = max(0, n - 35)
+                for w in range(omega_lo, tail_s):
+                    if (
+                        bool(_GPI_OMEGA_MASK[aa_list[w]])
+                        and w + 2 < n
+                        and bool(_GPI_OMEGA_P2_MASK[aa_list[w + 2]])
+                    ):
+                        gpi[w] = max(gpi[w], tail_score)
+
+    # Ch 22: SPase-I +1 Proline blocker (seq[t+1] == 'P')
+    pro_p1 = np.zeros(n, dtype=np.float64)
+    if n >= 2:
+        pro_p1[:-1] = (aa[1:] == AA_P).astype(np.float64)
+
+    return er_ret, pts, nls_nes, gpi, pro_p1
+
+
+def compute_biophys_1d_features(
+    aa_u8: np.ndarray,
+    *,
+    include_v5_motifs: bool = True,
+) -> npt.NDArray[np.float32]:
+    """Computes exact deterministic [L, 23] (or [L, 18] when include_v5_motifs=False) float32 features."""
     aa = np.asarray(aa_u8, dtype=np.intp)
     if aa.ndim != 1:
         raise ValueError(f"aa_u8 must be 1D, got shape {aa.shape}")
     n = int(aa.size)
+    n_ch = BIOPHYS_1D_CHANNELS if include_v5_motifs else BIOPHYS_1D_CHANNELS_V4
     if n == 0:
-        return np.empty((0, BIOPHYS_1D_CHANNELS), dtype=np.float32)
+        return np.empty((0, n_ch), dtype=np.float32)
     if int(aa.min()) < 0 or int(aa.max()) > UNKNOWN_AA_U8:
         raise ValueError(
             f"aa_u8 values must lie in 0..={UNKNOWN_AA_U8}, got [{int(aa.min())}, {int(aa.max())}]"
         )
 
-    out = np.empty((n, BIOPHYS_1D_CHANNELS), dtype=np.float32)
+    out = np.empty((n, n_ch), dtype=np.float32)
 
     # Family 1: Hessa (2007) L=19 biological insertion dG_app
     out[:, 0] = _compute_hessa_dg_norm(aa).astype(np.float32)
@@ -503,5 +708,175 @@ def compute_biophys_1d_features(aa_u8: np.ndarray) -> np.ndarray:
     out[:, 15] = lipobox.astype(np.float32)
     out[:, 16] = tat.astype(np.float32)
     out[:, 17] = cterm_beta.astype(np.float32)
+
+    # Family 6 (PVTOPO05): Trafficking & SPase-I +1 Proline blocker motifs (ch 18..22)
+    if include_v5_motifs:
+        er_ret, pts, nls_nes, gpi, pro_p1 = _compute_v5_trafficking_motif_channels(aa)
+        out[:, 18] = er_ret.astype(np.float32)
+        out[:, 19] = pts.astype(np.float32)
+        out[:, 20] = nls_nes.astype(np.float32)
+        out[:, 21] = gpi.astype(np.float32)
+        out[:, 22] = pro_p1.astype(np.float32)
+
+    return out
+
+
+_PSSM_GAP_MAX = 1.0 - 1.0e-4
+_PSSM_MASS_MIN = 1.0e-4
+_HESSA_DG_19_AA20 = HESSA_DG_19_MCAL[:, :20]  # [19, 20] float64
+_EISENBERG_AA20 = EISENBERG_1984_21[:20]  # [20] float64
+
+
+def compute_pssm_profile_features(
+    msa_profile_f32: npt.NDArray[np.float32],
+    has_msa_col: npt.NDArray[np.bool_] | npt.NDArray[np.uint8] | npt.NDArray[np.float32],
+) -> npt.NDArray[np.float32]:
+    """Computes 3 partial-missingness-safe, parity-balanced O(L) PSSM profile channels (INV-TOPO-V5-PROFILE-AND-MOTIF-FEATS-3).
+
+    Column j is valid iff:
+      has_msa_col[j] && isfinite(gap_frac[j]) && gap_frac[j] < 1.0 - 1e-4
+      && isfinite(norm_entropy[j]) && sum(max(p_msa[j, :20], 0.0)) >= 1e-4
+    with renormalized p_hat[j, :20] = max(p_msa[j, :20], 0.0) / aa_mass[j].
+
+    Channels:
+      0: PSSM-Hessa dG_app (W=19, 0.0 if center invalid or < 10 valid cols)
+      1: Parity-balanced PSSM-alternating beta-moment (W=9, min(1.0, |mean(H_even) - mean(H_odd)| / 3.0),
+         strictly gated on center valid && n_even >= 2 && n_odd >= 2, 0.0 otherwise)
+      2: MSA conservation cliff clamp(mean(norm_entropy[t..t+8]) - mean(norm_entropy[t-8..t)), -1.0, 1.0)
+         over channel 21 (0.0 if either half-window has < 4 valid cols)
+    """
+    msa = np.asarray(msa_profile_f32, dtype=np.float64)
+    if msa.ndim != 2 or msa.shape[1] != MSA_PROFILE_CHANNELS:
+        raise ValueError(
+            f"msa_profile_f32 must have shape [L, {MSA_PROFILE_CHANNELS}], got {msa.shape}"
+        )
+    n = int(msa.shape[0])
+    out = np.zeros((n, PSSM_PROFILE_CHANNELS), dtype=np.float32)
+    if n == 0:
+        return out
+
+    has_raw = np.asarray(has_msa_col)
+    if has_raw.shape != (n,):
+        raise ValueError(f"has_msa_col shape {has_raw.shape} != ({n},)")
+    has_bool = (
+        has_raw.astype(np.bool_, copy=False)
+        if has_raw.dtype == np.bool_
+        else (has_raw.astype(np.float64, copy=False) > 0.5)
+    )
+
+    p_raw = msa[:, :20]
+    p_clean = np.where(np.isfinite(p_raw) & (p_raw > 0.0), p_raw, 0.0)
+    aa_mass = p_clean.sum(axis=1)
+    gap_frac = msa[:, 20]
+    norm_ent = msa[:, 21]
+
+    valid = (
+        has_bool
+        & np.isfinite(gap_frac)
+        & (gap_frac < _PSSM_GAP_MAX)
+        & np.isfinite(norm_ent)
+        & (aa_mass >= _PSSM_MASS_MIN)
+    )
+    if not bool(np.any(valid)):
+        return out
+
+    # Renormalize valid rows to exact probability simplex p_hat in float64.
+    p_hat = np.zeros((n, 20), dtype=np.float64)
+    p_hat[valid] = p_clean[valid] / aa_mass[valid, None]
+
+    # Channel 0: PSSM-Hessa dG_app (W=19, center valid && n_valid >= 10).
+    # Precompute expected position-k Hessa values E[k, j] = p_hat[j] . HESSA_DG_19_AA20[k] for all k in 0..19.
+    valid_i = valid.astype(np.intp)
+    cs_valid = np.empty(n + 1, dtype=np.intp)
+    cs_valid[0] = 0
+    np.cumsum(valid_i, out=cs_valid[1:])
+
+    idx = np.arange(n, dtype=np.intp)
+    lo19 = np.maximum(idx - 9, 0)
+    hi19 = np.minimum(idx + 10, n)
+    n_valid19 = cs_valid[hi19] - cs_valid[lo19]
+    hessa_active = valid & (n_valid19 >= 10)
+    if bool(np.any(hessa_active)):
+        # exp_hessa[j, k] = expected mcal at window offset k for valid column j (0 for invalid).
+        exp_hessa = p_hat @ _HESSA_DG_19_AA20.T  # [n, 19] float64
+        dg_out = np.zeros(n, dtype=np.float64)
+        for t in np.flatnonzero(hessa_active):
+            ti = int(t)
+            a = int(lo19[ti])
+            b = int(hi19[ti])
+            nv = int(n_valid19[ti])
+            k_start = a - (ti - 9)
+            dg_sum = 0.0
+            dg_sin = 0.0
+            dg_cos = 0.0
+            for j in range(a, b):
+                if valid[j]:
+                    k = k_start + (j - a)
+                    v = float(exp_hessa[j, k])
+                    dg_sum += v
+                    dg_sin += v * float(HESSA_SIN_100_19[k])
+                    dg_cos += v * float(HESSA_COS_100_19[k])
+            scale = 19.0 / float(nv)
+            dg_mcal = (dg_sum + HESSA_C0 * math.hypot(dg_sin, dg_cos)) * scale + HESSA_LEN_CORR_19_MCAL
+            dg_out[ti] = math.tanh(-(dg_mcal * 1.0e-3) / 5.0)
+        out[:, 0] = dg_out.astype(np.float32)
+
+    # Channel 1: Parity-balanced PSSM-alternating beta-moment (W=9, center valid && n_even >= 2 && n_odd >= 2).
+    h_bar = p_hat @ _EISENBERG_AA20  # [n] float64 (0.0 on invalid)
+    is_even = (idx & 1) == 0
+    valid_even = valid & is_even
+    valid_odd = valid & (~is_even)
+
+    cs_even_cnt = np.empty(n + 1, dtype=np.intp)
+    cs_odd_cnt = np.empty(n + 1, dtype=np.intp)
+    cs_even_sum = np.empty(n + 1, dtype=np.float64)
+    cs_odd_sum = np.empty(n + 1, dtype=np.float64)
+    cs_even_cnt[0] = 0
+    cs_odd_cnt[0] = 0
+    cs_even_sum[0] = 0.0
+    cs_odd_sum[0] = 0.0
+    np.cumsum(valid_even.astype(np.intp), out=cs_even_cnt[1:])
+    np.cumsum(valid_odd.astype(np.intp), out=cs_odd_cnt[1:])
+    np.cumsum(np.where(valid_even, h_bar, 0.0), out=cs_even_sum[1:])
+    np.cumsum(np.where(valid_odd, h_bar, 0.0), out=cs_odd_sum[1:])
+
+    lo9 = np.maximum(idx - 4, 0)
+    hi9 = np.minimum(idx + 5, n)
+    n_even = cs_even_cnt[hi9] - cs_even_cnt[lo9]
+    n_odd = cs_odd_cnt[hi9] - cs_odd_cnt[lo9]
+    beta_active = valid & (n_even >= 2) & (n_odd >= 2)
+    if bool(np.any(beta_active)):
+        beta_out = np.zeros(n, dtype=np.float64)
+        mean_even = (cs_even_sum[hi9[beta_active]] - cs_even_sum[lo9[beta_active]]) / n_even[
+            beta_active
+        ].astype(np.float64)
+        mean_odd = (cs_odd_sum[hi9[beta_active]] - cs_odd_sum[lo9[beta_active]]) / n_odd[
+            beta_active
+        ].astype(np.float64)
+        beta_out[beta_active] = np.minimum(1.0, np.abs(mean_even - mean_odd) / 3.0)
+        out[:, 1] = beta_out.astype(np.float32)
+
+    # Channel 2: MSA conservation cliff over channel 21 (norm_entropy), gated on n_left >= 4 && n_right >= 4.
+    cs_ent = np.empty(n + 1, dtype=np.float64)
+    cs_ent[0] = 0.0
+    np.cumsum(np.where(valid, norm_ent, 0.0), out=cs_ent[1:])
+
+    left_lo = np.maximum(idx - 8, 0)
+    left_hi = idx
+    right_lo = idx
+    right_hi = np.minimum(idx + 8, n)
+    n_left = cs_valid[left_hi] - cs_valid[left_lo]
+    n_right = cs_valid[right_hi] - cs_valid[right_lo]
+    cliff_active = (n_left >= 4) & (n_right >= 4)
+    if bool(np.any(cliff_active)):
+        cliff_out = np.zeros(n, dtype=np.float64)
+        mean_left = (cs_ent[left_hi[cliff_active]] - cs_ent[left_lo[cliff_active]]) / n_left[
+            cliff_active
+        ].astype(np.float64)
+        mean_right = (cs_ent[right_hi[cliff_active]] - cs_ent[right_lo[cliff_active]]) / n_right[
+            cliff_active
+        ].astype(np.float64)
+        cliff_out[cliff_active] = np.clip(mean_right - mean_left, -1.0, 1.0)
+        out[:, 2] = cliff_out.astype(np.float32)
 
     return out
