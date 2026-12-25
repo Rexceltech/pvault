@@ -2321,6 +2321,10 @@ fn parse_fasta_header_id_and_tax(raw_header: &str, fallback_idx: usize) -> (Stri
 /// before failing closed, preventing unbounded single-line allocation on malformed inputs (`INV-1`).
 const MAX_FASTA_LINE_BYTES: usize = 128 * 1024;
 
+/// Maximum accumulated raw bytes buffered for a single FASTA record sequence (`128 KiB`),
+/// accommodating `65_535` aa with optional spacing while preventing `*`/whitespace memory bombs (`INV-1`).
+const MAX_FASTA_RECORD_RAW_BYTES: usize = MAX_FASTA_LINE_BYTES;
+
 fn read_bounded_fasta_line<R: BufRead>(
     reader: &mut R,
     out: &mut Vec<u8>,
@@ -2470,6 +2474,15 @@ impl<R: BufRead> TopoFastaChunkReader<R> {
                 );
                 anyhow::bail!(
                     "Record '{rec_label}' exceeds PVTOPO05 hard limit {MAX_PVTOPO_SEQ_LEN} aa"
+                );
+            }
+            if seq_buf.len().saturating_add(trimmed.len()) > MAX_FASTA_RECORD_RAW_BYTES {
+                let rec_label = active_header.as_deref().map_or_else(
+                    || format!("query_{}", self.record_counter + 1),
+                    |h| parse_fasta_header_id_and_tax(h, self.record_counter + 1).0,
+                );
+                anyhow::bail!(
+                    "Record '{rec_label}' raw sequence payload exceeds bounded ceiling {MAX_FASTA_RECORD_RAW_BYTES} bytes"
                 );
             }
             seq_buf.push_str(trimmed);
@@ -3320,6 +3333,16 @@ MKTLLLTLVVVTIVCLDLGYBZXUOJADEFGHIJKLMNPQRSTVWY
         let mut giant_reader =
             TopoFastaChunkReader::new(std::io::Cursor::new(giant_wrapped.as_bytes()), 16, 131_072);
         assert!(giant_reader.next_chunk().is_err());
+
+        // Multi-line `*` / interior-whitespace bomb fails closed on raw record byte ceiling.
+        let mut star_bomb = String::from(">star_bomb\n");
+        let star_line = format!("{} {}\n", "*".repeat(500), "*".repeat(500));
+        for _ in 0..200 {
+            star_bomb.push_str(&star_line);
+        }
+        let mut star_reader =
+            TopoFastaChunkReader::new(std::io::Cursor::new(star_bomb.as_bytes()), 16, 131_072);
+        assert!(star_reader.next_chunk().is_err());
 
         // Bounded parser stops incrementally when max_seqs or max_total_residues is exceeded.
         let many_fasta = (0..20).fold(String::new(), |mut acc, i| {
