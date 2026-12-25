@@ -65,17 +65,22 @@ pub fn truncate_cys_audit_lists<S>(
     disulfide_pairs.truncate(MAX_REPORTED_CYS_AUDIT_ENTRIES);
     exposed_free_cysteines.truncate(MAX_REPORTED_CYS_AUDIT_ENTRIES);
 }
-/// Clade Shannon entropy threshold (in bits) separating conserved (`<= 1.2`) from variable (`> 1.2`) columns.
-pub const HOTSPOT_ENTROPY_THRESHOLD_BITS: f32 = 1.20;
+/// Canonical one-sided $\alpha = 0.05$ standard normal critical value ($\Phi^{-1}(0.95) \approx 1.6448536$)
+/// on the Ord & Getis (1995) local spatial statistic `G_i*` evaluated over residue Shannon information
+/// content `I_i = log2(20) - H_i` (`INV-HOTSPOT-GETIS-ORD-GSTAR-1`).
+pub const HOTSPOT_GETIS_ORD_G_STAR_Z_THRESHOLD: f32 = 1.644_853_6;
 /// Outward upper-hemisphere $10.0\text{ \AA}$ $C_\alpha$ neighbor count threshold separating
 /// solvent-exposed (`<= 10`) from buried core (`> 10`) residues.
 pub const HOTSPOT_HSE_UP_THRESHOLD: u8 = 10;
 
-/// Resolved 3D-pooled and 1D Shannon entropies plus alignment mapping flag for a single residue.
+/// Resolved 3D-pooled and 1D Shannon entropies, canonical Ord & Getis (1995) `G_i*` z-scores,
+/// and alignment mapping flag for a single residue.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub(super) struct ResidueExposure {
     pub(super) contact_entropy_8a: f32,
     pub(super) shannon_entropy_1d: f32,
+    pub(super) getis_ord_g_star_3d: f32,
+    pub(super) getis_ord_g_star_1d: f32,
     pub(super) is_mapped: bool,
 }
 
@@ -123,22 +128,22 @@ pub const MSA_METAL_CONSERVATION_MIN_COL_OCC: f32 = 0.50;
 /// Minimum effective column depth (`M_eff_i = neff * occupancy >= 10.0`) required before gating a column.
 pub const MSA_METAL_CONSERVATION_MIN_COL_MEFF: f32 = 10.0;
 
-/// Closed 4-variant domain ADT representing the `HSE-up × Clade Entropy (H)` protein-engineering
-/// quadrant (`INV-HOTSPOT-QUADRANT-ADT`).
+/// Closed 4-variant domain ADT representing the `HSE-up × Ord & Getis (1995) G_i*` protein-engineering
+/// quadrant (`INV-HOTSPOT-QUADRANT-ADT`, `INV-HOTSPOT-GETIS-ORD-GSTAR-1`).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HotspotQuadrant {
-    /// Conserved ($H \le 1.2\text{ bits}$) + Solvent-Exposed ($\text{HSE}_{\text{up}} \le 10$):
-    /// active-site pocket, catalytic triad, or protein-protein interaction (PPI) binding patch (`#f43f5e`).
+    /// Statistically conserved spatial cluster (`G_i* >= 1.6448536`, one-sided $\alpha = 0.05$)
+    /// + Solvent-Exposed (`HSE_up <= 10`): active-site pocket, catalytic triad, or PPI patch (`#f43f5e`).
     SurfaceHotspot = 1,
-    /// Conserved ($H \le 1.2\text{ bits}$) + Buried ($\text{HSE}_{\text{up}} > 10$):
+    /// Statistically conserved spatial cluster (`G_i* >= 1.6448536`) + Buried (`HSE_up > 10`):
     /// hydrophobic folding scaffold (`#6366f1`, unsafe to mutate).
     BuriedCore = 2,
-    /// Variable ($H > 1.2\text{ bits}$) + Solvent-Exposed ($\text{HSE}_{\text{up}} \le 10$):
+    /// Non-hotspot (`G_i* < 1.6448536`) + Solvent-Exposed (`HSE_up <= 10`):
     /// safe surface target for affinity maturation, solubility, or de-immunization (`#10b981`).
     SurfaceMutable = 3,
-    /// Variable ($H > 1.2\text{ bits}$) + Buried ($\text{HSE}_{\text{up}} > 10$):
+    /// Non-hotspot (`G_i* < 1.6448536`) + Buried (`HSE_up > 10`):
     /// epistatically coupled interior packing site (`#f59e0b`).
     BuriedVariable = 4,
 }
@@ -147,12 +152,13 @@ const _: () = assert!(core::mem::size_of::<HotspotQuadrant>() == 1);
 const _: () = assert!(core::mem::size_of::<Option<HotspotQuadrant>>() == 1);
 
 impl HotspotQuadrant {
-    /// Classifies a residue from its clade Shannon entropy $H$ (bits) and outward upper-hemisphere
-    /// $10.0\text{ \AA}$ neighbor count $\text{HSE}_{\text{up}}$.
+    /// Classifies a residue from its canonical Ord & Getis (1995) `G_i*` z-score on residue
+    /// Shannon information content `I_i = log2(20) - H_i` and its outward upper-hemisphere
+    /// $10.0\text{ \AA}$ neighbor count `HSE_up` (`INV-HOTSPOT-GETIS-ORD-GSTAR-1`).
     #[inline]
     #[must_use]
-    pub fn classify(shannon_entropy_bits: f32, hse_up: u8) -> Self {
-        let is_conserved = shannon_entropy_bits <= HOTSPOT_ENTROPY_THRESHOLD_BITS;
+    pub fn classify_getis_ord_g_star(g_star: f32, hse_up: u8) -> Self {
+        let is_conserved = g_star.is_finite() && g_star >= HOTSPOT_GETIS_ORD_G_STAR_Z_THRESHOLD;
         let is_exposed = hse_up <= HOTSPOT_HSE_UP_THRESHOLD;
         match (is_conserved, is_exposed) {
             (true, true) => Self::SurfaceHotspot,
@@ -160,25 +166,6 @@ impl HotspotQuadrant {
             (false, true) => Self::SurfaceMutable,
             (false, false) => Self::BuriedVariable,
         }
-    }
-
-    /// Classifies a residue using its 3D-pooled $8.0\text{ \AA}$ spatial neighborhood entropy
-    /// $\bar{H}_{8\text{\AA}}$ (`contact_entropy_8a`), falling back to 1D `shannon_entropy_bits`
-    /// only when the residue has zero spatial neighbors in the $8.0\text{ \AA}$ sphere (`coord_8a == 0`).
-    #[inline]
-    #[must_use]
-    pub fn classify_pooled(
-        contact_entropy_8a: f32,
-        shannon_entropy_bits: f32,
-        coord_8a: u8,
-        hse_up: u8,
-    ) -> Self {
-        let effective_entropy = if coord_8a > 0 && contact_entropy_8a.is_finite() {
-            contact_entropy_8a
-        } else {
-            shannon_entropy_bits
-        };
-        Self::classify(effective_entropy, hse_up)
     }
 
     #[inline]

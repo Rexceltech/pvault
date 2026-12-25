@@ -274,11 +274,12 @@ pub(super) fn accumulate_hse_and_coord_8a_unmapped(frames: &mut [ResidueHseFrame
 pub(super) struct EntropyMappingBuffer {
     pub(super) entropies: Vec<f32>,
     pub(super) has_h: Vec<bool>,
-    pub(super) weighted_h_sum: Vec<f32>,
-    pub(super) weight_sum: Vec<f32>,
+    pub(super) weighted_h_sum: Vec<f64>,
+    pub(super) weight_sum: Vec<f64>,
+    pub(super) weight_sq_sum: Vec<f64>,
     pub(super) mapped_count: usize,
-    pub(super) mean_h: f32,
-    pub(super) var_sum: f32,
+    pub(super) mean_h: f64,
+    pub(super) var_sum: f64,
 }
 
 #[cfg(test)]
@@ -292,7 +293,7 @@ pub(super) fn init_entropy_mapping(
 
 #[expect(
     clippy::cast_precision_loss,
-    reason = "Chain length mapped_count <= 65535 < 2^24 is exact in IEEE-754 f32 mantissa"
+    reason = "Chain length mapped_count <= 65535 < 2^53 is exact in IEEE-754 f64 mantissa"
 )]
 pub(super) fn init_entropy_mapping_with_mask(
     n: usize,
@@ -306,40 +307,48 @@ pub(super) fn init_entropy_mapping_with_mask(
     let mut has_h = Vec::with_capacity(n);
     let mut weighted_h_sum = Vec::with_capacity(n);
     let mut weight_sum = Vec::with_capacity(n);
+    let mut weight_sq_sum = Vec::with_capacity(n);
     let mut mapped_count = 0usize;
-    let mut sum_h = 0.0f32;
+    let mut sum_h = 0.0f64;
 
     for i in 0..n {
         let mask_ok = mapped_mask.is_none_or(|m| m.get(i).copied().unwrap_or(false));
         if mask_ok && let Some(raw) = col_slice.get(i).copied().filter(|h| h.is_finite()) {
             let h = raw.clamp(0.0, 4.321_928);
+            let h64 = f64::from(h);
             entropies.push(h);
             has_h.push(true);
-            weighted_h_sum.push(h);
+            weighted_h_sum.push(h64);
             weight_sum.push(1.0);
+            weight_sq_sum.push(1.0);
             mapped_count += 1;
-            sum_h += h;
+            sum_h += h64;
         } else {
             entropies.push(2.30);
             has_h.push(false);
             weighted_h_sum.push(0.0);
             weight_sum.push(0.0);
+            weight_sq_sum.push(0.0);
         }
     }
     let mean_h = if mapped_count > 0 {
-        sum_h / (mapped_count as f32)
+        sum_h / (mapped_count as f64)
     } else {
         0.0
     };
-    let var_sum: f32 = (0..n)
+    let var_sum: f64 = (0..n)
         .filter(|&i| has_h[i])
-        .map(|i| (entropies[i] - mean_h).powi(2))
+        .map(|i| {
+            let diff = f64::from(entropies[i]) - mean_h;
+            diff * diff
+        })
         .sum();
     EntropyMappingBuffer {
         entropies,
         has_h,
         weighted_h_sum,
         weight_sum,
+        weight_sq_sum,
         mapped_count,
         mean_h,
         var_sum,
@@ -352,21 +361,24 @@ pub(super) fn accumulate_entropy_8a_pair(
     j: usize,
     d_sq: f32,
     map_buf: &mut EntropyMappingBuffer,
-    moran_acc: &mut (f32, f32),
+    moran_acc: &mut (f64, f64),
 ) {
     let i_mapped = map_buf.has_h[i];
     let j_mapped = map_buf.has_h[j];
     if i_mapped || j_mapped {
-        let w = (-d_sq / 36.0).exp();
-        let h_i = map_buf.entropies[i];
-        let h_j = map_buf.entropies[j];
+        let w = f64::from((-d_sq / 36.0).exp());
+        let w_sq = w * w;
+        let h_i = f64::from(map_buf.entropies[i]);
+        let h_j = f64::from(map_buf.entropies[j]);
         if j_mapped {
             map_buf.weighted_h_sum[i] += w * h_j;
             map_buf.weight_sum[i] += w;
+            map_buf.weight_sq_sum[i] += w_sq;
         }
         if i_mapped {
             map_buf.weighted_h_sum[j] += w * h_i;
             map_buf.weight_sum[j] += w;
+            map_buf.weight_sq_sum[j] += w_sq;
         }
         if i_mapped && j_mapped {
             moran_acc.0 += 2.0 * w * (h_i - map_buf.mean_h) * (h_j - map_buf.mean_h);
@@ -379,32 +391,103 @@ pub(super) fn accumulate_entropy_8a_pair(
 pub(super) fn accumulate_hse_and_coord_8a_mapped(
     frames: &mut [ResidueHseFrame],
     map_buf: &mut EntropyMappingBuffer,
-) -> (f32, f32) {
-    let mut moran_acc = (0.0f32, 0.0f32);
+) -> (f64, f64) {
+    let mut moran_acc = (0.0f64, 0.0f64);
     accumulate_hse_with_hook(frames, |i, j, d_sq, _, _| {
         accumulate_entropy_8a_pair(i, j, d_sq, map_buf, &mut moran_acc);
     });
     moran_acc
 }
 
+/// Evaluates canonical Ord & Getis (1995, *Geographical Analysis* 27:286–306) `G_i*` on residue
+/// Shannon information content `I_j = log2(20) - H_j` in `f64` (`INV-HOTSPOT-GETIS-ORD-GSTAR-1`).
+///
+/// Returns `0.0` on degenerate/monomorphic clades ($n < 3$, $S \le 10^{-6}$, Cauchy-Schwarz
+/// boundary $n\sum w_{ij}^2 - (\sum w_{ij})^2 \le 0$, or denominator $\le 10^{-12}$).
 #[inline]
+#[expect(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    reason = "mapped_count <= 65535 < 2^53 is exact in f64; finite z-score narrows safely to f32"
+)]
+pub(super) fn compute_getis_ord_g_star_3d(map_buf: &EntropyMappingBuffer, i: usize) -> f32 {
+    let n = map_buf.mapped_count;
+    if n < 3 {
+        return 0.0;
+    }
+    let n_f64 = n as f64;
+    let s = (map_buf.var_sum / n_f64).sqrt();
+    if !s.is_finite() || s <= 1e-6 {
+        return 0.0;
+    }
+    let w_sum = map_buf.weight_sum[i];
+    let w_sq_sum = map_buf.weight_sq_sum[i];
+    let var_w_num = n_f64.mul_add(w_sq_sum, -(w_sum * w_sum));
+    if !var_w_num.is_finite() || var_w_num <= 0.0 {
+        return 0.0;
+    }
+    let denom = s * (var_w_num / (n_f64 - 1.0)).sqrt();
+    if !denom.is_finite() || denom <= 1e-12 {
+        return 0.0;
+    }
+    let numer = map_buf.mean_h.mul_add(w_sum, -map_buf.weighted_h_sum[i]);
+    let g_star = numer / denom;
+    if g_star.is_finite() {
+        g_star as f32
+    } else {
+        0.0
+    }
+}
+
+/// Exact 1D specialization ($w_{ij} = \delta_{ij}$) of Ord & Getis (1995) `G_i*`:
+/// `G_i*(1D) = (mean_H - H_i) / S` for mapped residues, or `0.0` when unmapped or degenerate.
+#[inline]
+#[expect(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    reason = "mapped_count <= 65535 < 2^53 is exact in f64; finite z-score narrows safely to f32"
+)]
+pub(super) fn compute_getis_ord_g_star_1d(map_buf: &EntropyMappingBuffer, i: usize) -> f32 {
+    let n = map_buf.mapped_count;
+    if n < 3 || !map_buf.has_h[i] {
+        return 0.0;
+    }
+    let s = (map_buf.var_sum / (n as f64)).sqrt();
+    if !s.is_finite() || s <= 1e-6 {
+        return 0.0;
+    }
+    let g_star = (map_buf.mean_h - f64::from(map_buf.entropies[i])) / s;
+    if g_star.is_finite() {
+        g_star as f32
+    } else {
+        0.0
+    }
+}
+
+#[inline]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "clamped Shannon entropy in [0.0, 4.321928] narrows without range overflow to f32"
+)]
 pub(super) fn resolve_residue_entropies(
     map_buf: &EntropyMappingBuffer,
     i: usize,
 ) -> ResidueExposure {
     let (h8, is_mapped) = if map_buf.mapped_count == 0 {
-        (2.30, false)
+        (2.30_f32, false)
     } else if map_buf.weight_sum[i] > 0.0 {
         (
-            (map_buf.weighted_h_sum[i] / map_buf.weight_sum[i]).clamp(0.0, 4.321_928),
+            ((map_buf.weighted_h_sum[i] / map_buf.weight_sum[i]) as f32).clamp(0.0, 4.321_928),
             map_buf.has_h[i],
         )
     } else {
-        (2.30, map_buf.has_h[i])
+        (2.30_f32, map_buf.has_h[i])
     };
     ResidueExposure {
         contact_entropy_8a: h8,
         shannon_entropy_1d: if is_mapped { map_buf.entropies[i] } else { h8 },
+        getis_ord_g_star_3d: compute_getis_ord_g_star_3d(map_buf, i),
+        getis_ord_g_star_1d: compute_getis_ord_g_star_1d(map_buf, i),
         is_mapped,
     }
 }
@@ -418,6 +501,7 @@ struct ResidueHotspotMetrics {
     coord_8a: u8,
     shannon_entropy_bits: f32,
     contact_entropy_8a: f32,
+    getis_ord_g_star_3d: f32,
 }
 
 fn record_hotspot_quadrant_and_candidate(
@@ -425,21 +509,25 @@ fn record_hotspot_quadrant_and_candidate(
     is_mapped: bool,
     metrics: ResidueHotspotMetrics,
     quadrant_counts: &mut HotspotQuadrantCounts,
-    surface_hotspot_candidates: &mut Vec<HotspotResidueDto<ModelAtom>>,
+    surface_hotspot_candidates: &mut Vec<(f32, HotspotResidueDto<ModelAtom>)>,
 ) {
     match quadrant {
         HotspotQuadrant::SurfaceHotspot => {
             quadrant_counts.surface_hotspot = quadrant_counts.surface_hotspot.saturating_add(1);
             if is_mapped {
-                surface_hotspot_candidates.push(HotspotResidueDto {
-                    residue_num: metrics.residue_num,
-                    centroid_col_1based: metrics.centroid_col_1based,
-                    aa: metrics.aa,
-                    hse_up: metrics.hse_up,
-                    coord_8a: metrics.coord_8a,
-                    shannon_entropy_bits: (metrics.shannon_entropy_bits * 1000.0).round() / 1000.0,
-                    contact_entropy_8a: (metrics.contact_entropy_8a * 1000.0).round() / 1000.0,
-                });
+                surface_hotspot_candidates.push((
+                    metrics.getis_ord_g_star_3d,
+                    HotspotResidueDto {
+                        residue_num: metrics.residue_num,
+                        centroid_col_1based: metrics.centroid_col_1based,
+                        aa: metrics.aa,
+                        hse_up: metrics.hse_up,
+                        coord_8a: metrics.coord_8a,
+                        shannon_entropy_bits: (metrics.shannon_entropy_bits * 1000.0).round()
+                            / 1000.0,
+                        contact_entropy_8a: (metrics.contact_entropy_8a * 1000.0).round() / 1000.0,
+                    },
+                ));
             }
         }
         HotspotQuadrant::BuriedCore => {
@@ -454,14 +542,20 @@ fn record_hotspot_quadrant_and_candidate(
     }
 }
 
-fn finalize_sorted_hotspots(surface_hotspot_candidates: &mut Vec<HotspotResidueDto<ModelAtom>>) {
-    surface_hotspot_candidates.sort_by(|a, b| {
-        a.contact_entropy_8a
-            .total_cmp(&b.contact_entropy_8a)
+fn finalize_sorted_hotspots(
+    mut surface_hotspot_candidates: Vec<(f32, HotspotResidueDto<ModelAtom>)>,
+) -> Vec<HotspotResidueDto<ModelAtom>> {
+    surface_hotspot_candidates.sort_by(|(ga, a), (gb, b)| {
+        gb.total_cmp(ga)
+            .then_with(|| a.contact_entropy_8a.total_cmp(&b.contact_entropy_8a))
             .then_with(|| a.shannon_entropy_bits.total_cmp(&b.shannon_entropy_bits))
             .then_with(|| a.residue_num.cmp(&b.residue_num))
     });
     surface_hotspot_candidates.truncate(MAX_REPORTED_HOTSPOTS);
+    surface_hotspot_candidates
+        .into_iter()
+        .map(|(_, dto)| dto)
+        .collect()
 }
 
 fn update_max_sap_center(
@@ -524,12 +618,7 @@ fn build_spatial_summary_and_hotspots(
         let residue_idx = u16::try_from(i).unwrap_or(u16::MAX);
         let (up, down, c8) = (frame.up, frame.down, frame.c8);
         let exp = resolve_residue_entropies(map_buf, i);
-        let quadrant = HotspotQuadrant::classify_pooled(
-            exp.contact_entropy_8a,
-            exp.shannon_entropy_1d,
-            c8,
-            up,
-        );
+        let quadrant = HotspotQuadrant::classify_getis_ord_g_star(exp.getis_ord_g_star_3d, up);
         let sap_val = (sap_out.sap_scores.get(i).copied().unwrap_or(0.0) * 1000.0).round() / 1000.0;
 
         if let Some(residue_pos1) = input.atom_pos1_opt(i) {
@@ -553,6 +642,7 @@ fn build_spatial_summary_and_hotspots(
                             coord_8a: c8,
                             shannon_entropy_bits: exp.shannon_entropy_1d,
                             contact_entropy_8a: exp.contact_entropy_8a,
+                            getis_ord_g_star_3d: exp.getis_ord_g_star_3d,
                         },
                         &mut quadrant_counts,
                         &mut surface_hotspot_candidates,
@@ -580,7 +670,7 @@ fn build_spatial_summary_and_hotspots(
         });
     }
 
-    finalize_sorted_hotspots(&mut surface_hotspot_candidates);
+    let top_surface_hotspots = finalize_sorted_hotspots(surface_hotspot_candidates);
     let summary = assemble_spatial_summary_dto(
         SpatialSummaryAssembleInput {
             morans_i_8a,
@@ -589,7 +679,7 @@ fn build_spatial_summary_and_hotspots(
             sum_hse_up,
             included_count,
             quadrant_counts,
-            top_surface_hotspots: surface_hotspot_candidates,
+            top_surface_hotspots,
             max_sap_8a,
         },
         sap_out,
@@ -724,7 +814,8 @@ pub fn compute_spatial_conservation_hse_sap_in<S>(
 #[must_use]
 #[expect(
     clippy::cast_precision_loss,
-    reason = "Chain length mapped_count <= 65535 < 2^24 is exact in IEEE-754 f32 mantissa"
+    clippy::cast_possible_truncation,
+    reason = "Chain length mapped_count <= 65535 < 2^53 is exact in f64; clamped Moran's I in [-1, 1] narrows safely to f32"
 )]
 pub fn compute_spatial_conservation_hse_sap_in_with_centroid_cols<S>(
     input: &HseSapInput<'_>,
@@ -756,14 +847,14 @@ pub fn compute_spatial_conservation_hse_sap_in_with_centroid_cols<S>(
 
     let (moran_num, moran_w_sum) = if map_buf.mapped_count == 0 {
         accumulate_hse_and_coord_8a_unmapped(&mut frames);
-        (0.0f32, 0.0f32)
+        (0.0f64, 0.0f64)
     } else {
         accumulate_hse_and_coord_8a_mapped(&mut frames, &mut map_buf)
     };
 
     let morans_i_8a = if map_buf.mapped_count >= 3 && moran_w_sum > 1e-6 && map_buf.var_sum > 1e-6 {
-        let raw_i = ((map_buf.mapped_count as f32) / moran_w_sum) * (moran_num / map_buf.var_sum);
-        Some(raw_i.clamp(-1.0, 1.0))
+        let raw_i = ((map_buf.mapped_count as f64) / moran_w_sum) * (moran_num / map_buf.var_sum);
+        raw_i.is_finite().then(|| raw_i.clamp(-1.0, 1.0) as f32)
     } else {
         None
     };

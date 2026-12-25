@@ -186,7 +186,7 @@ struct WorkbenchPoolState {
     weighted_dms_sum: Vec<f64>,
     dms_weight_sum: Vec<f64>,
     map_buf: EntropyMappingBuffer,
-    moran_acc: (f32, f32),
+    moran_acc: (f64, f64),
 }
 
 impl WorkbenchPoolState {
@@ -290,15 +290,16 @@ impl WorkbenchPoolState {
 #[inline]
 #[expect(
     clippy::cast_precision_loss,
-    reason = "mapped_count <= 65535 < 2^24 is exact in IEEE-754 f32 mantissa"
+    clippy::cast_possible_truncation,
+    reason = "mapped_count <= 65535 < 2^53 is exact in f64; clamped Moran's I in [-1, 1] narrows safely to f32"
 )]
 fn finalize_morans_i_8a(pool: &WorkbenchPoolState) -> Option<f32> {
     let (moran_num, moran_w_sum) = pool.moran_acc;
     if pool.map_buf.mapped_count >= 3 && moran_w_sum > 1e-6 && pool.map_buf.var_sum > 1e-6 {
         let raw_i =
-            ((pool.map_buf.mapped_count as f32) / moran_w_sum) * (moran_num / pool.map_buf.var_sum);
+            ((pool.map_buf.mapped_count as f64) / moran_w_sum) * (moran_num / pool.map_buf.var_sum);
         if raw_i.is_finite() {
-            let clamped = raw_i.clamp(-1.0, 1.0);
+            let clamped = raw_i.clamp(-1.0, 1.0) as f32;
             return Some((clamped * 1000.0).round() / 1000.0);
         }
     }
@@ -311,6 +312,7 @@ struct ResidueHotspotEval {
     has_h: bool,
     h1d: f32,
     h8a: f32,
+    g_star_3d: f32,
     up: u8,
     c8: u8,
     q3d: HotspotQuadrant,
@@ -321,7 +323,7 @@ fn record_workbench_quadrant(
     active_seq: &[Residue],
     eval: ResidueHotspotEval,
     counts: &mut HotspotQuadrantCounts,
-    top_hotspots: &mut Vec<WorkbenchHotspotItemDto>,
+    top_hotspots: &mut Vec<(f32, WorkbenchHotspotItemDto)>,
 ) {
     match eval.q3d {
         HotspotQuadrant::SurfaceHotspot => {
@@ -331,16 +333,19 @@ fn record_workbench_quadrant(
                 let msa_col0 = input
                     .residue_to_msa_col
                     .map_or(Some(res_idx0), |cols| cols.get(eval.idx).copied().flatten());
-                top_hotspots.push(WorkbenchHotspotItemDto {
-                    res_idx0,
-                    msa_col0,
-                    residue_char: active_seq[eval.idx].to_char(),
-                    shannon_entropy_bits: (eval.h1d * 1000.0).round() / 1000.0,
-                    contact_entropy_8a: (eval.h8a * 1000.0).round() / 1000.0,
-                    hse_up: eval.up,
-                    coord_8a: eval.c8,
-                    quadrant: eval.q3d.as_u8(),
-                });
+                top_hotspots.push((
+                    eval.g_star_3d,
+                    WorkbenchHotspotItemDto {
+                        res_idx0,
+                        msa_col0,
+                        residue_char: active_seq[eval.idx].to_char(),
+                        shannon_entropy_bits: (eval.h1d * 1000.0).round() / 1000.0,
+                        contact_entropy_8a: (eval.h8a * 1000.0).round() / 1000.0,
+                        hse_up: eval.up,
+                        coord_8a: eval.c8,
+                        quadrant: eval.q3d.as_u8(),
+                    },
+                ));
             }
         }
         HotspotQuadrant::BuriedCore => {
@@ -467,37 +472,44 @@ fn finalize_workbench_report(
         sphere_kd_8a.push(kd8a);
         outward_kd_8a.push(out_kd);
 
-        let q1d = HotspotQuadrant::classify(h1d, up);
-        let q3d = HotspotQuadrant::classify_pooled(h8a, h1d, c8, up);
+        let q1d = HotspotQuadrant::classify_getis_ord_g_star(exp.getis_ord_g_star_1d, up);
+        let q3d = HotspotQuadrant::classify_getis_ord_g_star(exp.getis_ord_g_star_3d, up);
         quadrant_1d.push(q1d.as_u8());
         quadrant.push(q3d.as_u8());
 
-        record_workbench_quadrant(
-            input,
-            active_seq,
-            ResidueHotspotEval {
-                idx: i,
-                has_h,
-                h1d,
-                h8a,
-                up,
-                c8,
-                q3d,
-            },
-            &mut quadrant_counts,
-            &mut top_surface_hotspots,
-        );
+        if pool.map_buf.mapped_count == 0 || has_h {
+            record_workbench_quadrant(
+                input,
+                active_seq,
+                ResidueHotspotEval {
+                    idx: i,
+                    has_h,
+                    h1d,
+                    h8a,
+                    g_star_3d: exp.getis_ord_g_star_3d,
+                    up,
+                    c8,
+                    q3d,
+                },
+                &mut quadrant_counts,
+                &mut top_surface_hotspots,
+            );
+        }
         sum_coord_8a += u32::from(c8);
         sum_hse_up += u32::from(up);
     }
 
-    top_surface_hotspots.sort_by(|a, b| {
-        a.contact_entropy_8a
-            .total_cmp(&b.contact_entropy_8a)
+    top_surface_hotspots.sort_by(|(ga, a), (gb, b)| {
+        gb.total_cmp(ga)
+            .then_with(|| a.contact_entropy_8a.total_cmp(&b.contact_entropy_8a))
             .then_with(|| a.shannon_entropy_bits.total_cmp(&b.shannon_entropy_bits))
             .then_with(|| a.res_idx0.cmp(&b.res_idx0))
     });
     top_surface_hotspots.truncate(MAX_REPORTED_HOTSPOTS);
+    let top_surface_hotspots: Vec<WorkbenchHotspotItemDto> = top_surface_hotspots
+        .into_iter()
+        .map(|(_, dto)| dto)
+        .collect();
 
     let inv_n = 1.0 / (n as f32);
     WorkbenchSpatialProfileReport {
