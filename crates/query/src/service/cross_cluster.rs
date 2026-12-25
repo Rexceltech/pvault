@@ -505,6 +505,20 @@ fn reconcile_surviving_clusters<S: VaultStorage>(
 /// `HHFILTER_MAX_POOL_ROWS = 2_048` (`INV-MSA-QUERY-FILTER-ZERO-OVERHEAD-3`).
 const MAX_QUERY_FILTER_PREFILTER_ROWS: usize = 2_048;
 
+/// Panic-free pre-filter candidate pool sizing (`1..=MAX_QUERY_FILTER_PREFILTER_ROWS`) safe for
+/// unbounded `max_rows = None` (`usize::MAX`) and large limits (`>= 2_050`, e.g. `MAX_EXPORT_ROWS`).
+#[inline]
+const fn bounded_query_prefilter_pool(max_member_rows: usize) -> usize {
+    let scaled = max_member_rows.saturating_mul(8);
+    if scaled == 0 {
+        1
+    } else if scaled > MAX_QUERY_FILTER_PREFILTER_ROWS {
+        MAX_QUERY_FILTER_PREFILTER_ROWS
+    } else {
+        scaled
+    }
+}
+
 #[inline]
 fn clamp_subsampling_for_member_slab(
     subsampling: MsaSubsamplingMode,
@@ -1339,9 +1353,7 @@ pub fn materialize_single_cluster_query_filtered_msa_with_reader<S: VaultStorage
         return Ok((ExportedA3mSlab::from_single_chunk(out_chunk), 0));
     }
 
-    let prefilter_members = max_member_rows
-        .saturating_mul(8)
-        .clamp(max_member_rows.max(1), MAX_QUERY_FILTER_PREFILTER_ROWS);
+    let prefilter_members = bounded_query_prefilter_pool(max_member_rows);
     let prefilter_max_rows =
         NonZeroU32::new(u32::try_from(prefilter_members.saturating_add(1)).unwrap_or(u32::MAX));
     let export_query = crate::reader::MsaExportQuery {
@@ -1731,9 +1743,7 @@ impl<S: VaultStorage> VaultService<S> {
         let q_len = ctx.query_residues.len();
         let max_total_inclusive = opts.max_sequences.get() as usize;
         let max_member_rows = max_total_inclusive.saturating_sub(1);
-        let prefilter_rows = max_member_rows
-            .saturating_mul(8)
-            .clamp(max_member_rows.max(1), MAX_QUERY_FILTER_PREFILTER_ROWS);
+        let prefilter_rows = bounded_query_prefilter_pool(max_member_rows);
         let prefilter_budget = NonZeroU32::new(u32::try_from(prefilter_rows).unwrap_or(u32::MAX))
             .unwrap_or(NonZeroU32::MIN);
 
@@ -2399,6 +2409,53 @@ mod tests {
             !crate::dsl::FilterExpr::parse("description CONTAINS 'pct_id'")?
                 .references_centroid_similarity()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_query_frame_filter_large_and_unbounded_limits_never_panic() -> anyhow::Result<()> {
+        let fx = build_query_frame_filter_test_fixture()?;
+        let ctx = CrossClusterQueryContext {
+            query_residues: &fx.residues,
+            query_label: "KRAS_QUERY",
+            matched_clusters: &fx.hits,
+            candidate_seqs: Some(&fx.pct90_bm),
+        };
+        let qf = QueryFrameMsaFilter::try_from_raw(Some(50), Some(70))?;
+
+        // 1. Single-cluster CLI default (`max_rows: None` -> `usize::MAX`) and REST default (`5_000`).
+        for max_rows in [None, NonZeroU32::new(5_000)] {
+            let (slab, dropped) = fx.svc.materialize_single_cluster_query_filtered_msa(
+                &SingleClusterQueryMsaRequest {
+                    cluster_id: ClusterId::new(0).expect("c0"),
+                    query_residues: &fx.residues,
+                    filter: ClusterFacetFilter::default(),
+                    sdp_constraints: &[],
+                    max_rows,
+                    header_format: MsaHeaderFormat::AccessionOnly,
+                    subsampling: MsaSubsamplingMode::TopIdentity,
+                    query_filter: qf,
+                },
+            )?;
+            assert!(slab.len() >= 2);
+            assert!(dropped >= 1);
+        }
+
+        // 2. Cross-cluster MCP/SDK/CLI with `max_sequences >= 2_050` (`4_096`).
+        let large_cc = fx.svc.materialize_cross_cluster_msa(
+            &ctx,
+            &CrossClusterMsaOptions {
+                max_sequences: NonZeroU32::new(4_096).expect("4096"),
+                subsampling: MsaSubsamplingMode::TopIdentity,
+                clone_prune_ceiling: ClonePruneCeiling::Disabled,
+                header_format: MsaHeaderFormat::AccessionOnly,
+                sdp_constraints: &[],
+                min_query_pct_id: Some(50),
+                min_query_cov: Some(70),
+            },
+        )?;
+        assert!(large_cc.slab.len() >= 2);
+        assert!(large_cc.query_filter_dropped_count >= 2);
         Ok(())
     }
 }
