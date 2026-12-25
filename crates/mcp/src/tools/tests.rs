@@ -54,6 +54,8 @@ const EXPECTED_TOOL_SCHEMAS: &[(&str, &[&str])] = &[
             "mode",
             "max_sequences",
             "max_id",
+            "min_query_pct_id",
+            "min_query_cov",
             "where",
             "output_path",
         ],
@@ -4612,5 +4614,110 @@ fn test_lane_b_isoform_fail_closed_provenance_and_motif_names() -> anyhow::Resul
             );
         }
     }
+    Ok(())
+}
+
+fn build_mcp_query_frame_test_server(
+    query_str: &str,
+) -> anyhow::Result<(
+    tempfile::TempDir,
+    crate::McpServer<pvault_storage::backend::LocalMmapStorage>,
+)> {
+    use pvault_test_utils::parse_stockholm_stream;
+    use std::io::Cursor;
+
+    let mut cent_70_bytes = query_str.as_bytes().to_vec();
+    for pos in (3..57).step_by(3) {
+        cent_70_bytes[pos] = if cent_70_bytes[pos] == b'W' {
+            b'C'
+        } else {
+            b'W'
+        };
+    }
+    let cent_70 = String::from_utf8(cent_70_bytes).expect("ascii");
+    let para_cent = "MKTAYIAKQRQISFVKSHFSAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    let para_mem = "MKTAYIAKQRQISFVKSHFSAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAG";
+    let sto = format!(
+        "# STOCKHOLM 1.0\n#=GF ID RasFam\n#=GF AC PF92001.1\nSLIME_CENT/1-60 {cent_70}\nEXACT_KRAS/1-60 {query_str}\n//\n# STOCKHOLM 1.0\n#=GF ID ParaFam\n#=GF AC PF92002.1\nPARA_CENT/1-60 {para_cent}\nPARA_MEM/1-60  {para_mem}\n//\n"
+    );
+    let tmp = tempfile::tempdir()?;
+    let vp = tmp.path().join("mcp_query_frame.pvault");
+    let mut writer =
+        pvault_storage::writer::VaultWriter::new(pvault_core::types::TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))?;
+    writer.finish(&vp)?;
+    let reader = std::sync::Arc::new(pvault_storage::reader::VaultReader::open(
+        pvault_storage::backend::LocalMmapStorage::open(&vp)?,
+    )?);
+    Ok((tmp, crate::McpServer::with_shared(reader)))
+}
+
+#[test]
+fn test_mcp_homolog_best_member_and_materialize_msa_query_frame_filter_and_hint()
+-> anyhow::Result<()> {
+    use serde_json::json;
+
+    let query_str = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVK";
+    let (_tmp, mut mcp) = build_mcp_query_frame_test_server(query_str)?;
+
+    let search_out = mcp.call_tool(
+        "pvault_search_homologs",
+        &json!({ "query": query_str, "mode": "homolog_align", "min_pct_id": 20 }),
+    )?;
+    let handle_id = search_out["handle_id"]
+        .as_str()
+        .expect("minted @h_xxxx handle")
+        .to_owned();
+    let hit0 = &search_out["top_hits"][0];
+    assert_eq!(hit0["centroid_accession"].as_str(), Some("SLIME_CENT/1-60"));
+    assert_eq!(
+        hit0["best_member_accession"].as_str(),
+        Some("EXACT_KRAS/1-60")
+    );
+    assert_eq!(hit0["best_member_pct_id"].as_u64(), Some(100));
+    assert!(hit0["best_member_seq_id"].as_u64().is_some());
+
+    let hinted = mcp.call_tool(
+        "pvault_materialize_msa",
+        &json!({ "target": handle_id, "where": "pct_id >= 40", "max_id": 100 }),
+    )?;
+    assert!(
+        hinted["hint"]
+            .as_str()
+            .is_some_and(|h| h.contains("min_query_pct_id") && h.contains("min_query_cov")),
+        "expected centroid-relative WHERE hint, got: {hinted}"
+    );
+
+    let filtered = mcp.call_tool(
+        "pvault_materialize_msa",
+        &json!({
+            "target": handle_id,
+            "where": "pct_id >= 40",
+            "min_query_pct_id": 50,
+            "max_id": 100
+        }),
+    )?;
+    assert!(filtered.get("hint").is_none());
+    assert!(filtered["query_filter_dropped_count"].as_u64().is_some());
+    let a3m_preview = filtered["a3m_preview"].as_str().unwrap_or("");
+    assert!(a3m_preview.contains("EXACT_KRAS"));
+    assert!(!a3m_preview.contains("PARA_CENT"));
+    assert!(!a3m_preview.contains("PARA_MEM"));
+
+    let single_err = mcp
+        .call_tool(
+            "pvault_materialize_msa",
+            &json!({ "target": 0, "min_query_pct_id": 50 }),
+        )
+        .expect_err("single-cluster target without query must reject min_query_pct_id");
+    assert!(single_err.to_string().contains("query-anchored"));
+
+    let cf_err = mcp
+        .call_tool(
+            "pvault_materialize_msa",
+            &json!({ "target": format!(">Q\n{query_str}"), "min_query_cov": 70 }),
+        )
+        .expect_err("ColabFold FASTA target must reject min_query_cov");
+    assert!(cf_err.to_string().contains("ColabFold"));
     Ok(())
 }

@@ -926,6 +926,17 @@ pub struct HomologClusterHitDto {
     /// Accession of the 100%-identical member inside this cluster when `exact_member_match` is `true`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exact_member_accession: Option<String>,
+    /// `SeqId` of the best-matching eligible non-centroid member inside this cluster when a
+    /// non-centroid member strictly beats the centroid (or when the centroid is masked out).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub best_member_seq_id: Option<u32>,
+    /// Accession of the best-matching eligible non-centroid member inside this cluster.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub best_member_accession: Option<String>,
+    /// Query-frame sequence identity (`0..=100`) of the best-matching eligible non-centroid
+    /// member inside this cluster (in the same dimensional regime as `pct_id_to_query`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub best_member_pct_id: Option<u8>,
 }
 
 /// Serializable DTO returned by `VaultService::search_homologs` (`GET|POST /api/v1/search`).

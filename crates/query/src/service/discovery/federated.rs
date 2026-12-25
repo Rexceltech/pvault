@@ -963,6 +963,9 @@ mod tests {
             exact_member_match: false,
             exact_member_seq_id: None,
             exact_member_accession: None,
+            best_member_seq_id: None,
+            best_member_accession: None,
+            best_member_pct_id: None,
         }
     }
 

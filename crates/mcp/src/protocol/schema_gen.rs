@@ -235,7 +235,7 @@ pub fn build_mcp_tools_payload() -> anyhow::Result<Value> {
         compile_tool_schema::<MaterializeMsaParams>(
             "pvault_materialize_msa",
             "Materialize MSA or ColabFold Package",
-            "Generate a filtered .a3m multiple sequence alignment (with optional max_id redundancy cap) from a cluster or @h_xxxx handle, or synthesize a paired/unpaired ColabFold multimer .tar.gz.",
+            "Generate a filtered .a3m MSA from a cluster or @h_xxxx handle (max_id, min_query_pct_id/cov), or synthesize a ColabFold multimer .tar.gz.",
         )?,
         compile_tool_schema::<EvaluateConstructParams>(
             "pvault_evaluate_construct",

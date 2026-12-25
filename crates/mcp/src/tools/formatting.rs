@@ -556,6 +556,15 @@ fn format_homolog_cluster_hit(item: RankedHomologHit, mask: SearchProjectionMask
             obj["exact_member_accession"] = json!(acc);
         }
     }
+    if let Some(sid) = c.best_member_seq_id {
+        obj["best_member_seq_id"] = json!(sid);
+    }
+    if let Some(ref acc) = c.best_member_accession {
+        obj["best_member_accession"] = json!(acc);
+    }
+    if let Some(pct) = c.best_member_pct_id {
+        obj["best_member_pct_id"] = json!(pct);
+    }
     if let Some(ref fam) = c.family_name {
         obj["family_name"] = json!(fam);
     }

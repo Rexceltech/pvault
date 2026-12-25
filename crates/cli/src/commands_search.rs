@@ -157,6 +157,22 @@ fn run_search_3di(
     write_3di_search_results(args, &outcome, out)
 }
 
+fn format_homolog_member_tags(c: &pvault_query::service::HomologClusterHitDto) -> String {
+    use std::fmt::Write as _;
+
+    let mut tags = String::new();
+    if c.exact_member_match {
+        let acc = c.exact_member_accession.as_deref().unwrap_or("true");
+        let _ = write!(tags, " exact_member={acc}");
+    }
+    if let (Some(acc), Some(pct)) = (c.best_member_accession.as_deref(), c.best_member_pct_id)
+        && !(c.exact_member_match && c.exact_member_accession.as_deref() == Some(acc))
+    {
+        let _ = write!(tags, " best_member={acc}({pct}%)");
+    }
+    tags
+}
+
 fn write_homolog_search_results(
     args: &SearchArgs,
     dto: &pvault_query::service::HomologSearchDto,
@@ -221,17 +237,10 @@ fn write_homolog_search_results(
     for c in &dto.clusters {
         let tax_str = c.centroid_taxon_label.as_deref().unwrap_or("-");
         let fam_str = c.family_name.as_deref().unwrap_or("-");
-        let exact_tag = if c.exact_member_match {
-            format!(
-                " exact_member={}",
-                c.exact_member_accession.as_deref().unwrap_or("true")
-            )
-        } else {
-            String::new()
-        };
+        let member_tags = format_homolog_member_tags(c);
         if let Err(e) = writeln!(
             out,
-            "  cluster_id={} family={fam_str} centroid={}{exact_tag} score={} bits={:.1} eval={:.2e} pct_id={}% core_id={}% cov={}% span=Q:{}-{}..C:{}-{}/{} members={} tax={tax_str} desc=\"{}\"",
+            "  cluster_id={} family={fam_str} centroid={}{member_tags} score={} bits={:.1} eval={:.2e} pct_id={}% core_id={}% cov={}% span=Q:{}-{}..C:{}-{}/{} members={} tax={tax_str} desc=\"{}\"",
             c.cluster_id,
             c.centroid_accession,
             c.alignment_score,
@@ -730,6 +739,9 @@ mod tests {
                 exact_member_match: false,
                 exact_member_seq_id: None,
                 exact_member_accession: None,
+                best_member_seq_id: None,
+                best_member_accession: None,
+                best_member_pct_id: None,
             }
         };
 
@@ -832,6 +844,9 @@ mod tests {
             exact_member_match: false,
             exact_member_seq_id: None,
             exact_member_accession: None,
+            best_member_seq_id: None,
+            best_member_accession: None,
+            best_member_pct_id: None,
         };
         let fallback_dto = HomologSearchDto {
             query_len: 40,

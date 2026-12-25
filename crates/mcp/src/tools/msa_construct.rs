@@ -26,7 +26,7 @@ use pvault_query::reader::{
 };
 use pvault_query::service::{
     AuditRequestSelector, CrossClusterMsaOptions, CrossClusterQueryContext, LookupEnrichment,
-    VaultService, parse_audit_request_selector,
+    QueryFrameMsaFilter, VaultService, parse_audit_request_selector,
 };
 use pvault_storage::backend::VaultStorage;
 use roaring::RoaringBitmap;
@@ -58,6 +58,8 @@ struct CrossClusterHandleMsaInput<'a, S: VaultStorage> {
     subsampling: MsaSubsamplingMode,
     clone_prune_ceiling: ClonePruneCeiling,
     sdp_constraints: &'a [ColumnConstraint],
+    query_filter: QueryFrameMsaFilter,
+    where_references_centroid_similarity: bool,
     start: Instant,
 }
 
@@ -149,6 +151,11 @@ impl<S: VaultStorage> McpServer<S> {
         pairing: ParalogPairingStrategy,
         start: Instant,
     ) -> anyhow::Result<Value> {
+        let query_filter = params.resolve_query_frame_filter()?;
+        anyhow::ensure!(
+            !query_filter.is_active(),
+            "min_query_pct_id / min_query_cov are only supported on query-anchored @h_xxxx handle MSAs (not ColabFold FASTA synthesis)"
+        );
         let svc = self.service_for_vault(params.vault.as_deref())?;
         let raw_max = params
             .max_sequences
@@ -245,10 +252,11 @@ impl<S: VaultStorage> McpServer<S> {
         }
     }
 
-    fn materialize_cluster_or_handle_msa(
+    fn materialize_handle_target_msa(
         &mut self,
         params: &MaterializeMsaParams,
         spec: &ClusterOrHandleMsaSpec<'_>,
+        query_filter: QueryFrameMsaFilter,
         start: Instant,
     ) -> anyhow::Result<Value> {
         let target_trimmed = spec.target.trim();
@@ -257,59 +265,86 @@ impl<S: VaultStorage> McpServer<S> {
             .unwrap_or(DEFAULT_MCP_MSA_MAX_SEQUENCES);
         let (subsampling, clone_prune_ceiling) =
             params.resolve_subsampling_and_clone_prune(raw_max)?;
+        let where_references_centroid_similarity =
+            pvault_query::dsl::FilterExpr::parse_opt(params.where_clause.as_deref())
+                .is_ok_and(|expr| expr.references_centroid_similarity());
+        let resolved = self.resolve_handle_target_for_vault(
+            params.vault.as_deref(),
+            target_trimmed,
+            params.where_clause.as_deref(),
+        )?;
+        if let Some(prov) = resolved.query_provenance {
+            return self.materialize_query_anchored_handle_msa(&CrossClusterHandleMsaInput {
+                svc: &resolved.svc,
+                output_path: params.output_path.as_deref(),
+                effective_seq_bm: &resolved.effective_seq_bitmap,
+                prov: &prov,
+                raw_max,
+                subsampling,
+                clone_prune_ceiling,
+                sdp_constraints: spec.sdp_constraints,
+                query_filter,
+                where_references_centroid_similarity,
+                start,
+            });
+        }
+        anyhow::ensure!(
+            !query_filter.is_active(),
+            "min_query_pct_id / min_query_cov require a query-anchored @h_xxxx handle from pvault_search_homologs; for centroid-anchored single-cluster exports use where='pct_id >= ... AND cov >= ...' instead"
+        );
+        if resolved.effective_cluster_bitmap.len() > 1 {
+            return Err(Self::format_multi_cluster_no_provenance_error(
+                resolved.svc.reader(),
+                target_trimmed,
+                "pvault_materialize_msa",
+                &resolved.effective_seq_bitmap,
+                &resolved.effective_cluster_bitmap,
+            ));
+        }
+        let cluster_id = resolved
+            .effective_cluster_bitmap
+            .iter()
+            .next()
+            .and_then(ClusterId::new)
+            .ok_or_else(|| anyhow::anyhow!("Handle {target_trimmed} has no valid cluster_id"))?;
+        let ctx = MsaMaterializeContext {
+            svc: &resolved.svc,
+            params,
+            query_residues: spec.query_residues,
+            col_start: spec.col_start,
+            col_count: spec.col_count,
+            header_format: spec.header_format,
+            sdp_constraints: spec.sdp_constraints,
+            subsampling,
+            where_bm: Some(&resolved.effective_seq_bitmap),
+            start,
+        };
+        self.materialize_single_cluster_msa(&ctx, cluster_id)
+    }
+
+    fn materialize_cluster_or_handle_msa(
+        &mut self,
+        params: &MaterializeMsaParams,
+        spec: &ClusterOrHandleMsaSpec<'_>,
+        start: Instant,
+    ) -> anyhow::Result<Value> {
+        let target_trimmed = spec.target.trim();
+        let query_filter = params.resolve_query_frame_filter()?;
 
         // Closed handle-dispatch precedence (`INV-E59-CROSS-CLUSTER-BOUNDS-4`):
         if crate::handle_store::ResultSetHandleId::looks_like_handle_token(target_trimmed) {
-            let resolved = self.resolve_handle_target_for_vault(
-                params.vault.as_deref(),
-                target_trimmed,
-                params.where_clause.as_deref(),
-            )?;
-            if let Some(prov) = resolved.query_provenance {
-                return self.materialize_query_anchored_handle_msa(&CrossClusterHandleMsaInput {
-                    svc: &resolved.svc,
-                    output_path: params.output_path.as_deref(),
-                    effective_seq_bm: &resolved.effective_seq_bitmap,
-                    prov: &prov,
-                    raw_max,
-                    subsampling,
-                    clone_prune_ceiling,
-                    sdp_constraints: spec.sdp_constraints,
-                    start,
-                });
-            }
-            if resolved.effective_cluster_bitmap.len() > 1 {
-                return Err(Self::format_multi_cluster_no_provenance_error(
-                    resolved.svc.reader(),
-                    target_trimmed,
-                    "pvault_materialize_msa",
-                    &resolved.effective_seq_bitmap,
-                    &resolved.effective_cluster_bitmap,
-                ));
-            }
-            let cluster_id = resolved
-                .effective_cluster_bitmap
-                .iter()
-                .next()
-                .and_then(ClusterId::new)
-                .ok_or_else(|| {
-                    anyhow::anyhow!("Handle {target_trimmed} has no valid cluster_id")
-                })?;
-            let ctx = MsaMaterializeContext {
-                svc: &resolved.svc,
-                params,
-                query_residues: spec.query_residues,
-                col_start: spec.col_start,
-                col_count: spec.col_count,
-                header_format: spec.header_format,
-                sdp_constraints: spec.sdp_constraints,
-                subsampling,
-                where_bm: Some(&resolved.effective_seq_bitmap),
-                start,
-            };
-            return self.materialize_single_cluster_msa(&ctx, cluster_id);
+            return self.materialize_handle_target_msa(params, spec, query_filter, start);
         }
+        let raw_max = params
+            .max_sequences
+            .unwrap_or(DEFAULT_MCP_MSA_MAX_SEQUENCES);
+        let (subsampling, _clone_prune_ceiling) =
+            params.resolve_subsampling_and_clone_prune(raw_max)?;
 
+        anyhow::ensure!(
+            !query_filter.is_active(),
+            "min_query_pct_id / min_query_cov require a query-anchored @h_xxxx handle from pvault_search_homologs; for centroid-anchored single-cluster exports use where='pct_id >= ... AND cov >= ...' instead"
+        );
         let family_hint = target_trimmed
             .trim_start_matches("cluster_")
             .parse::<u32>()
@@ -372,6 +407,14 @@ impl<S: VaultStorage> McpServer<S> {
                 clone_prune_ceiling: input.clone_prune_ceiling,
                 header_format: MsaHeaderFormat::Accession,
                 sdp_constraints: input.sdp_constraints,
+                min_query_pct_id: input
+                    .query_filter
+                    .min_query_pct_id
+                    .map(pvault_core::types::Percentage::get),
+                min_query_cov: input
+                    .query_filter
+                    .min_query_cov
+                    .map(pvault_core::types::Percentage::get),
             },
         )?;
         let buf = pvault_query::reader::format_exported_a3m_slab_bytes(&outcome.slab, None);
@@ -392,6 +435,18 @@ impl<S: VaultStorage> McpServer<S> {
             "candidate_seq_count".to_owned(),
             json!(outcome.candidate_seq_count),
         );
+        if input.query_filter.is_active() || outcome.query_filter_dropped_count > 0 {
+            payload.insert(
+                "query_filter_dropped_count".to_owned(),
+                json!(outcome.query_filter_dropped_count),
+            );
+        }
+        if !input.query_filter.is_active() && input.where_references_centroid_similarity {
+            payload.insert(
+                "hint".to_owned(),
+                json!("WHERE pct_id/cov filters members relative to each cluster centroid, not the query sequence. Pass min_query_pct_id and/or min_query_cov (0..=100) to filter in the originating query frame."),
+            );
+        }
         payload.insert("query_columns".to_owned(), json!(outcome.query_len));
         payload.insert(
             "elapsed_ms".to_owned(),

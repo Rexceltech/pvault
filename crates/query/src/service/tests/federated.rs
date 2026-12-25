@@ -265,6 +265,9 @@ fn test_homolog_sort_clusters_permutation_parity_with_ties() {
             exact_member_match: false,
             exact_member_seq_id: None,
             exact_member_accession: None,
+            best_member_seq_id: None,
+            best_member_accession: None,
+            best_member_pct_id: None,
         }
     };
 

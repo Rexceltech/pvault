@@ -50,6 +50,7 @@ use pvault_core::types::{
 };
 use pvault_storage::backend::VaultStorage;
 use pvault_storage::p3d::{AccessionDomainQuery, CrossTableJoinKey};
+use rayon::prelude::*;
 use roaring::RoaringBitmap;
 use std::num::NonZeroU32;
 
@@ -60,11 +61,66 @@ const NCBI_SUPERKINGDOM_VIRUSES: u32 = 10_239;
 
 const DISCOVERY_STAGE1C_MAX_UNIQUE_SIDS: usize = 64;
 const DISCOVERY_STAGE2_CLUSTER_WINDOW: usize = 32;
+const BEST_MEMBER_MAX_HITS: usize = 32;
+const BEST_MEMBER_EXACT_SOA_SCAN_CAP: usize = 4_096;
+const BEST_MEMBER_META_PREFILTER_CAP: usize = 4_096;
+const BEST_MEMBER_DECODE_SCAN_CAP: usize = 32;
+const BEST_MEMBER_RAYON_MIN_HITS: usize = 4;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 struct ExactDiscoveryMemberMatch {
     cluster_id: ClusterId,
     seq_id: SeqId,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+struct BestClusterMember {
+    seq_id: SeqId,
+    pct_id: Percentage,
+}
+
+struct BestMemberProbeContext<'a> {
+    query_residues: &'a [Residue],
+    exact_sig: Option<crate::reader::lookup::ExactBiophysSignature>,
+    p3d_exact_sids: Vec<SeqId>,
+    active_mask: Option<&'a RoaringBitmap>,
+    universe_mask: Option<&'a RoaringBitmap>,
+}
+
+impl BestMemberProbeContext<'_> {
+    #[inline]
+    fn is_eligible(&self, raw_sid: u32) -> bool {
+        self.universe_mask.is_none_or(|u| u.contains(raw_sid))
+            && self.active_mask.is_none_or(|bm| bm.contains(raw_sid))
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+struct BestMemberCandidateRank {
+    is_exact: bool,
+    exact_canonical_matches: u16,
+    pct_id: u8,
+    len_diff: u16,
+    seq_id: SeqId,
+}
+
+impl BestMemberCandidateRank {
+    #[inline]
+    fn beats(self, other: Self) -> bool {
+        (
+            self.is_exact,
+            self.exact_canonical_matches,
+            self.pct_id,
+            core::cmp::Reverse(self.len_diff),
+            core::cmp::Reverse(self.seq_id),
+        ) > (
+            other.is_exact,
+            other.exact_canonical_matches,
+            other.pct_id,
+            core::cmp::Reverse(other.len_diff),
+            core::cmp::Reverse(other.seq_id),
+        )
+    }
 }
 
 #[inline]
@@ -1479,12 +1535,16 @@ impl<S: VaultStorage> VaultService<S> {
             |h| (h.query_span, h.member_count),
         );
 
+        let best_members =
+            self.resolve_best_members_for_top_hits(&hits, &residues, exact_match, active_mask);
+
         let clusters: Vec<HomologClusterHitDto> = hits
             .into_iter()
-            .map(|h| {
+            .zip(best_members)
+            .map(|(h, best_member)| {
                 let exact_sid =
                     exact_match.and_then(|em| (em.cluster_id == h.cluster_id).then_some(em.seq_id));
-                self.map_homolog_cluster_hit(h, exact_sid)
+                self.map_homolog_cluster_hit(h, exact_sid, best_member)
             })
             .collect();
 
@@ -1805,10 +1865,348 @@ impl<S: VaultStorage> VaultService<S> {
         })
     }
 
+    fn build_best_member_probe_context<'a>(
+        &'a self,
+        residues: &'a [Residue],
+        active_mask: Option<&'a RoaringBitmap>,
+    ) -> BestMemberProbeContext<'a> {
+        let universe_mask = self.universe_mask();
+        let target_len = u16::try_from(residues.len()).ok();
+        let exact_sig = target_len
+            .filter(|&l| l > 0)
+            .map(|l| crate::reader::lookup::ExactBiophysSignature::from_residues(residues, l));
+        let mut p3d_exact_sids = Vec::new();
+        if let (Some(tlen), Some(p3d), Some(join_idx)) =
+            (target_len, self.structure_vault(), self.p3d_join_bitmaps())
+            && tlen > 0
+        {
+            let view = self.reader.index_view();
+            let seq_hash = SeqHash64::compute(residues);
+            for p3d_cid in p3d.resolve_join(CrossTableJoinKey::BySeqHash(seq_hash)) {
+                let Some(sid) = join_idx.chain_to_seq_id.seq_id_for_chain(p3d_cid) else {
+                    continue;
+                };
+                let raw_sid = sid.get();
+                if universe_mask.is_some_and(|u| !u.contains(raw_sid))
+                    || active_mask.is_some_and(|bm| !bm.contains(raw_sid))
+                {
+                    continue;
+                }
+                if view.seq_entry(sid).is_some_and(|e| e.seq_len == tlen)
+                    && !p3d_exact_sids.contains(&sid)
+                {
+                    p3d_exact_sids.push(sid);
+                    if p3d_exact_sids.len() >= DISCOVERY_STAGE1C_MAX_UNIQUE_SIDS {
+                        break;
+                    }
+                }
+            }
+            p3d_exact_sids.sort_unstable();
+        }
+        BestMemberProbeContext {
+            query_residues: residues,
+            exact_sig,
+            p3d_exact_sids,
+            active_mask,
+            universe_mask,
+        }
+    }
+
+    fn resolve_best_members_for_top_hits(
+        &self,
+        hits: &[crate::reader::TransitiveClusterHit],
+        residues: &[Residue],
+        exact_match: Option<ExactDiscoveryMemberMatch>,
+        active_mask: Option<&RoaringBitmap>,
+    ) -> Vec<Option<BestClusterMember>> {
+        if hits.is_empty() || residues.is_empty() {
+            return vec![None; hits.len()];
+        }
+        let probe_len = hits.len().min(BEST_MEMBER_MAX_HITS);
+        let ctx = self.build_best_member_probe_context(residues, active_mask);
+        let mut out: Vec<Option<BestClusterMember>> = if probe_len >= BEST_MEMBER_RAYON_MIN_HITS {
+            hits[..probe_len]
+                .par_iter()
+                .map(|h| {
+                    let exact_sid = exact_match
+                        .and_then(|em| (em.cluster_id == h.cluster_id).then_some(em.seq_id));
+                    self.resolve_best_member_for_hit(h, exact_sid, &ctx)
+                })
+                .collect()
+        } else {
+            hits[..probe_len]
+                .iter()
+                .map(|h| {
+                    let exact_sid = exact_match
+                        .and_then(|em| (em.cluster_id == h.cluster_id).then_some(em.seq_id));
+                    self.resolve_best_member_for_hit(h, exact_sid, &ctx)
+                })
+                .collect()
+        };
+        out.resize(hits.len(), None);
+        out
+    }
+
+    fn probe_exact_non_centroid_in_cluster(
+        &self,
+        h: &crate::reader::TransitiveClusterHit,
+        meta: &pvault_core::types::RawClusterMeta,
+        ctx: &BestMemberProbeContext<'_>,
+    ) -> Option<SeqId> {
+        let seq_range = meta.seq_id_range();
+        let start_id = meta.first_seq_id.saturating_add(1);
+        if start_id >= seq_range.end {
+            return None;
+        }
+        // Stage 1b: O(log K) .p3d BySeqHash + .p3djoin candidate check with mandatory byte verification.
+        if !ctx.p3d_exact_sids.is_empty() {
+            let pos = ctx
+                .p3d_exact_sids
+                .partition_point(|sid| sid.get() < start_id);
+            for &sid in &ctx.p3d_exact_sids[pos..] {
+                if sid.get() >= seq_range.end {
+                    break;
+                }
+                if self.reader.decode_sequence(sid).ok().as_deref() == Some(ctx.query_residues) {
+                    return Some(sid);
+                }
+            }
+        }
+        // Stage 1c: O(1) ClusterBiophysZone gate + bounded SoA biophysics exact scan.
+        let sig = ctx.exact_sig?;
+        let view = self.reader.index_view();
+        let soa = view.soa_biophys()?;
+        let curated_sp = self.reader.has_curated_signal_peptide();
+        let termini_zone = soa.cluster_termini_zone(h.cluster_id.get() as usize);
+        if let Some(zone) = view.cluster_biophys_zone(h.cluster_id)
+            && !sig.zone_contains(&zone, termini_zone, curated_sp)
+        {
+            return None;
+        }
+        let mut scanned = 0usize;
+        for raw_id in start_id..seq_range.end {
+            if !ctx.is_eligible(raw_id) {
+                continue;
+            }
+            scanned += 1;
+            if scanned > BEST_MEMBER_EXACT_SOA_SCAN_CAP {
+                break;
+            }
+            if !sig.matches_soa_member(&soa, raw_id as usize, curated_sp) {
+                continue;
+            }
+            let Some(sid) = SeqId::new(raw_id) else {
+                continue;
+            };
+            if view
+                .seq_entry_in_cluster(h.cluster_id, meta.first_seq_id, sid)
+                .is_some_and(|e| e.seq_len == sig.target_len)
+                && self.reader.decode_sequence(sid).ok().as_deref() == Some(ctx.query_residues)
+            {
+                return Some(sid);
+            }
+        }
+        None
+    }
+
+    fn collect_best_member_stage2_candidates(
+        &self,
+        h: &crate::reader::TransitiveClusterHit,
+        meta: &pvault_core::types::RawClusterMeta,
+        ctx: &BestMemberProbeContext<'_>,
+        centroid_eligible: bool,
+        centroid_matches: usize,
+    ) -> Vec<(usize, u8, u32, u16)> {
+        let view = self.reader.index_view();
+        let q_len = ctx.query_residues.len();
+        let start_id = meta.first_seq_id.saturating_add(1);
+        let end_id = meta.seq_id_range().end;
+        let mut cands: Vec<(usize, u8, u32, u16)> = Vec::new();
+        let mut inspected = 0usize;
+
+        for raw_id in start_id..end_id {
+            if !ctx.is_eligible(raw_id) {
+                continue;
+            }
+            inspected += 1;
+            if inspected > BEST_MEMBER_META_PREFILTER_CAP {
+                break;
+            }
+            let Some(sid) = SeqId::new(raw_id) else {
+                continue;
+            };
+            let Some(entry) = view.seq_entry_in_cluster(h.cluster_id, meta.first_seq_id, sid)
+            else {
+                continue;
+            };
+            if centroid_eligible {
+                if usize::from(entry.seq_len) <= centroid_matches {
+                    continue;
+                }
+                if entry.pct_id_to_centroid == 100
+                    && entry.cov_to_centroid == 100
+                    && entry.seq_len == h.centroid_len
+                {
+                    continue;
+                }
+            }
+            let len_delta_pct = usize::from(entry.seq_len)
+                .abs_diff(q_len)
+                .saturating_mul(100)
+                / q_len.max(1);
+            let id_delta = entry.pct_id_to_centroid.abs_diff(h.pct_id_to_query);
+            cands.push((len_delta_pct, id_delta, raw_id, entry.seq_len));
+        }
+        if cands.len() > BEST_MEMBER_DECODE_SCAN_CAP {
+            cands.select_nth_unstable(BEST_MEMBER_DECODE_SCAN_CAP);
+            cands.truncate(BEST_MEMBER_DECODE_SCAN_CAP);
+        }
+        cands.sort_unstable();
+        cands
+    }
+
+    fn resolve_best_member_for_hit(
+        &self,
+        h: &crate::reader::TransitiveClusterHit,
+        exact_sid: Option<SeqId>,
+        ctx: &BestMemberProbeContext<'_>,
+    ) -> Option<BestClusterMember> {
+        // Stage 1a: unconditional short-circuit for already-verified exact discovery matches
+        // (including synthesized exact-anchor hits whose `h.pct_id_to_query` was set to 100).
+        if let Some(sid) = exact_sid {
+            return (sid != h.centroid_seq_id).then_some(BestClusterMember {
+                seq_id: sid,
+                pct_id: Percentage::FULL,
+            });
+        }
+        let view = self.reader.index_view();
+        let meta = view.cluster_meta(h.cluster_id)?;
+        if meta.member_count <= 1 || ctx.query_residues.is_empty() {
+            return None;
+        }
+        let centroid_eligible = ctx.is_eligible(h.centroid_seq_id.get());
+        if centroid_eligible && h.pct_id_to_query >= 100 && h.cov_query >= 100 {
+            return None;
+        }
+        if let Some(sid) = self.probe_exact_non_centroid_in_cluster(h, &meta, ctx) {
+            return Some(BestClusterMember {
+                seq_id: sid,
+                pct_id: Percentage::FULL,
+            });
+        }
+        if centroid_eligible && h.pct_id_to_query >= 100 {
+            return None;
+        }
+        self.scan_stage2_best_member(h, &meta, ctx, centroid_eligible)
+    }
+
+    fn scan_stage2_best_member(
+        &self,
+        h: &crate::reader::TransitiveClusterHit,
+        meta: &pvault_core::types::RawClusterMeta,
+        ctx: &BestMemberProbeContext<'_>,
+        centroid_eligible: bool,
+    ) -> Option<BestClusterMember> {
+        let q_len = ctx.query_residues.len();
+        let centroid_matches = usize::from(h.matches_1d);
+        let cands = self.collect_best_member_stage2_candidates(
+            h,
+            meta,
+            ctx,
+            centroid_eligible,
+            centroid_matches,
+        );
+        if cands.is_empty() {
+            return None;
+        }
+
+        let extent = meta.delta_extent()?;
+        let profile = self.reader.unpack_centroid_profile(h.cluster_id).ok()?;
+        let block_bytes = self.reader.storage().fetch_extent(extent).ok()?;
+        let tctx = crate::reader::TransitiveQueryContext {
+            cluster_id: h.cluster_id,
+            meta,
+            profile: &profile,
+            query: ctx.query_residues,
+            q_to_c: &h.query_to_centroid,
+            block_bytes: &block_bytes,
+        };
+
+        let hit_is_query_len_scaled = h.pct_id_to_query < h.pct_id_aligned
+            || q_len > usize::from(h.centroid_len).saturating_mul(2);
+        let centroid_comparable_pct_id = if hit_is_query_len_scaled {
+            u8::try_from((centroid_matches.saturating_mul(100) / q_len).min(100))
+                .unwrap_or(100)
+                .max(h.pct_id_to_query)
+        } else {
+            h.pct_id_to_query
+        };
+        let q_len_u16 = u16::try_from(q_len).unwrap_or(u16::MAX);
+        let mut a3m_buf = Vec::with_capacity(q_len.saturating_add(64));
+        let mut best: Option<BestMemberCandidateRank> = None;
+
+        for (_, _, raw_id, seq_len) in cands {
+            let Some(sid) = SeqId::new(raw_id) else {
+                continue;
+            };
+            a3m_buf.clear();
+            if self
+                .reader
+                .project_member_to_query_a3m_into(&tctx, sid, None, &mut a3m_buf)
+                .is_err()
+            {
+                continue;
+            }
+            let metrics = pvault_core::search::compute_projected_a3m_metrics(
+                ctx.query_residues,
+                &a3m_buf,
+                None,
+            );
+            let matches_usize = usize::from(metrics.exact_canonical_matches);
+            let is_exact = matches_usize == q_len
+                && usize::from(seq_len) == q_len
+                && !a3m_buf.iter().any(u8::is_ascii_lowercase);
+            let member_pct_id = if is_exact {
+                100
+            } else if hit_is_query_len_scaled || q_len > usize::from(seq_len).saturating_mul(2) {
+                u8::try_from((matches_usize.saturating_mul(100) / q_len).min(100)).unwrap_or(100)
+            } else {
+                metrics.qid
+            };
+            let qualifies = if centroid_eligible {
+                matches_usize > centroid_matches && member_pct_id > centroid_comparable_pct_id
+            } else {
+                metrics.exact_canonical_matches > 0
+            };
+            if !qualifies {
+                continue;
+            }
+            let cand_rank = BestMemberCandidateRank {
+                is_exact,
+                exact_canonical_matches: metrics.exact_canonical_matches,
+                pct_id: member_pct_id,
+                len_diff: seq_len.abs_diff(q_len_u16),
+                seq_id: sid,
+            };
+            if best.is_none_or(|prev| cand_rank.beats(prev)) {
+                best = Some(cand_rank);
+                if is_exact {
+                    break;
+                }
+            }
+        }
+
+        best.map(|b| BestClusterMember {
+            seq_id: b.seq_id,
+            pct_id: Percentage::clamped(b.pct_id),
+        })
+    }
+
     fn map_homolog_cluster_hit(
         &self,
         h: crate::reader::TransitiveClusterHit,
         exact_member_sid: Option<SeqId>,
+        best_member: Option<BestClusterMember>,
     ) -> HomologClusterHitDto {
         let meta_index = self.reader.metadata();
         let family_name = self
@@ -1840,6 +2238,21 @@ impl<S: VaultStorage> VaultService<S> {
         } else {
             (false, None, None, h.pct_id_to_query, h.cov_query)
         };
+        let (best_member_seq_id, best_member_accession, best_member_pct_id) =
+            if let Some(bm) = best_member {
+                let acc = if exact_member_sid == Some(bm.seq_id) {
+                    exact_member_accession
+                        .clone()
+                        .unwrap_or_else(|| format!("seq_{}", bm.seq_id.get()))
+                } else {
+                    meta_index
+                        .get_accession(bm.seq_id)
+                        .unwrap_or_else(|_| format!("seq_{}", bm.seq_id.get()))
+                };
+                (Some(bm.seq_id.get()), Some(acc), Some(bm.pct_id.get()))
+            } else {
+                (None, None, None)
+            };
         HomologClusterHitDto {
             vault: None,
             cluster_id: h.cluster_id.get(),
@@ -1870,6 +2283,9 @@ impl<S: VaultStorage> VaultService<S> {
             exact_member_match,
             exact_member_seq_id,
             exact_member_accession,
+            best_member_seq_id,
+            best_member_accession,
+            best_member_pct_id,
         }
     }
 
@@ -3321,6 +3737,169 @@ mod rm161_service_tests {
         assert_eq!(top.aln_len, 0);
         assert_eq!(top.matches_1d, 0);
         assert!(top.cigar.is_empty());
+        assert_eq!(top.best_member_accession.as_deref(), Some("EXACT_MEM"));
+        assert_eq!(top.best_member_pct_id, Some(100));
+        assert_eq!(top.best_member_seq_id, top.exact_member_seq_id);
+        Ok(())
+    }
+
+    fn build_best_member_test_vault(
+        query_str: &str,
+        cent_other: &str,
+    ) -> anyhow::Result<(tempfile::TempDir, VaultService<LocalMmapStorage>)> {
+        use std::io::Cursor;
+
+        let q_bytes = query_str.as_bytes();
+        let mut cent_70_bytes = q_bytes.to_vec();
+        for pos in (3..57).step_by(3) {
+            cent_70_bytes[pos] = if cent_70_bytes[pos] == b'W' {
+                b'C'
+            } else {
+                b'W'
+            };
+        }
+        let cent_70 = String::from_utf8(cent_70_bytes).expect("ascii");
+        let mut near_95_bytes = q_bytes.to_vec();
+        for pos in [15usize, 30, 45] {
+            near_95_bytes[pos] = if near_95_bytes[pos] == b'A' {
+                b'G'
+            } else {
+                b'A'
+            };
+        }
+        let near_95 = String::from_utf8(near_95_bytes).expect("ascii");
+        let frag_30 = format!("{}{}", &query_str[..30], "-".repeat(30));
+        let trunc_42 = format!("{}{}", &query_str[..42], "-".repeat(18));
+        let a3m_c0 = format!(
+            "#RasFam\n>SLIME_CENT\n{cent_70}\n>EXACT_KRAS\n{query_str}\n>NEAR_ORTHO\n{near_95}\n>SHORT_FRAG\n{frag_30}\n>TRUNC_42\n{trunc_42}\n"
+        );
+        let a3m_c1 = format!("#ExactCentFam\n>EXACT_CENT\n{cent_other}\n");
+
+        let dir = tempfile::tempdir()?;
+        let vp = dir.path().join("best_member.pvault");
+        let mut writer =
+            pvault_storage::writer::VaultWriter::new(pvault_core::types::TopologyMode::Monolithic);
+        pvault_ingest::parse_a3m_stream(Cursor::new(a3m_c0.as_bytes()), "RasFam", |c| {
+            writer.add_cluster(c)
+        })?;
+        pvault_ingest::parse_a3m_stream(Cursor::new(a3m_c1.as_bytes()), "ExactCentFam", |c| {
+            writer.add_cluster(c)
+        })?;
+        writer.finish(&vp)?;
+        let reader = Arc::new(pvault_storage::reader::VaultReader::open(
+            LocalMmapStorage::open(&vp)?,
+        )?);
+        Ok((dir, VaultService::new(reader)))
+    }
+
+    #[test]
+    fn test_best_member_surfaces_exact_and_near_exact_while_preserving_rank_and_masks()
+    -> anyhow::Result<()> {
+        let query_str = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVK";
+        let cent_other = "ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY";
+        let (_dir, svc) = build_best_member_test_vault(query_str, cent_other)?;
+        let p20 = Percentage::new(20).expect("20%");
+        let lim10 = NonZeroU32::new(10).expect("nz");
+
+        let exact_res =
+            svc.search_homologs_with_bitmap(query_str, p20, &MetadataFilterSpec::default(), lim10)?;
+        assert_eq!(exact_res.dto.clusters[0].centroid_accession, "SLIME_CENT");
+        assert_eq!(
+            exact_res.dto.clusters[0].best_member_accession.as_deref(),
+            Some("EXACT_KRAS")
+        );
+        assert_eq!(exact_res.dto.clusters[0].best_member_pct_id, Some(100));
+        assert!(exact_res.dto.clusters[0].best_member_seq_id.is_some());
+        assert_eq!(exact_res.matched_bitmap.len(), 5);
+
+        let no_exact = MetadataFilterSpec::parse_where(Some("accession != 'EXACT_KRAS'"))?;
+        let near_res = svc.search_homologs_with_bitmap(query_str, p20, &no_exact, lim10)?;
+        assert_eq!(
+            near_res.dto.clusters[0].best_member_accession.as_deref(),
+            Some("NEAR_ORTHO")
+        );
+        assert_eq!(near_res.dto.clusters[0].best_member_pct_id, Some(95));
+        assert_eq!(near_res.matched_bitmap.len(), 4);
+
+        let only_frags = MetadataFilterSpec::parse_where(Some(
+            "accession != 'EXACT_KRAS' AND accession != 'NEAR_ORTHO'",
+        ))?;
+        let frag_res = svc.search_homologs_with_bitmap(query_str, p20, &only_frags, lim10)?;
+        assert_eq!(frag_res.dto.clusters[0].best_member_accession, None);
+        assert_eq!(frag_res.dto.clusters[0].best_member_pct_id, None);
+
+        let masked_cent = MetadataFilterSpec::parse_where(Some("accession = 'TRUNC_42'"))?;
+        let masked_cent_res =
+            svc.search_homologs_with_bitmap(query_str, p20, &masked_cent, lim10)?;
+        assert_eq!(
+            masked_cent_res.dto.clusters[0]
+                .best_member_accession
+                .as_deref(),
+            Some("TRUNC_42")
+        );
+
+        let cent_best = svc.search_homologs_with_bitmap(
+            cent_other,
+            p20,
+            &MetadataFilterSpec::default(),
+            lim10,
+        )?;
+        assert_eq!(cent_best.dto.clusters[0].centroid_accession, "EXACT_CENT");
+        assert_eq!(cent_best.dto.clusters[0].best_member_accession, None);
+        assert_eq!(cent_best.dto.clusters[0].best_member_pct_id, None);
+        Ok(())
+    }
+
+    #[test]
+    fn test_best_member_multi_domain_double_floor_boundary_does_not_falsely_displace_centroid()
+    -> anyhow::Result<()> {
+        use std::io::Cursor;
+
+        // Reference-vector regression for Axis 4:
+        // q_len = 300, centroid_len = 100 matching 99/100 residues of query[0..100] (double-floor
+        // pct_id_to_query = floor(99 * 33 / 100) = 32), while non-centroid member has the EXACT
+        // same 99 matches plus a 10-aa C-terminal unaligned tail (seq_len = 110). Single-floor
+        // centroid_comparable_pct_id = max(floor(99 * 100 / 300), 32) = 33 AND strict
+        // exact_canonical_matches > centroid_matches must omit best_member_*.
+        let mut query_bytes = Vec::with_capacity(300);
+        let alphabet = b"ACDEFGHIKLMNPQRSTVWY";
+        let mut state = 0x1234_5678u32;
+        for _ in 0..300usize {
+            state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            query_bytes.push(alphabet[((state >> 16) as usize) % 20]);
+        }
+        let query_str = String::from_utf8(query_bytes.clone()).expect("ascii");
+        let mut cent_100 = query_bytes[..100].to_vec();
+        cent_100[50] = if cent_100[50] == b'A' { b'W' } else { b'A' }; // 99/100 matches
+        let cent_str = String::from_utf8(cent_100.clone()).expect("ascii");
+        let mem_with_tail = format!("{cent_str}pppppppppp"); // identical 99 matches + 10-aa insert tail
+        let a3m = format!("#DomFam\n>DOM_CENT\n{cent_str}\n>DOM_TAIL\n{mem_with_tail}\n");
+
+        let dir = tempfile::tempdir()?;
+        let vp = dir.path().join("multidom_boundary.pvault");
+        let mut writer =
+            pvault_storage::writer::VaultWriter::new(pvault_core::types::TopologyMode::Monolithic);
+        pvault_ingest::parse_a3m_stream(Cursor::new(a3m.as_bytes()), "DomFam", |c| {
+            writer.add_cluster(c)
+        })?;
+        writer.finish(&vp)?;
+        let reader = Arc::new(pvault_storage::reader::VaultReader::open(
+            LocalMmapStorage::open(&vp)?,
+        )?);
+        let svc = VaultService::new(reader);
+
+        let dto = svc.search_homologs(
+            &query_str,
+            Percentage::new(20).expect("20%"),
+            &MetadataFilterSpec::default(),
+            NonZeroU32::new(5).expect("nz"),
+        )?;
+        assert_eq!(dto.clusters.len(), 1);
+        assert_eq!(dto.clusters[0].centroid_accession, "DOM_CENT");
+        assert_eq!(
+            dto.clusters[0].best_member_accession, None,
+            "identical-match member with unaligned tail must not displace centroid via double-floor asymmetry"
+        );
         Ok(())
     }
 }

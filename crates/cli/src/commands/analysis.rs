@@ -11,7 +11,7 @@ use pvault_query::reader::{
 use pvault_query::service::{
     AncestralNodeRequest, ClonePruneCeiling, CrossClusterInspectOptions, CrossClusterMsaOptions,
     CrossClusterQueryContext, FederatedDedupMode, LookupEnrichment, MetadataFilterSpec,
-    SequenceLookupRecordDto, VaultGroup,
+    QueryFrameMsaFilter, SequenceLookupRecordDto, SingleClusterQueryMsaRequest, VaultGroup,
 };
 use pvault_storage::backend::LocalMmapStorage;
 use std::fs::File;
@@ -355,6 +355,7 @@ fn cmd_msa_cross_cluster(
     where_spec: &MetadataFilterSpec,
     subsampling: MsaSubsamplingMode,
     sdp_rules: &[ColumnConstraint],
+    query_filter: QueryFrameMsaFilter,
 ) -> anyhow::Result<()> {
     let (residues, hits, cand_bm) =
         service.resolve_cross_cluster_search_context(query_seq, where_spec)?;
@@ -381,28 +382,80 @@ fn cmd_msa_cross_cluster(
             clone_prune_ceiling,
             header_format: args.headers.into(),
             sdp_constraints: sdp_rules,
+            min_query_pct_id: query_filter
+                .min_query_pct_id
+                .map(pvault_core::types::Percentage::get),
+            min_query_cov: query_filter
+                .min_query_cov
+                .map(pvault_core::types::Percentage::get),
         },
     )?;
-    let out_file = File::create(&args.output)?;
+    if !query_filter.is_active() && where_spec.expr.references_centroid_similarity() {
+        eprintln!(
+            "Note: --where pct_id/cov filters members relative to each cluster centroid, not --query. Pass --min-query-pct-id / --min-query-cov (0..=100) for query-frame filtering."
+        );
+    }
+    let detail = if query_filter.is_active() || outcome.query_filter_dropped_count > 0 {
+        format!(
+            "{} clusters, {} dropped by query-frame filter",
+            outcome.cluster_count, outcome.query_filter_dropped_count
+        )
+    } else {
+        format!("{} clusters", outcome.cluster_count)
+    };
+    write_msa_slab_output(&args.output, &outcome.slab, &detail)
+}
+
+fn write_msa_slab_output(
+    output_path: &std::path::Path,
+    slab: &pvault_query::reader::export::ExportedA3mSlab,
+    detail: &str,
+) -> anyhow::Result<()> {
+    let out_file = File::create(output_path)?;
     let mut writer = BufWriter::with_capacity(256 * 1024, out_file);
     writer.write_all(&pvault_query::reader::format_exported_a3m_slab_bytes(
-        &outcome.slab,
-        None,
+        slab, None,
     ))?;
     writer.flush()?;
     println!(
-        "Wrote {} aligned sequences ({} clusters) to {}",
-        outcome.slab.len(),
-        outcome.cluster_count,
-        args.output.display()
+        "Wrote {} aligned sequences ({detail}) to {}",
+        slab.len(),
+        output_path.display()
     );
     Ok(())
+}
+
+fn cmd_msa_single_cluster_query_filtered(
+    service: &pvault_query::service::VaultService<pvault_storage::backend::LocalMmapStorage>,
+    output_path: &std::path::Path,
+    has_cols: bool,
+    req: &SingleClusterQueryMsaRequest<'_>,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !req.query_residues.is_empty(),
+        "--min-query-pct-id / --min-query-cov require --query <SEQ>; for centroid-anchored single-cluster exports use --where 'pct_id >= ... AND cov >= ...' instead"
+    );
+    anyhow::ensure!(
+        !has_cols,
+        "--min-query-pct-id / --min-query-cov require full-query projection and cannot be combined with --cols"
+    );
+    let (slab, dropped) = service.materialize_single_cluster_query_filtered_msa(req)?;
+    write_msa_slab_output(
+        output_path,
+        &slab,
+        &format!(
+            "cluster_id={}, {dropped} dropped by query-frame filter",
+            req.cluster_id.get()
+        ),
+    )
 }
 
 pub(crate) fn cmd_msa(
     args: &MsaArgs,
     explicit_p3d: Option<&std::path::Path>,
 ) -> anyhow::Result<()> {
+    let query_filter =
+        QueryFrameMsaFilter::try_from_raw(args.min_query_pct_id, args.min_query_cov)?;
     let service = open_vault_service(&args.vault, explicit_p3d)?;
     let reader = service.reader();
 
@@ -423,6 +476,10 @@ pub(crate) fn cmd_msa(
         && args.target.family.is_none()
         && let Some(ref query_seq) = args.query
     {
+        anyhow::ensure!(
+            !(query_filter.is_active() && args.cols.is_some()),
+            "--min-query-pct-id / --min-query-cov require full-query projection and cannot be combined with --cols"
+        );
         return cmd_msa_cross_cluster(
             &service,
             args,
@@ -430,6 +487,7 @@ pub(crate) fn cmd_msa(
             &where_spec,
             subsampling,
             &sdp_rules,
+            query_filter,
         );
     }
 
@@ -439,6 +497,26 @@ pub(crate) fn cmd_msa(
     let q_res: Vec<Residue> = args.query.as_deref().map_or_else(Vec::new, |q| {
         q.bytes().filter_map(Residue::from_ascii).collect()
     });
+    if query_filter.is_active() {
+        return cmd_msa_single_cluster_query_filtered(
+            &service,
+            &args.output,
+            args.cols.is_some(),
+            &SingleClusterQueryMsaRequest {
+                cluster_id,
+                query_residues: &q_res,
+                filter: ClusterFacetFilter {
+                    candidate_seqs: candidate_bm.as_ref(),
+                    ..Default::default()
+                },
+                sdp_constraints: &sdp_rules,
+                max_rows: args.max_seqs,
+                header_format: args.headers.into(),
+                subsampling,
+                query_filter,
+            },
+        );
+    }
     let mode = if q_res.is_empty() {
         let cols = args
             .cols
@@ -472,19 +550,9 @@ pub(crate) fn cmd_msa(
     };
 
     let slab = reader.export_cluster_a3m_subsampled_slab(&export_query, subsampling)?;
-
-    let out_file = File::create(&args.output)?;
-    let mut writer = BufWriter::with_capacity(256 * 1024, out_file);
-    writer.write_all(&pvault_query::reader::format_exported_a3m_slab_bytes(
-        &slab, None,
-    ))?;
-    writer.flush()?;
-
-    println!(
-        "Wrote {} aligned sequences (cluster_id={}) to {}",
-        slab.len(),
-        cluster_id.get(),
-        args.output.display()
-    );
-    Ok(())
+    write_msa_slab_output(
+        &args.output,
+        &slab,
+        &format!("cluster_id={}", cluster_id.get()),
+    )
 }

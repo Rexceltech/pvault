@@ -188,13 +188,13 @@ fn serialize_ranked_homolog_hits(
         McpExportFormat::Tsv => {
             writeln!(
                 buf,
-                "cluster_id\tcentroid_seq_id\tcentroid_accession\tdescription\tfamily_name\ttax_id\talignment_score\tbit_score\te_value\tpct_id_to_query\tcore_pct_id\tcov_query\tcov_target\tquery_start\tquery_end\ttarget_start\ttarget_end\tcentroid_len\tmember_count\thas_3d\texact_member_match\texact_member_accession\tcigar\tsequence"
+                "cluster_id\tcentroid_seq_id\tcentroid_accession\tdescription\tfamily_name\ttax_id\talignment_score\tbit_score\te_value\tpct_id_to_query\tcore_pct_id\tcov_query\tcov_target\tquery_start\tquery_end\ttarget_start\ttarget_end\tcentroid_len\tmember_count\thas_3d\texact_member_match\texact_member_accession\tbest_member_seq_id\tbest_member_accession\tbest_member_pct_id\tcigar\tsequence"
             )?;
             for item in items {
                 let c = &item.dto;
                 writeln!(
                     buf,
-                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.2}\t{:.3e}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                    "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.2}\t{:.3e}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                     c.cluster_id,
                     c.centroid_seq_id,
                     c.centroid_accession,
@@ -218,6 +218,11 @@ fn serialize_ranked_homolog_hits(
                     c.has_3d,
                     c.exact_member_match,
                     c.exact_member_accession.as_deref().unwrap_or(""),
+                    c.best_member_seq_id
+                        .map_or_else(String::new, |v| v.to_string()),
+                    c.best_member_accession.as_deref().unwrap_or(""),
+                    c.best_member_pct_id
+                        .map_or_else(String::new, |v| v.to_string()),
                     c.cigar,
                     item.sequence.as_deref().unwrap_or("")
                 )?;

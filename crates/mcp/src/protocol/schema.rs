@@ -49,7 +49,7 @@ pub fn list_tools_payload() -> Value {
 }
 
 /// Returns the transport-scoped MCP `tools/list` schema payload for all 9 `pvault_*` tools
-/// (`LocalStdio`: 54 params `< 9,728 B`; `RemoteHttp`: 48 params `< 9,216 B`, zero `output_path`).
+/// (`LocalStdio`: 59 params `< 9,728 B`; `RemoteHttp`: 53 params `< 9,216 B`, zero `output_path`).
 #[must_use]
 pub fn list_tools_payload_for_transport(transport: McpTransportKind) -> Value {
     let base = serde_json::from_str(GENERATED_TOOLS_SCHEMA_JSON).unwrap_or(Value::Null);

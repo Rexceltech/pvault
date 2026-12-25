@@ -257,7 +257,7 @@
         "openWorldHint": false,
         "readOnlyHint": true
       },
-      "description": "Generate a filtered .a3m multiple sequence alignment (with optional max_id redundancy cap) from a cluster or @h_xxxx handle, or synthesize a paired/unpaired ColabFold multimer .tar.gz.",
+      "description": "Generate a filtered .a3m MSA from a cluster or @h_xxxx handle (max_id, min_query_pct_id/cov), or synthesize a ColabFold multimer .tar.gz.",
       "inputSchema": {
         "properties": {
           "max_id": {
@@ -266,6 +266,14 @@
           },
           "max_sequences": {
             "description": "Max seqs incl. anchor (default 128).",
+            "type": "integer"
+          },
+          "min_query_cov": {
+            "description": "Min query %cov 0..=100 (@h_xxxx).",
+            "type": "integer"
+          },
+          "min_query_pct_id": {
+            "description": "Min query %ID 0..=100 (@h_xxxx).",
             "type": "integer"
           },
           "mode": {
