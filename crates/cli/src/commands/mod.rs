@@ -13,6 +13,7 @@ mod score_dms;
 mod score_variants;
 #[cfg(test)]
 mod tests;
+mod topo;
 mod topo_train;
 mod vep_train;
 
@@ -28,6 +29,7 @@ pub(crate) use self::optimize_construct::cmd_optimize_construct;
 pub(crate) use self::query::cmd_query;
 pub(crate) use self::score_dms::cmd_score_dms;
 pub(crate) use self::score_variants::cmd_score_variants;
+pub(crate) use self::topo::cmd_topo;
 pub(crate) use self::topo_train::cmd_extract_topo_train;
 pub(crate) use self::vep_train::{
     cmd_extract_gemme34_sidecar, cmd_extract_vep_targets, cmd_extract_vep_train,

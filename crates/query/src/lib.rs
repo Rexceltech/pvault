@@ -20,5 +20,7 @@ pub use reader::{
     VaultLookupExt, VaultSearchExt, VaultTreeExt, VaultViewportExt,
 };
 pub use service::{
-    ColabFoldSynthesisOptions, ResolvedVaultTargets, TemplateSeedPolicy, VaultService,
+    ColabFoldSynthesisOptions, ResolvedVaultTargets, TemplateSeedPolicy, TopoInferenceMode,
+    TopoLineageInput, TopoPredictContext, TopoPredictRequestDto, TopoPredictResponseDto,
+    TopoVaultSearchPolicy, VaultService, predict_pvtopo_batch, predict_pvtopo_records,
 };

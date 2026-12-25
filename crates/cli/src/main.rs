@@ -8,7 +8,7 @@ use commands::{
     cmd_asr, cmd_audit, cmd_export_pdb, cmd_extract_gemme34_sidecar, cmd_extract_topo_train,
     cmd_extract_vep_targets, cmd_extract_vep_train, cmd_ingest, cmd_ingest_3d, cmd_ingest_taxonomy,
     cmd_inspect, cmd_lookup, cmd_merge_3d, cmd_ms, cmd_msa, cmd_optimize_construct, cmd_query,
-    cmd_refresh_pdom, cmd_score_dms, cmd_score_variants, cmd_train_3di,
+    cmd_refresh_pdom, cmd_score_dms, cmd_score_variants, cmd_topo, cmd_train_3di,
 };
 use commands_search::{cmd_colabfold, cmd_measure_3d, cmd_search, cmd_serve_mcp};
 use pvault_core::biophysics::ConstructCompartmentIntent;
@@ -1886,6 +1886,8 @@ enum Commands {
     OptimizeConstruct(OptimizeConstructArgs),
     /// Offline `E30`/`E31` exact intact-mass proteoform matcher, ESI `m/z` ladder, Native-MS holo stoichiometry, multi-protease digest, blind-spot audit & variant peptide diff
     Ms(MsArgs),
+    /// Standalone 4-in-1 `PVTOPO05` signal/transit peptide, transmembrane α-TM/β-OMP topology & 10-compartment subcellular localization predictor (vault-free 1D or automatic 1D+MSA / 1D+MSA+3D)
+    Topo(TopoArgs),
 }
 
 fn main() -> anyhow::Result<()> {
@@ -1942,7 +1944,100 @@ fn main() -> anyhow::Result<()> {
         Commands::ScoreVariants(ref args) => cmd_score_variants(args, model_overrides),
         Commands::OptimizeConstruct(ref args) => cmd_optimize_construct(args, model_overrides),
         Commands::Ms(ref args) => cmd_ms(args),
+        Commands::Topo(ref args) => cmd_topo(args, model_overrides),
     }
+}
+
+/// Closed output format for `pvault topo` (`Option == 1 B`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, ValueEnum)]
+pub(crate) enum CliTopoFormat {
+    #[default]
+    Tsv = 1,
+    #[value(name = "3line", alias = "three-line")]
+    ThreeLine = 2,
+    Json = 3,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<CliTopoFormat>>() == 1);
+
+/// Closed inference modality selector for `pvault topo` (`Option == 1 B`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, ValueEnum)]
+pub(crate) enum CliTopoMode {
+    #[default]
+    Auto = 1,
+    #[value(name = "1d", alias = "seq1d")]
+    Seq1d = 2,
+    Msa = 3,
+    Trimodal = 4,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<CliTopoMode>>() == 1);
+
+/// Closed lineage override selector for `pvault topo` (`Option == 1 B`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, ValueEnum)]
+pub(crate) enum CliTopoLineage {
+    #[default]
+    Auto = 1,
+    Unknown = 2,
+    #[value(name = "euk", alias = "euk_non_plastid", alias = "euk-non-plastid")]
+    Euk = 3,
+    #[value(name = "plant", alias = "euk_plastid", alias = "euk-plastid")]
+    Plant = 4,
+    #[value(
+        name = "gram_neg",
+        alias = "gram-neg",
+        alias = "bac_gram_neg",
+        alias = "bac-gram-neg"
+    )]
+    GramNeg = 5,
+    #[value(
+        name = "gram_pos",
+        alias = "gram-pos",
+        alias = "bac_gram_pos",
+        alias = "bac-gram-pos"
+    )]
+    GramPos = 6,
+    #[value(name = "archaea", alias = "arc")]
+    Archaea = 7,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<CliTopoLineage>>() == 1);
+
+/// CLI arguments for standalone `pvault topo` (`RM-199`, `E62` Part 1).
+#[derive(Args, Debug)]
+pub(crate) struct TopoArgs {
+    /// Positional FASTA file path (or `-` for stdin; alternative to `--fasta` / `--seq`)
+    pub(crate) input: Option<PathBuf>,
+    /// Path to a FASTA file (or `-` for stdin; alternative to positional `<INPUT>` / `--seq`)
+    #[arg(long)]
+    pub(crate) fasta: Option<PathBuf>,
+    /// Inline amino-acid sequence or single-record FASTA (alternative to positional `<INPUT>` / `--fasta`)
+    #[arg(long)]
+    pub(crate) seq: Option<String>,
+    /// Optional primary `.pvault` sequence database for `1D+MSA` / `1D+MSA+3D` inference
+    #[arg(long)]
+    pub(crate) vault: Option<PathBuf>,
+    /// Optional companion `tax.pvtax` taxonomy archive for FASTA `OX=`/`TaxID=` and homolog lineage resolution
+    #[arg(long)]
+    pub(crate) tax: Option<PathBuf>,
+    /// Modality selection (`auto`, `1d`, `msa`, `trimodal`; default `auto`)
+    #[arg(long, value_enum, default_value_t = CliTopoMode::Auto)]
+    pub(crate) mode: CliTopoMode,
+    /// Biological lineage (`auto`, `unknown`, `euk`, `plant`, `gram_neg`, `gram_pos`, `archaea`; default `auto`)
+    #[arg(long, value_enum, default_value_t = CliTopoLineage::Auto)]
+    pub(crate) lineage: CliTopoLineage,
+    /// Output format (`tsv`, `3line`, or `json`; default `tsv`)
+    #[arg(long, value_enum, default_value_t = CliTopoFormat::Tsv)]
+    pub(crate) format: CliTopoFormat,
+    /// Emit JSON output (shorthand for `--format json`)
+    #[arg(long, conflicts_with = "format")]
+    pub(crate) json: bool,
+    /// Optional file path to write output atomically instead of stdout
+    #[arg(short, long)]
+    pub(crate) output: Option<PathBuf>,
 }
 
 /// CLI arguments for offline `pvault ms` (`E30` + `E31` LC-MS proteoform & proteolytic digest analysis).

@@ -387,6 +387,51 @@ fn test_optimize_construct_subcommand_cli_parse() {
 }
 
 #[test]
+fn test_standalone_topo_cli_flag_parsing() {
+    let standalone_topo = Cli::try_parse_from([
+        "pvault",
+        "topo",
+        "proteins.fasta",
+        "--mode",
+        "1d",
+        "--lineage",
+        "euk",
+        "--format",
+        "3line",
+        "--topo-model",
+        "models/pvtopo05_5fold.pvtopo",
+        "--output",
+        "out.3line",
+    ])
+    .expect("parse standalone pvault topo");
+    match standalone_topo.command {
+        Commands::Topo(t) => {
+            assert_eq!(
+                t.input.as_deref(),
+                Some(std::path::Path::new("proteins.fasta"))
+            );
+            assert_eq!(t.mode, CliTopoMode::Seq1d);
+            assert_eq!(t.lineage, CliTopoLineage::Euk);
+            assert_eq!(t.format, CliTopoFormat::ThreeLine);
+            assert!(!t.json);
+            assert_eq!(t.output.as_deref(), Some(std::path::Path::new("out.3line")));
+        }
+        ref other => panic!("expected Topo subcommand, got {other:?}"),
+    }
+    let standalone_topo_json =
+        Cli::try_parse_from(["pvault", "topo", "--seq", "MKTLLLTLVVVTIVCLDLGY", "--json"])
+            .expect("parse pvault topo --json");
+    match standalone_topo_json.command {
+        Commands::Topo(t) => {
+            assert!(t.json);
+            assert_eq!(t.mode, CliTopoMode::Auto);
+            assert_eq!(t.lineage, CliTopoLineage::Auto);
+        }
+        ref other => panic!("expected Topo subcommand, got {other:?}"),
+    }
+}
+
+#[test]
 fn test_all_cli_subcommands_documented_in_oss_docs() {
     use clap::CommandFactory;
     let cli_guide = include_str!("../../../docs/cli-guide.md");
@@ -406,7 +451,7 @@ fn test_all_cli_subcommands_documented_in_oss_docs() {
             "CLI subcommand '{name}' is missing from both pvault/docs/cli-guide.md and pvault/docs/ingestion.md (INV-DOC-SURFACE-SYNC-5)"
         );
     }
-    assert_eq!(count, 25, "Expected 25 canonical pvault CLI subcommands");
+    assert_eq!(count, 26, "Expected 26 canonical pvault CLI subcommands");
 
     let topo_parsed = Cli::try_parse_from([
         "pvault",
