@@ -89,6 +89,74 @@ impl Default for CrossClusterInspectOptions<'_> {
     }
 }
 
+/// Validated query-frame identity and coverage filter thresholds (`0..=100`, `INV-MSA-QUERY-FILTER-ZERO-OVERHEAD-3`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct QueryFrameMsaFilter {
+    pub min_query_pct_id: Option<Percentage>,
+    pub min_query_cov: Option<Percentage>,
+}
+
+impl QueryFrameMsaFilter {
+    /// Validates optional raw `0..=100` thresholds fail-closed.
+    pub fn try_from_raw(
+        min_query_pct_id: Option<u8>,
+        min_query_cov: Option<u8>,
+    ) -> anyhow::Result<Self> {
+        let parsed_id = match min_query_pct_id {
+            Some(v) => Some(Percentage::new(v).ok_or_else(|| {
+                anyhow::anyhow!("Invalid min_query_pct_id ({v}): expected integer in 0..=100")
+            })?),
+            None => None,
+        };
+        let parsed_cov = match min_query_cov {
+            Some(v) => Some(Percentage::new(v).ok_or_else(|| {
+                anyhow::anyhow!("Invalid min_query_cov ({v}): expected integer in 0..=100")
+            })?),
+            None => None,
+        };
+        Ok(Self {
+            min_query_pct_id: parsed_id,
+            min_query_cov: parsed_cov,
+        })
+    }
+
+    /// Returns `true` iff at least one query-frame threshold was requested.
+    #[inline]
+    #[must_use]
+    pub const fn is_active(self) -> bool {
+        self.min_query_pct_id.is_some() || self.min_query_cov.is_some()
+    }
+
+    /// Returns `true` iff `(qid, qcov)` satisfies all active thresholds.
+    #[inline]
+    #[must_use]
+    pub const fn matches(self, qid: u8, qcov: u8) -> bool {
+        let pass_id = match self.min_query_pct_id {
+            Some(min_id) => qid >= min_id.get(),
+            None => true,
+        };
+        let pass_cov = match self.min_query_cov {
+            Some(min_cov) => qcov >= min_cov.get(),
+            None => true,
+        };
+        pass_id && pass_cov
+    }
+}
+
+/// Cohesive request for single-cluster query-projected MSA export with active query-frame
+/// filtering (`min_query_pct_id` / `min_query_cov`, `INV-MSA-QUERY-FILTER-ZERO-OVERHEAD-3`).
+#[derive(Clone, Debug)]
+pub struct SingleClusterQueryMsaRequest<'a> {
+    pub cluster_id: ClusterId,
+    pub query_residues: &'a [Residue],
+    pub filter: ClusterFacetFilter<'a>,
+    pub sdp_constraints: &'a [ColumnConstraint],
+    pub max_rows: Option<NonZeroU32>,
+    pub header_format: MsaHeaderFormat,
+    pub subsampling: MsaSubsamplingMode,
+    pub query_filter: QueryFrameMsaFilter,
+}
+
 /// Cohesive options for [`VaultService::materialize_cross_cluster_msa`].
 #[derive(Clone, Debug)]
 pub struct CrossClusterMsaOptions<'a> {
@@ -97,6 +165,10 @@ pub struct CrossClusterMsaOptions<'a> {
     pub clone_prune_ceiling: ClonePruneCeiling,
     pub header_format: MsaHeaderFormat,
     pub sdp_constraints: &'a [ColumnConstraint],
+    /// Optional minimum query-frame aligned `%ID` (`0..=100`, `None` = untouched default path).
+    pub min_query_pct_id: Option<u8>,
+    /// Optional minimum query-frame `%coverage` (`0..=100`, `None` = untouched default path).
+    pub min_query_cov: Option<u8>,
 }
 
 /// Result of [`VaultService::inspect_cross_cluster_query`].
@@ -122,6 +194,7 @@ pub struct CrossClusterMsaOutcome {
     pub clusters_evaluated: u32,
     pub candidate_seq_count: u32,
     pub sdp_dropped_count: u32,
+    pub query_filter_dropped_count: u32,
 }
 
 struct ReconciledClusters {
@@ -428,6 +501,144 @@ fn reconcile_surviving_clusters<S: VaultStorage>(
     })
 }
 
+/// Maximum pre-filter candidate pool size for query-frame filtered MSA synthesis, matching
+/// `HHFILTER_MAX_POOL_ROWS = 2_048` (`INV-MSA-QUERY-FILTER-ZERO-OVERHEAD-3`).
+const MAX_QUERY_FILTER_PREFILTER_ROWS: usize = 2_048;
+
+/// Panic-free pre-filter candidate pool sizing (`1..=MAX_QUERY_FILTER_PREFILTER_ROWS`) safe for
+/// unbounded `max_rows = None` (`usize::MAX`) and large limits (`>= 2_050`, e.g. `MAX_EXPORT_ROWS`).
+#[inline]
+const fn bounded_query_prefilter_pool(max_member_rows: usize) -> usize {
+    let scaled = max_member_rows.saturating_mul(8);
+    if scaled == 0 {
+        1
+    } else if scaled > MAX_QUERY_FILTER_PREFILTER_ROWS {
+        MAX_QUERY_FILTER_PREFILTER_ROWS
+    } else {
+        scaled
+    }
+}
+
+#[inline]
+fn clamp_subsampling_for_member_slab(
+    subsampling: MsaSubsamplingMode,
+    max_member_rows: usize,
+) -> MsaSubsamplingMode {
+    match subsampling {
+        MsaSubsamplingMode::MaxDiversityHhfilter {
+            max_seq_identity,
+            target_depth,
+        } => {
+            let clamped = u16::try_from(max_member_rows.clamp(1, usize::from(u16::MAX)))
+                .unwrap_or(u16::MAX)
+                .min(target_depth.get());
+            MsaSubsamplingMode::MaxDiversityHhfilter {
+                max_seq_identity,
+                target_depth: NonZeroU16::new(clamped).unwrap_or(NonZeroU16::MIN),
+            }
+        }
+        other => other,
+    }
+}
+
+struct FilteredMemberSlabOutcome {
+    member_slab: ExportedA3mSlab,
+    query_filter_dropped_count: u32,
+    sdp_dropped_count: u32,
+    sdp_matched_any: bool,
+}
+
+fn filter_member_slab_by_query_and_sdp(
+    raw_member_slab: &ExportedA3mSlab,
+    query_residues: &[Residue],
+    query_filter: QueryFrameMsaFilter,
+    sdp_constraints: &[ColumnConstraint],
+) -> anyhow::Result<FilteredMemberSlabOutcome> {
+    let q_len = query_residues.len();
+    let has_sdp = !sdp_constraints.is_empty();
+    let mut filtered_chunk = crate::reader::A3mChunkSlab::default();
+    let mut query_filter_dropped_count = 0u32;
+    let mut sdp_dropped_count = 0u32;
+    let mut sdp_matched_any = false;
+    let mut scratch_row = if has_sdp {
+        vec![CENTROID_GAP_BYTE; q_len]
+    } else {
+        Vec::new()
+    };
+    let mut scratch_ins = if has_sdp {
+        vec![0u16; q_len]
+    } else {
+        Vec::new()
+    };
+    let mut scratch_opt_res = Vec::with_capacity(if has_sdp { q_len } else { 0 });
+
+    for (span, hdr, seq) in raw_member_slab.iter_rows() {
+        let metrics = pvault_core::search::compute_projected_a3m_metrics(query_residues, seq, None);
+        if !query_filter.matches(metrics.qid, metrics.qcov) {
+            query_filter_dropped_count = query_filter_dropped_count.saturating_add(1);
+            continue;
+        }
+        if has_sdp {
+            parse_a3m_row_to_query_columns(seq, &mut scratch_row, Some(&mut scratch_ins));
+            if !row_passes_query_sdp(
+                &scratch_row,
+                &scratch_ins,
+                sdp_constraints,
+                &mut scratch_opt_res,
+            ) {
+                sdp_dropped_count = sdp_dropped_count.saturating_add(1);
+                continue;
+            }
+            sdp_matched_any = true;
+        }
+        filtered_chunk.push_row_slices(span.seq_id, hdr.as_bytes(), seq)?;
+    }
+
+    Ok(FilteredMemberSlabOutcome {
+        member_slab: ExportedA3mSlab::from_single_chunk(filtered_chunk),
+        query_filter_dropped_count,
+        sdp_dropped_count,
+        sdp_matched_any,
+    })
+}
+
+#[derive(Copy, Clone)]
+struct CrossClusterProjectSpec {
+    max_total_rows: NonZeroU32,
+    subsampling: MsaSubsamplingMode,
+    clone_prune_ceiling: ClonePruneCeiling,
+    header_format: MsaHeaderFormat,
+    filter_mode: ColabFoldFilterMode,
+}
+
+fn project_cross_cluster_a3m_slab_with_mode<S: VaultStorage>(
+    svc: &VaultService<S>,
+    ctx: &CrossClusterQueryContext<'_>,
+    active_hits: &[TransitiveClusterHit],
+    spec: CrossClusterProjectSpec,
+) -> anyhow::Result<ExportedA3mSlab> {
+    let mut msa_q = MultiClusterMsaQuery::new(ctx.query_label, ctx.query_residues);
+    msa_q.max_clusters = NonZeroU16::new(
+        u16::try_from(active_hits.len().clamp(1, usize::from(u16::MAX))).unwrap_or(1),
+    )
+    .unwrap_or(NonZeroU16::MIN);
+    msa_q.max_total_seqs = spec.max_total_rows;
+    msa_q.max_seqs_per_cluster = spec.max_total_rows;
+    msa_q.filter = ClusterFacetFilter {
+        candidate_seqs: ctx.candidate_seqs,
+        ..Default::default()
+    };
+    msa_q.header_format = spec.header_format;
+    msa_q.subsampling = spec.subsampling;
+    msa_q.filter_mode = spec.filter_mode;
+    msa_q.clone_prune_ceiling = spec.clone_prune_ceiling;
+
+    let bundle = svc
+        .reader()
+        .synthesize_query_msa_from_clusters(&msa_q, active_hits.to_vec())?;
+    Ok(bundle.member_slab)
+}
+
 fn project_cross_cluster_a3m_slab<S: VaultStorage>(
     svc: &VaultService<S>,
     ctx: &CrossClusterQueryContext<'_>,
@@ -437,38 +648,32 @@ fn project_cross_cluster_a3m_slab<S: VaultStorage>(
     clone_prune_ceiling: ClonePruneCeiling,
     header_format: MsaHeaderFormat,
 ) -> anyhow::Result<ExportedA3mSlab> {
-    let mut msa_q = MultiClusterMsaQuery::new(ctx.query_label, ctx.query_residues);
-    msa_q.max_clusters = NonZeroU16::new(
-        u16::try_from(active_hits.len().clamp(1, usize::from(u16::MAX))).unwrap_or(1),
-    )
-    .unwrap_or(NonZeroU16::MIN);
-    msa_q.max_total_seqs = max_total_rows;
-    msa_q.max_seqs_per_cluster = max_total_rows;
-    msa_q.filter = ClusterFacetFilter {
-        candidate_seqs: ctx.candidate_seqs,
-        ..Default::default()
+    let base_spec = CrossClusterProjectSpec {
+        max_total_rows,
+        subsampling,
+        clone_prune_ceiling,
+        header_format,
+        filter_mode: ColabFoldFilterMode::Filtered,
     };
-    msa_q.header_format = header_format;
-    msa_q.subsampling = subsampling;
-    msa_q.filter_mode = ColabFoldFilterMode::Filtered;
-    msa_q.clone_prune_ceiling = clone_prune_ceiling;
-
-    let bundle = svc
-        .reader()
-        .synthesize_query_msa_from_clusters(&msa_q, active_hits.to_vec())?;
-    if !bundle.member_slab.is_empty() {
-        return Ok(bundle.member_slab);
+    let slab = project_cross_cluster_a3m_slab_with_mode(svc, ctx, active_hits, base_spec)?;
+    if !slab.is_empty() {
+        return Ok(slab);
     }
 
     // Fallback for small/fragment narrowed handles where ColabFold's qcov/qsc gate rejected every
     // surviving member: retry with `NoFilter` (still strictly bounded by `max_total_rows` and
     // `candidate_seqs`) so valid filtered handle hits are never dropped silently.
-    msa_q.filter_mode = ColabFoldFilterMode::NoFilter;
-    let fallback_bundle = svc
-        .reader()
-        .synthesize_query_msa_from_clusters(&msa_q, active_hits.to_vec())?;
+    let fallback_slab = project_cross_cluster_a3m_slab_with_mode(
+        svc,
+        ctx,
+        active_hits,
+        CrossClusterProjectSpec {
+            filter_mode: ColabFoldFilterMode::NoFilter,
+            ..base_spec
+        },
+    )?;
     Ok(crate::reader::subsample_exported_a3m_slab(
-        fallback_bundle.member_slab,
+        fallback_slab,
         subsampling,
     ))
 }
@@ -1127,6 +1332,83 @@ fn resolve_cross_cluster_clade_and_asr(
     Ok((opts.slice_subclade.then_some(bm), asr_out))
 }
 
+/// Exports a single-cluster query-projected `.a3m` MSA with active query-frame filtering
+/// (`min_query_pct_id` / `min_query_cov`) directly from a [`pvault_storage::reader::VaultReader`].
+pub fn materialize_single_cluster_query_filtered_msa_with_reader<S: VaultStorage>(
+    reader: &pvault_storage::reader::VaultReader<S>,
+    req: &SingleClusterQueryMsaRequest<'_>,
+) -> anyhow::Result<(ExportedA3mSlab, u32)> {
+    let q_len = req.query_residues.len();
+    anyhow::ensure!(q_len > 0, "Query sequence cannot be empty");
+    let _ = reader
+        .index_view()
+        .cluster_meta(req.cluster_id)
+        .ok_or_else(|| anyhow::anyhow!("ClusterId {} out of bounds", req.cluster_id.get()))?;
+    let max_total_inclusive = req.max_rows.map_or(usize::MAX, |n| n.get() as usize).max(1);
+    let max_member_rows = max_total_inclusive.saturating_sub(1);
+    let query_ascii: Vec<u8> = req
+        .query_residues
+        .iter()
+        .map(|r| r.to_ascii_upper())
+        .collect();
+    let mut out_chunk = crate::reader::A3mChunkSlab::default();
+    out_chunk.push_row_slices(None, b"query", &query_ascii)?;
+    if max_member_rows == 0 {
+        return Ok((ExportedA3mSlab::from_single_chunk(out_chunk), 0));
+    }
+
+    let prefilter_members = bounded_query_prefilter_pool(max_member_rows);
+    let prefilter_max_rows =
+        NonZeroU32::new(u32::try_from(prefilter_members.saturating_add(1)).unwrap_or(u32::MAX));
+    let export_query = crate::reader::MsaExportQuery {
+        cluster_id: req.cluster_id,
+        mode: crate::reader::MsaProjectionMode::QueryProjected {
+            query: req.query_residues,
+            cols: None,
+        },
+        filter: req.filter.clone(),
+        prosite_pattern: None,
+        sdp_constraints: req.sdp_constraints,
+        max_rows: prefilter_max_rows,
+        header_format: req.header_format,
+    };
+    let raw_slab = crate::reader::VaultExportExt::export_cluster_a3m_subsampled_slab(
+        reader,
+        &export_query,
+        MsaSubsamplingMode::TopIdentity,
+    )?;
+    let mut member_chunk = crate::reader::A3mChunkSlab::default();
+    for (idx, (span, hdr, seq)) in raw_slab.iter_rows().enumerate() {
+        if idx == 0 && span.seq_id.is_none() {
+            continue;
+        }
+        member_chunk.push_row_slices(span.seq_id, hdr.as_bytes(), seq)?;
+    }
+    let filtered = filter_member_slab_by_query_and_sdp(
+        &ExportedA3mSlab::from_single_chunk(member_chunk),
+        req.query_residues,
+        req.query_filter,
+        &[],
+    )?;
+    let member_subsampling =
+        clamp_subsampling_for_member_slab(req.subsampling, max_member_rows.max(1));
+    let subsampled_members = if filtered.member_slab.is_empty() {
+        filtered.member_slab
+    } else {
+        crate::reader::subsample_exported_a3m_slab(filtered.member_slab, member_subsampling)
+    };
+    for (span, hdr, seq) in subsampled_members.iter_rows() {
+        if out_chunk.rows.len() >= max_total_inclusive {
+            break;
+        }
+        out_chunk.push_row_slices(span.seq_id, hdr.as_bytes(), seq)?;
+    }
+    Ok((
+        ExportedA3mSlab::from_single_chunk(out_chunk),
+        filtered.query_filter_dropped_count,
+    ))
+}
+
 impl<S: VaultStorage> VaultService<S> {
     /// Inspects a query-anchored cross-cluster (or provenance-backed single-cluster) handle,
     /// building a bounded `<= 4 MiB` query-projected A3M, `BioNJ`/UPGMA tree (`LgGamma4Ml` default),
@@ -1302,7 +1584,8 @@ impl<S: VaultStorage> VaultService<S> {
 
     /// Materializes a query-anchored `.a3m` MSA across a provenance-backed handle's surviving
     /// clusters using the shared `synthesize_query_msa_from_clusters` + `MsaSubsamplingMode` +
-    /// `ClonePruneCeiling` pipeline (`INV-E59-CROSS-CLUSTER-BOUNDS-4`, `INV-E59-MAX-ID-MONOTONIC-5`).
+    /// `ClonePruneCeiling` pipeline (`INV-E59-CROSS-CLUSTER-BOUNDS-4`, `INV-E59-MAX-ID-MONOTONIC-5`,
+    /// `INV-MSA-QUERY-FILTER-ZERO-OVERHEAD-3`).
     pub fn materialize_cross_cluster_msa(
         &self,
         ctx: &CrossClusterQueryContext<'_>,
@@ -1310,6 +1593,8 @@ impl<S: VaultStorage> VaultService<S> {
     ) -> anyhow::Result<CrossClusterMsaOutcome> {
         let q_len = ctx.query_residues.len();
         anyhow::ensure!(q_len > 0, "Originating query sequence cannot be empty");
+        let query_filter =
+            QueryFrameMsaFilter::try_from_raw(opts.min_query_pct_id, opts.min_query_cov)?;
         validate_query_frame_sdp_constraints(q_len, opts.sdp_constraints)?;
 
         let reconciled = reconcile_surviving_clusters(self, ctx)?;
@@ -1347,9 +1632,41 @@ impl<S: VaultStorage> VaultService<S> {
                 clusters_evaluated: reconciled.clusters_evaluated,
                 candidate_seq_count,
                 sdp_dropped_count: 0,
+                query_filter_dropped_count: 0,
             });
         }
 
+        if query_filter.is_active() {
+            return self.materialize_cross_cluster_msa_query_filtered(
+                ctx,
+                opts,
+                query_filter,
+                &reconciled,
+                candidate_seq_count,
+                out_chunk,
+            );
+        }
+
+        self.materialize_cross_cluster_msa_default(
+            ctx,
+            opts,
+            &reconciled,
+            candidate_seq_count,
+            out_chunk,
+        )
+    }
+
+    fn materialize_cross_cluster_msa_default(
+        &self,
+        ctx: &CrossClusterQueryContext<'_>,
+        opts: &CrossClusterMsaOptions<'_>,
+        reconciled: &ReconciledClusters,
+        candidate_seq_count: u32,
+        mut out_chunk: crate::reader::A3mChunkSlab,
+    ) -> anyhow::Result<CrossClusterMsaOutcome> {
+        let q_len = ctx.query_residues.len();
+        let max_total_inclusive = opts.max_sequences.get() as usize;
+        let max_member_rows = max_total_inclusive.saturating_sub(1);
         let member_budget =
             NonZeroU32::new(u32::try_from(max_member_rows.max(1)).unwrap_or(u32::MAX))
                 .unwrap_or(NonZeroU32::MIN);
@@ -1414,7 +1731,121 @@ impl<S: VaultStorage> VaultService<S> {
             clusters_evaluated: reconciled.clusters_evaluated,
             candidate_seq_count,
             sdp_dropped_count,
+            query_filter_dropped_count: 0,
         })
+    }
+
+    fn materialize_cross_cluster_msa_query_filtered(
+        &self,
+        ctx: &CrossClusterQueryContext<'_>,
+        opts: &CrossClusterMsaOptions<'_>,
+        query_filter: QueryFrameMsaFilter,
+        reconciled: &ReconciledClusters,
+        candidate_seq_count: u32,
+        mut out_chunk: crate::reader::A3mChunkSlab,
+    ) -> anyhow::Result<CrossClusterMsaOutcome> {
+        let q_len = ctx.query_residues.len();
+        let max_total_inclusive = opts.max_sequences.get() as usize;
+        let max_member_rows = max_total_inclusive.saturating_sub(1);
+        let prefilter_rows = bounded_query_prefilter_pool(max_member_rows);
+        let prefilter_budget = NonZeroU32::new(u32::try_from(prefilter_rows).unwrap_or(u32::MAX))
+            .unwrap_or(NonZeroU32::MIN);
+
+        // Quality-preserving `Filtered`-first pre-filter pool preserving BLOSUM62 `qsc`, dedup,
+        // `clone_prune_ceiling`, and 10-bucket stratification (`INV-MSA-QUERY-FILTER-ZERO-OVERHEAD-3`).
+        let filtered_raw = project_cross_cluster_a3m_slab_with_mode(
+            self,
+            ctx,
+            &reconciled.hits,
+            CrossClusterProjectSpec {
+                max_total_rows: prefilter_budget,
+                subsampling: MsaSubsamplingMode::TopIdentity,
+                clone_prune_ceiling: opts.clone_prune_ceiling,
+                header_format: opts.header_format,
+                filter_mode: ColabFoldFilterMode::Filtered,
+            },
+        )?;
+        let mut filtered = filter_member_slab_by_query_and_sdp(
+            &filtered_raw,
+            ctx.query_residues,
+            query_filter,
+            opts.sdp_constraints,
+        )?;
+        // Fallback to `NoFilter` only when the `Filtered` pass yielded 0 passing rows (e.g.,
+        // fragment-only handles with explicit `min_query_cov < 50`).
+        if filtered.member_slab.is_empty() {
+            let nofilter_raw = project_cross_cluster_a3m_slab_with_mode(
+                self,
+                ctx,
+                &reconciled.hits,
+                CrossClusterProjectSpec {
+                    max_total_rows: prefilter_budget,
+                    subsampling: MsaSubsamplingMode::TopIdentity,
+                    clone_prune_ceiling: ClonePruneCeiling::Disabled,
+                    header_format: opts.header_format,
+                    filter_mode: ColabFoldFilterMode::NoFilter,
+                },
+            )?;
+            let fallback = filter_member_slab_by_query_and_sdp(
+                &nofilter_raw,
+                ctx.query_residues,
+                query_filter,
+                opts.sdp_constraints,
+            )?;
+            if !fallback.member_slab.is_empty()
+                || fallback.query_filter_dropped_count > filtered.query_filter_dropped_count
+                || fallback.sdp_dropped_count > filtered.sdp_dropped_count
+            {
+                filtered = fallback;
+            }
+        }
+
+        if !opts.sdp_constraints.is_empty()
+            && !filtered.sdp_matched_any
+            && filtered.sdp_dropped_count > 0
+        {
+            anyhow::bail!(
+                "Zero surviving sequences passed query-frame SDP rules ({} dropped)",
+                filtered.sdp_dropped_count
+            );
+        }
+
+        // Member-only subsampling (excluding row 0 `>query`) so `min_query_pct_id > max_id`
+        // never prunes surviving biological homologs against `>query`.
+        let member_subsampling =
+            clamp_subsampling_for_member_slab(opts.subsampling, max_member_rows.max(1));
+        let subsampled_members = if filtered.member_slab.is_empty() {
+            filtered.member_slab
+        } else {
+            crate::reader::subsample_exported_a3m_slab(filtered.member_slab, member_subsampling)
+        };
+        for (span, hdr, seq) in subsampled_members.iter_rows() {
+            if out_chunk.rows.len() >= max_total_inclusive {
+                break;
+            }
+            out_chunk.push_row_slices(span.seq_id, hdr.as_bytes(), seq)?;
+        }
+
+        Ok(CrossClusterMsaOutcome {
+            slab: ExportedA3mSlab::from_single_chunk(out_chunk),
+            query_len: q_len,
+            cluster_count: reconciled.cluster_count,
+            clusters_evaluated: reconciled.clusters_evaluated,
+            candidate_seq_count,
+            sdp_dropped_count: filtered.sdp_dropped_count,
+            query_filter_dropped_count: filtered.query_filter_dropped_count,
+        })
+    }
+
+    /// Exports a single-cluster query-projected `.a3m` MSA with active query-frame filtering
+    /// (`min_query_pct_id` / `min_query_cov`), expanding the pre-filter candidate pool even under
+    /// `TopIdentity`, filtering prior to member-only subsampling, and preserving row 0 `>query`
+    /// (`INV-MSA-QUERY-FILTER-ZERO-OVERHEAD-3`).
+    pub fn materialize_single_cluster_query_filtered_msa(
+        &self,
+        req: &SingleClusterQueryMsaRequest<'_>,
+    ) -> anyhow::Result<(ExportedA3mSlab, u32)> {
+        materialize_single_cluster_query_filtered_msa_with_reader(self.reader(), req)
     }
 
     /// Convenience helper for stateless CLI/REST cross-cluster workflows: searches homologous
@@ -1623,6 +2054,8 @@ mod tests {
                 clone_prune_ceiling: ClonePruneCeiling::Disabled,
                 header_format: MsaHeaderFormat::AccessionOnly,
                 sdp_constraints: &sdp_k2,
+                min_query_pct_id: None,
+                min_query_cov: None,
             },
         )?;
         let msa_90 = svc.materialize_cross_cluster_msa(
@@ -1636,6 +2069,8 @@ mod tests {
                 clone_prune_ceiling: ClonePruneCeiling::Default90Within95Bucket,
                 header_format: MsaHeaderFormat::AccessionOnly,
                 sdp_constraints: &sdp_k2,
+                min_query_pct_id: None,
+                min_query_cov: None,
             },
         )?;
         assert!(msa_100.slab.len() > msa_90.slab.len());
@@ -1739,6 +2174,8 @@ mod tests {
                     clone_prune_ceiling: ClonePruneCeiling::Disabled,
                     header_format: MsaHeaderFormat::AccessionOnly,
                     sdp_constraints: &[],
+                    min_query_pct_id: None,
+                    min_query_cov: None,
                 },
             )?;
             assert!(
@@ -1748,6 +2185,298 @@ mod tests {
             );
             assert!(!msa.slab.is_empty());
         }
+        Ok(())
+    }
+
+    struct QueryFrameTestFixture {
+        _tmp: tempfile::TempDir,
+        svc: VaultService<LocalMmapStorage>,
+        residues: Vec<Residue>,
+        hits: Vec<TransitiveClusterHit>,
+        pct90_bm: RoaringBitmap,
+    }
+
+    fn build_query_frame_filter_test_fixture() -> anyhow::Result<QueryFrameTestFixture> {
+        let tmp = tempfile::tempdir()?;
+        let q = E59_TEST_QUERY;
+        let ortho_98 = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVR";
+        let ortho_95 = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVAAA";
+        let frag_50 = "MKTAYIAKQRQISFVKSHFSRQLEERLGLI------------------------------";
+        let para_cent = "MKTAYIAKQRQISFVKSHFSAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let para_mem = "MKTAYIAKQRQISFVKSHFSAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAG";
+        let sto = format!(
+            concat!(
+                "# STOCKHOLM 1.0\n",
+                "#=GF ID OrthoFam\n",
+                "#=GF AC PF91001.1\n",
+                "ORTHO_98/1-60 {ortho_98}\n",
+                "ORTHO_95/1-60 {ortho_95}\n",
+                "FRAG_50/1-30  {frag_50}\n",
+                "//\n",
+                "# STOCKHOLM 1.0\n",
+                "#=GF ID ParalogFam\n",
+                "#=GF AC PF91002.1\n",
+                "PARA_CENT/1-60 {para_cent}\n",
+                "PARA_MEM/1-60  {para_mem}\n",
+                "//\n",
+            ),
+            ortho_98 = ortho_98,
+            ortho_95 = ortho_95,
+            frag_50 = frag_50,
+            para_cent = para_cent,
+            para_mem = para_mem,
+        );
+        let path = tmp.path().join("query_frame_filter.pvault");
+        let mut w = VaultWriter::new(TopologyMode::Monolithic);
+        parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| w.add_cluster(c))?;
+        w.finish(&path)?;
+        let reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&path)?)?);
+        let svc = VaultService::new(reader);
+
+        let residues: Vec<Residue> = q.bytes().filter_map(Residue::from_ascii).collect();
+        let mut align_scratch = AlignerScratch::default();
+        let hit0 = build_on_demand_cluster_hit(
+            &svc,
+            &residues,
+            ClusterId::new(0).expect("c0"),
+            &mut align_scratch,
+        )
+        .expect("hit0");
+        let hit1 = build_on_demand_cluster_hit(
+            &svc,
+            &residues,
+            ClusterId::new(1).expect("c1"),
+            &mut align_scratch,
+        )
+        .expect("hit1");
+        let pct90_bm = svc
+            .resolve_candidate_bitmap(&MetadataFilterSpec::parse_where(Some("pct_id >= 90"))?)?
+            .expect("pct_id >= 90 bitmap");
+        Ok(QueryFrameTestFixture {
+            _tmp: tmp,
+            svc,
+            residues,
+            hits: vec![hit0, hit1],
+            pct90_bm,
+        })
+    }
+
+    #[test]
+    fn test_query_frame_filter_default_bit_identical_and_paralog_filter() -> anyhow::Result<()> {
+        let fx = build_query_frame_filter_test_fixture()?;
+        let ctx = CrossClusterQueryContext {
+            query_residues: &fx.residues,
+            query_label: "KRAS_QUERY",
+            matched_clusters: &fx.hits,
+            candidate_seqs: Some(&fx.pct90_bm),
+        };
+        let default_sub = MsaSubsamplingMode::MaxDiversityHhfilter {
+            max_seq_identity: Percentage::clamped(90),
+            target_depth: NonZeroU16::new(32).expect("32"),
+        };
+        let default_opts = CrossClusterMsaOptions {
+            max_sequences: NonZeroU32::new(32).expect("32"),
+            subsampling: default_sub,
+            clone_prune_ceiling: ClonePruneCeiling::Default90Within95Bucket,
+            header_format: MsaHeaderFormat::AccessionOnly,
+            sdp_constraints: &[],
+            min_query_pct_id: None,
+            min_query_cov: None,
+        };
+        let default_a = fx.svc.materialize_cross_cluster_msa(&ctx, &default_opts)?;
+        let default_b = fx.svc.materialize_cross_cluster_msa(&ctx, &default_opts)?;
+        assert_eq!(default_a.query_filter_dropped_count, 0);
+        let bytes_a = crate::reader::format_exported_a3m_slab_bytes(&default_a.slab, None);
+        assert_eq!(
+            bytes_a,
+            crate::reader::format_exported_a3m_slab_bytes(&default_b.slab, None)
+        );
+        let default_text = String::from_utf8(bytes_a)?;
+        assert!(default_text.contains("PARA_CENT") || default_text.contains("PARA_MEM"));
+
+        let filtered_50 = fx.svc.materialize_cross_cluster_msa(
+            &ctx,
+            &CrossClusterMsaOptions {
+                max_sequences: NonZeroU32::new(32).expect("32"),
+                subsampling: MsaSubsamplingMode::TopIdentity,
+                clone_prune_ceiling: ClonePruneCeiling::Disabled,
+                header_format: MsaHeaderFormat::AccessionOnly,
+                sdp_constraints: &[],
+                min_query_pct_id: Some(50),
+                min_query_cov: None,
+            },
+        )?;
+        let f50_text = String::from_utf8(crate::reader::format_exported_a3m_slab_bytes(
+            &filtered_50.slab,
+            None,
+        ))?;
+        assert!(f50_text.starts_with(">KRAS_QUERY\n"));
+        assert!(f50_text.contains("ORTHO_98"));
+        assert!(!f50_text.contains("PARA_CENT"));
+        assert!(!f50_text.contains("PARA_MEM"));
+        assert!(filtered_50.query_filter_dropped_count >= 2);
+        Ok(())
+    }
+
+    #[test]
+    fn test_query_frame_filter_max_id_boundary_cov_single_cluster_and_ast() -> anyhow::Result<()> {
+        let fx = build_query_frame_filter_test_fixture()?;
+        let ctx = CrossClusterQueryContext {
+            query_residues: &fx.residues,
+            query_label: "KRAS_QUERY",
+            matched_clusters: &fx.hits,
+            candidate_seqs: Some(&fx.pct90_bm),
+        };
+        let hh90 = MsaSubsamplingMode::MaxDiversityHhfilter {
+            max_seq_identity: Percentage::clamped(90),
+            target_depth: NonZeroU16::new(32).expect("32"),
+        };
+        let high_id = fx.svc.materialize_cross_cluster_msa(
+            &ctx,
+            &CrossClusterMsaOptions {
+                max_sequences: NonZeroU32::new(32).expect("32"),
+                subsampling: hh90,
+                clone_prune_ceiling: ClonePruneCeiling::Default90Within95Bucket,
+                header_format: MsaHeaderFormat::AccessionOnly,
+                sdp_constraints: &[],
+                min_query_pct_id: Some(95),
+                min_query_cov: None,
+            },
+        )?;
+        assert!(
+            high_id.slab.len() >= 2,
+            "min_query_pct_id=95 with max_id=90 must retain >=1 biological homolog alongside >query"
+        );
+
+        let cov_80 = fx.svc.materialize_cross_cluster_msa(
+            &ctx,
+            &CrossClusterMsaOptions {
+                max_sequences: NonZeroU32::new(32).expect("32"),
+                subsampling: MsaSubsamplingMode::TopIdentity,
+                clone_prune_ceiling: ClonePruneCeiling::Disabled,
+                header_format: MsaHeaderFormat::AccessionOnly,
+                sdp_constraints: &[],
+                min_query_pct_id: Some(50),
+                min_query_cov: Some(80),
+            },
+        )?;
+        let cov80_text = String::from_utf8(crate::reader::format_exported_a3m_slab_bytes(
+            &cov_80.slab,
+            None,
+        ))?;
+        assert!(cov80_text.contains("ORTHO_98"));
+        assert!(!cov80_text.contains("FRAG_50"));
+
+        assert!(
+            fx.svc
+                .materialize_cross_cluster_msa(
+                    &ctx,
+                    &CrossClusterMsaOptions {
+                        max_sequences: NonZeroU32::new(32).expect("32"),
+                        subsampling: MsaSubsamplingMode::TopIdentity,
+                        clone_prune_ceiling: ClonePruneCeiling::Disabled,
+                        header_format: MsaHeaderFormat::AccessionOnly,
+                        sdp_constraints: &[],
+                        min_query_pct_id: Some(101),
+                        min_query_cov: None,
+                    },
+                )
+                .is_err()
+        );
+
+        let (single_slab, single_dropped) = fx.svc.materialize_single_cluster_query_filtered_msa(
+            &SingleClusterQueryMsaRequest {
+                cluster_id: ClusterId::new(0).expect("c0"),
+                query_residues: &fx.residues,
+                filter: ClusterFacetFilter::default(),
+                sdp_constraints: &[],
+                max_rows: NonZeroU32::new(2),
+                header_format: MsaHeaderFormat::AccessionOnly,
+                subsampling: MsaSubsamplingMode::TopIdentity,
+                query_filter: QueryFrameMsaFilter::try_from_raw(Some(95), Some(80))?,
+            },
+        )?;
+        assert_eq!(single_slab.len(), 2);
+        assert!(single_dropped >= 1);
+
+        assert!(
+            crate::dsl::FilterExpr::parse("pct_id >= 40 AND tax_id = 9606")?
+                .references_centroid_similarity()
+        );
+        assert!(crate::dsl::FilterExpr::parse("cov >= 70")?.references_centroid_similarity());
+        assert!(
+            crate::dsl::FilterExpr::parse("ABS(pct_id - 50) <= 10")?
+                .references_centroid_similarity()
+        );
+        assert!(!crate::dsl::FilterExpr::parse("tax_id = 9606")?.references_centroid_similarity());
+        assert!(
+            !crate::dsl::FilterExpr::parse("description CONTAINS 'pct_id'")?
+                .references_centroid_similarity()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_query_frame_filter_large_and_unbounded_limits_never_panic() -> anyhow::Result<()> {
+        let fx = build_query_frame_filter_test_fixture()?;
+        let ctx = CrossClusterQueryContext {
+            query_residues: &fx.residues,
+            query_label: "KRAS_QUERY",
+            matched_clusters: &fx.hits,
+            candidate_seqs: Some(&fx.pct90_bm),
+        };
+        let qf = QueryFrameMsaFilter::try_from_raw(Some(50), Some(70))?;
+
+        // 1. Single-cluster CLI default (`max_rows: None` -> `usize::MAX`) and REST default (`5_000`).
+        for max_rows in [None, NonZeroU32::new(5_000)] {
+            let (slab, dropped) = fx.svc.materialize_single_cluster_query_filtered_msa(
+                &SingleClusterQueryMsaRequest {
+                    cluster_id: ClusterId::new(0).expect("c0"),
+                    query_residues: &fx.residues,
+                    filter: ClusterFacetFilter::default(),
+                    sdp_constraints: &[],
+                    max_rows,
+                    header_format: MsaHeaderFormat::AccessionOnly,
+                    subsampling: MsaSubsamplingMode::TopIdentity,
+                    query_filter: qf,
+                },
+            )?;
+            assert!(slab.len() >= 2);
+            assert!(dropped >= 1);
+        }
+
+        // 2. Cross-cluster MCP/SDK/CLI with `max_sequences >= 2_050` (`4_096`).
+        let large_cc = fx.svc.materialize_cross_cluster_msa(
+            &ctx,
+            &CrossClusterMsaOptions {
+                max_sequences: NonZeroU32::new(4_096).expect("4096"),
+                subsampling: MsaSubsamplingMode::TopIdentity,
+                clone_prune_ceiling: ClonePruneCeiling::Disabled,
+                header_format: MsaHeaderFormat::AccessionOnly,
+                sdp_constraints: &[],
+                min_query_pct_id: Some(50),
+                min_query_cov: Some(70),
+            },
+        )?;
+        assert!(large_cc.slab.len() >= 2);
+        assert!(large_cc.query_filter_dropped_count >= 2);
+
+        // 3. Out-of-bounds ClusterId with `max_rows = Some(1)` (`max_member_rows == 0`) must still
+        // fail closed instead of silently returning a fabricated `>query` A3M.
+        let oob_err = fx
+            .svc
+            .materialize_single_cluster_query_filtered_msa(&SingleClusterQueryMsaRequest {
+                cluster_id: ClusterId::new(999_999).expect("oob"),
+                query_residues: &fx.residues,
+                filter: ClusterFacetFilter::default(),
+                sdp_constraints: &[],
+                max_rows: NonZeroU32::new(1),
+                header_format: MsaHeaderFormat::AccessionOnly,
+                subsampling: MsaSubsamplingMode::TopIdentity,
+                query_filter: qf,
+            })
+            .expect_err("out-of-bounds cluster_id must fail closed even at max_rows=1");
+        assert!(oob_err.to_string().contains("out of bounds"));
         Ok(())
     }
 }

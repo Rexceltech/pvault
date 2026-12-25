@@ -1138,7 +1138,7 @@ impl McpMsaMode {
     }
 }
 
-/// Typed parameters for `pvault_materialize_msa` (6 HTTP params; +`output_path` on `stdio`).
+/// Typed parameters for `pvault_materialize_msa` (8 HTTP params; +`output_path` on `stdio`).
 #[derive(Clone, Debug, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
@@ -1166,6 +1166,18 @@ pub struct MaterializeMsaParams {
         schemars(description = "Max %ID 50..=100 (default 90; 100=no prune).")
     )]
     pub max_id: Option<u8>,
+    #[serde(default)]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(description = "Min query %ID 0..=100 (@h_xxxx).")
+    )]
+    pub min_query_pct_id: Option<u8>,
+    #[serde(default)]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(description = "Min query %cov 0..=100 (@h_xxxx).")
+    )]
+    pub min_query_cov: Option<u8>,
     #[serde(rename = "where", default)]
     #[cfg_attr(feature = "schema", schemars(description = "WHERE filter or @h_xxxx."))]
     pub where_clause: Option<String>,
@@ -1175,6 +1187,16 @@ pub struct MaterializeMsaParams {
 }
 
 impl MaterializeMsaParams {
+    /// Validates optional query-frame thresholds (`0..=100`, fail-closed).
+    pub fn resolve_query_frame_filter(
+        &self,
+    ) -> anyhow::Result<pvault_query::service::QueryFrameMsaFilter> {
+        pvault_query::service::QueryFrameMsaFilter::try_from_raw(
+            self.min_query_pct_id,
+            self.min_query_cov,
+        )
+    }
+
     /// Validates `max_id` (`50..=100`, default `90`) and resolves the monotonic
     /// `(MsaSubsamplingMode, ClonePruneCeiling)` pair (`INV-E59-MAX-ID-MONOTONIC-5`).
     pub fn resolve_subsampling_and_clone_prune(
@@ -1473,6 +1495,8 @@ mod tests {
                 mode,
                 max_sequences: None,
                 max_id: None,
+                min_query_pct_id: None,
+                min_query_cov: None,
                 where_clause: None,
                 output_path: None,
             };

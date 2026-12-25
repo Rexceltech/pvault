@@ -262,6 +262,28 @@ impl FilterExpr {
         }
     }
 
+    /// Returns `true` if this expression references centroid-relative sequence similarity fields
+    /// (`pct_id` / `pct_id_to_centroid` or `cov` / `cov_to_centroid`), including inside `ABS(...)`
+    /// or nested boolean/structural combinators.
+    #[must_use]
+    pub fn references_centroid_similarity(&self) -> bool {
+        match self {
+            Self::All | Self::Empty | Self::Handle(_) | Self::Bitmap(_) => false,
+            Self::Pred(p) => matches!(p, FieldPredicate::PctId(_) | FieldPredicate::Cov(_)),
+            Self::Abs(abs) => matches!(
+                abs.canonical_field(),
+                super::ast::CanonicalFilterField::PctId | super::ast::CanonicalFilterField::Cov
+            ),
+            Self::ClustersOf(inner)
+            | Self::Chain(inner)
+            | Self::Protein(inner)
+            | Self::Not(inner) => inner.references_centroid_similarity(),
+            Self::And(children) | Self::Or(children) => {
+                children.iter().any(Self::references_centroid_similarity)
+            }
+        }
+    }
+
     /// Returns `true` if this expression contains a `FieldPredicate::PrositeMotif` or
     /// `FieldPredicate::TerminalBiophysics` node, used to order `Biophysics1d` Pod scans ahead of
     /// `CentroidArena`/`DeltaArena` sequence evaluation within `FilterExpr::Or`.

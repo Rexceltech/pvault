@@ -45,6 +45,8 @@ pub use cross_cluster::{
     AncestralNodeRequest, CrossClusterInspectOptions, CrossClusterInspectionOutcome,
     CrossClusterMsaOptions, CrossClusterMsaOutcome, CrossClusterQueryContext,
     MAX_CROSS_CLUSTER_INSPECT_A3M_BYTES, MAX_CROSS_CLUSTER_RECONCILED_CLUSTERS,
+    QueryFrameMsaFilter, SingleClusterQueryMsaRequest,
+    materialize_single_cluster_query_filtered_msa_with_reader,
 };
 pub use discovery::{
     EvaluatedFederatedVaults, FederatedClusterFilterPageRequest, HoistedEpistasisBuildOptions,

@@ -896,6 +896,12 @@ pub(crate) struct MsaArgs {
     /// Specificity-Determining Position (SDP) active-site column rules (e.g. `"189D, 216G, !226A"` or `"5=D, 8=[KR], 12=!P"`)
     #[arg(long)]
     pub(crate) sdp: Option<String>,
+    /// Minimum query-frame % sequence identity (`0..=100`; requires `--query`)
+    #[arg(long, value_parser = clap::value_parser!(u8).range(0..=100))]
+    pub(crate) min_query_pct_id: Option<u8>,
+    /// Minimum query-frame % coverage (`0..=100`; requires `--query`)
+    #[arg(long, value_parser = clap::value_parser!(u8).range(0..=100))]
+    pub(crate) min_query_cov: Option<u8>,
 }
 
 #[derive(Args, Copy, Clone, Debug)]
