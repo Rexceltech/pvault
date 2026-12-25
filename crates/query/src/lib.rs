@@ -22,5 +22,7 @@ pub use reader::{
 pub use service::{
     ChainCachePolicy, ChainCacheRequestContext, ChainCacheSummaryDto, ColabFoldChainCache,
     ColabFoldChainCacheConfig, ColabFoldSynthesisOptions, ResolvedVaultTargets, TemplateSeedPolicy,
-    VaultService,
+    TopoInferenceMode, TopoLineageInput, TopoPredictContext, TopoPredictRequestDto,
+    TopoPredictResponseDto, TopoVaultSearchPolicy, VaultService, predict_pvtopo_batch,
+    predict_pvtopo_records,
 };

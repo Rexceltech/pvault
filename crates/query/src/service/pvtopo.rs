@@ -10,6 +10,7 @@
 
 use crate::reader::conservation::compute_ekeberg_weights_and_neff;
 use crate::reader::epistasis_pool::POOLED_EPISTASIS_SHALLOW_NEFF_THRESHOLD;
+use crate::reader::lookup::VaultLookupExt;
 use crate::reader::search::{
     CentroidLengthPolicy, HomologSearchParams, TransitiveClusterHit, VaultSearchExt,
 };
@@ -24,25 +25,32 @@ use pvault_core::biophysics::pvtopo::types::{
     PVTOPO_N_TERM_INTACT_WINDOW_AA, is_projected_msa_self_copy,
 };
 use pvault_core::biophysics::pvtopo::{
-    CoarseTaxonomy, LineageTax6, PVTOPO_HEADER_BYTES, PVTOPO_MSA_CHANNELS,
-    PVTOPO_NUM_LATENT_CRF_STATES, PVTOPO_STRUCT_3D_CHANNELS, PvTopoError, PvTopoWeightsProof,
-    PvTopoWeightsView, validate_pvtopo_bytes,
+    CoarseTaxonomy, CrfState, LineageTax6, Loc10Prediction, MemAssoc4Prediction,
+    MembraneAssociationKind, MembraneCrossingOrientation, ModalityRegime, PVTOPO_HEADER_BYTES,
+    PVTOPO_LOC_MOTIF_THRESHOLD, PVTOPO_MSA_CHANNELS, PVTOPO_NUM_LATENT_CRF_STATES,
+    PVTOPO_STRUCT_3D_CHANNELS, PvTopo3dInput, PvTopoError, PvTopoInput, PvTopoMsaInput,
+    PvTopoPrediction, PvTopoScratch, PvTopoWeightsProof, PvTopoWeightsView, SubcellularCompartment,
+    TopoProteinClass, TopoSortingKind, infer_pvtopo, validate_pvtopo_bytes,
 };
 use pvault_core::epistasis::FLAT_MSA_GAP_BYTE;
 use pvault_core::search::{EValueThreshold, HomologSearchPassMode};
 use pvault_core::types::{
-    CentroidCol, ClusterId, ClusterMemberRole, Construct, ConstructPos0, FrameProjection,
-    P3dChainId, RawClusterMeta, Residue, SecondaryStructure, SeqHash64, SeqId, StructureSource,
-    TaxId,
+    CentroidCol, ClusterId, ClusterMemberRole, Construct, ConstructPos0, ConstructSpan1,
+    FrameProjection, P3dChainId, RawClusterMeta, Residue, SecondaryStructure, SeqHash64, SeqId,
+    StructureSource, TaxId,
 };
 use pvault_storage::backend::VaultStorage;
+use pvault_storage::p3d::backend::LocalP3dMmapStorage;
 use pvault_storage::p3d::format::{CrossTableJoinKey, ResolvedP3dChain};
 use pvault_storage::p3d::reader::StructureVaultReader;
 use pvault_storage::reader::VaultReader;
 use pvault_storage::taxonomy::TaxPvtaxView;
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
 use std::ffi::OsStr;
 use std::fs::File;
+use std::io::BufRead;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -1380,6 +1388,1584 @@ pub fn extract_pvtopo_afdb_3d_features<S: VaultStorage>(
     None
 }
 
+// ============================================================================
+// Standalone Pure `PVTOPO05` Prediction Service (`RM-199`, `E62` Part 1,
+// `INV-TOPO-STANDALONE-SURFACE-1`) — Zero `pvault-audit` Dependency!
+// ============================================================================
+
+/// Minimum sequence length in residues required for calibrated `PVTOPO05` inference (`19 aa`).
+/// Sequences shorter than `MIN_PVTOPO_SEQ_LEN` are emitted gracefully per record as
+/// [`TopoRecordStatusDto::SkippedTooShort`] rather than aborting multi-sequence batches.
+pub const MIN_PVTOPO_SEQ_LEN: usize = 19;
+
+/// Hard upper sequence length ceiling supported by `PVTOPO05` (`65,535 aa`, matching `u16::MAX`).
+pub const MAX_PVTOPO_SEQ_LEN: usize = u16::MAX as usize;
+
+/// Maximum sequence count per bounded CLI streaming chunk (`INV-1`).
+pub const CLI_TOPO_CHUNK_MAX_SEQS: usize = 128;
+
+/// Maximum cumulative residue budget per bounded CLI streaming chunk (`INV-1`).
+pub const CLI_TOPO_CHUNK_MAX_RESIDUES: usize = 131_072;
+
+/// Maximum residue capacity retained in the thread-local [`PvTopoScratch`] pool (`1,024 aa`,
+/// `<= ~2.5 MiB` per worker thread) so outlier ultra-long chains never pin worker RAM.
+const STANDALONE_PVTOPO_TLS_MAX_LEN: usize = 1_024;
+
+/// Maximum top homolog clusters inspected when voting on `Auto` lineage consensus.
+const MAX_LINEAGE_VOTE_CLUSTERS: usize = 8;
+
+thread_local! {
+    static STANDALONE_TLS_PVTOPO_SCRATCH: RefCell<PvTopoScratch> =
+        RefCell::new(PvTopoScratch::new());
+}
+
+fn with_standalone_pvtopo_scratch<R>(f: impl FnOnce(&mut PvTopoScratch) -> R) -> R {
+    STANDALONE_TLS_PVTOPO_SCRATCH.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut() {
+            let out = f(&mut guard);
+            guard.shrink_if_oversized(STANDALONE_PVTOPO_TLS_MAX_LEN);
+            out
+        } else {
+            let mut local = PvTopoScratch::new();
+            f(&mut local)
+        }
+    })
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+#[inline]
+fn round_prob_3dp(raw: f32) -> f32 {
+    if !raw.is_finite() {
+        return 0.0;
+    }
+    let clamped = raw.clamp(0.0, 1.0);
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "clamped [0.0, 1.0] rounded to 3dp fits losslessly in f32"
+    )]
+    {
+        ((f64::from(clamped) * 1_000.0).round() / 1_000.0) as f32
+    }
+}
+
+/// Closed 1-byte standalone `PVTOPO05` inference modality selector (`Option == 1 B`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub enum TopoInferenceMode {
+    /// Automatically selects the highest available modality (`1D+MSA+3D` -> `1D+MSA` -> `1D+3D` -> `1D`).
+    #[default]
+    #[serde(rename = "auto")]
+    Auto = 1,
+    /// Pure 1D sequence-only inference (100% vault-free).
+    #[serde(rename = "1d")]
+    Seq1d = 2,
+    /// Explicit `1D+MSA` inference; fails closed if no primary `.pvault` is attached.
+    #[serde(rename = "msa")]
+    Msa = 3,
+    /// Explicit `1D+MSA+3D` inference; fails closed unless both `.pvault` and `.p3d` are attached.
+    #[serde(rename = "trimodal")]
+    Trimodal = 4,
+}
+
+const _: () = assert!(core::mem::size_of::<TopoInferenceMode>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<TopoInferenceMode>>() == 1);
+
+impl TopoInferenceMode {
+    /// Canonical lowercase wire label (`"auto"`, `"1d"`, `"msa"`, `"trimodal"`).
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Seq1d => "1d",
+            Self::Msa => "msa",
+            Self::Trimodal => "trimodal",
+        }
+    }
+
+    /// Parses a case-insensitive mode token (`auto`, `1d`/`seq1d`, `msa`, `trimodal`/`3d`).
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "1d" | "seq1d" | "seq_1d" => Some(Self::Seq1d),
+            "msa" | "1d_msa" | "1d+msa" => Some(Self::Msa),
+            "trimodal" | "1d_msa_3d" | "1d+msa+3d" => Some(Self::Trimodal),
+            _ => None,
+        }
+    }
+}
+
+/// Closed 1-byte vault homolog-search execution budget (`Option == 1 B`, `INV-2` / `INV-4`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TopoVaultSearchPolicy {
+    /// Full homolog retrieval: exact-sequence lookup first, then single `SinglePassFast` fallback.
+    #[default]
+    AllowFullVaultSearch = 1,
+    /// Strictly $O(1)$ exact-sequence lookup + primary-cluster MSA sampling; never invokes full-vault search.
+    ExactLookupOnly = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<TopoVaultSearchPolicy>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<TopoVaultSearchPolicy>>() == 1);
+
+/// Closed 1-byte requested lineage input (`Option == 1 B`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum TopoLineageInput {
+    #[default]
+    Auto = 1,
+    Unknown = 2,
+    EukNonPlastid = 3,
+    EukPlastid = 4,
+    BacGramNeg = 5,
+    BacGramPos = 6,
+    Arc = 7,
+}
+
+const _: () = assert!(core::mem::size_of::<TopoLineageInput>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<TopoLineageInput>>() == 1);
+
+impl TopoLineageInput {
+    /// Canonical lowercase wire label.
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Unknown => "unknown",
+            Self::EukNonPlastid => "euk_non_plastid",
+            Self::EukPlastid => "euk_plastid",
+            Self::BacGramNeg => "bac_gram_neg",
+            Self::BacGramPos => "bac_gram_pos",
+            Self::Arc => "arc",
+        }
+    }
+
+    /// Parses canonical wire strings or ergonomic CLI aliases (`euk`, `plant`, `gram_neg`, `gram_pos`, `archaea`).
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "unknown" | "unk" => Some(Self::Unknown),
+            "euk" | "eukarya" | "eukaryote" | "euk_non_plastid" | "euk-non-plastid" => {
+                Some(Self::EukNonPlastid)
+            }
+            "plant" | "plastid" | "euk_plastid" | "euk-plastid" => Some(Self::EukPlastid),
+            "gram_neg" | "gram-neg" | "bac_gram_neg" | "bac-gram-neg" | "diderm" => {
+                Some(Self::BacGramNeg)
+            }
+            "gram_pos" | "gram-pos" | "bac_gram_pos" | "bac-gram-pos" | "monoderm" => {
+                Some(Self::BacGramPos)
+            }
+            "arc" | "archaea" | "archaeon" => Some(Self::Arc),
+            _ => None,
+        }
+    }
+
+    /// Maps explicit non-`Auto` overrides directly to [`LineageTax6`].
+    #[inline]
+    #[must_use]
+    pub const fn explicit_lineage(self) -> Option<LineageTax6> {
+        match self {
+            Self::Auto => None,
+            Self::Unknown => Some(LineageTax6::Unknown),
+            Self::EukNonPlastid => Some(LineageTax6::EukNonPlastid),
+            Self::EukPlastid => Some(LineageTax6::EukPlastid),
+            Self::BacGramNeg => Some(LineageTax6::BacGramNeg),
+            Self::BacGramPos => Some(LineageTax6::BacGramPos),
+            Self::Arc => Some(LineageTax6::Arc),
+        }
+    }
+}
+
+/// Closed 1-byte resolved biological lineage emitted on prediction outputs (`Auto` unrepresentable).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum TopoLineageDto {
+    Unknown = 1,
+    EukNonPlastid = 2,
+    EukPlastid = 3,
+    BacGramNeg = 4,
+    BacGramPos = 5,
+    Arc = 6,
+}
+
+const _: () = assert!(core::mem::size_of::<TopoLineageDto>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<TopoLineageDto>>() == 1);
+
+impl TopoLineageDto {
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::EukNonPlastid => "euk_non_plastid",
+            Self::EukPlastid => "euk_plastid",
+            Self::BacGramNeg => "bac_gram_neg",
+            Self::BacGramPos => "bac_gram_pos",
+            Self::Arc => "arc",
+        }
+    }
+}
+
+impl From<LineageTax6> for TopoLineageDto {
+    #[inline]
+    fn from(v: LineageTax6) -> Self {
+        match v {
+            LineageTax6::Unknown => Self::Unknown,
+            LineageTax6::EukNonPlastid => Self::EukNonPlastid,
+            LineageTax6::EukPlastid => Self::EukPlastid,
+            LineageTax6::BacGramNeg => Self::BacGramNeg,
+            LineageTax6::BacGramPos => Self::BacGramPos,
+            LineageTax6::Arc => Self::Arc,
+        }
+    }
+}
+
+/// Closed 1-byte effective inference modality regime emitted per record (`Option == 1 B`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub enum TopoEffectiveRegimeDto {
+    #[serde(rename = "1d")]
+    Seq1d = 1,
+    #[serde(rename = "1d_msa")]
+    Seq1dMsa = 2,
+    #[serde(rename = "1d_3d")]
+    Seq1d3d = 3,
+    #[serde(rename = "1d_msa_3d")]
+    Seq1dMsa3d = 4,
+}
+
+const _: () = assert!(core::mem::size_of::<TopoEffectiveRegimeDto>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<TopoEffectiveRegimeDto>>() == 1);
+
+impl TopoEffectiveRegimeDto {
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Seq1d => "1d",
+            Self::Seq1dMsa => "1d_msa",
+            Self::Seq1d3d => "1d_3d",
+            Self::Seq1dMsa3d => "1d_msa_3d",
+        }
+    }
+}
+
+impl From<ModalityRegime> for TopoEffectiveRegimeDto {
+    #[inline]
+    fn from(r: ModalityRegime) -> Self {
+        match r {
+            ModalityRegime::Seq1dOnly => Self::Seq1d,
+            ModalityRegime::Seq1dMsa => Self::Seq1dMsa,
+            ModalityRegime::Seq1d3d => Self::Seq1d3d,
+            ModalityRegime::Seq1dMsa3d => Self::Seq1dMsa3d,
+        }
+    }
+}
+
+/// Closed 1-byte per-record prediction status (`Option == 1 B`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum TopoRecordStatusDto {
+    Ok = 1,
+    SkippedTooShort = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<TopoRecordStatusDto>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<TopoRecordStatusDto>>() == 1);
+
+impl TopoRecordStatusDto {
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::SkippedTooShort => "skipped_too_short",
+        }
+    }
+}
+
+/// Closed 1-byte `PVTOPO05` 8-class primary protein topology/sorting class (`Option == 1 B`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum TopoProteinClassDto {
+    Globular = 1,
+    SecSpi = 2,
+    SecSpii = 3,
+    Tat = 4,
+    Mtp = 5,
+    Ctp = 6,
+    AlphaTm = 7,
+    BetaOmp = 8,
+}
+
+const _: () = assert!(core::mem::size_of::<TopoProteinClassDto>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<TopoProteinClassDto>>() == 1);
+
+impl TopoProteinClassDto {
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Globular => "globular",
+            Self::SecSpi => "sec_spi",
+            Self::SecSpii => "sec_spii",
+            Self::Tat => "tat",
+            Self::Mtp => "mtp",
+            Self::Ctp => "ctp",
+            Self::AlphaTm => "alpha_tm",
+            Self::BetaOmp => "beta_omp",
+        }
+    }
+
+    /// Human-readable DeepTMHMM/SignalP display tag (e.g. `"AlphaTM"`, `"Sec/SPI"`, `"Globular"`).
+    #[inline]
+    #[must_use]
+    pub const fn display_label(self) -> &'static str {
+        match self {
+            Self::Globular => "Globular",
+            Self::SecSpi => "Sec/SPI",
+            Self::SecSpii => "Sec/SPII",
+            Self::Tat => "Tat",
+            Self::Mtp => "mTP",
+            Self::Ctp => "cTP",
+            Self::AlphaTm => "AlphaTM",
+            Self::BetaOmp => "BetaOMP",
+        }
+    }
+}
+
+impl From<TopoProteinClass> for TopoProteinClassDto {
+    #[inline]
+    fn from(c: TopoProteinClass) -> Self {
+        match c {
+            TopoProteinClass::Globular => Self::Globular,
+            TopoProteinClass::SecSpi => Self::SecSpi,
+            TopoProteinClass::SecSpii => Self::SecSpii,
+            TopoProteinClass::Tat => Self::Tat,
+            TopoProteinClass::Mtp => Self::Mtp,
+            TopoProteinClass::Ctp => Self::Ctp,
+            TopoProteinClass::AlphaTm => Self::AlphaTm,
+            TopoProteinClass::BetaOmp => Self::BetaOmp,
+        }
+    }
+}
+
+/// Closed 1-byte N-terminal sorting signal class (`Option == 1 B`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum TopoSortingKindDto {
+    SecSpi = 1,
+    SecSpii = 2,
+    Tat = 3,
+    Mtp = 4,
+    Ctp = 5,
+}
+
+const _: () = assert!(core::mem::size_of::<TopoSortingKindDto>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<TopoSortingKindDto>>() == 1);
+
+impl TopoSortingKindDto {
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SecSpi => "sec_spi",
+            Self::SecSpii => "sec_spii",
+            Self::Tat => "tat",
+            Self::Mtp => "mtp",
+            Self::Ctp => "ctp",
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn display_label(self) -> &'static str {
+        match self {
+            Self::SecSpi => "Sec/SPI",
+            Self::SecSpii => "Sec/SPII",
+            Self::Tat => "Tat",
+            Self::Mtp => "mTP",
+            Self::Ctp => "cTP",
+        }
+    }
+}
+
+impl From<TopoSortingKind> for TopoSortingKindDto {
+    #[inline]
+    fn from(k: TopoSortingKind) -> Self {
+        match k {
+            TopoSortingKind::SecSpi => Self::SecSpi,
+            TopoSortingKind::SecSpii => Self::SecSpii,
+            TopoSortingKind::Tat => Self::Tat,
+            TopoSortingKind::Mtp => Self::Mtp,
+            TopoSortingKind::Ctp => Self::Ctp,
+        }
+    }
+}
+
+/// Closed 1-byte membrane crossing orientation (`Option == 1 B`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum TopoCrossingOrientationDto {
+    InToOut = 1,
+    OutToIn = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<TopoCrossingOrientationDto>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<TopoCrossingOrientationDto>>() == 1);
+
+impl TopoCrossingOrientationDto {
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::InToOut => "in_to_out",
+            Self::OutToIn => "out_to_in",
+        }
+    }
+}
+
+impl From<MembraneCrossingOrientation> for TopoCrossingOrientationDto {
+    #[inline]
+    fn from(o: MembraneCrossingOrientation) -> Self {
+        match o {
+            MembraneCrossingOrientation::InToOut => Self::InToOut,
+            MembraneCrossingOrientation::OutToIn => Self::OutToIn,
+        }
+    }
+}
+
+/// Closed 1-byte `PVTOPO05` 10-compartment subcellular localization enum (wire-identical to
+/// `SubcellularCompartmentDto` without introducing a `pvault-audit` dependency).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum TopoCompartmentDto {
+    Cytoplasm = 1,
+    Nucleus = 2,
+    Extracellular = 3,
+    CellMembrane = 4,
+    Mitochondrion = 5,
+    Plastid = 6,
+    Er = 7,
+    Golgi = 8,
+    LysosomeVacuole = 9,
+    Peroxisome = 10,
+}
+
+const _: () = assert!(core::mem::size_of::<TopoCompartmentDto>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<TopoCompartmentDto>>() == 1);
+
+impl TopoCompartmentDto {
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Cytoplasm => "cytoplasm",
+            Self::Nucleus => "nucleus",
+            Self::Extracellular => "extracellular",
+            Self::CellMembrane => "cell_membrane",
+            Self::Mitochondrion => "mitochondrion",
+            Self::Plastid => "plastid",
+            Self::Er => "er",
+            Self::Golgi => "golgi",
+            Self::LysosomeVacuole => "lysosome_vacuole",
+            Self::Peroxisome => "peroxisome",
+        }
+    }
+}
+
+impl From<SubcellularCompartment> for TopoCompartmentDto {
+    #[inline]
+    fn from(c: SubcellularCompartment) -> Self {
+        match c {
+            SubcellularCompartment::Cytoplasm => Self::Cytoplasm,
+            SubcellularCompartment::Nucleus => Self::Nucleus,
+            SubcellularCompartment::Extracellular => Self::Extracellular,
+            SubcellularCompartment::CellMembrane => Self::CellMembrane,
+            SubcellularCompartment::Mitochondrion => Self::Mitochondrion,
+            SubcellularCompartment::Plastid => Self::Plastid,
+            SubcellularCompartment::Er => Self::Er,
+            SubcellularCompartment::Golgi => Self::Golgi,
+            SubcellularCompartment::LysosomeVacuole => Self::LysosomeVacuole,
+            SubcellularCompartment::Peroxisome => Self::Peroxisome,
+        }
+    }
+}
+
+/// Closed 1-byte `PVTOPO05` 4-class `DeepLoc 2.1` membrane association enum (wire-identical to
+/// `MembraneAssociationKindDto` without introducing a `pvault-audit` dependency).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum TopoMembraneAssocDto {
+    Soluble = 1,
+    Transmembrane = 2,
+    Peripheral = 3,
+    LipidAnchored = 4,
+}
+
+const _: () = assert!(core::mem::size_of::<TopoMembraneAssocDto>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<TopoMembraneAssocDto>>() == 1);
+
+impl TopoMembraneAssocDto {
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Soluble => "soluble",
+            Self::Transmembrane => "transmembrane",
+            Self::Peripheral => "peripheral",
+            Self::LipidAnchored => "lipid_anchored",
+        }
+    }
+}
+
+impl From<MembraneAssociationKind> for TopoMembraneAssocDto {
+    #[inline]
+    fn from(k: MembraneAssociationKind) -> Self {
+        match k {
+            MembraneAssociationKind::Soluble => Self::Soluble,
+            MembraneAssociationKind::Transmembrane => Self::Transmembrane,
+            MembraneAssociationKind::Peripheral => Self::Peripheral,
+            MembraneAssociationKind::LipidAnchored => Self::LipidAnchored,
+        }
+    }
+}
+
+/// Named amino-acid sequence input for standalone `PVTOPO05` prediction (`POST /api/v1/topo`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct TopoSequenceInputDto {
+    pub id: String,
+    pub sequence: String,
+}
+
+/// Request payload for `POST /api/v1/topo` (`INV-TOPO-STANDALONE-SURFACE-1`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct TopoPredictRequestDto {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fasta: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sequences: Vec<TopoSequenceInputDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault: Option<String>,
+    #[serde(default)]
+    pub mode: TopoInferenceMode,
+    #[serde(default)]
+    pub lineage: TopoLineageInput,
+    #[serde(default = "default_true")]
+    pub include_3line: bool,
+}
+
+impl Default for TopoPredictRequestDto {
+    fn default() -> Self {
+        Self {
+            fasta: None,
+            sequences: Vec::new(),
+            vault: None,
+            mode: TopoInferenceMode::Auto,
+            lineage: TopoLineageInput::Auto,
+            include_3line: true,
+        }
+    }
+}
+
+/// Decoded 1-based closed transmembrane α-helix or β-OMP strand span.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct TopoSpanDto {
+    pub start_1based: u16,
+    pub end_1based: u16,
+    pub orientation: TopoCrossingOrientationDto,
+}
+
+/// Decoded N-terminal sorting signal and 1-based cleavage end coordinate (`1..=cleavage_end`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct TopoSortingSignalDto {
+    pub kind: TopoSortingKindDto,
+    pub cleavage_end: u16,
+}
+
+/// Calibrated sequence-level 8-class `PVTOPO05` posteriors in `[0.0, 1.0]`.
+#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct TopoClassPosteriorsDto {
+    pub globular: f32,
+    pub sec_spi: f32,
+    pub sec_spii: f32,
+    pub tat: f32,
+    pub mtp: f32,
+    pub ctp: f32,
+    pub alpha_tm: f32,
+    pub beta_omp: f32,
+}
+
+impl TopoClassPosteriorsDto {
+    #[must_use]
+    pub fn from_raw(raw: &[f32; 8]) -> Self {
+        Self {
+            globular: round_prob_3dp(raw[TopoProteinClass::Globular as usize]),
+            sec_spi: round_prob_3dp(raw[TopoProteinClass::SecSpi as usize]),
+            sec_spii: round_prob_3dp(raw[TopoProteinClass::SecSpii as usize]),
+            tat: round_prob_3dp(raw[TopoProteinClass::Tat as usize]),
+            mtp: round_prob_3dp(raw[TopoProteinClass::Mtp as usize]),
+            ctp: round_prob_3dp(raw[TopoProteinClass::Ctp as usize]),
+            alpha_tm: round_prob_3dp(raw[TopoProteinClass::AlphaTm as usize]),
+            beta_omp: round_prob_3dp(raw[TopoProteinClass::BetaOmp as usize]),
+        }
+    }
+}
+
+/// Calibrated probability and optional 1-based attention motif span for one `LOC10` compartment.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct TopoCompartmentScoreDto {
+    pub compartment: TopoCompartmentDto,
+    pub probability: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub motif_span: Option<ConstructSpan1>,
+}
+
+/// Calibrated probability for one `DeepLoc 2.1` membrane association class.
+#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct TopoMembraneAssocScoreDto {
+    pub kind: TopoMembraneAssocDto,
+    pub probability: f32,
+}
+
+/// Calibrated `PVTOPO05` 10-compartment subcellular localization (`LOC10`) and 4-class
+/// `DeepLoc 2.1` membrane association (`MemAssoc4`) prediction block.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct TopoSubcellularLocDto {
+    pub top_compartments: Vec<TopoCompartmentScoreDto>,
+    pub primary_membrane_association: TopoMembraneAssocDto,
+    pub primary_membrane_association_probability: f32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub compartments: Vec<TopoCompartmentScoreDto>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub membrane_associations: Vec<TopoMembraneAssocScoreDto>,
+}
+
+impl TopoSubcellularLocDto {
+    /// Builds a lossless calibrated [`Self`] from `PVTOPO05` `loc10` and `mem_assoc4` outputs.
+    #[must_use]
+    pub fn from_pvtopo_predictions(
+        loc10: &Loc10Prediction,
+        mem_assoc4: &MemAssoc4Prediction,
+        seq_len: usize,
+    ) -> Self {
+        let mut compartments = Vec::with_capacity(SubcellularCompartment::ALL.len());
+        for c in SubcellularCompartment::ALL {
+            let raw_p = loc10.prob(c);
+            let p_clamped = if raw_p.is_finite() {
+                raw_p.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let motif_span = if p_clamped >= PVTOPO_LOC_MOTIF_THRESHOLD {
+                loc10.motif_span(c).and_then(|ms| {
+                    let s1 = u16::try_from(ms.start_1based).ok()?;
+                    let e1 = u16::try_from(ms.end_1based).ok()?;
+                    if usize::from(e1) > seq_len {
+                        return None;
+                    }
+                    ConstructSpan1::from_raw_1based(s1, e1)
+                })
+            } else {
+                None
+            };
+            compartments.push(TopoCompartmentScoreDto {
+                compartment: TopoCompartmentDto::from(c),
+                probability: round_prob_3dp(p_clamped),
+                motif_span,
+            });
+        }
+
+        let mut ranked = compartments.clone();
+        ranked.sort_by(|a, b| {
+            b.probability
+                .total_cmp(&a.probability)
+                .then_with(|| a.compartment.cmp(&b.compartment))
+        });
+        let mut top_compartments: Vec<TopoCompartmentScoreDto> = ranked
+            .iter()
+            .filter(|entry| entry.probability >= PVTOPO_LOC_MOTIF_THRESHOLD)
+            .cloned()
+            .collect();
+        if top_compartments.is_empty()
+            && let Some(best) = ranked.into_iter().next()
+        {
+            top_compartments.push(best);
+        }
+
+        let mut membrane_associations = Vec::with_capacity(MembraneAssociationKind::ALL.len());
+        let mut best_mem = TopoMembraneAssocDto::Soluble;
+        let mut best_raw = -1.0_f32;
+        for kind in MembraneAssociationKind::ALL {
+            let raw_p = mem_assoc4.prob(kind);
+            let p_clamped = if raw_p.is_finite() {
+                raw_p.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let dto_kind = TopoMembraneAssocDto::from(kind);
+            if p_clamped > best_raw {
+                best_raw = p_clamped;
+                best_mem = dto_kind;
+            }
+            membrane_associations.push(TopoMembraneAssocScoreDto {
+                kind: dto_kind,
+                probability: round_prob_3dp(p_clamped),
+            });
+        }
+
+        Self {
+            top_compartments,
+            primary_membrane_association: best_mem,
+            primary_membrane_association_probability: round_prob_3dp(best_raw.max(0.0)),
+            compartments,
+            membrane_associations,
+        }
+    }
+}
+
+/// Per-sequence standalone `PVTOPO05` prediction result.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct TopoRecordPredictionDto {
+    pub id: String,
+    pub seq_len: u32,
+    pub status: TopoRecordStatusDto,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_regime: Option<TopoEffectiveRegimeDto>,
+    pub effective_lineage: TopoLineageDto,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_class: Option<TopoProteinClassDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub class_confidence: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub class_posteriors: Option<TopoClassPosteriorsDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sorting_signal: Option<TopoSortingSignalDto>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub alpha_tm_spans: Vec<TopoSpanDto>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub beta_omp_spans: Vec<TopoSpanDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topology_3line: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subcellular_localization: Option<TopoSubcellularLocDto>,
+}
+
+/// Top-level response payload emitted by standalone `PVTOPO05` batch prediction (`POST /api/v1/topo`
+/// and `pvault topo --format json`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct TopoPredictResponseDto {
+    pub model: TopoModelDescriptor,
+    pub requested_mode: TopoInferenceMode,
+    pub requested_lineage: TopoLineageInput,
+    pub records: Vec<TopoRecordPredictionDto>,
+    pub total_records: usize,
+    pub predicted_records: usize,
+    pub skipped_records: usize,
+}
+
+/// Encodes a canonical 13-state `PVTOPO05` Viterbi path into a compact 1-byte-per-residue
+/// DeepTMHMM-compatible `.3line` topology string (`len == state_path.len()`):
+/// - `I`: cytoplasmic / inside
+/// - `O`: extracellular / lumenal / outside (including OMP outer loops)
+/// - `P`: OMP periplasmic loop
+/// - `M`: α-helical transmembrane span
+/// - `B`: β-barrel OMP strand
+/// - `S`: Sec/SPI signal peptide
+/// - `L`: Sec/SPII lipoprotein signal peptide
+/// - `T`: Tat signal peptide
+/// - `m`: mitochondrial transit peptide
+/// - `c`: chloroplast transit peptide
+#[must_use]
+pub fn encode_pvtopo_3line(state_path: &[CrfState]) -> String {
+    let mut out = String::with_capacity(state_path.len());
+    for &st in state_path {
+        let ch = match st {
+            CrfState::Inside => 'I',
+            CrfState::Outside | CrfState::OmpOutside => 'O',
+            CrfState::OmpPeriplasm => 'P',
+            CrfState::AlphaTmInToOut | CrfState::AlphaTmOutToIn => 'M',
+            CrfState::BetaOmpInToOut | CrfState::BetaOmpOutToIn => 'B',
+            CrfState::SecSpi => 'S',
+            CrfState::SecSpii => 'L',
+            CrfState::Tat => 'T',
+            CrfState::Mtp => 'm',
+            CrfState::Ctp => 'c',
+        };
+        out.push(ch);
+    }
+    out
+}
+
+/// Extracts an NCBI `TaxId` from a FASTA header carrying `OX=<id>` or `TaxID=<id>`
+/// (ASCII case-insensitive token boundary match).
+#[must_use]
+pub fn extract_fasta_header_tax_id(header: &str) -> Option<TaxId> {
+    for raw_tok in header.split_whitespace() {
+        let tok = raw_tok.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | ',' | ';'));
+        let Some((key, val)) = tok.split_once('=') else {
+            continue;
+        };
+        if !(key.eq_ignore_ascii_case("OX") || key.eq_ignore_ascii_case("TaxID")) {
+            continue;
+        }
+        let digits: &str = val
+            .as_bytes()
+            .iter()
+            .take_while(|b| b.is_ascii_digit())
+            .count()
+            .checked_sub(0)
+            .map_or("", |n| &val[..n]);
+        if let Ok(raw_id) = digits.parse::<u32>()
+            && let Some(tid) = TaxId::new(raw_id)
+        {
+            return Some(tid);
+        }
+    }
+    None
+}
+
+/// Parsed, validated input sequence record ready for standalone `PVTOPO05` inference.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TopoInputRecord {
+    pub id: String,
+    pub sequence: String,
+    pub residues: Vec<Residue>,
+    pub header_tax_id: Option<TaxId>,
+}
+
+/// Validates and parses an amino-acid sequence string into uppercase ASCII + [`Vec<Residue>`],
+/// stripping whitespace and trailing `*` stop symbols, mapping ambiguous IUPAC codes (`B,Z,J,U,O,X`)
+/// through [`Residue::from_ascii`], and failing closed on empty, invalid-character, or oversized inputs.
+pub fn parse_topo_sequence_residues(
+    record_id: &str,
+    raw_seq: &str,
+) -> anyhow::Result<(String, Vec<Residue>)> {
+    let mut clean = String::with_capacity(raw_seq.len());
+    let mut residues = Vec::with_capacity(raw_seq.len());
+    let trimmed = raw_seq.trim();
+    let body = trimmed.trim_end_matches('*');
+    for (idx, b) in body.bytes().enumerate() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if let Some(res) = Residue::from_ascii(b) {
+            residues.push(res);
+            clean.push(char::from(res.to_ascii_upper()));
+        } else {
+            let shown = char::from(b);
+            anyhow::bail!(
+                "Invalid amino-acid character '{shown}' (byte 0x{b:02X}) in record '{record_id}' at byte offset {idx}"
+            );
+        }
+    }
+    if residues.is_empty() {
+        anyhow::bail!("Record '{record_id}' contains an empty amino-acid sequence");
+    }
+    if residues.len() > MAX_PVTOPO_SEQ_LEN {
+        anyhow::bail!(
+            "Record '{record_id}' length {} exceeds PVTOPO05 hard limit {MAX_PVTOPO_SEQ_LEN} aa",
+            residues.len()
+        );
+    }
+    Ok((clean, residues))
+}
+
+fn parse_fasta_header_id_and_tax(raw_header: &str, fallback_idx: usize) -> (String, Option<TaxId>) {
+    let stripped = raw_header.trim_start_matches('>').trim();
+    let id = stripped
+        .split_whitespace()
+        .next()
+        .filter(|s| !s.is_empty())
+        .map_or_else(|| format!("query_{fallback_idx}"), str::to_owned);
+    let tax_id = extract_fasta_header_tax_id(stripped);
+    (id, tax_id)
+}
+
+/// Maximum raw byte length permitted for a single FASTA line (header or sequence line)
+/// before failing closed, preventing unbounded single-line allocation on malformed inputs (`INV-1`).
+const MAX_FASTA_LINE_BYTES: usize = 128 * 1024;
+
+/// Maximum accumulated raw bytes buffered for a single FASTA record sequence (`128 KiB`),
+/// accommodating `65_535` aa with optional spacing while preventing `*`/whitespace memory bombs (`INV-1`).
+const MAX_FASTA_RECORD_RAW_BYTES: usize = MAX_FASTA_LINE_BYTES;
+
+fn read_bounded_fasta_line<R: BufRead>(
+    reader: &mut R,
+    out: &mut Vec<u8>,
+    max_bytes: usize,
+) -> anyhow::Result<usize> {
+    out.clear();
+    loop {
+        let avail = reader.fill_buf()?;
+        if avail.is_empty() {
+            return Ok(out.len());
+        }
+        if let Some(nl) = memchr::memchr(b'\n', avail) {
+            let take = nl + 1;
+            if out.len().saturating_add(take) > max_bytes {
+                anyhow::bail!(
+                    "FASTA line exceeds bounded maximum {max_bytes} bytes (possible missing newline or oversized record)"
+                );
+            }
+            out.extend_from_slice(&avail[..take]);
+            reader.consume(take);
+            return Ok(out.len());
+        }
+        let take = avail.len();
+        if out.len().saturating_add(take) > max_bytes {
+            anyhow::bail!(
+                "FASTA line exceeds bounded maximum {max_bytes} bytes (possible missing newline or oversized record)"
+            );
+        }
+        out.extend_from_slice(avail);
+        reader.consume(take);
+    }
+}
+
+/// Parses one or more FASTA records (or a bare amino-acid sequence without `>`) into validated
+/// [`TopoInputRecord`]s.
+pub fn parse_topo_fasta_records(raw: &str) -> anyhow::Result<Vec<TopoInputRecord>> {
+    let mut reader =
+        TopoFastaChunkReader::new(std::io::Cursor::new(raw.as_bytes()), usize::MAX, usize::MAX);
+    let records = reader.next_chunk()?;
+    if records.is_empty() {
+        anyhow::bail!("Input FASTA contains zero sequence records");
+    }
+    Ok(records)
+}
+
+/// Incrementally parses FASTA records one at a time, failing closed immediately once
+/// `records.len() > max_seqs` or cumulative residues exceed `max_total_residues` (`INV-4`).
+pub fn parse_topo_fasta_records_bounded(
+    raw: &str,
+    max_seqs: usize,
+    max_total_residues: usize,
+) -> anyhow::Result<Vec<TopoInputRecord>> {
+    let mut reader = TopoFastaChunkReader::new(std::io::Cursor::new(raw.as_bytes()), 1, usize::MAX);
+    let mut records = Vec::with_capacity(max_seqs.min(64));
+    let mut total_residues = 0usize;
+    while let Some(rec) = reader.read_one_record()? {
+        if records.len() >= max_seqs {
+            anyhow::bail!("Sequence count exceeds bounded limit {max_seqs}");
+        }
+        total_residues = total_residues.saturating_add(rec.residues.len());
+        if total_residues > max_total_residues {
+            anyhow::bail!(
+                "Total residues ({total_residues}) exceeds bounded limit {max_total_residues}"
+            );
+        }
+        records.push(rec);
+    }
+    if records.is_empty() {
+        anyhow::bail!("Input FASTA contains zero sequence records");
+    }
+    Ok(records)
+}
+
+/// Incremental `BufRead` FASTA chunk reader keeping CLI peak memory strictly $O(\text{chunk\_size})$
+/// across proteome-scale FASTA files and unbounded `stdin` streams (`INV-1`).
+pub struct TopoFastaChunkReader<R: BufRead> {
+    reader: R,
+    max_seqs: usize,
+    max_residues: usize,
+    line_bytes: Vec<u8>,
+    pending_header: Option<String>,
+    saw_any_header: bool,
+    record_counter: usize,
+    eof: bool,
+}
+
+impl<R: BufRead> TopoFastaChunkReader<R> {
+    /// Creates a chunk reader bounded by both `max_seqs` and `max_residues` (each clamped `>= 1`).
+    #[must_use]
+    pub fn new(reader: R, max_seqs: usize, max_residues: usize) -> Self {
+        Self {
+            reader,
+            max_seqs: max_seqs.max(1),
+            max_residues: max_residues.max(1),
+            line_bytes: Vec::with_capacity(256),
+            pending_header: None,
+            saw_any_header: false,
+            record_counter: 0,
+            eof: false,
+        }
+    }
+
+    fn read_one_record(&mut self) -> anyhow::Result<Option<TopoInputRecord>> {
+        if self.eof && self.pending_header.is_none() {
+            return Ok(None);
+        }
+        let mut active_header = self.pending_header.take();
+        let mut seq_buf = String::new();
+        let mut non_ws_count = 0usize;
+
+        loop {
+            let n = read_bounded_fasta_line(
+                &mut self.reader,
+                &mut self.line_bytes,
+                MAX_FASTA_LINE_BYTES,
+            )?;
+            if n == 0 {
+                self.eof = true;
+                break;
+            }
+            let line_str = std::str::from_utf8(&self.line_bytes)
+                .map_err(|err| anyhow::anyhow!("Input FASTA contains invalid UTF-8: {err}"))?;
+            let trimmed = line_str.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if trimmed.starts_with('>') {
+                if active_header.is_some() || !seq_buf.is_empty() {
+                    self.pending_header = Some(trimmed.to_owned());
+                    break;
+                }
+                self.saw_any_header = true;
+                active_header = Some(trimmed.to_owned());
+                continue;
+            }
+            // Enforce MAX_PVTOPO_SEQ_LEN incrementally while reading lines so a single oversized
+            // record never accumulates multi-megabyte buffers in RAM (`INV-1`).
+            let line_non_ws = trimmed
+                .bytes()
+                .filter(|b| !b.is_ascii_whitespace() && *b != b'*')
+                .count();
+            non_ws_count = non_ws_count.saturating_add(line_non_ws);
+            if non_ws_count > MAX_PVTOPO_SEQ_LEN {
+                let rec_label = active_header.as_deref().map_or_else(
+                    || format!("query_{}", self.record_counter + 1),
+                    |h| parse_fasta_header_id_and_tax(h, self.record_counter + 1).0,
+                );
+                anyhow::bail!(
+                    "Record '{rec_label}' exceeds PVTOPO05 hard limit {MAX_PVTOPO_SEQ_LEN} aa"
+                );
+            }
+            if seq_buf.len().saturating_add(trimmed.len()) > MAX_FASTA_RECORD_RAW_BYTES {
+                let rec_label = active_header.as_deref().map_or_else(
+                    || format!("query_{}", self.record_counter + 1),
+                    |h| parse_fasta_header_id_and_tax(h, self.record_counter + 1).0,
+                );
+                anyhow::bail!(
+                    "Record '{rec_label}' raw sequence payload exceeds bounded ceiling {MAX_FASTA_RECORD_RAW_BYTES} bytes"
+                );
+            }
+            seq_buf.push_str(trimmed);
+        }
+
+        if active_header.is_none() && seq_buf.is_empty() {
+            return Ok(None);
+        }
+        self.record_counter = self.record_counter.saturating_add(1);
+        let (id, header_tax_id) = match active_header {
+            Some(h) => parse_fasta_header_id_and_tax(&h, self.record_counter),
+            None => (format!("query_{}", self.record_counter), None),
+        };
+        let (sequence, residues) = parse_topo_sequence_residues(&id, &seq_buf)?;
+        Ok(Some(TopoInputRecord {
+            id,
+            sequence,
+            residues,
+            header_tax_id,
+        }))
+    }
+
+    /// Reads the next bounded chunk of records; returns an empty `Vec` at EOF.
+    /// Always admits at least one valid record even if its length exceeds `max_residues`.
+    pub fn next_chunk(&mut self) -> anyhow::Result<Vec<TopoInputRecord>> {
+        let mut chunk = Vec::with_capacity(self.max_seqs.min(CLI_TOPO_CHUNK_MAX_SEQS));
+        let mut total_res = 0usize;
+        while chunk.len() < self.max_seqs {
+            if !chunk.is_empty() && total_res >= self.max_residues {
+                break;
+            }
+            let Some(rec) = self.read_one_record()? else {
+                break;
+            };
+            total_res = total_res.saturating_add(rec.residues.len());
+            chunk.push(rec);
+        }
+        Ok(chunk)
+    }
+}
+
+/// Cohesive execution context for standalone `PVTOPO05` prediction (`INV-1`..`INV-3`).
+pub struct TopoPredictContext<'a, S: VaultStorage> {
+    pub model: &'a MappedPvTopoModel,
+    pub reader: Option<&'a VaultReader<S>>,
+    pub p3d: Option<&'a StructureVaultReader<LocalP3dMmapStorage>>,
+    pub tax_view: Option<&'a TaxPvtaxView>,
+    pub universe_mask: Option<&'a roaring::RoaringBitmap>,
+    pub mode: TopoInferenceMode,
+    pub vault_search_policy: TopoVaultSearchPolicy,
+    pub lineage: TopoLineageInput,
+    pub include_3line: bool,
+}
+
+impl<'a, S: VaultStorage> TopoPredictContext<'a, S> {
+    /// Creates a minimal 100% vault-free context defaulting to `Auto` mode and `Auto` lineage.
+    #[must_use]
+    pub const fn vault_free(model: &'a MappedPvTopoModel) -> Self {
+        Self {
+            model,
+            reader: None,
+            p3d: None,
+            tax_view: None,
+            universe_mask: None,
+            mode: TopoInferenceMode::Auto,
+            vault_search_policy: TopoVaultSearchPolicy::AllowFullVaultSearch,
+            lineage: TopoLineageInput::Auto,
+            include_3line: true,
+        }
+    }
+
+    /// Resolves the effective [`TaxPvtaxView`] from explicit override, vault metadata, or `.p3d` metadata.
+    #[inline]
+    #[must_use]
+    pub fn effective_tax_view(&self) -> Option<&'a TaxPvtaxView> {
+        self.tax_view
+            .or_else(|| {
+                self.reader
+                    .and_then(|r| r.metadata().taxonomy().map(Arc::as_ref))
+            })
+            .or_else(|| {
+                self.p3d
+                    .and_then(|p| p.metadata().taxonomy().map(Arc::as_ref))
+            })
+    }
+
+    /// Validates requested [`TopoInferenceMode`] fail-closed against attached resources (`INV-2`).
+    pub fn validate_modality(&self) -> anyhow::Result<()> {
+        match self.mode {
+            TopoInferenceMode::Auto | TopoInferenceMode::Seq1d => Ok(()),
+            TopoInferenceMode::Msa => {
+                if self.reader.is_none() {
+                    anyhow::bail!(
+                        "Requested mode 'msa' requires a mounted/supplied .pvault sequence database (use --vault <path> or switch to --mode auto / 1d)"
+                    );
+                }
+                Ok(())
+            }
+            TopoInferenceMode::Trimodal => {
+                if self.reader.is_none() || self.p3d.is_none() {
+                    anyhow::bail!(
+                        "Requested mode 'trimodal' requires both a .pvault sequence database and a .p3d structure vault (provide --vault and --p3d, or switch to --mode auto / msa / 1d)"
+                    );
+                }
+                Ok(())
+            }
+        }
+    }
+
+    #[inline]
+    const fn should_use_msa(&self) -> bool {
+        match self.mode {
+            TopoInferenceMode::Seq1d => false,
+            TopoInferenceMode::Auto | TopoInferenceMode::Msa | TopoInferenceMode::Trimodal => {
+                self.reader.is_some()
+            }
+        }
+    }
+
+    #[inline]
+    const fn should_use_3d(&self) -> bool {
+        match self.mode {
+            TopoInferenceMode::Seq1d | TopoInferenceMode::Msa => false,
+            TopoInferenceMode::Auto | TopoInferenceMode::Trimodal => self.p3d.is_some(),
+        }
+    }
+}
+
+fn lookup_exact_seq_in_vault<S: VaultStorage>(
+    reader: &VaultReader<S>,
+    residues: &[Residue],
+    universe_mask: Option<&roaring::RoaringBitmap>,
+) -> Option<(ClusterId, SeqId)> {
+    reader
+        .find_exact_centroid_seq_id(residues, universe_mask)
+        .or_else(|| reader.find_exact_member_in_compact_vault(residues, universe_mask))
+}
+
+fn resolve_seq_tax_id<S: VaultStorage>(reader: &VaultReader<S>, sid: SeqId) -> Option<TaxId> {
+    let meta = reader.metadata();
+    meta.species_tax_id_for_seq(sid)
+        .or_else(|| meta.seq_tax_id(sid))
+}
+
+fn resolve_cluster_centroid_tax_id<S: VaultStorage>(
+    reader: &VaultReader<S>,
+    cid: ClusterId,
+) -> Option<TaxId> {
+    let cmeta = reader.cluster_meta(cid)?;
+    let centroid_sid = SeqId::new(cmeta.first_seq_id)?;
+    resolve_seq_tax_id(reader, centroid_sid)
+}
+
+fn resolve_vault_consensus_lineage<S: VaultStorage>(
+    reader: &VaultReader<S>,
+    tax_view: Option<&TaxPvtaxView>,
+    exact_seq_id: Option<SeqId>,
+    primary_cluster_id: Option<ClusterId>,
+    hits: &[TransitiveClusterHit],
+) -> LineageTax6 {
+    let Some(tv) = tax_view else {
+        return LineageTax6::Unknown;
+    };
+    if let Some(sid) = exact_seq_id {
+        let lin = resolve_pvtopo_lineage_tax6(Some(tv), resolve_seq_tax_id(reader, sid));
+        if lin != LineageTax6::Unknown {
+            return lin;
+        }
+    }
+    if let Some(cid) = primary_cluster_id {
+        let lin =
+            resolve_pvtopo_lineage_tax6(Some(tv), resolve_cluster_centroid_tax_id(reader, cid));
+        if lin != LineageTax6::Unknown && hits.len() <= 1 {
+            return lin;
+        }
+    }
+    // Majority vote over top non-Unknown homolog cluster centroids (deterministic tie-break
+    // by lowest LineageTax6 discriminant).
+    let mut counts = [0u32; 6];
+    if let Some(cid) = primary_cluster_id {
+        let lin =
+            resolve_pvtopo_lineage_tax6(Some(tv), resolve_cluster_centroid_tax_id(reader, cid));
+        if lin != LineageTax6::Unknown {
+            counts[lin.index()] += 1;
+        }
+    }
+    for hit in hits.iter().take(MAX_LINEAGE_VOTE_CLUSTERS) {
+        if Some(hit.cluster_id) == primary_cluster_id {
+            continue;
+        }
+        let lin = resolve_pvtopo_lineage_tax6(
+            Some(tv),
+            resolve_cluster_centroid_tax_id(reader, hit.cluster_id),
+        );
+        if lin != LineageTax6::Unknown {
+            counts[lin.index()] += 1;
+        }
+    }
+    let mut best = LineageTax6::Unknown;
+    let mut best_count = 0u32;
+    for raw_idx in 1u8..6u8 {
+        let c = counts[usize::from(raw_idx)];
+        if c > best_count
+            && let Some(candidate) = LineageTax6::from_u8(raw_idx)
+        {
+            best_count = c;
+            best = candidate;
+        }
+    }
+    best
+}
+
+fn resolve_auto_lineage_for_record<S: VaultStorage>(
+    ctx: &TopoPredictContext<'_, S>,
+    rec: &TopoInputRecord,
+    exact_seq_id: Option<SeqId>,
+    primary_cluster_id: Option<ClusterId>,
+    hits: &[TransitiveClusterHit],
+) -> LineageTax6 {
+    if let Some(explicit) = ctx.lineage.explicit_lineage() {
+        return explicit;
+    }
+    let tv = ctx.effective_tax_view();
+    if let Some(hdr_tid) = rec.header_tax_id {
+        let from_hdr = resolve_pvtopo_lineage_tax6(tv, Some(hdr_tid));
+        if from_hdr != LineageTax6::Unknown {
+            return from_hdr;
+        }
+    }
+    if let Some(reader) = ctx.reader {
+        return resolve_vault_consensus_lineage(reader, tv, exact_seq_id, primary_cluster_id, hits);
+    }
+    LineageTax6::Unknown
+}
+
+fn build_record_dto_from_prediction(
+    rec: &TopoInputRecord,
+    lineage: LineageTax6,
+    pred: &PvTopoPrediction,
+    include_3line: bool,
+) -> TopoRecordPredictionDto {
+    let seq_len = u32::try_from(rec.residues.len()).unwrap_or(u32::MAX);
+    let alpha_tm_spans = pred
+        .alpha_tm_spans
+        .iter()
+        .map(|s| TopoSpanDto {
+            start_1based: s.start_1based,
+            end_1based: s.end_1based,
+            orientation: TopoCrossingOrientationDto::from(s.orientation),
+        })
+        .collect();
+    let beta_omp_spans = pred
+        .beta_omp_spans
+        .iter()
+        .map(|s| TopoSpanDto {
+            start_1based: s.start_1based,
+            end_1based: s.end_1based,
+            orientation: TopoCrossingOrientationDto::from(s.orientation),
+        })
+        .collect();
+    let sorting_signal = pred.sorting_signal.map(|s| TopoSortingSignalDto {
+        kind: TopoSortingKindDto::from(s.kind),
+        cleavage_end: s.cleavage_end0,
+    });
+    let topology_3line = include_3line.then(|| encode_pvtopo_3line(&pred.state_path));
+    let subcellular_localization = TopoSubcellularLocDto::from_pvtopo_predictions(
+        &pred.loc10,
+        &pred.mem_assoc4,
+        rec.residues.len(),
+    );
+    TopoRecordPredictionDto {
+        id: rec.id.clone(),
+        seq_len,
+        status: TopoRecordStatusDto::Ok,
+        effective_regime: Some(TopoEffectiveRegimeDto::from(pred.regime)),
+        effective_lineage: TopoLineageDto::from(lineage),
+        primary_class: Some(TopoProteinClassDto::from(pred.primary_class)),
+        class_confidence: Some(round_prob_3dp(pred.class_confidence)),
+        class_posteriors: Some(TopoClassPosteriorsDto::from_raw(&pred.class_posteriors)),
+        sorting_signal,
+        alpha_tm_spans,
+        beta_omp_spans,
+        topology_3line,
+        subcellular_localization: Some(subcellular_localization),
+    }
+}
+
+struct RecordVaultContext {
+    exact_seq_id: Option<SeqId>,
+    primary_cluster_id: Option<ClusterId>,
+    hits: Vec<TransitiveClusterHit>,
+    msa_feats: Option<PvTopoMsaFeatures>,
+}
+
+fn extract_record_vault_context<S: VaultStorage>(
+    ctx: &TopoPredictContext<'_, S>,
+    residues: &[Residue],
+) -> RecordVaultContext {
+    let mut out = RecordVaultContext {
+        exact_seq_id: None,
+        primary_cluster_id: None,
+        hits: Vec::new(),
+        msa_feats: None,
+    };
+    if !ctx.should_use_msa() {
+        return out;
+    }
+    let Some(reader) = ctx.reader else {
+        return out;
+    };
+    if let Some((cid, sid)) = lookup_exact_seq_in_vault(reader, residues, ctx.universe_mask) {
+        out.primary_cluster_id = Some(cid);
+        out.exact_seq_id = Some(sid);
+        let precomp = match ctx.vault_search_policy {
+            TopoVaultSearchPolicy::AllowFullVaultSearch => {
+                PvTopoPrecomputedHits::ExactMemberSeedOnly(&[])
+            }
+            TopoVaultSearchPolicy::ExactLookupOnly => {
+                PvTopoPrecomputedHits::AuthoritativeFullSearch(&[])
+            }
+        };
+        let feats = extract_pvtopo_msa_features(
+            reader,
+            residues,
+            Some(cid),
+            Some(sid),
+            precomp,
+            ctx.universe_mask,
+        );
+        if feats.has_any_msa_col() {
+            out.msa_feats = Some(feats);
+        }
+        return out;
+    }
+    if ctx.vault_search_policy != TopoVaultSearchPolicy::AllowFullVaultSearch {
+        return out;
+    }
+    let params = HomologSearchParams {
+        min_pct_id: 25,
+        min_cov: 50,
+        max_e_value: EValueThreshold::new(1e-3),
+        pass_mode: HomologSearchPassMode::SinglePassFast,
+        centroid_len_policy: CentroidLengthPolicy::StrictNativeBounds,
+        candidate_seqs: ctx.universe_mask,
+        ..HomologSearchParams::default()
+    };
+    out.hits = reader.search_homologous_clusters_with_params(residues, &params);
+    out.primary_cluster_id = out.hits.first().map(|h| h.cluster_id);
+    if !out.hits.is_empty() {
+        let feats = extract_pvtopo_msa_features(
+            reader,
+            residues,
+            out.primary_cluster_id,
+            None,
+            PvTopoPrecomputedHits::AuthoritativeFullSearch(&out.hits),
+            ctx.universe_mask,
+        );
+        if feats.has_any_msa_col() {
+            out.msa_feats = Some(feats);
+        }
+    }
+    out
+}
+
+fn predict_single_record<S: VaultStorage>(
+    ctx: &TopoPredictContext<'_, S>,
+    view: &PvTopoWeightsView<'_>,
+    rec: &TopoInputRecord,
+) -> anyhow::Result<TopoRecordPredictionDto> {
+    let seq_len = rec.residues.len();
+    if seq_len < MIN_PVTOPO_SEQ_LEN {
+        let lineage = resolve_auto_lineage_for_record(ctx, rec, None, None, &[]);
+        return Ok(TopoRecordPredictionDto {
+            id: rec.id.clone(),
+            seq_len: u32::try_from(seq_len).unwrap_or(u32::MAX),
+            status: TopoRecordStatusDto::SkippedTooShort,
+            effective_regime: None,
+            effective_lineage: TopoLineageDto::from(lineage),
+            primary_class: None,
+            class_confidence: None,
+            class_posteriors: None,
+            sorting_signal: None,
+            alpha_tm_spans: Vec::new(),
+            beta_omp_spans: Vec::new(),
+            topology_3line: None,
+            subcellular_localization: None,
+        });
+    }
+
+    let vctx = extract_record_vault_context(ctx, &rec.residues);
+    let lineage = resolve_auto_lineage_for_record(
+        ctx,
+        rec,
+        vctx.exact_seq_id,
+        vctx.primary_cluster_id,
+        &vctx.hits,
+    );
+    let afdb_feats = if ctx.should_use_3d()
+        && let Some(p3d) = ctx.p3d
+    {
+        let seq_hash = SeqHash64::compute(&rec.residues);
+        let acc_hint = (!rec.id.is_empty()).then_some(rec.id.as_str());
+        extract_pvtopo_afdb_3d_features(p3d, acc_hint, &rec.residues, seq_hash)
+    } else {
+        None
+    };
+
+    let mut inp = PvTopoInput::from_residues(&rec.residues).with_lineage_tax6(lineage);
+    if ctx.mode == TopoInferenceMode::Seq1d {
+        inp = inp.with_regime_override(ModalityRegime::Seq1dOnly);
+    }
+    if let Some(ref msa) = vctx.msa_feats {
+        inp = inp.with_msa(PvTopoMsaInput {
+            profile_f32: &msa.profile_f32,
+            has_msa_col: &msa.has_msa_col,
+            n_eff: msa.n_eff,
+        });
+    }
+    if let Some(ref s3d) = afdb_feats {
+        inp = inp.with_struct_3d(PvTopo3dInput {
+            features_f32: &s3d.features_f32,
+            has_3d_col: &s3d.has_3d_col,
+        });
+    }
+
+    let pred = with_standalone_pvtopo_scratch(|scratch| infer_pvtopo(view, &inp, scratch))
+        .map_err(|err| anyhow::anyhow!("PVTOPO05 inference failed for '{}': {err}", rec.id))?;
+    Ok(build_record_dto_from_prediction(
+        rec,
+        lineage,
+        &pred,
+        ctx.include_3line,
+    ))
+}
+
+/// Runs standalone `PVTOPO05` inference across a slice of validated [`TopoInputRecord`]s using
+/// Rayon parallelism with bounded thread-local [`PvTopoScratch`] reuse and deterministic
+/// input-order output (`INV-1`..`INV-3`).
+pub fn predict_pvtopo_records<S: VaultStorage>(
+    ctx: &TopoPredictContext<'_, S>,
+    records: &[TopoInputRecord],
+) -> anyhow::Result<Vec<TopoRecordPredictionDto>> {
+    ctx.validate_modality()?;
+    let view = ctx
+        .model
+        .view()
+        .map_err(|err| anyhow::anyhow!("Failed to view mapped PVTOPO05 model: {err}"))?;
+    if records.len() <= 1 {
+        let mut out = Vec::with_capacity(records.len());
+        for rec in records {
+            out.push(predict_single_record(ctx, &view, rec)?);
+        }
+        return Ok(out);
+    }
+    records
+        .par_iter()
+        .map(|rec| predict_single_record(ctx, &view, rec))
+        .collect()
+}
+
+/// Runs standalone `PVTOPO05` inference and wraps results in [`TopoPredictResponseDto`].
+pub fn predict_pvtopo_batch<S: VaultStorage>(
+    ctx: &TopoPredictContext<'_, S>,
+    records: &[TopoInputRecord],
+) -> anyhow::Result<TopoPredictResponseDto> {
+    let preds = predict_pvtopo_records(ctx, records)?;
+    let total_records = preds.len();
+    let skipped_records = preds
+        .iter()
+        .filter(|r| r.status == TopoRecordStatusDto::SkippedTooShort)
+        .count();
+    let predicted_records = total_records.saturating_sub(skipped_records);
+    Ok(TopoPredictResponseDto {
+        model: ctx.model.descriptor(),
+        requested_mode: ctx.mode,
+        requested_lineage: ctx.lineage,
+        records: preds,
+        total_records,
+        predicted_records,
+        skipped_records,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1655,5 +3241,215 @@ mod tests {
         let short_anchor = &anchor[..49];
         let short_exact: Vec<u8> = short_anchor.iter().map(|r| r.as_u8()).collect();
         assert!(!is_projected_msa_self_copy(short_anchor, &short_exact));
+    }
+
+    #[test]
+    fn standalone_pvtopo_1d_batch_short_skip_and_3line_invariants() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let model_path = dir.path().join("pvtopo05_5fold.pvtopo");
+        write_synthetic_pvtopo(&model_path);
+        let model = MappedPvTopoModel::open(&model_path).expect("open synthetic pvtopo");
+
+        let fasta = "\
+>short_pep OX=9606
+MKTLLLTLVVV
+>prot_a Human protein OS=Homo sapiens OX=9606
+MKTLLLTLVVVTIVCLDLGYTADEFGHIJKLMNPQRSTVWYADEFGHIJK
+>prot_b Bacterial protein TaxID=562
+MKKTAIAIAVALAGFATVAQAAPKDNTWYTGAKLGWSQYHDTGFINNNGPTHENQLGAGAFGGYQVNPYVGFEMGYDWLGRMPYKGSVENGAYKAQGVQLT*
+>prot_c Ambiguous
+MKTLLLTLVVVTIVCLDLGYBZXUOJADEFGHIJKLMNPQRSTVWY
+";
+        let records = parse_topo_fasta_records(fasta).expect("parse fasta");
+        assert_eq!(records.len(), 4);
+        assert_eq!(records[0].header_tax_id, TaxId::new(9606));
+        assert_eq!(records[1].header_tax_id, TaxId::new(9606));
+        assert_eq!(records[2].header_tax_id, TaxId::new(562));
+        assert_eq!(records[3].header_tax_id, None);
+
+        let ctx: TopoPredictContext<'_, pvault_storage::backend::LocalMmapStorage> =
+            TopoPredictContext::vault_free(&model);
+        let resp = predict_pvtopo_batch(&ctx, &records).expect("predict 1d batch");
+        assert_eq!(resp.total_records, 4);
+        assert_eq!(resp.predicted_records, 3);
+        assert_eq!(resp.skipped_records, 1);
+        assert_eq!(resp.records[0].id, "short_pep");
+        assert_eq!(resp.records[0].status, TopoRecordStatusDto::SkippedTooShort);
+        assert_eq!(resp.records[0].primary_class, None);
+        assert_eq!(resp.records[0].topology_3line, None);
+
+        for idx in 1..=3 {
+            let r = &resp.records[idx];
+            assert_eq!(r.id, records[idx].id, "deterministic input order preserved");
+            assert_eq!(r.status, TopoRecordStatusDto::Ok);
+            assert_eq!(r.effective_regime, Some(TopoEffectiveRegimeDto::Seq1d));
+            assert!(r.primary_class.is_some());
+            let line3 = r.topology_3line.as_ref().expect("3line present");
+            assert_eq!(line3.len(), records[idx].residues.len());
+            assert!(line3.bytes().all(|b| matches!(
+                b,
+                b'I' | b'O' | b'P' | b'M' | b'B' | b'S' | b'L' | b'T' | b'm' | b'c'
+            )));
+            let subloc = r
+                .subcellular_localization
+                .as_ref()
+                .expect("subcellular_localization present");
+            assert!(!subloc.top_compartments.is_empty());
+            assert_eq!(subloc.compartments.len(), 10);
+            assert_eq!(subloc.membrane_associations.len(), 4);
+        }
+    }
+
+    #[test]
+    fn standalone_pvtopo_fail_closed_modality_bounds_and_chunk_reader() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let model_path = dir.path().join("pvtopo05_5fold.pvtopo");
+        write_synthetic_pvtopo(&model_path);
+        let model = MappedPvTopoModel::open(&model_path).expect("open synthetic pvtopo");
+
+        // Explicit Msa / Trimodal without vault or p3d must fail closed.
+        let mut ctx_msa: TopoPredictContext<'_, pvault_storage::backend::LocalMmapStorage> =
+            TopoPredictContext::vault_free(&model);
+        ctx_msa.mode = TopoInferenceMode::Msa;
+        assert!(ctx_msa.validate_modality().is_err());
+
+        let mut ctx_tri: TopoPredictContext<'_, pvault_storage::backend::LocalMmapStorage> =
+            TopoPredictContext::vault_free(&model);
+        ctx_tri.mode = TopoInferenceMode::Trimodal;
+        assert!(ctx_tri.validate_modality().is_err());
+
+        // Invalid character and oversized length must fail closed.
+        assert!(parse_topo_sequence_residues("bad", "MKT123LL").is_err());
+        assert!(parse_topo_sequence_residues("empty", "   * ").is_err());
+        let too_long = "A".repeat(MAX_PVTOPO_SEQ_LEN + 1);
+        assert!(parse_topo_sequence_residues("giant", &too_long).is_err());
+
+        // Incremental single-record length guard rejects oversized wrapped FASTA early.
+        let mut giant_wrapped = String::from(">giant_wrapped\n");
+        let line_100 = format!("{}\n", "A".repeat(100));
+        for _ in 0..700 {
+            giant_wrapped.push_str(&line_100);
+        }
+        let mut giant_reader =
+            TopoFastaChunkReader::new(std::io::Cursor::new(giant_wrapped.as_bytes()), 16, 131_072);
+        assert!(giant_reader.next_chunk().is_err());
+
+        // Multi-line `*` / interior-whitespace bomb fails closed on raw record byte ceiling.
+        let mut star_bomb = String::from(">star_bomb\n");
+        let star_line = format!("{} {}\n", "*".repeat(500), "*".repeat(500));
+        for _ in 0..200 {
+            star_bomb.push_str(&star_line);
+        }
+        let mut star_reader =
+            TopoFastaChunkReader::new(std::io::Cursor::new(star_bomb.as_bytes()), 16, 131_072);
+        assert!(star_reader.next_chunk().is_err());
+
+        // Bounded parser stops incrementally when max_seqs or max_total_residues is exceeded.
+        let many_fasta = (0..20).fold(String::new(), |mut acc, i| {
+            use std::fmt::Write as _;
+            let _ = writeln!(acc, ">s{i}\nMKTLLLTLVVVTIVCLDLGY");
+            acc
+        });
+        assert!(parse_topo_fasta_records_bounded(&many_fasta, 5, 10_000).is_err());
+        assert!(parse_topo_fasta_records_bounded(&many_fasta, 64, 50).is_err());
+        assert_eq!(
+            parse_topo_fasta_records_bounded(&many_fasta, 20, 400)
+                .expect("within bounds")
+                .len(),
+            20
+        );
+
+        // Chunk reader splits multi-record FASTA across bounded chunks in exact input order.
+        let mut multi = String::new();
+        for i in 0..5 {
+            use std::fmt::Write as _;
+            let _ = writeln!(multi, ">seq_{i}\nMKTLLLTLVVVTIVCLDLGY");
+        }
+        let mut reader = TopoFastaChunkReader::new(std::io::Cursor::new(multi.as_bytes()), 2, 100);
+        let c1 = reader.next_chunk().expect("chunk 1");
+        let c2 = reader.next_chunk().expect("chunk 2");
+        let c3 = reader.next_chunk().expect("chunk 3");
+        let c4 = reader.next_chunk().expect("chunk 4");
+        assert_eq!(c1.len(), 2);
+        assert_eq!(c2.len(), 2);
+        assert_eq!(c3.len(), 1);
+        assert!(c4.is_empty());
+        assert_eq!(c1[0].id, "seq_0");
+        assert_eq!(c3[0].id, "seq_4");
+    }
+
+    #[test]
+    fn standalone_pvtopo_vault_auto_msa_and_exact_lookup_only_policy() {
+        use pvault_core::types::TopologyMode;
+        use pvault_ingest::stockholm::parse_stockholm_stream;
+        use pvault_storage::backend::LocalMmapStorage;
+        use pvault_storage::writer::VaultWriter;
+        use std::io::Cursor;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let model_path = dir.path().join("pvtopo05_5fold.pvtopo");
+        write_synthetic_pvtopo(&model_path);
+        let model = MappedPvTopoModel::open(&model_path).expect("open synthetic pvtopo");
+
+        // Build tiny synthetic 1-cluster vault with 2 homologous members differing at 4 sites
+        // so `is_projected_msa_self_copy` admits the homolog into the Ekeberg MSA profile.
+        let s1 = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVK";
+        let s2 = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGAGTAANLSGAEKAVQVKVI";
+        let sto = format!(
+            "# STOCKHOLM 1.0\n#=GF ID TestFam\n#=GF AC PF90002\n\
+             S1/1-60 {s1}\n\
+             S2/1-60 {s2}\n//\n"
+        );
+        let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+        parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))
+            .expect("parse");
+        let vault_path = dir.path().join("mini.pvault");
+        writer.finish(&vault_path).expect("write vault");
+        let reader =
+            VaultReader::open(LocalMmapStorage::open(&vault_path).expect("open")).expect("reader");
+
+        let exact_rec = parse_topo_fasta_records(&format!(">exact\n{s1}\n")).expect("parse");
+        let novel_rec = parse_topo_fasta_records(
+            ">novel\nACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY\n",
+        )
+        .expect("parse");
+
+        // Auto mode with vault promotes exact match to 1D+MSA even under ExactLookupOnly.
+        let ctx_exact = TopoPredictContext {
+            model: &model,
+            reader: Some(&reader),
+            p3d: None,
+            tax_view: None,
+            universe_mask: None,
+            mode: TopoInferenceMode::Auto,
+            vault_search_policy: TopoVaultSearchPolicy::ExactLookupOnly,
+            lineage: TopoLineageInput::EukNonPlastid,
+            include_3line: true,
+        };
+        let out_exact = predict_pvtopo_batch(&ctx_exact, &exact_rec).expect("predict exact");
+        assert_eq!(
+            out_exact.records[0].effective_regime,
+            Some(TopoEffectiveRegimeDto::Seq1dMsa)
+        );
+        assert_eq!(
+            out_exact.records[0].effective_lineage,
+            TopoLineageDto::EukNonPlastid
+        );
+
+        // Novel sequence under ExactLookupOnly never runs full-vault search and degrades to 1D.
+        let out_novel = predict_pvtopo_batch(&ctx_exact, &novel_rec).expect("predict novel");
+        assert_eq!(
+            out_novel.records[0].effective_regime,
+            Some(TopoEffectiveRegimeDto::Seq1d)
+        );
+
+        // Explicit Seq1d ignores vault and stays strictly 1D even on exact vault sequence.
+        let mut ctx_1d = ctx_exact;
+        ctx_1d.mode = TopoInferenceMode::Seq1d;
+        let out_1d = predict_pvtopo_batch(&ctx_1d, &exact_rec).expect("predict 1d");
+        assert_eq!(
+            out_1d.records[0].effective_regime,
+            Some(TopoEffectiveRegimeDto::Seq1d)
+        );
     }
 }

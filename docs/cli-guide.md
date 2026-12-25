@@ -321,4 +321,23 @@ pvault ms \
   --format json
 ```
 
+### `pvault topo`
+
+Standalone 4-in-1 `PVTOPO05` (`SignalP 6` + `TargetP 2` + `DeepTMHMM` + `DeepLoc 2.1`) signal/transit peptide, α-helical transmembrane, β-barrel OMP topology, and 10-compartment subcellular localization predictor. Runs 100% vault-free in 1D mode (requiring only `pvtopo05_5fold.pvtopo`) or upgrades automatically under `--mode auto` to `1D+MSA` when `--vault <path>` is supplied and `1D+MSA+3D` when both `--vault <path>` and `--p3d <path>` are supplied. Streams arbitrary multi-sequence FASTA files or `stdin` (`-`) in bounded Rayon-parallel chunks with deterministic input-order output (`--format tsv|3line|json`, `--json`, and atomic `--output <path>`).
+
+```bash
+# Vault-free 1D batch prediction (TSV or DeepTMHMM-style .3line)
+pvault topo proteins.fasta --topo-model models/pvtopo05_5fold.pvtopo --format tsv
+pvault topo proteins.fasta --format 3line --output predictions.3line
+
+# Automatic trimodal 1D+MSA+3D prediction with mounted vaults and taxonomy
+pvault topo proteins.fasta \
+  --vault data/uniref30.pvault \
+  --p3d data/structures.p3d \
+  --tax data/tax.pvtax \
+  --mode auto \
+  --lineage auto \
+  --json
+```
+
 For ingestion and training subcommands (`ingest`, `ingest-taxonomy`, `ingest-3d`, `merge-3d`, `train-3di`, `extract-topo-train`, `extract-vep-train`, `extract-vep-targets`, and `extract-gemme34-sidecar`), see [**Ingestion & Dataset Setup (`ingestion.md`)**](ingestion.md).
