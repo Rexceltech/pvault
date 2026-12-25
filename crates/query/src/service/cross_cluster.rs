@@ -1340,6 +1340,10 @@ pub fn materialize_single_cluster_query_filtered_msa_with_reader<S: VaultStorage
 ) -> anyhow::Result<(ExportedA3mSlab, u32)> {
     let q_len = req.query_residues.len();
     anyhow::ensure!(q_len > 0, "Query sequence cannot be empty");
+    let _ = reader
+        .index_view()
+        .cluster_meta(req.cluster_id)
+        .ok_or_else(|| anyhow::anyhow!("ClusterId {} out of bounds", req.cluster_id.get()))?;
     let max_total_inclusive = req.max_rows.map_or(usize::MAX, |n| n.get() as usize).max(1);
     let max_member_rows = max_total_inclusive.saturating_sub(1);
     let query_ascii: Vec<u8> = req
@@ -2456,6 +2460,23 @@ mod tests {
         )?;
         assert!(large_cc.slab.len() >= 2);
         assert!(large_cc.query_filter_dropped_count >= 2);
+
+        // 3. Out-of-bounds ClusterId with `max_rows = Some(1)` (`max_member_rows == 0`) must still
+        // fail closed instead of silently returning a fabricated `>query` A3M.
+        let oob_err = fx
+            .svc
+            .materialize_single_cluster_query_filtered_msa(&SingleClusterQueryMsaRequest {
+                cluster_id: ClusterId::new(999_999).expect("oob"),
+                query_residues: &fx.residues,
+                filter: ClusterFacetFilter::default(),
+                sdp_constraints: &[],
+                max_rows: NonZeroU32::new(1),
+                header_format: MsaHeaderFormat::AccessionOnly,
+                subsampling: MsaSubsamplingMode::TopIdentity,
+                query_filter: qf,
+            })
+            .expect_err("out-of-bounds cluster_id must fail closed even at max_rows=1");
+        assert!(oob_err.to_string().contains("out of bounds"));
         Ok(())
     }
 }
