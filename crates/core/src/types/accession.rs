@@ -48,7 +48,7 @@ impl ReferenceAccessionTier {
             && bytes[0].is_ascii_uppercase()
             && bytes[1].is_ascii_digit()
             && bytes[5].is_ascii_digit()
-            && (matches!(bytes[0], b'O' | b'P' | b'Q')
+            && (matches!(bytes[0], b'O'..=b'Q')
                 || (bytes[2].is_ascii_uppercase()
                     && bytes[3..5].iter().all(u8::is_ascii_alphanumeric)));
         if is_6char_sprot {
@@ -107,7 +107,7 @@ const fn is_upper_alnum(b: u8) -> bool {
 
 #[inline]
 const fn is_non_opq_upper(b: u8) -> bool {
-    b.is_ascii_uppercase() && !matches!(b, b'O' | b'P' | b'Q')
+    b.is_ascii_uppercase() && !matches!(b, b'O'..=b'Q')
 }
 
 /// Returns `true` iff `s` matches the official 6-character `UniProtKB` accession syntax
@@ -119,7 +119,7 @@ pub const fn is_classic_6char_uniprot_accession(s: &str) -> bool {
     if b.len() != 6 {
         return false;
     }
-    let opq_form = matches!(b[0], b'O' | b'P' | b'Q')
+    let opq_form = matches!(b[0], b'O'..=b'Q')
         && b[1].is_ascii_digit()
         && is_upper_alnum(b[2])
         && is_upper_alnum(b[3])
