@@ -23,11 +23,11 @@ pub use compaction::{
     MAX_MCP_RESPONSE_BYTES, MAX_MCP_TOOLS_LIST_BYTES, ToolEnvelopeMode,
 };
 pub use handle_store::{
-    AuditHandlePolicy, AuditReportHandleId, AuditReportStore, HandleStoreStats,
+    AuditHandlePolicy, AuditReportHandleId, AuditReportStore, DualHandleInsert, HandleStoreStats,
     MAX_ACTIVE_ARTIFACT_HANDLES, MAX_ACTIVE_AUDIT_HANDLES, MAX_ACTIVE_HANDLES,
-    MAX_TOTAL_ARTIFACT_HANDLE_BYTES, MAX_TOTAL_AUDIT_HANDLE_BYTES, ResultSetEntry,
-    ResultSetHandleId, ResultSetStore, StoredAuditReport, StoredTextArtifact, TextArtifactHandleId,
-    TextArtifactStore,
+    MAX_TOTAL_ARTIFACT_HANDLE_BYTES, MAX_TOTAL_AUDIT_HANDLE_BYTES, ResultSetBinding,
+    ResultSetEntry, ResultSetHandleId, ResultSetStore, StoredAuditReport, StoredTextArtifact,
+    StructureHandleBinding, TextArtifactHandleId, TextArtifactStore, VaultSeqHandleBinding,
 };
 pub use prompts::{
     MAX_MCP_PROMPT_RESPONSE_BYTES, McpPromptId, PromptGetError, get_prompt_payload,
@@ -761,15 +761,20 @@ impl<S: VaultStorage> McpServer<S> {
                             "Unknown, expired, or unauthorized result-set handle '{id}' in this MCP session"
                         )
                     })?;
+                let Some(seq) = entry.seq_binding() else {
+                    anyhow::bail!(
+                        "Handle {id} is structure-only (no sequence-vault bitmap) and cannot be used in a sequence-vault query or WHERE filter; query it with 'FROM structures WHERE {id} ...'"
+                    );
+                };
                 if let Some((prev_ptr, ref prev_name)) = *found {
-                    if prev_ptr != entry.vault_ptr {
+                    if prev_ptr != seq.vault_ptr {
                         anyhow::bail!(
                             "Cross-vault handle mismatch: expression combines handles from different vaults ('{prev_name}' and '{}')",
-                            entry.vault_name
+                            seq.vault_name
                         );
                     }
                 } else {
-                    *found = Some((entry.vault_ptr, entry.vault_name.clone()));
+                    *found = Some((seq.vault_ptr, seq.vault_name.clone()));
                 }
                 Ok(())
             }
@@ -849,7 +854,46 @@ impl<S: VaultStorage> McpServer<S> {
         seq_bitmap: RoaringBitmap,
         query_provenance: Option<std::sync::Arc<crate::handle_store::HandleQueryProvenance>>,
     ) -> HandleMintOutcome {
-        if seq_bitmap.is_empty() {
+        self.store_dual_handle_outcome(svc, vault_name, seq_bitmap, query_provenance, None)
+    }
+
+    /// Allocates and stores a bounded `StructureOnly` [`ResultSetEntry`] scoped to `p3d_ptr`
+    /// (`INV-W2A-DUAL-HANDLE-1`, `INV-G5-HANDLE-NONEMPTY-HYGIENE`).
+    pub(crate) fn store_structure_handle_outcome(
+        &mut self,
+        p3d_ptr: usize,
+        chain_bitmap: RoaringBitmap,
+    ) -> HandleMintOutcome {
+        if chain_bitmap.is_empty() {
+            return HandleMintOutcome::Omitted(HandleOmittedReason::EmptyResultSet);
+        }
+        if !self.audit_handle_policy.permits_handles() {
+            return HandleMintOutcome::Omitted(HandleOmittedReason::HandlesDisabled);
+        }
+        match self.handles.insert_from_structures_with_policy(
+            self.audit_handle_policy,
+            p3d_ptr,
+            chain_bitmap,
+        ) {
+            Some(entry) => HandleMintOutcome::Minted(entry),
+            None => HandleMintOutcome::Omitted(HandleOmittedReason::ExceedsSessionMemoryCap),
+        }
+    }
+
+    /// Allocates and stores a bounded `SeqOnly`, `StructureOnly`, or `Dual` [`ResultSetEntry`]
+    /// depending on which bitmaps are non-empty (`INV-W2A-DUAL-HANDLE-1`).
+    pub(crate) fn store_dual_handle_outcome(
+        &mut self,
+        svc: &VaultService<S>,
+        vault_name: Option<&str>,
+        seq_bitmap: RoaringBitmap,
+        query_provenance: Option<std::sync::Arc<crate::handle_store::HandleQueryProvenance>>,
+        structure_chains: Option<(usize, RoaringBitmap)>,
+    ) -> HandleMintOutcome {
+        let has_struct = structure_chains
+            .as_ref()
+            .is_some_and(|(_, b)| !b.is_empty());
+        if seq_bitmap.is_empty() && !has_struct {
             return HandleMintOutcome::Omitted(HandleOmittedReason::EmptyResultSet);
         }
         if !self.audit_handle_policy.permits_handles() {
@@ -858,23 +902,28 @@ impl<S: VaultStorage> McpServer<S> {
         let vname = vault_name
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or("default")
-            .to_string();
+            .unwrap_or("default");
         let scope = if svc.universe_mask().is_some() {
             crate::handle_store::HandleUniverseScope::TierMasked
         } else {
             crate::handle_store::HandleUniverseScope::Unmasked
         };
-        match self
-            .handles
-            .insert_from_sequences_for_vault_with_policy_and_provenance(
-                self.audit_handle_policy,
-                &vname,
-                svc.reader(),
-                scope,
+        let (p3d_ptr, structure_chain_bitmap) = match structure_chains {
+            Some((ptr, bm)) if !bm.is_empty() => (Some(ptr), Some(bm)),
+            _ => (None, None),
+        };
+        match self.handles.insert_dual_with_policy(
+            self.audit_handle_policy,
+            DualHandleInsert {
+                vault_name: vname,
+                reader: svc.reader(),
+                universe_scope: scope,
                 seq_bitmap,
                 query_provenance,
-            ) {
+                p3d_ptr,
+                structure_chain_bitmap,
+            },
+        ) {
             Some(entry) => HandleMintOutcome::Minted(entry),
             None => HandleMintOutcome::Omitted(HandleOmittedReason::ExceedsSessionMemoryCap),
         }

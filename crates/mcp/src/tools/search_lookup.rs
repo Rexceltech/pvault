@@ -34,6 +34,7 @@ use std::num::NonZeroU32;
 
 struct SearchExecutionOutcome {
     matched_seqs: RoaringBitmap,
+    matched_structure_chains: Option<(usize, RoaringBitmap)>,
     matched_seq_count: u64,
     matched_cluster_count: u64,
     sort_str: &'static str,
@@ -319,6 +320,7 @@ fn run_mcp_search_homolog<S: VaultStorage>(
     let matched_seq_count = res.matched_bitmap.len();
     Ok(SearchExecutionOutcome {
         matched_seqs: res.matched_bitmap,
+        matched_structure_chains: None,
         matched_seq_count,
         matched_cluster_count: res.dto.matched_cluster_count as u64,
         sort_str: sort_order.as_str(),
@@ -378,6 +380,12 @@ fn run_mcp_search_3di_with_siblings<S: VaultStorage>(
     let mut surviving = outcome_3di.hits;
     sort_order.sort_hits(&mut surviving);
     surviving.truncate(ctx.top_limit.get() as usize);
+    let mut chain_bm = RoaringBitmap::new();
+    for hit in &surviving {
+        chain_bm.insert(hit.chain_id);
+    }
+    let matched_structure_chains =
+        (!chain_bm.is_empty()).then_some((std::sync::Arc::as_ptr(p3d) as usize, chain_bm));
     let bm = materialize_3di_matched_seqs(ctx.svc, &surviving, ctx.filter);
     let items: Vec<Ranked3DiHit> = surviving
         .into_iter()
@@ -393,6 +401,7 @@ fn run_mcp_search_3di_with_siblings<S: VaultStorage>(
     let matched_seq_count = bm.len().max(items.len() as u64);
     Ok(SearchExecutionOutcome {
         matched_seqs: bm,
+        matched_structure_chains,
         matched_seq_count,
         matched_cluster_count: 0,
         sort_str: sort_order.as_str(),
@@ -445,6 +454,7 @@ fn run_federated_search_homolog<S: VaultStorage>(
         .collect();
     Ok(SearchExecutionOutcome {
         matched_seqs: RoaringBitmap::new(),
+        matched_structure_chains: None,
         matched_seq_count: dto.total_homolog_seqs,
         matched_cluster_count: dto.matched_cluster_count as u64,
         sort_str: sort_order.as_str(),
@@ -472,6 +482,28 @@ fn run_federated_search_3di<S: VaultStorage>(
     let mut hits_dto = outcome_3di.hits;
     sort_order.sort_hits(&mut hits_dto);
     hits_dto.truncate(top_limit.get() as usize);
+    // Mint a StructureOnly handle strictly when all target vaults share a single unique `.p3d`
+    // archive (preventing cross-archive `P3dChainId` ordinal collisions; `INV-W2A-DUAL-HANDLE-1`).
+    let mut unique_p3ds: Vec<&std::sync::Arc<_>> = Vec::new();
+    for (_, svc) in &resolved.targets {
+        if let Some(p3d) = svc.structure_vault()
+            && !unique_p3ds
+                .iter()
+                .any(|existing| std::sync::Arc::ptr_eq(existing, p3d))
+        {
+            unique_p3ds.push(p3d);
+        }
+    }
+    let matched_structure_chains = if unique_p3ds.len() == 1 && !hits_dto.is_empty() {
+        let mut chain_bm = RoaringBitmap::new();
+        for hit in &hits_dto {
+            chain_bm.insert(hit.chain_id);
+        }
+        (!chain_bm.is_empty())
+            .then_some((std::sync::Arc::as_ptr(unique_p3ds[0]) as usize, chain_bm))
+    } else {
+        None
+    };
     let items: Vec<Ranked3DiHit> = hits_dto
         .into_iter()
         .map(|dto| {
@@ -489,6 +521,7 @@ fn run_federated_search_3di<S: VaultStorage>(
     let matched_seq_count = items.len() as u64;
     Ok(SearchExecutionOutcome {
         matched_seqs: RoaringBitmap::new(),
+        matched_structure_chains,
         matched_seq_count,
         matched_cluster_count: 0,
         sort_str: sort_order.as_str(),
@@ -682,20 +715,34 @@ impl<S: VaultStorage> McpServer<S> {
         Option<String>,
         String,
     ) {
-        if mode == SearchMode::Structural3Di && outcome.matched_seqs.is_empty() {
+        let structure_chains = (mode == SearchMode::Structural3Di)
+            .then(|| outcome.matched_structure_chains.clone())
+            .flatten();
+        let has_struct = structure_chains
+            .as_ref()
+            .is_some_and(|(_, b)| !b.is_empty());
+        if outcome.matched_seqs.is_empty() && !has_struct {
             return (None, None, concrete_vname);
         }
-        let matched_len = outcome.matched_seqs.len();
+        let matched_len = outcome
+            .matched_seqs
+            .len()
+            .max(structure_chains.as_ref().map_or(0, |(_, b)| b.len()));
         let concrete_vault_opt = Some(concrete_vname.as_str());
-        match self.store_handle_for_service_outcome_with_provenance(
+        match self.store_dual_handle_outcome(
             svc,
             concrete_vault_opt,
             outcome.matched_seqs.clone(),
             outcome.query_provenance.clone(),
+            structure_chains,
         ) {
             crate::HandleMintOutcome::Minted(e) => {
-                outcome.matched_cluster_count = e.cluster_bitmap.len();
-                (Some(e.handle_id), None, e.vault_name)
+                let (cluster_count, vname) = e.seq_binding().map_or_else(
+                    || (0, concrete_vname),
+                    |s| (s.cluster_bitmap.len(), s.vault_name.clone()),
+                );
+                outcome.matched_cluster_count = cluster_count;
+                (Some(e.handle_id), None, vname)
             }
             crate::HandleMintOutcome::Omitted(reason) => {
                 outcome.matched_cluster_count = svc
@@ -708,7 +755,7 @@ impl<S: VaultStorage> McpServer<S> {
     }
 
     fn search_homologs_federated(
-        &self,
+        &mut self,
         resolved: &ResolvedVaultTargets<S>,
         params: &SearchHomologsParams,
         top_limit: NonZeroU32,
@@ -745,10 +792,23 @@ impl<S: VaultStorage> McpServer<S> {
                 )?
             }
         };
+        let (handle_id, handle_omitted_reason) = if params.mode == SearchMode::Structural3Di
+            && let Some((p3d_ptr, chain_bm)) = outcome.matched_structure_chains.clone()
+        {
+            let matched_chains = chain_bm.len();
+            match self.store_structure_handle_outcome(p3d_ptr, chain_bm) {
+                crate::HandleMintOutcome::Minted(e) => (Some(e.handle_id), None),
+                crate::HandleMintOutcome::Omitted(reason) => {
+                    (None, reason.wire_message(matched_chains))
+                }
+            }
+        } else {
+            (None, None)
+        };
         self.finalize_search_response(
             SearchResponseEnvelope {
-                handle_id: None,
-                handle_omitted_reason: None,
+                handle_id,
+                handle_omitted_reason: handle_omitted_reason.as_deref(),
                 vault_label: &resolved.target_label,
                 mode: params.mode,
             },
@@ -826,7 +886,10 @@ impl<S: VaultStorage> McpServer<S> {
             }
         }
         let entry = self.store_handle_for_service(win_svc, Some(win_name.as_str()), bm)?;
-        Some((entry.handle_id, entry.vault_name))
+        let vname = entry
+            .seq_binding()
+            .map_or_else(|| win_name.clone(), |s| s.vault_name.clone());
+        Some((entry.handle_id, vname))
     }
 
     fn mint_federated_lookup_handle(
@@ -862,7 +925,10 @@ impl<S: VaultStorage> McpServer<S> {
             }
         }
         let entry = self.store_handle_for_service(win_svc, Some(win_name.as_str()), bm)?;
-        Some((entry.handle_id, entry.vault_name))
+        let vname = entry
+            .seq_binding()
+            .map_or_else(|| win_name.clone(), |s| s.vault_name.clone());
+        Some((entry.handle_id, vname))
     }
 
     fn lookup_domain_architecture_federated(
@@ -1090,7 +1156,11 @@ impl<S: VaultStorage> McpServer<S> {
         }
         let handle = self.store_handle_for_service(&svc, concrete_vault_opt, bm);
         let (handle_id, vault_label) = match handle {
-            Some(h) => (Some(h.handle_id), h.vault_name),
+            Some(h) => (
+                Some(h.handle_id),
+                h.seq_binding()
+                    .map_or_else(|| concrete_vname, |s| s.vault_name.clone()),
+            ),
             None => (None, concrete_vname),
         };
         let mut out = json!({
@@ -1153,7 +1223,11 @@ impl<S: VaultStorage> McpServer<S> {
         }
         let handle = self.store_handle_for_service(&svc, concrete_vault_opt, bm);
         let (handle_id, vault_label) = match handle {
-            Some(h) => (Some(h.handle_id), h.vault_name),
+            Some(h) => (
+                Some(h.handle_id),
+                h.seq_binding()
+                    .map_or_else(|| concrete_vname, |s| s.vault_name.clone()),
+            ),
             None => (None, concrete_vname),
         };
         let domain_omission = if matches!(params.mode, McpLookupMode::Exact) {

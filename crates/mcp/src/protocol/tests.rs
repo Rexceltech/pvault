@@ -252,11 +252,67 @@ fn test_transport_scoped_tools_list_budgets_and_annotations() {
             !props.contains_key("output_path"),
             "RemoteHttp tools/list must omit output_path on {name} (INV-MCP-TRANSPORT-SCOPED-SCHEMA-2)"
         );
+        // Remote HTTP MCP must advertise `@s_` / `inline PDB/CIF` rather than server-local `.pdb/.cif` paths.
+        for param_name in ["query", "parent", "target"] {
+            if let Some(desc) = props
+                .get(param_name)
+                .and_then(|p| p.get("description"))
+                .and_then(Value::as_str)
+            {
+                assert!(
+                    !desc.contains(".pdb") && !desc.contains(".cif"),
+                    "RemoteHttp {name}.{param_name} must not advertise local .pdb/.cif paths: {desc}"
+                );
+            }
+        }
+        if name == "pvault_inspect_cluster" {
+            assert_eq!(
+                props.len(),
+                6,
+                "pvault_inspect_cluster must add zero new HTTP tool params"
+            );
+        }
     }
     assert_eq!(
         http_param_count, 54,
         "HTTP tools/list must advertise exactly 54 params"
     );
+}
+
+#[test]
+fn test_transport_scoped_pdb_cif_wording_on_remote_http() {
+    let stdio_payload = list_tools_payload_for_transport(McpTransportKind::LocalStdio);
+    let http_payload = list_tools_payload_for_transport(McpTransportKind::RemoteHttp);
+    let stdio_tools = stdio_payload["tools"].as_array().expect("stdio tools");
+    let http_tools = http_payload["tools"].as_array().expect("http tools");
+    for (tool_name, param_name) in [
+        ("pvault_search_homologs", "query"),
+        ("pvault_evaluate_construct", "parent"),
+        ("pvault_optimize_construct", "target"),
+    ] {
+        let stdio_desc = stdio_tools
+            .iter()
+            .find(|t| t["name"].as_str() == Some(tool_name))
+            .and_then(|t| t["inputSchema"]["properties"][param_name]["description"].as_str())
+            .expect("stdio param desc");
+        assert!(
+            stdio_desc.contains(".pdb/.cif"),
+            "LocalStdio {tool_name}.{param_name} must retain .pdb/.cif wording: {stdio_desc}"
+        );
+        let http_desc = http_tools
+            .iter()
+            .find(|t| t["name"].as_str() == Some(tool_name))
+            .and_then(|t| t["inputSchema"]["properties"][param_name]["description"].as_str())
+            .expect("http param desc");
+        assert!(
+            http_desc.contains("inline PDB/CIF") && http_desc.contains("@s_"),
+            "RemoteHttp {tool_name}.{param_name} must advertise inline PDB/CIF + @s_ handle: {http_desc}"
+        );
+        assert!(
+            !http_desc.contains(".pdb") && !http_desc.contains(".cif"),
+            "RemoteHttp {tool_name}.{param_name} must not advertise local .pdb/.cif paths: {http_desc}"
+        );
+    }
 }
 
 #[cfg(feature = "schema")]

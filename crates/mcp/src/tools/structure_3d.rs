@@ -9,8 +9,8 @@ use pvault_query::reader::{
     TreeBuildQuery, TreeNodeId, TreeNodeKind, VaultTreeExt,
 };
 use pvault_query::service::{
-    CrossClusterInspectOptions, CrossClusterQueryContext, Geometry3dQuery,
-    Measure3dGeometryReportWireDto, PartnerGeometrySpec, ResidueContactQuery,
+    ClusterColumnConservationRow, CrossClusterInspectOptions, CrossClusterQueryContext,
+    Geometry3dQuery, Measure3dGeometryReportWireDto, PartnerGeometrySpec, ResidueContactQuery,
 };
 use pvault_storage::backend::VaultStorage;
 use serde_json::{Value, json};
@@ -132,15 +132,46 @@ impl<S: VaultStorage> McpServer<S> {
             );
         }
 
-        let mut dto =
-            svc.inspect_cluster_filtered(ClusterSelector::ById(cluster_id), 5, where_bm.as_ref())?;
-        dto.top_tax_ids.truncate(5);
-        Self::trim_inspect_spatial_conservation(&mut dto, 3);
-        let mut val = serde_json::to_value(dto)?;
+        let mut inspected = svc.inspect_cluster_filtered_with_columns(
+            ClusterSelector::ById(cluster_id),
+            5,
+            where_bm.as_ref(),
+        )?;
+        inspected.dto.top_tax_ids.truncate(5);
+        Self::trim_inspect_spatial_conservation(&mut inspected.dto, 3);
+        let conservation_uri = self
+            .register_cluster_conservation_artifact(&inspected.columns, inspected.has_3d_mapping);
+        let mut val = serde_json::to_value(inspected.dto)?;
         if let Some(obj) = val.as_object_mut() {
             obj.insert("vault".to_owned(), json!(concrete_vname));
+            if let Some(uri) = conservation_uri {
+                obj.insert("conservation_uri".to_owned(), json!(uri));
+            }
         }
         Ok(val)
+    }
+
+    fn build_cross_cluster_inspect_options(
+        phy_opt: Option<&crate::protocol::PhylogenySliceSpec>,
+    ) -> CrossClusterInspectOptions<'_> {
+        match phy_opt {
+            Some(phy) => CrossClusterInspectOptions {
+                top_k_cols: 3,
+                algorithm: phy.algorithm,
+                metric: EvolutionaryDistanceMetric::LgGamma4Ml,
+                max_leaves: phy.max_leaves,
+                min_col_occupancy: pvault_query::reader::ColumnOccupancyThreshold::default(),
+                sdp_constraints: &phy.sdp_constraints,
+                node_id: phy.node_id,
+                asr_model: Some(phy.asr_model),
+                slice_subclade: true,
+            },
+            None => CrossClusterInspectOptions {
+                top_k_cols: 5,
+                metric: EvolutionaryDistanceMetric::LgGamma4Ml,
+                ..CrossClusterInspectOptions::default()
+            },
+        }
     }
 
     fn inspect_query_anchored_handle(
@@ -159,24 +190,7 @@ impl<S: VaultStorage> McpServer<S> {
             matched_clusters: &cached_hits,
             candidate_seqs: Some(effective_seq_bm),
         };
-        let opts = match phy_opt {
-            Some(phy) => CrossClusterInspectOptions {
-                top_k_cols: 3,
-                algorithm: phy.algorithm,
-                metric: EvolutionaryDistanceMetric::LgGamma4Ml,
-                max_leaves: phy.max_leaves,
-                min_col_occupancy: pvault_query::reader::ColumnOccupancyThreshold::default(),
-                sdp_constraints: &phy.sdp_constraints,
-                node_id: phy.node_id,
-                asr_model: Some(phy.asr_model),
-                slice_subclade: true,
-            },
-            None => CrossClusterInspectOptions {
-                top_k_cols: 5,
-                metric: EvolutionaryDistanceMetric::LgGamma4Ml,
-                ..CrossClusterInspectOptions::default()
-            },
-        };
+        let opts = Self::build_cross_cluster_inspect_options(phy_opt);
         let mut outcome = svc
             .inspect_cross_cluster_query(&ctx, &opts)
             .map_err(|e| map_cross_cluster_sdp_error(e, phy_opt))?;
@@ -186,11 +200,16 @@ impl<S: VaultStorage> McpServer<S> {
             outcome.dto.most_conserved_columns.truncate(3);
         }
 
+        let conservation_uri =
+            self.register_cluster_conservation_artifact(&outcome.column_conservation, false);
         let mut val = serde_json::to_value(&outcome.dto)?;
         let Some(obj) = val.as_object_mut() else {
             return Ok(val);
         };
         obj.insert("vault".to_owned(), json!(concrete_vname));
+        if let Some(uri) = conservation_uri {
+            obj.insert("conservation_uri".to_owned(), json!(uri));
+        }
         obj.insert(
             "alignment_basis".to_owned(),
             json!(TreeAlignmentBasis::QueryAnchoredCrossClusterA3m.as_str()),
@@ -219,7 +238,11 @@ impl<S: VaultStorage> McpServer<S> {
                 Some(Arc::clone(prov)),
             );
             let (handle_id, subclade_seq_count) = match minted {
-                crate::HandleMintOutcome::Minted(e) => (Some(e.handle_id), e.seq_bitmap.len()),
+                crate::HandleMintOutcome::Minted(e) => (
+                    Some(e.handle_id),
+                    e.seq_binding()
+                        .map_or(clade_bm.len(), |s| s.seq_bitmap.len()),
+                ),
                 crate::HandleMintOutcome::Omitted(_) => (None, clade_bm.len()),
             };
             let exported = self.materialize_subclade_export_artifact(
@@ -299,7 +322,8 @@ impl<S: VaultStorage> McpServer<S> {
         let handle_id = entry.as_ref().map(|e| e.handle_id);
         let subclade_seq_count = entry
             .as_ref()
-            .map_or(clade_bm.len(), |e| e.seq_bitmap.len());
+            .and_then(|e| e.seq_binding())
+            .map_or(clade_bm.len(), |s| s.seq_bitmap.len());
 
         let exported = self.materialize_subclade_export_artifact(
             concrete_vname,
@@ -310,15 +334,23 @@ impl<S: VaultStorage> McpServer<S> {
             output_path,
         )?;
 
-        let mut dto =
-            svc.inspect_cluster_filtered(ClusterSelector::ById(cluster_id), 3, Some(&clade_bm))?;
-        dto.top_tax_ids.truncate(3);
-        dto.most_conserved_columns.truncate(3);
-        dto.saturated_pair_fraction = tree.saturated_pair_fraction;
-        Self::trim_inspect_spatial_conservation(&mut dto, 1);
-        let mut val = serde_json::to_value(dto)?;
+        let mut inspected = svc.inspect_cluster_filtered_with_columns(
+            ClusterSelector::ById(cluster_id),
+            3,
+            Some(&clade_bm),
+        )?;
+        inspected.dto.top_tax_ids.truncate(3);
+        inspected.dto.most_conserved_columns.truncate(3);
+        inspected.dto.saturated_pair_fraction = tree.saturated_pair_fraction;
+        Self::trim_inspect_spatial_conservation(&mut inspected.dto, 1);
+        let conservation_uri = self
+            .register_cluster_conservation_artifact(&inspected.columns, inspected.has_3d_mapping);
+        let mut val = serde_json::to_value(inspected.dto)?;
         if let Some(obj) = val.as_object_mut() {
             obj.insert("vault".to_owned(), json!(concrete_vname));
+            if let Some(uri) = conservation_uri {
+                obj.insert("conservation_uri".to_owned(), json!(uri));
+            }
             if let Some(rules) = phy.raw_sdp_rules.as_deref()
                 && let Some(matched) = sdp_matched_count
             {
@@ -391,6 +423,18 @@ impl<S: VaultStorage> McpServer<S> {
                 exported_bytes: None,
             })
         }
+    }
+
+    fn register_cluster_conservation_artifact(
+        &mut self,
+        columns: &[ClusterColumnConservationRow],
+        has_3d_mapping: bool,
+    ) -> Option<String> {
+        if columns.is_empty() || !self.audit_handle_policy.permits_handles() {
+            return None;
+        }
+        let tsv = format_cluster_conservation_tsv(columns, has_3d_mapping);
+        self.register_text_artifact("cluster_conservation", "text/tab-separated-values", tsv)
     }
 
     fn trim_inspect_spatial_conservation(
@@ -526,6 +570,61 @@ impl<S: VaultStorage> McpServer<S> {
             parsed_partner,
         )
     }
+}
+
+fn format_cluster_conservation_tsv(
+    columns: &[ClusterColumnConservationRow],
+    has_3d_mapping: bool,
+) -> String {
+    use core::fmt::Write as _;
+
+    let bytes_per_row = if has_3d_mapping { 48 } else { 28 };
+    let mut out = String::with_capacity(64 + columns.len().saturating_mul(bytes_per_row));
+    if has_3d_mapping {
+        out.push_str("col\taa\tocc\th_bits\tcons\tres_3d\thse_up\tdssp\tquadrant\n");
+    } else {
+        out.push_str("col\taa\tocc\th_bits\tcons\n");
+    }
+    for row in columns {
+        if has_3d_mapping {
+            if let Some(ctx3d) = row.context_3d {
+                let _ = writeln!(
+                    out,
+                    "{}\t{}\t{:.3}\t{:.3}\t{:.3}\t{}\t{}\t{}\t{}",
+                    row.col_1based,
+                    row.dominant_aa,
+                    row.occupancy,
+                    row.shannon_entropy_bits,
+                    row.conservation,
+                    ctx3d.residue_1based,
+                    ctx3d.hse_up,
+                    ctx3d.dssp,
+                    ctx3d.quadrant.as_str()
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "{}\t{}\t{:.3}\t{:.3}\t{:.3}\t\t\t\t",
+                    row.col_1based,
+                    row.dominant_aa,
+                    row.occupancy,
+                    row.shannon_entropy_bits,
+                    row.conservation
+                );
+            }
+        } else {
+            let _ = writeln!(
+                out,
+                "{}\t{}\t{:.3}\t{:.3}\t{:.3}",
+                row.col_1based,
+                row.dominant_aa,
+                row.occupancy,
+                row.shannon_entropy_bits,
+                row.conservation
+            );
+        }
+    }
+    out
 }
 
 fn measure_3d_geometry_by_accession<S: VaultStorage>(

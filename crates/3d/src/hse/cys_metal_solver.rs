@@ -811,6 +811,7 @@ pub(super) struct FreeCysClassification {
         Vec<super::dto::ExposedFreeCysDto<pvault_core::types::ModelAtom>>,
     pub(super) exposed_free_cysteines_total_count: u16,
     pub(super) buried_free_cysteines_count: u16,
+    pub(super) buried_free_cysteine_positions: Vec<pvault_core::types::ModelAtomPos1>,
 }
 
 pub(super) fn classify_remaining_free_cysteines(
@@ -825,21 +826,13 @@ pub(super) fn classify_remaining_free_cysteines(
     use crate::state3di::{CA_BLOCK_MIN_CHAIN_LEN, CaBlockAabb};
     use pvault_core::types::canonicalize_polymer_gap_runs;
 
-    let (input, frames, seq, chi_frame, cys_entries, max_reported) = (
-        ctx.input,
-        ctx.frames,
-        ctx.seq,
-        ctx.chi_frame,
-        ctx.cys_entries,
-        ctx.max_reported,
-    );
-
-    let len = frames.len().min(seq.len());
+    let input = ctx.input;
+    let len = ctx.frames.len().min(ctx.seq.len());
     let canon_gaps = canonicalize_polymer_gap_runs(input.polymer_gap_runs, input.atoms.len());
-    let mut exposed_free_cysteines = Vec::new();
+    let (mut exposed_free_cysteines, mut buried_free_cysteine_positions) = (Vec::new(), Vec::new());
     let (mut exposed_free_cysteines_total_count, mut buried_free_cysteines_count) = (0u16, 0u16);
     let mut ca_blocks: Option<Vec<CaBlockAabb>> = None;
-    for entry in cys_entries {
+    for entry in ctx.cys_entries {
         let i = entry.atom_idx;
         if per_residue_state[i].is_some()
             || is_mask_set(ctx.twilight_abstained_mask, i)
@@ -848,47 +841,53 @@ pub(super) fn classify_remaining_free_cysteines(
                 input.atoms,
                 canon_gaps.as_ref(),
                 *entry,
-                cys_entries,
+                ctx.cys_entries,
                 input.disulfide_register_untrusted_mask,
             )
         {
             continue;
         }
-        let up = frames[i].up;
+        let up = ctx.frames[i].up;
         let is_exposed = !is_mask_set(input.quaternary_interface_mask, i)
             && !is_mask_set(input.membrane_tm_atom_mask, i)
             && up <= SURFACE_LIABILITY_HSE_UP_MAX
-            && if let (Some(sg), Some(frame)) = (entry.sg, chi_frame) {
+            && if let (Some(sg), Some(frame)) = (entry.sg, ctx.chi_frame) {
                 if ca_blocks.is_none() && len >= CA_BLOCK_MIN_CHAIN_LEN {
                     ca_blocks = Some(CaBlockAabb::from_points_with(&input.atoms[..len], |a| a.ca));
                 }
-                compute_cys_sg_sasa_a2(input, seq, frame, i, sg, ca_blocks.as_deref())
+                compute_cys_sg_sasa_a2(input, ctx.seq, frame, i, sg, ca_blocks.as_deref())
                     >= CYS_EXPOSED_SG_SASA_MIN_A2
             } else {
-                count_backbone_cb_contacts_55a(input.atoms, seq, i)
+                count_backbone_cb_contacts_55a(input.atoms, ctx.seq, i)
                     <= CYS_EXPOSED_BACKBONE_CB_CONTACTS_55A_MAX
             };
         if is_exposed {
             per_residue_state[i] = Some(CysRedoxState::ExposedFreeThiol);
             exposed_free_cysteines_total_count =
                 exposed_free_cysteines_total_count.saturating_add(1);
-            if exposed_free_cysteines.len() < max_reported
+            if exposed_free_cysteines.len() < ctx.max_reported
                 && let Some(residue_1based) = input.atom_pos1_opt(i)
             {
                 exposed_free_cysteines.push(ExposedFreeCysDto {
                     residue_1based,
                     hse_up: up,
-                    coord_8a: frames[i].c8,
+                    coord_8a: ctx.frames[i].c8,
                 });
             }
         } else {
             per_residue_state[i] = Some(CysRedoxState::BuriedFreeThiol);
             buried_free_cysteines_count = buried_free_cysteines_count.saturating_add(1);
+            if buried_free_cysteine_positions.len() < ctx.max_reported
+                && let Some(pos) = input.atom_pos1_opt(i)
+            {
+                buried_free_cysteine_positions.push(pos);
+            }
         }
     }
     FreeCysClassification {
         exposed_free_cysteines,
         exposed_free_cysteines_total_count,
         buried_free_cysteines_count,
+        buried_free_cysteine_positions,
     }
 }

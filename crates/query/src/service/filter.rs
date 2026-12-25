@@ -1888,6 +1888,20 @@ pub fn execute_structures_query_statement<S: VaultStorage>(
     raw_stmt: &str,
     opts: QueryStatementExecOptions,
 ) -> anyhow::Result<QueryStatementOutcome> {
+    execute_structures_query_statement_with_bitmap(p3d, relational_services, stmt, raw_stmt, opts)
+        .map(|(outcome, _)| outcome)
+}
+
+/// Executes a parsed `FROM structures` [`QueryStatement`] and also returns the full matched `.p3d`
+/// chain bitmap (`0..num_chains`) for single-pass session handle minting without re-evaluating the
+/// filter (`INV-W2A-ZERO-REDUNDANT-PASS-4`).
+pub fn execute_structures_query_statement_with_bitmap<S: VaultStorage>(
+    p3d: &Arc<StructureVaultReader<LocalP3dMmapStorage>>,
+    relational_services: &[&VaultService<S>],
+    stmt: &QueryStatement,
+    raw_stmt: &str,
+    opts: QueryStatementExecOptions,
+) -> anyhow::Result<(QueryStatementOutcome, RoaringBitmap)> {
     if !matches!(stmt.from, QueryFromTarget::Structures) {
         anyhow::bail!("Expected 'FROM structures' query statement");
     }
@@ -1897,11 +1911,14 @@ pub fn execute_structures_query_statement<S: VaultStorage>(
     if opts.explain {
         let raw_where = format_filter_expr(&stmt.where_expr);
         let plan = build_p3d_chain_explain_plan(p3d, &spec, Some(&raw_where));
-        return Ok(QueryStatementOutcome::Explain {
-            target: "structures".to_owned(),
-            statement: raw_stmt.trim().to_owned(),
-            plan: Box::new(plan),
-        });
+        return Ok((
+            QueryStatementOutcome::Explain {
+                target: "structures".to_owned(),
+                statement: raw_stmt.trim().to_owned(),
+                plan: Box::new(plan),
+            },
+            RoaringBitmap::new(),
+        ));
     }
 
     let chain_bm = eval_p3d_chain_filter_expr_with_precision(
@@ -1936,8 +1953,8 @@ pub fn execute_structures_query_statement<S: VaultStorage>(
         .saturating_add(u64::try_from(chains.len()).unwrap_or(0));
     let has_more = page.limit > 0 && next_end < matched_chain_count;
 
-    Ok(QueryStatementOutcome::Structures(Box::new(
-        QueryStructuresReportDto {
+    Ok((
+        QueryStatementOutcome::Structures(Box::new(QueryStructuresReportDto {
             target: "structures".to_owned(),
             total_chains: p3d.index_view().header().num_chains,
             matched_chain_count,
@@ -1950,8 +1967,9 @@ pub fn execute_structures_query_statement<S: VaultStorage>(
             selected_columns: selected_columns_from_spec(&stmt.select),
             sequences,
             chains,
-        },
-    )))
+        })),
+        chain_bm,
+    ))
 }
 
 /// Selects `[page.offset .. page.offset + page.limit)` sorted `.p3d` `chain_id`s from `chain_bm`

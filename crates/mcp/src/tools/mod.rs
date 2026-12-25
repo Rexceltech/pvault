@@ -58,15 +58,13 @@ pub(super) fn is_pvault_lookup_record<S: VaultStorage>(
     reader: &pvault_storage::reader::VaultReader<S>,
     rec: &pvault_query::service::SequenceLookupRecordDto,
 ) -> bool {
-    rec.cluster_id > 0
-        || rec.is_centroid
-        || SeqId::new(rec.seq_id).is_some_and(|sid| {
-            reader.seq_entry(sid).is_some()
-                && reader
-                    .metadata()
-                    .get_accession(sid)
-                    .is_ok_and(|a| a == rec.accession)
-        })
+    SeqId::new(rec.seq_id).is_some_and(|sid| {
+        reader.seq_entry(sid).is_some()
+            && reader
+                .metadata()
+                .get_accession(sid)
+                .is_ok_and(|a| a == rec.accession)
+    })
 }
 
 #[inline]
@@ -123,7 +121,7 @@ impl<S: VaultStorage> McpServer<S> {
             _ => None,
         };
         let resolved = expr.resolve_handles(&mut |raw_handle| {
-            let entry = self
+            let seq = self
                 .handles
                 .get_by_str_for_vault_with_policy(
                     self.audit_handle_policy,
@@ -138,7 +136,7 @@ impl<S: VaultStorage> McpServer<S> {
                 })?;
             Ok(pvault_query::dsl::ScopedBitmap::vault_seqs(
                 concrete_vault_opt.map(std::sync::Arc::from),
-                entry.seq_bitmap.clone(),
+                seq.seq_bitmap.clone(),
             ))
         })?;
         Ok((MetadataFilterSpec::new(resolved), bare_handle))
@@ -176,9 +174,14 @@ impl<S: VaultStorage> McpServer<S> {
                 )
             })?
             .clone();
+        let Some(seq_binding) = entry.seq_binding().cloned() else {
+            anyhow::bail!(
+                "Handle {target_trimmed} is structure-only (no sequence-vault bitmap) and cannot be used as a sequence-cluster target; query it with 'FROM structures WHERE {id} ...'"
+            );
+        };
 
         let (concrete_vname, svc) =
-            self.resolve_vault_for_handle_entry(requested_vault, &entry, id, where_clause)?;
+            self.resolve_vault_for_handle_entry(requested_vault, &seq_binding, id, where_clause)?;
 
         // Enforce strict pointer-level cross-vault handle isolation.
         let _ = self.handles.get_for_vault_with_policy(
@@ -188,7 +191,7 @@ impl<S: VaultStorage> McpServer<S> {
             Some(concrete_vname.as_str()),
         )?;
 
-        let mut effective_seq_bitmap = entry.seq_bitmap.clone();
+        let mut effective_seq_bitmap = seq_binding.seq_bitmap;
         if let Some(umask) = svc.universe_mask() {
             effective_seq_bitmap &= umask;
         }
@@ -211,18 +214,18 @@ impl<S: VaultStorage> McpServer<S> {
             svc,
             effective_seq_bitmap,
             effective_cluster_bitmap,
-            query_provenance: entry.query_provenance,
+            query_provenance: seq_binding.query_provenance,
         })
     }
 
     fn resolve_vault_for_handle_entry(
         &self,
         requested_vault: Option<&str>,
-        entry: &crate::handle_store::ResultSetEntry,
+        seq_binding: &crate::handle_store::VaultSeqHandleBinding,
         id: crate::handle_store::ResultSetHandleId,
         where_clause: Option<&str>,
     ) -> anyhow::Result<(String, VaultService<S>)> {
-        let handle_vault = entry.vault_name.as_str();
+        let handle_vault = seq_binding.vault_name.as_str();
         if let Some(w_str) = where_clause.map(str::trim).filter(|s| !s.is_empty()) {
             let expr = pvault_query::dsl::FilterExpr::parse(w_str)?;
             if let Some(where_vault) = self.resolve_single_handle_vault_in_expr(&expr)?

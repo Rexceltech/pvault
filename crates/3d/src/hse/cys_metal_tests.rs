@@ -1860,6 +1860,10 @@ fn wave3_cys_sg_sasa_burial_monotonicity_native_keying_and_backbone_fallback() {
     );
     assert_eq!(summary.exposed_free_cysteines_total_count, 0);
     assert_eq!(summary.buried_free_cysteines_count, 1);
+    assert_eq!(
+        summary.buried_free_cysteine_positions,
+        vec![pvault_core::types::ConstructPos1::new(5).expect("pos 5")]
+    );
 
     // Backbone-only fallback contact counter returns > 22 when dense backbone atoms pack within 5.5 A of CB.
     let bb_contacts = count_backbone_cb_contacts_55a(&atoms, &seq, 4);
@@ -2699,4 +2703,90 @@ fn holo_metal_mixed_modeled_orphan_and_fes_cb_fallback_retention() {
         chi_frame: Some(&frame3),
     });
     assert_eq!(masks3.verified_atom_indices, vec![2, 5, 8, 14]);
+}
+
+#[test]
+fn clear_cysteine_and_surface_details_clears_metal_and_buried_positions() {
+    use crate::hse::SpatialConservationSummaryDto;
+    use pvault_core::types::CanonicalPos1;
+
+    let mut dto = SpatialConservationSummaryDto::<pvault_core::types::Canonical>::empty();
+    dto.metal_coordinated_residues = (1u16..=40)
+        .map(|p| CanonicalPos1::new(p).expect("nonzero"))
+        .collect();
+    dto.metal_coordinated_cysteines_count = 40;
+    dto.buried_free_cysteine_positions = (10u16..=49)
+        .map(|p| CanonicalPos1::new(p).expect("nonzero"))
+        .collect();
+    dto.buried_free_cysteines_count = 40;
+
+    assert_eq!(dto.metal_coordinated_residues.len(), 40);
+    assert_eq!(dto.buried_free_cysteine_positions.len(), 40);
+    assert_eq!(dto.buried_free_cysteines_count, 40);
+
+    let rebased = dto
+        .clone()
+        .filter_map_positions(|p| CanonicalPos1::new(p.get().saturating_add(5)));
+    assert_eq!(rebased.buried_free_cysteine_positions[0].get(), 15);
+    assert_eq!(rebased.buried_free_cysteine_positions.len(), 40);
+
+    dto.clear_cysteine_and_surface_details();
+    assert!(dto.metal_coordinated_residues.is_empty());
+    assert_eq!(dto.metal_coordinated_cysteines_count, 0);
+    assert!(dto.buried_free_cysteine_positions.is_empty());
+    assert_eq!(dto.buried_free_cysteines_count, 0);
+}
+
+#[test]
+fn format_residue_site_context_covers_all_burial_dssp_and_quality_modalities() {
+    use crate::hse::{PerResidue3dQuality, format_residue_site_context};
+    use pvault_core::types::SecondaryStructure;
+
+    let plddt = [96u8, 255u8];
+    let half_b = [37u8, 0u8];
+    assert_eq!(
+        format_residue_site_context(
+            14,
+            SecondaryStructure::Sheet,
+            PerResidue3dQuality::PredictedPlddt(&plddt),
+            0,
+        ),
+        "core,E,pLDDT=96"
+    );
+    assert_eq!(
+        format_residue_site_context(
+            4,
+            SecondaryStructure::Helix,
+            PerResidue3dQuality::ExperimentalHalfBFactor(&half_b),
+            0,
+        ),
+        "surf,H,B=18.5"
+    );
+    assert_eq!(
+        format_residue_site_context(
+            8,
+            SecondaryStructure::Turn,
+            PerResidue3dQuality::Unannotated,
+            0,
+        ),
+        "bnd,C"
+    );
+    assert_eq!(
+        format_residue_site_context(
+            5,
+            SecondaryStructure::Loop,
+            PerResidue3dQuality::PredictedPlddt(&plddt),
+            1,
+        ),
+        "surf,C"
+    );
+    assert_eq!(
+        format_residue_site_context(
+            12,
+            SecondaryStructure::Helix,
+            PerResidue3dQuality::ExperimentalHalfBFactor(&half_b),
+            1,
+        ),
+        "bnd,H"
+    );
 }

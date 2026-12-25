@@ -1243,7 +1243,7 @@ pub const DEFAULT_MCP_OPTIMIZE_TOP_K: u8 = 8;
 pub struct OptimizeConstructParams {
     #[cfg_attr(
         feature = "schema",
-        schemars(description = "Accession, seq/FASTA, @s_<hex>[#<chain>], or cluster.")
+        schemars(description = "Acc, seq/FASTA, .pdb/.cif, @s_<hex>[#<C>], or cluster.")
     )]
     pub target: McpTargetId,
     #[serde(default)]

@@ -276,6 +276,10 @@ impl<S: VaultStorage> VaultService<S> {
                     p3d_chain_id: self_cid,
                     residues: ctx.active_residues,
                     frame: &ctx.resolved_3d.ensemble.state0,
+                    is_experimental: ctx
+                        .resolved_3d
+                        .structure_source
+                        .is_some_and(StructureSource::is_experimental),
                     origin_0based: ctx.origin_0based,
                     ref_segments: ctx.ref_segments,
                     ref_segment_target: ctx.ref_segment_target,
@@ -435,16 +439,7 @@ impl<S: VaultStorage> VaultService<S> {
         } else {
             contact_pairs
         };
-        let self_ctx_owned = partner.map(|_| {
-            (
-                resolved.accession.clone(),
-                resolved.chain_id,
-                resolved.residues.clone(),
-                resolved.ensemble.state0.clone(),
-                resolved.span.start().get(),
-                resolved.ref_segments.clone(),
-            )
-        });
+        let self_ctx_owned = partner.map(|_| OwnedSelfInterchain::from_resolved(&resolved));
         let mut report = pvault_storage::p3d::StructureVaultReader::<
             pvault_storage::p3d::LocalP3dMmapStorage,
         >::measure_resolved_chain_geometry(
@@ -453,23 +448,11 @@ impl<S: VaultStorage> VaultService<S> {
             intrachain_pairs,
             constellation,
         )?;
-        if let (
-            Some(partner_spec),
-            Some((acc, cid, residues, frame, origin_0based, ref_segments)),
-        ) = (partner, self_ctx_owned)
-        {
+        if let (Some(partner_spec), Some(owned)) = (partner, self_ctx_owned) {
             let join_idx = self.p3d_join_bitmaps();
             attach_p3d_interchain_geometry(
                 self.structure_vault.as_deref(),
-                &SelfInterchainContext {
-                    accession: &acc,
-                    p3d_chain_id: Some(cid),
-                    residues: &residues,
-                    frame: &frame,
-                    origin_0based,
-                    ref_segments: &ref_segments,
-                    ref_segment_target,
-                },
+                &owned.as_ctx(ref_segment_target),
                 partner_spec,
                 contact_pairs,
                 &mut report,
@@ -608,6 +591,43 @@ impl<S: VaultStorage> VaultService<S> {
     }
 }
 
+struct OwnedSelfInterchain {
+    accession: String,
+    chain_id: pvault_core::types::P3dChainId,
+    residues: Vec<Residue>,
+    frame: pvault_3d::nerf::AnchoredTorsionFrame,
+    is_experimental: bool,
+    origin_0based: u16,
+    ref_segments: Vec<pvault_core::types::RawRefSeqSegment>,
+}
+
+impl OwnedSelfInterchain {
+    fn from_resolved(resolved: &pvault_storage::p3d::ResolvedP3dChain) -> Self {
+        Self {
+            accession: resolved.accession.clone(),
+            chain_id: resolved.chain_id,
+            residues: resolved.residues.clone(),
+            frame: resolved.ensemble.state0.clone(),
+            is_experimental: resolved.source.is_experimental(),
+            origin_0based: resolved.span.start().get(),
+            ref_segments: resolved.ref_segments.clone(),
+        }
+    }
+
+    fn as_ctx<'a>(&'a self, ref_segment_target: RefSegmentTarget<'a>) -> SelfInterchainContext<'a> {
+        SelfInterchainContext {
+            accession: &self.accession,
+            p3d_chain_id: Some(self.chain_id),
+            residues: &self.residues,
+            frame: &self.frame,
+            is_experimental: self.is_experimental,
+            origin_0based: self.origin_0based,
+            ref_segments: &self.ref_segments,
+            ref_segment_target,
+        }
+    }
+}
+
 /// Evaluates 3D geometry, optional constellation, and optional inter-chain heavy-atom partner
 /// geometry directly on a standalone `.p3d` [`pvault_storage::p3d::StructureVaultReader`]
 /// (symmetric raw `.p3d` coordinates on both self and partner; used by REST `fallback_p3d` so no
@@ -642,16 +662,7 @@ pub fn measure_p3d_chain_geometry_with_options(
     } else {
         contact_pairs
     };
-    let self_ctx_owned = partner.map(|_| {
-        (
-            resolved.accession.clone(),
-            resolved.chain_id,
-            resolved.residues.clone(),
-            resolved.ensemble.state0.clone(),
-            resolved.span.start().get(),
-            resolved.ref_segments.clone(),
-        )
-    });
+    let self_ctx_owned = partner.map(|_| OwnedSelfInterchain::from_resolved(&resolved));
     let mut report = pvault_storage::p3d::StructureVaultReader::<
         pvault_storage::p3d::LocalP3dMmapStorage,
     >::measure_resolved_chain_geometry(
@@ -660,20 +671,10 @@ pub fn measure_p3d_chain_geometry_with_options(
         intrachain_pairs,
         constellation,
     )?;
-    if let (Some(partner_spec), Some((acc, cid, residues, frame, origin_0based, ref_segments))) =
-        (partner, self_ctx_owned)
-    {
+    if let (Some(partner_spec), Some(owned)) = (partner, self_ctx_owned) {
         attach_p3d_interchain_geometry(
             Some(p3d),
-            &SelfInterchainContext {
-                accession: &acc,
-                p3d_chain_id: Some(cid),
-                residues: &residues,
-                frame: &frame,
-                origin_0based,
-                ref_segments: &ref_segments,
-                ref_segment_target,
-            },
+            &owned.as_ctx(ref_segment_target),
             partner_spec,
             contact_pairs,
             &mut report,

@@ -3328,14 +3328,24 @@ fn test_lane_e_mcp_structures_handles_clamping_resolution_coords_and_histograms(
     let tmp = tempfile::tempdir()?;
     let mut mcp = build_lane_e_mcp_fixture(tmp.path())?;
 
-    // P1 #6, P1 #10a, P1 #11b: FROM structures omits handle_id, emits limit_clamped_from, rounds resolution
+    // P1 #6, P1 #10a, P1 #11b: FROM structures mints non-null @h_xxxx on non-empty results, omits on empty, emits limit_clamped_from, rounds resolution
     let q_st = mcp.call_tool(
         "pvault_query",
         &json!({ "query": "FROM structures ORDER BY resolution_asc LIMIT 20" }),
     )?;
     assert!(
-        q_st.get("handle_id").is_none(),
-        "FROM structures must omit null handle_id: {q_st}"
+        q_st["handle_id"]
+            .as_str()
+            .is_some_and(|h| h.starts_with("@h_")),
+        "non-empty FROM structures must mint a StructureOnly @h_xxxx handle: {q_st}"
+    );
+    let q_st_empty = mcp.call_tool(
+        "pvault_query",
+        &json!({ "query": "FROM structures WHERE accession = 'NO_SUCH_CHAIN_Z' LIMIT 4" }),
+    )?;
+    assert!(
+        q_st_empty.get("handle_id").is_none(),
+        "empty FROM structures must omit null handle_id: {q_st_empty}"
     );
     assert_eq!(q_st["limit"].as_u64(), Some(16));
     assert_eq!(q_st["limit_clamped_from"].as_u64(), Some(20));
@@ -3376,8 +3386,10 @@ fn test_lane_e_mcp_structures_handles_clamping_resolution_coords_and_histograms(
         &json!({ "vault": "all", "mode": "structural_3di", "query": "1REX_A" }),
     )?;
     assert!(
-        sh_3di_fed.get("handle_id").is_none(),
-        "federated structural_3di must omit null handle_id: {sh_3di_fed}"
+        sh_3di_fed["handle_id"]
+            .as_str()
+            .is_some_and(|h| h.starts_with("@h_")),
+        "single-p3d federated structural_3di must mint a StructureOnly @h_xxxx handle: {sh_3di_fed}"
     );
     assert!(
         sh_3di_fed.get("matched_cluster_count").is_none(),
@@ -4727,5 +4739,589 @@ fn test_mcp_homolog_best_member_and_materialize_msa_query_frame_filter_and_hint(
         )
         .expect_err("ColabFold FASTA target must reject min_query_cov");
     assert!(cf_err.to_string().contains("ColabFold"));
+    Ok(())
+}
+
+type W2aP3dReaderArc = std::sync::Arc<
+    pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
+>;
+
+fn build_w2a_p3d_archives(
+    dir: &std::path::Path,
+    seq_joined: &str,
+) -> anyhow::Result<(W2aP3dReaderArc, W2aP3dReaderArc)> {
+    use pvault_core::types::{
+        CanonicalSpan0, CofactorCode, ExperimentalResolution, Residue, StructureSource, TaxId,
+    };
+    use pvault_storage::p3d::{
+        LocalP3dMmapStorage, P3dChainInput, StructureVaultReader, StructureVaultWriter,
+    };
+    use std::sync::Arc;
+
+    let res_joined: Vec<Residue> = seq_joined
+        .bytes()
+        .map(|b| Residue::from_ascii(b).expect("aa"))
+        .collect();
+    let deg = core::f32::consts::PI / 180.0;
+    let helix_angles = vec![(-57.0 * deg, -47.0 * deg, core::f32::consts::PI); res_joined.len()];
+    let atoms = pvault_3d::nerf::synthesize_ideal_backbone(&res_joined, &helix_angles);
+    let states_3di = pvault_3d::state3di::extract_3di_sequence(&atoms);
+    let mut frame_exp =
+        pvault_3d::nerf::AnchoredTorsionFrame::from_cartesian(&res_joined, &atoms, None)?;
+    frame_exp.quality_q = vec![37u8; res_joined.len()]; // B = 18.5 A^2
+    let mut frame_pred = frame_exp.clone();
+    frame_pred.quality_q = vec![96u8; res_joined.len()]; // pLDDT = 96
+    let span =
+        CanonicalSpan0::from_raw(0, u16::try_from(res_joined.len()).expect("len")).expect("span");
+
+    let p3d_path = dir.join("structures.p3d");
+    let mut p3d_w = StructureVaultWriter::new();
+    p3d_w.add_chain(P3dChainInput {
+        accession: "4C5O_H".to_owned(),
+        secondary_accession: Some("SP_JOINED".to_owned()),
+        description: "FAD oxidoreductase chain H".to_owned(),
+        tax_id: TaxId::new(9606),
+        residues: res_joined.clone(),
+        span,
+        resolution: ExperimentalResolution::from_angstroms(1.90),
+        source: StructureSource::WwPdb,
+        col0_quality_q: 37,
+        col1_worst_quality_q: 37,
+        states_3di: states_3di.clone(),
+        state0_frame: frame_exp.clone(),
+        variants: Vec::new(),
+        bound_cofactors: vec![CofactorCode::from_ascii_trimmed("FAD").expect("FAD")],
+        cofactor_contact_positions: vec![4, 8],
+    })?;
+    p3d_w.add_chain(P3dChainInput {
+        accession: "4C5O_X".to_owned(),
+        secondary_accession: None,
+        description: "Apo structural twin chain X".to_owned(),
+        tax_id: TaxId::new(9606),
+        residues: res_joined.clone(),
+        span,
+        resolution: None,
+        source: StructureSource::AfdbSwissProt,
+        col0_quality_q: 96,
+        col1_worst_quality_q: 96,
+        states_3di: states_3di.clone(),
+        state0_frame: frame_pred,
+        variants: Vec::new(),
+        bound_cofactors: Vec::new(),
+        cofactor_contact_positions: Vec::new(),
+    })?;
+    p3d_w.finish(&p3d_path)?;
+    let p3d = Arc::new(StructureVaultReader::open(LocalP3dMmapStorage::open(
+        &p3d_path,
+    )?)?);
+
+    let p3d_alt_path = dir.join("structures_alt.p3d");
+    let mut p3d_alt_w = StructureVaultWriter::new();
+    p3d_alt_w.add_chain(P3dChainInput {
+        accession: "9ALT_A".to_owned(),
+        secondary_accession: None,
+        description: "Alternate p3d chain".to_owned(),
+        tax_id: TaxId::new(9606),
+        residues: res_joined,
+        span,
+        resolution: ExperimentalResolution::from_angstroms(2.10),
+        source: StructureSource::WwPdb,
+        col0_quality_q: 37,
+        col1_worst_quality_q: 37,
+        states_3di,
+        state0_frame: frame_exp,
+        variants: Vec::new(),
+        bound_cofactors: Vec::new(),
+        cofactor_contact_positions: Vec::new(),
+    })?;
+    p3d_alt_w.finish(&p3d_alt_path)?;
+    let p3d_alt = Arc::new(StructureVaultReader::open(LocalP3dMmapStorage::open(
+        &p3d_alt_path,
+    )?)?);
+    Ok((p3d, p3d_alt))
+}
+
+type W2aStructureFixture = (
+    crate::McpServer<pvault_storage::backend::LocalMmapStorage>,
+    std::sync::Arc<
+        pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
+    >,
+    std::sync::Arc<
+        pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
+    >,
+);
+
+fn build_w2a_structure_handles_fixture(
+    dir: &std::path::Path,
+) -> anyhow::Result<W2aStructureFixture> {
+    use pvault_core::types::TopologyMode;
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::reader::VaultReader;
+    use pvault_storage::writer::VaultWriter;
+    use pvault_test_utils::parse_stockholm_stream;
+    use std::io::Cursor;
+    use std::sync::Arc;
+
+    // 40-aa helical chain shared between sprot (SP_JOINED) and p3d (4C5O_H, FAD-bound; 4C5O_X, unjoined).
+    let seq_joined = "ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY";
+    let seq_other = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRV";
+    let sto_sp = format!(
+        "# STOCKHOLM 1.0\n#=GF ID JoinedFam\n#=GF AC PF88001.1\nSP_JOINED/1-40 {seq_joined}\nSP_OTHER/1-40  {seq_other}\n//\n"
+    );
+    let sp_path = dir.join("sprot.pvault");
+    let mut w_sp = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto_sp.as_bytes()), |c| w_sp.add_cluster(c))?;
+    w_sp.finish(&sp_path)?;
+    let r_sp = Arc::new(VaultReader::open(LocalMmapStorage::open(&sp_path)?)?);
+
+    // Second vault with NO joined sequences for unjoined structural_3di testing.
+    let sto_unjoined = "# STOCKHOLM 1.0\n#=GF ID UnjoinedFam\n#=GF AC PF88002.1\nUNJ_ONLY/1-40 WWWWWWWWWWCCCCCCCCCCPPPPPPPPPPGGGGGGGGGG\n//\n";
+    let unj_path = dir.join("unjoined.pvault");
+    let mut w_unj = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto_unjoined.as_bytes()), |c| {
+        w_unj.add_cluster(c)
+    })?;
+    w_unj.finish(&unj_path)?;
+    let r_unj = Arc::new(VaultReader::open(LocalMmapStorage::open(&unj_path)?)?);
+
+    let (p3d, p3d_alt) = build_w2a_p3d_archives(dir, seq_joined)?;
+    let svc_sp = pvault_query::service::VaultService::new(Arc::clone(&r_sp))
+        .with_structure_vault(Arc::clone(&p3d));
+    let svc_unj = pvault_query::service::VaultService::new(Arc::clone(&r_unj))
+        .with_structure_vault(Arc::clone(&p3d));
+    let mcp = crate::McpServer::with_shared(Arc::clone(&r_sp))
+        .with_structure_vault(Arc::clone(&p3d))
+        .with_named_vault("sprot", svc_sp)
+        .with_named_vault("unjoined", svc_unj)
+        .with_default_vault_name("sprot");
+    Ok((mcp, p3d, p3d_alt))
+}
+
+#[test]
+fn test_w2a_dual_structure_handles_boolean_and_unjoined() -> anyhow::Result<()> {
+    use serde_json::json;
+
+    let tmp = tempfile::tempdir()?;
+    let (mut mcp, _p3d, _p3d_alt) = build_w2a_structure_handles_fixture(tmp.path())?;
+
+    // 1. Single-vault structural_3di mints a Dual handle working in BOTH FROM structures AND FROM <vault>.
+    let sh_dual = mcp.call_tool(
+        "pvault_search_homologs",
+        &json!({ "vault": "sprot", "mode": "structural_3di", "query": "4C5O_H", "limit": 10 }),
+    )?;
+    let h_dual = sh_dual["handle_id"]
+        .as_str()
+        .expect("dual @h_xxxx handle")
+        .to_owned();
+    let q_struct_and = mcp.call_tool(
+        "pvault_query",
+        &json!({ "query": format!("FROM structures WHERE {h_dual} AND cofactor = 'FAD'") }),
+    )?;
+    assert_eq!(q_struct_and["matched_chain_count"].as_u64(), Some(1));
+    assert_eq!(q_struct_and["chains"][0]["accession"], "4C5O_H");
+    let h_fad = q_struct_and["handle_id"]
+        .as_str()
+        .expect("FROM structures must mint StructureOnly handle")
+        .to_owned();
+
+    // Bare handle reuse in FROM structures must not mint a duplicate handle.
+    let before_count = mcp.handles.stats().active_handles;
+    let q_bare = mcp.call_tool(
+        "pvault_query",
+        &json!({ "query": format!("FROM structures WHERE {h_fad}") }),
+    )?;
+    assert_eq!(q_bare["handle_id"].as_str(), Some(h_fad.as_str()));
+    assert_eq!(mcp.handles.stats().active_handles, before_count);
+
+    // Boolean NOT combination in FROM structures: @h_dual AND NOT @h_fad -> 4C5O_X only.
+    let q_not = mcp.call_tool(
+        "pvault_query",
+        &json!({ "query": format!("FROM structures WHERE {h_dual} AND NOT {h_fad}") }),
+    )?;
+    assert_eq!(q_not["matched_chain_count"].as_u64(), Some(1));
+    assert_eq!(q_not["chains"][0]["accession"], "4C5O_X");
+
+    // Same Dual handle works seamlessly in FROM sprot!
+    let q_seq = mcp.call_tool(
+        "pvault_query",
+        &json!({ "query": format!("FROM sprot WHERE {h_dual}") }),
+    )?;
+    assert_eq!(q_seq["matched_seq_count"].as_u64(), Some(1));
+    assert_eq!(q_seq["records"][0]["accession"], "SP_JOINED/1-40");
+
+    // 2. Unjoined single-vault structural_3di mints StructureOnly handle (seq_bitmap empty, chain_bitmap non-empty).
+    let sh_unj = mcp.call_tool(
+        "pvault_search_homologs",
+        &json!({ "vault": "unjoined", "mode": "structural_3di", "query": "4C5O_H", "limit": 10 }),
+    )?;
+    let h_struct_only = sh_unj["handle_id"]
+        .as_str()
+        .expect("unjoined structural_3di must mint StructureOnly handle")
+        .to_owned();
+    let q_unj_struct = mcp.call_tool(
+        "pvault_query",
+        &json!({ "query": format!("FROM structures WHERE {h_struct_only} AND cofactor = 'FAD'") }),
+    )?;
+    assert_eq!(q_unj_struct["matched_chain_count"].as_u64(), Some(1));
+
+    // StructureOnly handle fails closed on sequence-space tools (FROM <vault>, inspect_cluster, structural_3di where=).
+    for (tool, args) in [
+        (
+            "pvault_query",
+            json!({ "query": format!("FROM sprot WHERE {h_struct_only}") }),
+        ),
+        ("pvault_inspect_cluster", json!({ "target": h_struct_only })),
+        (
+            "pvault_search_homologs",
+            json!({ "vault": "sprot", "mode": "structural_3di", "query": "4C5O_H", "where": h_struct_only }),
+        ),
+    ] {
+        let err = mcp
+            .call_tool(tool, &args)
+            .expect_err("StructureOnly handle must fail closed on sequence-space tool");
+        assert!(
+            err.to_string().contains("FROM structures"),
+            "tool={tool} unexpected error: {err}"
+        );
+    }
+
+    // 3. SeqOnly handle fails closed in FROM structures with crisp actionable hint.
+    let q_seq_only = mcp.call_tool(
+        "pvault_query",
+        &json!({ "query": "FROM sprot WHERE len >= 20" }),
+    )?;
+    let h_seq_only = q_seq_only["handle_id"]
+        .as_str()
+        .expect("SeqOnly handle")
+        .to_owned();
+    let err_struct = mcp
+        .call_tool(
+            "pvault_query",
+            &json!({ "query": format!("FROM structures WHERE {h_seq_only} AND cofactor = 'FAD'") }),
+        )
+        .expect_err("SeqOnly handle must fail closed in FROM structures");
+    let msg = err_struct.to_string();
+    assert!(
+        msg.contains("has_3d = true") && msg.contains("structural_3di"),
+        "expected actionable hint on SeqOnly handle in FROM structures, got: {msg}"
+    );
+    Ok(())
+}
+
+#[test]
+fn test_w2a_structure_handles_policy_pointer_and_federation_isolation() -> anyhow::Result<()> {
+    use serde_json::json;
+
+    let tmp = tempfile::tempdir()?;
+    let (mut mcp, p3d, p3d_alt) = build_w2a_structure_handles_fixture(tmp.path())?;
+
+    let q_fad = mcp.call_tool(
+        "pvault_query",
+        &json!({ "query": "FROM structures WHERE cofactor = 'FAD'" }),
+    )?;
+    let h_fad = q_fad["handle_id"]
+        .as_str()
+        .expect("StructureOnly handle")
+        .to_owned();
+
+    // RandomCapability rejects sequential @h_0001; Disabled mints none; cross-.p3d fails closed.
+    mcp.set_audit_handle_policy(crate::AuditHandlePolicy::RandomCapability);
+    assert!(
+        mcp.call_tool(
+            "pvault_query",
+            &json!({ "query": format!("FROM structures WHERE {h_fad}") }),
+        )
+        .is_err(),
+        "RandomCapability policy must reject sequential handle in FROM structures"
+    );
+    let q_rand = mcp.call_tool(
+        "pvault_query",
+        &json!({ "query": "FROM structures WHERE cofactor = 'FAD'" }),
+    )?;
+    let h_rand = q_rand["handle_id"]
+        .as_str()
+        .expect("RandomCapability structure handle")
+        .to_owned();
+    assert!(h_rand.len() > 16);
+    assert_eq!(
+        mcp.call_tool(
+            "pvault_query",
+            &json!({ "query": format!("FROM structures WHERE {h_rand}") }),
+        )?["matched_chain_count"]
+            .as_u64(),
+        Some(1)
+    );
+    mcp.set_audit_handle_policy(crate::AuditHandlePolicy::Disabled);
+    let q_dis = mcp.call_tool(
+        "pvault_query",
+        &json!({ "query": "FROM structures LIMIT 2" }),
+    )?;
+    assert!(q_dis.get("handle_id").is_none());
+
+    // Cross-.p3d pointer isolation: handle minted against p3d cannot be resolved against p3d_alt.
+    mcp.set_audit_handle_policy(crate::AuditHandlePolicy::Enabled);
+    let p3d_alt_ptr = std::sync::Arc::as_ptr(&p3d_alt) as usize;
+    let p3d_ptr = std::sync::Arc::as_ptr(&p3d) as usize;
+    assert_ne!(p3d_ptr, p3d_alt_ptr);
+    let h_fad_id: crate::ResultSetHandleId = h_fad.parse()?;
+    let cross_err = mcp
+        .handles
+        .get_for_structure_vault_with_policy(
+            crate::AuditHandlePolicy::Enabled,
+            h_fad_id,
+            p3d_alt_ptr,
+        )
+        .expect_err("handle from p3d must fail closed against p3d_alt");
+    assert!(cross_err.to_string().contains("different .p3d"));
+
+    // Multi-.p3d federated structural_3di must omit handle_id (no cross-archive ordinal collision).
+    let r_sp = mcp.service_for_vault(Some("sprot"))?.reader().clone();
+    let r_unj = mcp.service_for_vault(Some("unjoined"))?.reader().clone();
+    let mut mcp_multi = crate::McpServer::with_shared(std::sync::Arc::clone(&r_sp))
+        .with_named_vault(
+            "v1",
+            pvault_query::service::VaultService::new(r_sp).with_structure_vault(p3d),
+        )
+        .with_named_vault(
+            "v2",
+            pvault_query::service::VaultService::new(r_unj).with_structure_vault(p3d_alt),
+        )
+        .with_default_vault_name("v1");
+    let sh_multi = mcp_multi.call_tool(
+        "pvault_search_homologs",
+        &json!({ "vault": "all", "mode": "structural_3di", "query": "4C5O_H" }),
+    )?;
+    assert!(
+        sh_multi.get("handle_id").is_none(),
+        "multi-.p3d federated structural_3di must omit handle_id: {sh_multi}"
+    );
+    Ok(())
+}
+
+#[test]
+fn test_w2a_select_sequence_single_row_untruncated_and_giant_cap() -> anyhow::Result<()> {
+    use pvault_core::types::TopologyMode;
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::reader::VaultReader;
+    use pvault_storage::writer::VaultWriter;
+    use pvault_test_utils::parse_stockholm_stream;
+    use serde_json::json;
+    use std::io::Cursor;
+    use std::sync::Arc;
+
+    let tmp = tempfile::tempdir()?;
+    let seq_400 = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRV".repeat(10); // 400 aa (> 256, <= 4096)
+    let seq_400_b = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRK".repeat(10); // 400 aa
+    let seq_giant = "ACDEFGHIKLMNPQRSTVWY".repeat(225); // 4,500 aa (> 4,096)
+    let sto = format!(
+        "# STOCKHOLM 1.0\n#=GF ID MedFam\n#=GF AC PF88100.1\n\
+         MED_A {seq_400}\n\
+         MED_B {seq_400_b}\n\
+         //\n\
+         # STOCKHOLM 1.0\n#=GF ID GiantFam\n#=GF AC PF88101.1\n\
+         TITIN_LIKE {seq_giant}\n\
+         //\n"
+    );
+    let vp = tmp.path().join("seq_budget.pvault");
+    let mut w = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| w.add_cluster(c))?;
+    w.finish(&vp)?;
+    let reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&vp)?)?);
+    let mut mcp = crate::McpServer::with_shared(Arc::clone(&reader))
+        .with_named_vault(
+            "sprot",
+            pvault_query::service::VaultService::new(Arc::clone(&reader)),
+        )
+        .with_named_vault("mirror", pvault_query::service::VaultService::new(reader))
+        .with_default_vault_name("sprot");
+
+    // 1. Single-row LIMIT 1 returns full 400 aa inline without truncation.
+    let q_one = mcp.call_tool(
+        "pvault_query",
+        &json!({ "query": "FROM sprot WHERE accession = 'MED_A' SELECT accession, sequence LIMIT 1" }),
+    )?;
+    let rec_one = &q_one["records"][0];
+    assert_eq!(rec_one["sequence"].as_str(), Some(seq_400.as_str()));
+    assert!(rec_one.get("sequence_truncated").is_none());
+
+    // 2. Multi-row (returned_count == 2) keeps compact 256 aa truncation.
+    let q_two = mcp.call_tool(
+        "pvault_query",
+        &json!({ "query": "FROM sprot WHERE accession IN ('MED_A', 'MED_B') SELECT accession, sequence LIMIT 2" }),
+    )?;
+    assert_eq!(q_two["records"][0]["sequence_truncated"], true);
+    assert_eq!(q_two["records"][0]["full_length"], 400);
+
+    // 3. Giant 4,500 aa single-row truncates cleanly at 4,096 aa with sequence_truncated=true and stays < 16 KiB.
+    let q_giant = mcp.call_tool(
+        "pvault_query",
+        &json!({ "query": "FROM sprot WHERE accession = 'TITIN_LIKE' SELECT accession, sequence LIMIT 1" }),
+    )?;
+    let rec_giant = &q_giant["records"][0];
+    assert_eq!(rec_giant["sequence_truncated"], true);
+    assert_eq!(rec_giant["full_length"], 4500);
+    assert!(
+        rec_giant["sequence"]
+            .as_str()
+            .is_some_and(|s| s.starts_with(&seq_giant[..4096]) && s.contains("(+404 aa)"))
+    );
+    assert!(serde_json::to_vec(&q_giant)?.len() < crate::MAX_MCP_RESPONSE_BYTES);
+
+    // 4. Federated single-row LIMIT 1 also returns full 400 aa inline without truncation.
+    let q_fed_one = mcp.call_tool(
+        "pvault_query",
+        &json!({ "query": "FROM sprot UNION mirror WHERE accession = 'MED_A' SELECT accession, sequence LIMIT 1" }),
+    )?;
+    assert_eq!(
+        q_fed_one["records"][0]["sequence"].as_str(),
+        Some(seq_400.as_str())
+    );
+    assert!(q_fed_one["records"][0].get("sequence_truncated").is_none());
+    Ok(())
+}
+
+#[test]
+fn test_w2a_inspect_cluster_conservation_uri() -> anyhow::Result<()> {
+    use serde_json::json;
+
+    let tmp = tempfile::tempdir()?;
+    let (mut mcp, _p3d, _p3d_alt) = build_w2a_structure_handles_fixture(tmp.path())?;
+
+    // 1. Single-cluster pvault_inspect_cluster emits conservation_uri readable in 1 resources/read call with 3D context.
+    let insp = mcp.call_tool("pvault_inspect_cluster", &json!({ "target": 0 }))?;
+    let cons_uri = insp["conservation_uri"]
+        .as_str()
+        .expect("conservation_uri must be emitted on pvault_inspect_cluster")
+        .to_owned();
+    assert!(cons_uri.starts_with("pvault://artifact/r_"));
+    let art_json = crate::resources::read_artifact_resource_payload_with_policy(
+        &mut mcp.artifact_handles,
+        mcp.audit_handle_policy,
+        &cons_uri,
+    )?;
+    let art_env: serde_json::Value =
+        serde_json::from_str(art_json["contents"][0]["text"].as_str().expect("text"))?;
+    assert_eq!(art_env["kind"].as_str(), Some("cluster_conservation"));
+    assert_eq!(
+        art_env["mime_type"].as_str(),
+        Some("text/tab-separated-values")
+    );
+    assert_eq!(art_env["has_more"].as_bool(), Some(false));
+    let lines: Vec<&str> = art_env["text"].as_str().expect("tsv").lines().collect();
+    assert_eq!(
+        lines[0],
+        "col\taa\tocc\th_bits\tcons\tres_3d\thse_up\tdssp\tquadrant"
+    );
+    assert_eq!(lines.len(), 41, "header + 40 columns");
+    let col10_fields: Vec<&str> = lines[10].split('\t').collect();
+    assert_eq!(col10_fields[0], "10");
+    assert_eq!(col10_fields[5], "10");
+    assert_eq!(col10_fields[7], "H");
+
+    // Disabled policy omits conservation_uri cleanly.
+    mcp.set_audit_handle_policy(crate::AuditHandlePolicy::Disabled);
+    let insp_dis = mcp.call_tool("pvault_inspect_cluster", &json!({ "target": 0 }))?;
+    assert!(insp_dis.get("conservation_uri").is_none());
+    mcp.set_audit_handle_policy(crate::AuditHandlePolicy::Enabled);
+
+    // 2. Query-anchored cross-cluster pvault_inspect_cluster also emits conservation_uri.
+    let (_tmp_e59, mut mcp_e59, q_e59) = build_e59_multi_cluster_mcp_fixture()?;
+    let sh_e59 = mcp_e59.call_tool(
+        "pvault_search_homologs",
+        &json!({ "query": q_e59, "mode": "homolog_align", "min_pct_id": 20, "min_cov": 20, "limit": 10 }),
+    )?;
+    let h_e59 = sh_e59["handle_id"].as_str().expect("e59 handle").to_owned();
+    let insp_e59 = mcp_e59.call_tool("pvault_inspect_cluster", &json!({ "target": h_e59 }))?;
+    let uri_e59 = insp_e59["conservation_uri"]
+        .as_str()
+        .expect("cross-cluster inspect must emit conservation_uri");
+    assert!(uri_e59.starts_with("pvault://artifact/r_"));
+    let art_e59 = crate::resources::read_artifact_resource_payload_with_policy(
+        &mut mcp_e59.artifact_handles,
+        mcp_e59.audit_handle_policy,
+        uri_e59,
+    )?;
+    let env_e59: serde_json::Value =
+        serde_json::from_str(art_e59["contents"][0]["text"].as_str().expect("text"))?;
+    let lines_e59: Vec<&str> = env_e59["text"].as_str().expect("tsv").lines().collect();
+    assert_eq!(lines_e59[0], "col\taa\tocc\th_bits\tcons");
+    assert_eq!(lines_e59.len(), 61, "header + 60 query columns");
+    Ok(())
+}
+
+#[test]
+fn test_w2a_measure_3d_site_context_and_buried_cys_wire_cap() -> anyhow::Result<()> {
+    use pvault_core::types::CanonicalPos1;
+    use serde_json::json;
+
+    let tmp = tempfile::tempdir()?;
+    let (mut mcp, _p3d, _p3d_alt) = build_w2a_structure_handles_fixture(tmp.path())?;
+
+    // 1. pvault_measure_3d_geometry emits r1_site / r2_site for both experimental (B=) and predicted (pLDDT=).
+    let geom_exp = mcp.call_tool(
+        "pvault_measure_3d_geometry",
+        &json!({ "accession": "4C5O_H", "residue_pairs": [[10, 14]] }),
+    )?;
+    let p_exp = &geom_exp["pair_distances"][0];
+    assert!(
+        p_exp["r1_site"]
+            .as_str()
+            .is_some_and(|s| s.contains(",H,B=18.5"))
+    );
+    assert!(
+        p_exp["r2_site"]
+            .as_str()
+            .is_some_and(|s| s.contains(",H,B=18.5"))
+    );
+
+    let geom_pred = mcp.call_tool(
+        "pvault_measure_3d_geometry",
+        &json!({ "accession": "4C5O_X", "residue_pairs": [[10, 14]] }),
+    )?;
+    let p_pred = &geom_pred["pair_distances"][0];
+    assert!(
+        p_pred["r1_site"]
+            .as_str()
+            .is_some_and(|s| s.contains(",H,pLDDT=96"))
+    );
+    assert!(serde_json::to_vec(&geom_exp)?.len() < crate::MAX_MCP_RESPONSE_BYTES);
+    assert!(serde_json::to_vec(&geom_pred)?.len() < crate::MAX_MCP_RESPONSE_BYTES);
+
+    // 2. Single-row FROM structures SELECT sequence returns full sequence inline without truncation.
+    let q_st_seq = mcp.call_tool(
+        "pvault_query",
+        &json!({ "query": "FROM structures WHERE accession = '4C5O_H' SELECT accession, sequence LIMIT 1" }),
+    )?;
+    assert_eq!(q_st_seq["chains"][0]["accession"], "4C5O_H");
+    assert_eq!(
+        q_st_seq["chains"][0]["sequence"].as_str().map(str::len),
+        Some(40)
+    );
+    assert!(q_st_seq["chains"][0].get("sequence_truncated").is_none());
+
+    // 3. Wire-cap JSON serialization check: >32 buried_free_cysteine_positions truncates at 32 while preserving count.
+    let mut sc = pvault_3d::SpatialConservationSummaryDto::<pvault_core::types::Canonical>::empty();
+    sc.buried_free_cysteines_count = 40;
+    sc.buried_free_cysteine_positions = (1u16..=40)
+        .map(|p| CanonicalPos1::new(p).expect("pos"))
+        .collect();
+    let v_sc = serde_json::to_value(&sc)?;
+    assert_eq!(v_sc["buried_free_cysteines_count"].as_u64(), Some(40));
+    assert_eq!(
+        v_sc["buried_free_cysteine_positions"]
+            .as_array()
+            .map(Vec::len),
+        Some(32)
+    );
+    let surf = pvault_query::service::SurfaceGeometry3dDto::from_spatial_summary(&sc);
+    assert_eq!(surf.buried_free_cysteine_positions.len(), 32);
+    let v_surf = serde_json::to_value(&surf)?;
+    assert_eq!(v_surf["buried_free_cysteines_count"].as_u64(), Some(40));
+    assert_eq!(
+        v_surf["buried_free_cysteine_positions"]
+            .as_array()
+            .map(Vec::len),
+        Some(32)
+    );
     Ok(())
 }

@@ -215,9 +215,9 @@ pub fn list_resource_templates_payload() -> Value {
             },
             {
                 "uriTemplate": "pvault://artifact/{id}",
-                "name": "Paged Text Artifact (.a3m / Newick)",
+                "name": "Paged Text Artifact (.a3m / Newick / Conservation TSV)",
                 "mimeType": "application/json",
-                "description": "Read UTF-8 byte-paginated text (?offset=0&limit=12000) from materialize_msa or subclade slice."
+                "description": "Read UTF-8 byte-paginated text (?offset=0&limit=12000) from materialize_msa, inspect_cluster conservation/subclade, or measure_3d contacts."
             }
         ]
     })
@@ -1218,7 +1218,7 @@ pub fn read_artifact_resource_payload_with_policy(
     })?;
     let stored = store.get_with_policy(policy, handle_id).cloned().ok_or_else(|| {
         anyhow::anyhow!(
-            "Unknown, expired, or unauthorized artifact handle '{handle_id}'; re-run pvault_materialize_msa or pvault_inspect_cluster(slice_subclade=true) or use download_url"
+            "Unknown, expired, or unauthorized artifact handle '{handle_id}'; re-run pvault_materialize_msa, pvault_inspect_cluster, or pvault_measure_3d_geometry, or use download_url"
         )
     })?;
     let offset = parse_query_usize(query, "offset")?.unwrap_or(0);

@@ -74,7 +74,7 @@
         "openWorldHint": false,
         "readOnlyHint": true
       },
-      "description": "Filter sequence vaults or 3D structures with FROM/WHERE/GROUP BY/ORDER BY/SELECT (biophysics, taxonomy, Pfam, motifs, 3D metrics); mints @h_xxxx handles on sequence vaults.",
+      "description": "Filter sequence vaults or 3D structures with FROM/WHERE/GROUP BY/ORDER BY/SELECT (biophysics, taxonomy, Pfam, motifs, 3D metrics); mints @h_xxxx handles.",
       "inputSchema": {
         "properties": {
           "histograms": {
@@ -494,7 +494,7 @@
                 "type": "string"
               }
             ],
-            "description": "Accession, seq/FASTA, @s_<hex>[#<chain>], or cluster."
+            "description": "Acc, seq/FASTA, .pdb/.cif, @s_<hex>[#<C>], or cluster."
           },
           "top_k": {
             "description": "Top diverse designs 1..=20 (default 8).",

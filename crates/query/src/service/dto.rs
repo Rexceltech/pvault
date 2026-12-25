@@ -377,6 +377,38 @@ impl LookupEnrichment {
     }
 }
 
+/// Per-column 3D structural context mapped onto a cluster's canonical/centroid column frame
+/// (`HseCoordinateMode::PolymerRebased` + gap-aware Kabsch–Sander DSSP Q3).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct ClusterColumn3dContext {
+    pub residue_1based: CanonicalPos1,
+    pub hse_up: u8,
+    pub dssp: char,
+    pub quadrant: pvault_3d::HotspotQuadrant,
+}
+
+/// Complete single-column conservation entry emitted for `pvault_inspect_cluster` drill-down
+/// conservation artifacts (`INV-W2A-SCI-EXACTNESS-5`), sharing exact 1:1 equations with
+/// [`ConservedColumnDto`].
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct ClusterColumnConservationRow {
+    pub col_1based: CentroidCol1,
+    pub dominant_aa: char,
+    pub occupancy: f32,
+    pub shannon_entropy_bits: f32,
+    pub conservation: f32,
+    pub context_3d: Option<ClusterColumn3dContext>,
+}
+
+/// Combined single-pass cluster inspection summary plus full per-column conservation rows
+/// (`INV-W2A-ZERO-REDUNDANT-PASS-4`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClusterInspectionWithColumns {
+    pub dto: ClusterInspectionDto,
+    pub columns: Vec<ClusterColumnConservationRow>,
+    pub has_3d_mapping: bool,
+}
+
 /// Pure 3D structural surface & cysteine geometry summary emitted by `measure_3d_geometry`
 /// (`INV-E-GEOM-NO-CONSERVATION-3`: excludes all evolutionary/MSA spatial conservation fields,
 /// which are exclusively owned by `inspect_cluster`).
@@ -404,6 +436,14 @@ pub struct SurfaceGeometry3dDto {
     pub exposed_free_cysteines_truncated: bool,
     #[serde(default, skip_serializing_if = "is_zero_u16")]
     pub buried_free_cysteines_count: u16,
+    /// Sorted `1-based` canonical residue positions of unpaired buried free-thiol cysteines
+    /// (capped at `MAX_REPORTED_CYS_AUDIT_ENTRIES`).
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        serialize_with = "pvault_3d::serialize_capped_metal_residues"
+    )]
+    pub buried_free_cysteine_positions: Vec<CanonicalPos1>,
     #[serde(default, skip_serializing_if = "is_zero_u16")]
     pub metal_coordinated_cysteines_count: u16,
     /// Sorted `1-based` canonical residue positions directly coordinated to an active physiological
@@ -440,6 +480,12 @@ impl SurfaceGeometry3dDto {
             exposed_free_cysteines_total_count: sc.exposed_free_cysteines_total_count,
             exposed_free_cysteines_truncated: sc.exposed_free_cysteines_truncated,
             buried_free_cysteines_count: sc.buried_free_cysteines_count,
+            buried_free_cysteine_positions: sc
+                .buried_free_cysteine_positions
+                .iter()
+                .copied()
+                .take(pvault_3d::MAX_REPORTED_CYS_AUDIT_ENTRIES)
+                .collect(),
             metal_coordinated_cysteines_count: sc.metal_coordinated_cysteines_count,
             metal_coordinated_residues: sc
                 .metal_coordinated_residues

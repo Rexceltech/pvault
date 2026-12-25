@@ -183,6 +183,9 @@ pub struct CrossClusterInspectionOutcome {
     pub clusters_evaluated: u32,
     /// Number of sequences passing query-frame `sdp_constraints` before leaf sampling (`None` if no SDP rules applied).
     pub sdp_matched_count: Option<u32>,
+    /// Full per-column conservation rows in the query coordinate frame for `pvault_inspect_cluster`
+    /// drill-down artifact emission (`INV-W2A-ZERO-REDUNDANT-PASS-4`).
+    pub column_conservation: Vec<super::dto::ClusterColumnConservationRow>,
 }
 
 /// Result of [`VaultService::materialize_cross_cluster_msa`].
@@ -1494,7 +1497,8 @@ impl<S: VaultStorage> VaultService<S> {
 
         let target_node = opts.node_id.or(tree.root).unwrap_or(TreeNodeId::ROOT_ZERO);
         let (clade_bitmap, asr) = resolve_cross_cluster_clade_and_asr(&tree, target_node, opts)?;
-        let dto = self.build_cross_cluster_inspection_dto(ctx, opts, &reconciled, &pool, &tree);
+        let (dto, column_conservation) =
+            self.build_cross_cluster_inspection_dto(ctx, opts, &reconciled, &pool, &tree);
 
         let sdp_matched_count = (!opts.sdp_constraints.is_empty())
             .then(|| u32::try_from(pool.rows.len()).unwrap_or(u32::MAX));
@@ -1507,6 +1511,7 @@ impl<S: VaultStorage> VaultService<S> {
             cluster_count: reconciled.cluster_count,
             clusters_evaluated: reconciled.clusters_evaluated,
             sdp_matched_count,
+            column_conservation,
         })
     }
 
@@ -1517,7 +1522,10 @@ impl<S: VaultStorage> VaultService<S> {
         reconciled: &ReconciledClusters,
         pool: &ProjectedMemberPool,
         tree: &PhylogeneticTree,
-    ) -> ClusterInspectionDto {
+    ) -> (
+        ClusterInspectionDto,
+        Vec<super::dto::ClusterColumnConservationRow>,
+    ) {
         let primary_cid = tree.cluster_id;
         let total_represented = tree.total_active_seqs;
         let q_len = ctx.query_residues.len();
@@ -1536,6 +1544,7 @@ impl<S: VaultStorage> VaultService<S> {
             .map(|c| char::from(c.dominant_residue.to_ascii_upper()))
             .collect();
         let col_dtos = Self::build_most_conserved_columns(&profile, opts.top_k_cols);
+        let column_conservation = Self::build_all_column_conservation_rows(&profile, None);
         let (mean_pct_id, distinct_tax_count, top_tax_ids) =
             collect_cross_cluster_taxon_summary(self, pool, total_represented);
         let frame_label = if ctx.query_label.trim().is_empty() {
@@ -1544,7 +1553,7 @@ impl<S: VaultStorage> VaultService<S> {
             ctx.query_label.trim().to_owned()
         };
 
-        ClusterInspectionDto {
+        let dto = ClusterInspectionDto {
             cluster_id: primary_cid.get(),
             entity_kind: self.reader.entity_kind(),
             family_id: None,
@@ -1579,7 +1588,8 @@ impl<S: VaultStorage> VaultService<S> {
             cluster_count: Some(reconciled.cluster_count),
             clusters_evaluated: (reconciled.clusters_evaluated < reconciled.cluster_count)
                 .then_some(reconciled.clusters_evaluated),
-        }
+        };
+        (dto, column_conservation)
     }
 
     /// Materializes a query-anchored `.a3m` MSA across a provenance-backed handle's surviving

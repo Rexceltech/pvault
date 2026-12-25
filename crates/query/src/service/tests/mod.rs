@@ -926,3 +926,298 @@ fn lane_a_exact_lookup_domain_omission_and_arch_hint() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+struct W2aHelixFixture {
+    res: Vec<pvault_core::types::Residue>,
+    atoms_a: Vec<pvault_3d::nerf::BackboneResidueAtoms>,
+    atoms_b: Vec<pvault_3d::nerf::BackboneResidueAtoms>,
+    states_3di_a: Vec<pvault_core::types::State3Di>,
+    states_3di_b: Vec<pvault_core::types::State3Di>,
+    frame_a_exp: pvault_3d::nerf::AnchoredTorsionFrame,
+    frame_b_exp: pvault_3d::nerf::AnchoredTorsionFrame,
+    span: pvault_core::types::CanonicalSpan0,
+}
+
+fn make_w2a_helix_fixture_data() -> anyhow::Result<W2aHelixFixture> {
+    use pvault_core::types::{CanonicalSpan0, Residue};
+
+    let seq = "ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY";
+    let res: Vec<Residue> = seq
+        .bytes()
+        .map(|b| Residue::from_ascii(b).expect("aa"))
+        .collect();
+    let deg = core::f32::consts::PI / 180.0;
+    let angles = vec![(-57.0 * deg, -47.0 * deg, core::f32::consts::PI); res.len()];
+    let atoms_a = pvault_3d::nerf::synthesize_ideal_backbone(&res, &angles);
+    let mut atoms_b = atoms_a.clone();
+    for a in &mut atoms_b {
+        for pt in [&mut a.n, &mut a.ca, &mut a.c, &mut a.o, &mut a.cb] {
+            pt[0] += 8.0;
+        }
+    }
+    let states_3di_a = pvault_3d::state3di::extract_3di_sequence(&atoms_a);
+    let states_3di_b = pvault_3d::state3di::extract_3di_sequence(&atoms_b);
+    let mut frame_a_exp =
+        pvault_3d::nerf::AnchoredTorsionFrame::from_cartesian(&res, &atoms_a, None)?;
+    frame_a_exp.quality_q = vec![37u8; res.len()]; // B = 18.5
+    let mut frame_b_exp =
+        pvault_3d::nerf::AnchoredTorsionFrame::from_cartesian(&res, &atoms_b, None)?;
+    frame_b_exp.quality_q = vec![44u8; res.len()]; // B = 22.0
+    let span = CanonicalSpan0::from_raw(0, u16::try_from(res.len()).expect("len")).expect("span");
+    Ok(W2aHelixFixture {
+        res,
+        atoms_a,
+        atoms_b,
+        states_3di_a,
+        states_3di_b,
+        frame_a_exp,
+        frame_b_exp,
+        span,
+    })
+}
+
+#[test]
+fn test_w2a_cross_chain_site_context_experimental_p3d() -> anyhow::Result<()> {
+    use pvault_core::types::{ExperimentalResolution, StructureSource, TaxId};
+    use pvault_storage::p3d::{
+        LocalP3dMmapStorage, P3dChainInput, StructureVaultReader, StructureVaultWriter,
+    };
+
+    let tmp = tempfile::tempdir()?;
+    let fx = make_w2a_helix_fixture_data()?;
+
+    let p3d_path = tmp.path().join("w2a_cross_exp.p3d");
+    let mut w_p3d = StructureVaultWriter::new();
+    for (acc, desc, q, states, frame) in [
+        (
+            "7W2A_A",
+            "Exp chain A",
+            37u8,
+            fx.states_3di_a,
+            fx.frame_a_exp,
+        ),
+        (
+            "7W2A_B",
+            "Exp chain B",
+            44u8,
+            fx.states_3di_b,
+            fx.frame_b_exp,
+        ),
+    ] {
+        w_p3d.add_chain(P3dChainInput {
+            accession: acc.to_owned(),
+            secondary_accession: None,
+            description: desc.to_owned(),
+            tax_id: TaxId::new(9606),
+            residues: fx.res.clone(),
+            span: fx.span,
+            resolution: ExperimentalResolution::from_angstroms(1.80),
+            source: StructureSource::WwPdb,
+            col0_quality_q: q,
+            col1_worst_quality_q: q,
+            states_3di: states,
+            state0_frame: frame,
+            variants: Vec::new(),
+            bound_cofactors: Vec::new(),
+            cofactor_contact_positions: Vec::new(),
+        })?;
+    }
+    w_p3d.finish(&p3d_path)?;
+    let p3d = Arc::new(StructureVaultReader::open(LocalP3dMmapStorage::open(
+        &p3d_path,
+    )?)?);
+    let pair = ResidueContactQuery::new(
+        pvault_core::types::CanonicalPos1::new(10).expect("pos 10"),
+        pvault_core::types::CanonicalPos1::new(12).expect("pos 12"),
+    );
+    let partner = PartnerGeometrySpec::parse(Some("B"), None)?;
+    let exp_rep = crate::service::measure_p3d_chain_geometry_with_options(
+        &p3d,
+        "7W2A_A",
+        &[pair],
+        None,
+        partner.as_ref(),
+    )?;
+    assert_eq!(exp_rep.pair_distances.len(), 1);
+    assert!(
+        exp_rep.pair_distances[0]
+            .r1_site
+            .as_deref()
+            .is_some_and(|s| s.contains(",H,B=18.5"))
+    );
+    assert!(
+        exp_rep.pair_distances[0]
+            .r2_site
+            .as_deref()
+            .is_some_and(|s| s.contains(",H,B=22.0"))
+    );
+    Ok(())
+}
+
+#[test]
+fn test_w2a_cross_chain_site_context_predicted_staged() -> anyhow::Result<()> {
+    use core::fmt::Write as _;
+
+    let fx = make_w2a_helix_fixture_data()?;
+    let pair = ResidueContactQuery::new(
+        pvault_core::types::CanonicalPos1::new(10).expect("pos 10"),
+        pvault_core::types::CanonicalPos1::new(12).expect("pos 12"),
+    );
+    let partner = PartnerGeometrySpec::parse(Some("B"), None)?;
+
+    let mut pdb_pred = String::from("TITLE     ALPHAFOLD MULTIMER PREDICTED COMPLEX\n");
+    let mut atom_serial = 1u32;
+    for (chain_id, chain_atoms, plddt_val) in
+        [('A', &fx.atoms_a, 94.0f32), ('B', &fx.atoms_b, 88.0f32)]
+    {
+        for (idx, a) in chain_atoms.iter().enumerate() {
+            let res_seq = idx + 1;
+            for (aname, pt) in [(" N  ", a.n), (" CA ", a.ca), (" C  ", a.c), (" O  ", a.o)] {
+                let elem = aname.trim().chars().next().unwrap_or('C');
+                let _ = writeln!(
+                    pdb_pred,
+                    "ATOM  {atom_serial:5} {aname} ALA {chain_id}{res_seq:4}    {:8.3}{:8.3}{:8.3}  1.00{plddt_val:6.2}           {elem}",
+                    pt[0], pt[1], pt[2]
+                );
+                atom_serial += 1;
+            }
+        }
+        pdb_pred.push_str("TER\n");
+    }
+    pdb_pred.push_str("END\n");
+    let parsed_pred =
+        pvault_3d::pdb_ingest::parse_inline_structure_chains(&pdb_pred, Some("af_multimer.pdb"))?;
+    let bundle = crate::service::StagedStructureBundle::from_parsed_inline(&parsed_pred);
+    let chain_a = bundle.select_chain(Some("A"))?;
+    let pred_rep = crate::service::measure_staged_chain_geometry_with_partner(
+        Some("@s_0123456789abcdef"),
+        &bundle,
+        chain_a,
+        &[pair],
+        None,
+        partner.as_ref(),
+    )?;
+    assert_eq!(pred_rep.pair_distances.len(), 1);
+    assert!(
+        pred_rep.pair_distances[0]
+            .r1_site
+            .as_deref()
+            .is_some_and(|s| s.contains(",H,pLDDT=94"))
+    );
+    assert!(
+        pred_rep.pair_distances[0]
+            .r2_site
+            .as_deref()
+            .is_some_and(|s| s.contains(",H,pLDDT=88"))
+    );
+    Ok(())
+}
+
+#[test]
+fn test_w2a_gapped_cluster_column_3d_rebasing() -> anyhow::Result<()> {
+    use pvault_core::types::{
+        CanonicalSpan0, ExperimentalResolution, PolymerGapRun, Residue, StructureSource, TaxId,
+        TopologyMode,
+    };
+    use pvault_storage::p3d::{
+        LocalP3dMmapStorage, P3dChainInput, StructureVaultReader, StructureVaultWriter,
+    };
+
+    let tmp = tempfile::tempdir()?;
+    // 45-aa canonical sequence with a 5-aa unmodeled loop (GGGGG) at canonical positions 11..=15.
+    let seg_n = "MKTAYIAKQR";
+    let seg_c = "QISFVKSHFSRQLEERLGLIEVQAPILSRV";
+    let modeled_seq = format!("{seg_n}{seg_c}"); // 40 modeled atoms
+    let full_seq = format!("{seg_n}GGGGG{seg_c}"); // 45 canonical residues
+    let full_seq_m1 = format!("{seg_n}GGGGGQISFVKSHFSRQLEERLGLIEVQAPILSRK");
+    let modeled_res: Vec<Residue> = modeled_seq
+        .bytes()
+        .map(|b| Residue::from_ascii(b).expect("aa"))
+        .collect();
+    let deg = core::f32::consts::PI / 180.0;
+    let angles = vec![(-57.0 * deg, -47.0 * deg, core::f32::consts::PI); modeled_res.len()];
+    let atoms = pvault_3d::nerf::synthesize_ideal_backbone(&modeled_res, &angles);
+    let states_3di = pvault_3d::state3di::extract_3di_sequence(&atoms);
+    let mut gapped_frame = pvault_3d::nerf::AnchoredTorsionFrame::from_cartesian_with_gaps(
+        &modeled_res,
+        &atoms,
+        None,
+        &[PolymerGapRun {
+            atom_idx: 10,
+            missing_residues: 5,
+        }],
+    )?;
+    gapped_frame.quality_q = vec![37u8; modeled_res.len()];
+    let span = CanonicalSpan0::from_raw(0, 40).expect("span");
+    let p3d_gap_path = tmp.path().join("w2a_gapped.p3d");
+    let mut w_gap = StructureVaultWriter::new();
+    w_gap.add_chain(P3dChainInput {
+        accession: "GAP_REP".to_owned(),
+        secondary_accession: None,
+        description: "Gapped representative".to_owned(),
+        tax_id: TaxId::new(9606),
+        residues: modeled_res,
+        span,
+        resolution: ExperimentalResolution::from_angstroms(2.0),
+        source: StructureSource::WwPdb,
+        col0_quality_q: 37,
+        col1_worst_quality_q: 37,
+        states_3di,
+        state0_frame: gapped_frame,
+        variants: Vec::new(),
+        bound_cofactors: Vec::new(),
+        cofactor_contact_positions: Vec::new(),
+    })?;
+    w_gap.finish(&p3d_gap_path)?;
+    let p3d_gap = Arc::new(StructureVaultReader::open(LocalP3dMmapStorage::open(
+        &p3d_gap_path,
+    )?)?);
+
+    let sto = format!(
+        "# STOCKHOLM 1.0\n#=GF ID GapFam\n#=GF AC PF88200.1\nGAP_REP {full_seq}\nGAP_M1  {full_seq_m1}\n//\n"
+    );
+    let vp = tmp.path().join("w2a_gapped.pvault");
+    let mut wv = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| wv.add_cluster(c))?;
+    wv.finish(&vp)?;
+    let reader = Arc::new(VaultReader::open(LocalMmapStorage::open(&vp)?)?);
+    let svc = VaultService::new(reader).with_structure_vault(p3d_gap);
+    let inspected =
+        svc.inspect_cluster_filtered_with_columns(ClusterSelector::ById(ClusterId::ZERO), 5, None)?;
+    assert!(inspected.has_3d_mapping);
+    assert_eq!(inspected.columns.len(), full_seq.len());
+    // Before gap (atom 9 -> col 10): res_3d == 10; cols 11..=15 unmodeled (None);
+    // after gap of +5 at atom 10 (atom 10 -> col 16): res_3d == 16.
+    assert_eq!(
+        inspected.columns[9]
+            .context_3d
+            .map(|c| c.residue_1based.get()),
+        Some(10)
+    );
+    for col in &inspected.columns[10..15] {
+        assert!(
+            col.context_3d.is_none(),
+            "unmodeled loop col {} must have no 3D context",
+            col.col_1based.get()
+        );
+    }
+    assert_eq!(
+        inspected.columns[15]
+            .context_3d
+            .map(|c| c.residue_1based.get()),
+        Some(16)
+    );
+    // Parity check against top_surface_hotspots[*].residue_num when any hotspots are present.
+    if let Some(ref sc) = inspected.dto.spatial_conservation {
+        for hs in &sc.top_surface_hotspots {
+            if let Some(col1) = hs.centroid_col_1based {
+                let row = &inspected.columns[usize::from(col1.get() - 1)];
+                assert_eq!(
+                    row.context_3d.map(|c| c.residue_1based),
+                    Some(hs.residue_num)
+                );
+            }
+        }
+    }
+    Ok(())
+}

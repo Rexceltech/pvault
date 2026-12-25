@@ -2,7 +2,8 @@
 //! (`pvault_query::service::overview`).
 
 use super::{
-    ClusterInspectionDto, ConservedColumnDto, P3D_JOIN_LEGACY_V8_VERSION,
+    ClusterColumn3dContext, ClusterColumnConservationRow, ClusterInspectionDto,
+    ClusterInspectionWithColumns, ConservedColumnDto, P3D_JOIN_LEGACY_V8_VERSION,
     P3D_JOIN_LEGACY_V9_VERSION, P3D_JOIN_VERSION, P3dJoinIndex, P3dJoinLoadPolicy,
     P3dJoinParentStamp, P3dJoinSidecarRefreshStats, TaxonCountDto, VaultOverviewDto,
     VaultSectionDto, VaultService, p3djoin_companion_path, save_p3djoin_sidecar,
@@ -14,9 +15,9 @@ use pvault_codec::delta_codec::{
 };
 use pvault_core::biophysics::SignalPeptideOverride;
 use pvault_core::types::{
-    Canonical, CentroidCol, CentroidCol0, CentroidCol1, ClusterId, ClusterMemberRole,
-    FrameProjection, Member, ModelAtom, ModelAtomIdx0, ProvenancePreset, RefSegmentTarget, Residue,
-    SectionKind, SeqId, SubRank, TaxId, canonicalize_polymer_gap_runs,
+    Canonical, CanonicalPos1, CentroidCol, CentroidCol0, CentroidCol1, ClusterId,
+    ClusterMemberRole, FrameProjection, Member, ModelAtom, ModelAtomIdx0, ProvenancePreset,
+    RefSegmentTarget, Residue, SectionKind, SeqId, SubRank, TaxId, canonicalize_polymer_gap_runs,
 };
 use pvault_storage::backend::VaultStorage;
 use pvault_storage::p3d::{SignalPeptideExcisionInput, build_n_terminal_sp_excised_mask};
@@ -501,6 +502,39 @@ impl<S: VaultStorage> VaultService<S> {
         top_k_cols: usize,
         candidate_seqs: Option<&RoaringBitmap>,
     ) -> anyhow::Result<ClusterInspectionDto> {
+        self.inspect_cluster_filtered_inner(
+            selector,
+            top_k_cols,
+            candidate_seqs,
+            ClusterColumnDetailPolicy::SummaryOnly,
+        )
+        .map(|res| res.dto)
+    }
+
+    /// Single-pass cluster inspection returning both [`ClusterInspectionDto`] and the full per-column
+    /// conservation + optional 3D structural mapping rows for MCP drill-down artifacts
+    /// (`INV-W2A-ZERO-REDUNDANT-PASS-4`).
+    pub fn inspect_cluster_filtered_with_columns(
+        &self,
+        selector: ClusterSelector<'_>,
+        top_k_cols: usize,
+        candidate_seqs: Option<&RoaringBitmap>,
+    ) -> anyhow::Result<ClusterInspectionWithColumns> {
+        self.inspect_cluster_filtered_inner(
+            selector,
+            top_k_cols,
+            candidate_seqs,
+            ClusterColumnDetailPolicy::FullColumns,
+        )
+    }
+
+    fn inspect_cluster_filtered_inner(
+        &self,
+        selector: ClusterSelector<'_>,
+        top_k_cols: usize,
+        candidate_seqs: Option<&RoaringBitmap>,
+        detail_policy: ClusterColumnDetailPolicy,
+    ) -> anyhow::Result<ClusterInspectionWithColumns> {
         let cluster_id = self.reader.resolve_cluster(selector)?;
         let meta = self
             .reader
@@ -531,8 +565,19 @@ impl<S: VaultStorage> VaultService<S> {
             .and_then(|sid| meta_index.get_header(sid).ok())
             .unwrap_or_else(|| (format!("seq_{centroid_seq_id}"), String::new()));
 
-        let (spatial_conservation, bound_cofactors, cofactor_contact_positions) =
-            self.compute_cluster_spatial_and_cofactors(cluster_id, &profile);
+        let spatial_out =
+            self.compute_cluster_spatial_and_cofactors(cluster_id, &profile, detail_policy);
+        let (columns, has_3d_mapping) = match detail_policy {
+            ClusterColumnDetailPolicy::SummaryOnly => (Vec::new(), false),
+            ClusterColumnDetailPolicy::FullColumns => {
+                let has_3d = spatial_out.col_3d_contexts.is_some();
+                let rows = Self::build_all_column_conservation_rows(
+                    &profile,
+                    spatial_out.col_3d_contexts.as_deref(),
+                );
+                (rows, has_3d)
+            }
+        };
         let (intact_n_term_count, intact_c_term_count) =
             if self.reader.entity_kind() == pvault_core::types::VaultEntityKind::DomainSlice {
                 (None, None)
@@ -558,7 +603,7 @@ impl<S: VaultStorage> VaultService<S> {
         let conserved_columns_frame_accession =
             (!centroid_accession.is_empty()).then(|| centroid_accession.clone());
 
-        Ok(ClusterInspectionDto {
+        let dto = ClusterInspectionDto {
             cluster_id: cluster_id.get(),
             entity_kind: self.reader.entity_kind(),
             family_id,
@@ -579,14 +624,49 @@ impl<S: VaultStorage> VaultService<S> {
             most_conserved_columns: col_dtos,
             top_tax_ids: taxon_summary.top_tax_ids,
             consensus_preview,
-            spatial_conservation,
-            bound_cofactors,
-            cofactor_contact_positions,
+            spatial_conservation: spatial_out.summary,
+            bound_cofactors: spatial_out.bound_cofactors,
+            cofactor_contact_positions: spatial_out.cofactor_contact_positions,
             alignment_basis: Some(crate::reader::TreeAlignmentBasis::SingleClusterMsa),
             saturated_pair_fraction: None,
             cluster_count: None,
             clusters_evaluated: None,
+        };
+        Ok(ClusterInspectionWithColumns {
+            dto,
+            columns,
+            has_3d_mapping,
         })
+    }
+
+    /// Builds complete per-column conservation rows sharing exact 1:1 equations with
+    /// [`Self::build_most_conserved_columns`] (`INV-W2A-SCI-EXACTNESS-5`).
+    pub(crate) fn build_all_column_conservation_rows(
+        profile: &CladeConservationProfile,
+        col_3d: Option<&[Option<ClusterColumn3dContext>]>,
+    ) -> Vec<ClusterColumnConservationRow> {
+        let denom = profile.matched_seq_count.max(1) as f32;
+        profile
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(idx, c)| {
+                let non_gap: u32 = c.top_residues.iter().map(|r| r.count).sum();
+                let conservation = if non_gap > 0 {
+                    (c.top_residues[0].count as f32) / denom
+                } else {
+                    0.0
+                };
+                ClusterColumnConservationRow {
+                    col_1based: c.col_idx.to_1based(),
+                    dominant_aa: char::from(c.dominant_residue.to_ascii_upper()),
+                    occupancy: (c.occupancy * 1000.0).round() / 1000.0,
+                    shannon_entropy_bits: (c.shannon_entropy_bits * 1000.0).round() / 1000.0,
+                    conservation: (conservation * 1000.0).round() / 1000.0,
+                    context_3d: col_3d.and_then(|s| s.get(idx).copied().flatten()),
+                }
+            })
+            .collect()
     }
 
     pub(crate) fn build_most_conserved_columns(
@@ -823,7 +903,12 @@ impl<S: VaultStorage> VaultService<S> {
     fn evaluate_cluster_spatial_summary(
         &self,
         ctx: &ClusterSpatialEvalCtx<'_>,
-    ) -> pvault_3d::SpatialConservationSummaryDto<Canonical> {
+        profile_len: usize,
+        detail_policy: ClusterColumnDetailPolicy,
+    ) -> (
+        pvault_3d::SpatialConservationSummaryDto<Canonical>,
+        Option<Vec<Option<ClusterColumn3dContext>>>,
+    ) {
         let origin_0based = self.resolve_cluster_spatial_origin_0based(
             ctx.sid,
             ctx.resolved_3d,
@@ -871,7 +956,8 @@ impl<S: VaultStorage> VaultService<S> {
                 raw_cofactor_contacts_0based: &ctx.resolved_3d.cofactor_contact_positions,
                 chi_frame,
             });
-        let (_, mut mapped) =
+        let coord_mode = pvault_3d::HseCoordinateMode::PolymerRebased { origin_0based };
+        let (hotspots, mut mapped) =
             pvault_3d::compute_spatial_conservation_hse_sap_in_with_centroid_cols::<Canonical>(
                 &pvault_3d::HseSapInput {
                     residues: Some(ctx.active_slice),
@@ -886,7 +972,7 @@ impl<S: VaultStorage> VaultService<S> {
                     motif_metal_ligand_mask: holo_masks.metal_mask_slice(),
                     motif_binuclear_ligand_mask: holo_masks.binuclear_mask_slice(),
                     polymer_gap_runs: canon_gaps.as_ref(),
-                    coord_mode: pvault_3d::HseCoordinateMode::PolymerRebased { origin_0based },
+                    coord_mode,
                     ..pvault_3d::HseSapInput::new(ctx.atoms0)
                 },
                 Some(ctx.atom_to_centroid_col),
@@ -896,26 +982,34 @@ impl<S: VaultStorage> VaultService<S> {
             .primary_accession
             .clone()
             .or_else(|| self.reader.metadata().get_accession(ctx.sid).ok());
-        mapped
+
+        let col_3d = match detail_policy {
+            ClusterColumnDetailPolicy::SummaryOnly => None,
+            ClusterColumnDetailPolicy::FullColumns => Some(build_cluster_col_3d_contexts(
+                ctx,
+                canon_gaps.as_ref(),
+                coord_mode,
+                &hotspots,
+                profile_len,
+            )),
+        };
+        (mapped, col_3d)
     }
 
     fn compute_cluster_spatial_and_cofactors(
         &self,
         cluster_id: ClusterId,
         profile: &CladeConservationProfile,
-    ) -> (
-        Option<pvault_3d::SpatialConservationSummaryDto<Canonical>>,
-        Vec<String>,
-        Vec<CentroidCol1>,
-    ) {
+        detail_policy: ClusterColumnDetailPolicy,
+    ) -> ClusterSpatialAndCofactors {
         let Some(sid) = self.first_3d_seq_in_cluster(cluster_id) else {
-            return (None, Vec::new(), Vec::new());
+            return ClusterSpatialAndCofactors::empty();
         };
         let Ok(residues) = self.reader.decode_sequence(sid) else {
-            return (None, Vec::new(), Vec::new());
+            return ClusterSpatialAndCofactors::empty();
         };
         let Ok(resolved_3d) = self.resolve_sequence_ensemble_3d(sid, &residues) else {
-            return (None, Vec::new(), Vec::new());
+            return ClusterSpatialAndCofactors::empty();
         };
         let active_residues: &[Residue] =
             if resolved_3d.chain_residues.len() == resolved_3d.ensemble.state0.len() {
@@ -924,7 +1018,7 @@ impl<S: VaultStorage> VaultService<S> {
                 &residues
             };
         let mut projected_contacts = Vec::new();
-        let summary = resolved_3d
+        let evaluated = resolved_3d
             .ensemble
             .state0
             .reconstruct_full(active_residues)
@@ -950,8 +1044,8 @@ impl<S: VaultStorage> VaultService<S> {
                     }
                 }
                 projected_contacts.sort_unstable();
-                Some(
-                    self.evaluate_cluster_spatial_summary(&ClusterSpatialEvalCtx {
+                Some(self.evaluate_cluster_spatial_summary(
+                    &ClusterSpatialEvalCtx {
                         sid,
                         resolved_3d: &resolved_3d,
                         residues: &residues,
@@ -959,18 +1053,25 @@ impl<S: VaultStorage> VaultService<S> {
                         atoms0: &atoms0,
                         col_entropies: &col_entropies,
                         atom_to_centroid_col: &atom_to_centroid_col,
-                    }),
-                )
+                    },
+                    profile.columns.len(),
+                    detail_policy,
+                ))
             });
-        (
+        let (summary, col_3d_contexts) = match evaluated {
+            Some((s, c)) => (Some(s), c),
+            None => (None, None),
+        };
+        ClusterSpatialAndCofactors {
             summary,
-            resolved_3d
+            col_3d_contexts,
+            bound_cofactors: resolved_3d
                 .bound_cofactors
                 .iter()
                 .map(|c| c.as_str().to_owned())
                 .collect(),
-            projected_contacts,
-        )
+            cofactor_contact_positions: projected_contacts,
+        }
     }
 }
 
@@ -1033,6 +1134,75 @@ impl DeltaOpVisitor for MemberToCentroidColsVisitor<'_> {
     fn on_del(&mut self, _c_pos: usize, _run_len: usize, _c_len: usize) -> anyhow::Result<()> {
         Ok(())
     }
+}
+
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum ClusterColumnDetailPolicy {
+    SummaryOnly = 1,
+    FullColumns = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<ClusterColumnDetailPolicy>>() == 1);
+
+struct ClusterSpatialAndCofactors {
+    summary: Option<pvault_3d::SpatialConservationSummaryDto<Canonical>>,
+    col_3d_contexts: Option<Vec<Option<ClusterColumn3dContext>>>,
+    bound_cofactors: Vec<String>,
+    cofactor_contact_positions: Vec<CentroidCol1>,
+}
+
+impl ClusterSpatialAndCofactors {
+    fn empty() -> Self {
+        Self {
+            summary: None,
+            col_3d_contexts: None,
+            bound_cofactors: Vec::new(),
+            cofactor_contact_positions: Vec::new(),
+        }
+    }
+}
+
+fn build_cluster_col_3d_contexts(
+    ctx: &ClusterSpatialEvalCtx<'_>,
+    canon_gaps: &[pvault_core::types::PolymerGapRun],
+    coord_mode: pvault_3d::HseCoordinateMode<'_>,
+    hotspots: &[pvault_3d::ResidueSpatialHotspot],
+    profile_len: usize,
+) -> Vec<Option<ClusterColumn3dContext>> {
+    let dssp = pvault_3d::compute_dssp_secondary_structure_with_gaps(
+        ctx.atoms0,
+        Some(ctx.active_slice),
+        canon_gaps,
+    );
+    let mut per_col = vec![None; profile_len];
+    for (atom_idx, spot) in hotspots.iter().enumerate() {
+        let Some(c1) = ctx.atom_to_centroid_col.get(atom_idx).copied().flatten() else {
+            continue;
+        };
+        let col_idx = usize::from(c1.get().saturating_sub(1));
+        let Some(slot) = per_col.get_mut(col_idx) else {
+            continue;
+        };
+        if slot.is_some() {
+            continue;
+        }
+        let Some(pos1) = coord_mode.atom_to_pos1_opt(canon_gaps, ctx.atoms0.len(), atom_idx) else {
+            continue;
+        };
+        let dssp_char = dssp
+            .states
+            .get(atom_idx)
+            .copied()
+            .map_or('C', pvault_3d::dssp_q3_char);
+        *slot = Some(ClusterColumn3dContext {
+            residue_1based: CanonicalPos1::from_nonzero(pos1.as_nonzero()),
+            hse_up: spot.hse_up,
+            dssp: dssp_char,
+            quadrant: spot.quadrant,
+        });
+    }
+    per_col
 }
 
 struct ClusterSpatialEvalCtx<'a> {
