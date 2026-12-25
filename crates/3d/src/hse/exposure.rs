@@ -738,6 +738,7 @@ fn assemble_spatial_summary_dto(
         exposed_free_cysteines_total_count: cys_audit.exposed_free_cysteines_total_count,
         exposed_free_cysteines_truncated,
         buried_free_cysteines_count: cys_audit.buried_free_cysteines_count,
+        buried_free_cysteine_positions: cys_audit.buried_free_cysteine_positions,
         metal_coordinated_cysteines_count: cys_audit.metal_coordinated_cysteines_count,
         metal_coordinated_residues: cys_audit.metal_coordinated_residues,
         ambiguous_cryoem_disulfide_pairs: cys_audit.ambiguous_cryoem_disulfide_pairs,

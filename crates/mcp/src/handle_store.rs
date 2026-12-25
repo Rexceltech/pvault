@@ -1075,10 +1075,11 @@ impl HandleQueryProvenance {
     }
 }
 
-/// In-memory handle representing a filtered set of sequences and their parent clusters.
+/// Pointer-scoped binding to a specific `.pvault` sequence vault (`INV-MCP-HANDLE-TIER-ISOLATION-2`).
+///
+/// Invariant: `seq_bitmap` is strictly non-empty (`INV-G5-HANDLE-NONEMPTY-HYGIENE`).
 #[derive(Clone, Debug)]
-pub struct ResultSetEntry {
-    pub handle_id: ResultSetHandleId,
+pub struct VaultSeqHandleBinding {
     pub vault_name: String,
     pub vault_ptr: usize,
     pub universe_scope: HandleUniverseScope,
@@ -1087,8 +1088,8 @@ pub struct ResultSetEntry {
     pub query_provenance: Option<Arc<HandleQueryProvenance>>,
 }
 
-impl ResultSetEntry {
-    /// Estimates the in-memory byte footprint of this handle's `RoaringBitmaps`, provenance, and metadata.
+impl VaultSeqHandleBinding {
+    /// Estimates the in-memory byte footprint of this sequence-vault binding.
     #[inline]
     #[must_use]
     pub fn estimated_bytes(&self) -> u64 {
@@ -1101,6 +1102,116 @@ impl ResultSetEntry {
                     .as_deref()
                     .map_or(0, HandleQueryProvenance::estimated_bytes),
             )
+    }
+}
+
+/// Pointer-scoped binding to an attached `.p3d` structure vault (`INV-W2A-DUAL-HANDLE-1`).
+///
+/// Invariant: `chain_bitmap` is strictly non-empty (`INV-G5-HANDLE-NONEMPTY-HYGIENE`).
+#[derive(Clone, Debug)]
+pub struct StructureHandleBinding {
+    pub p3d_ptr: usize,
+    pub chain_bitmap: RoaringBitmap,
+}
+
+impl StructureHandleBinding {
+    /// Estimates the in-memory byte footprint of this `.p3d` chain binding.
+    #[inline]
+    #[must_use]
+    pub fn estimated_bytes(&self) -> u64 {
+        24u64.saturating_add(self.chain_bitmap.serialized_size() as u64)
+    }
+}
+
+/// Closed 3-variant domain ADT eliminating empty handles and `Some(empty)` split-brain states
+/// (`INV-G5-HANDLE-NONEMPTY-HYGIENE`, `INV-W2A-DUAL-HANDLE-1`).
+#[derive(Clone, Debug)]
+pub enum ResultSetBinding {
+    /// Sequence-vault handle (`FROM <vault>`, `homolog_align`, `lookup_accession`, subclade slice).
+    SeqOnly(VaultSeqHandleBinding),
+    /// Structure-vault handle (`FROM structures`, unjoined `structural_3di`, single-`.p3d` federated `structural_3di`).
+    StructureOnly(StructureHandleBinding),
+    /// Dual handle minted by single-vault `structural_3di` when both sequence and `.p3d` chain bitmaps are non-empty.
+    Dual {
+        seq: VaultSeqHandleBinding,
+        structure: StructureHandleBinding,
+    },
+}
+
+impl ResultSetBinding {
+    /// Returns the sequence-vault binding if present (`SeqOnly` or `Dual`).
+    #[inline]
+    #[must_use]
+    pub const fn seq_binding(&self) -> Option<&VaultSeqHandleBinding> {
+        match self {
+            Self::SeqOnly(seq) | Self::Dual { seq, .. } => Some(seq),
+            Self::StructureOnly(_) => None,
+        }
+    }
+
+    /// Returns the `.p3d` structure-chain binding if present (`StructureOnly` or `Dual`).
+    #[inline]
+    #[must_use]
+    pub const fn structure_binding(&self) -> Option<&StructureHandleBinding> {
+        match self {
+            Self::StructureOnly(structure) | Self::Dual { structure, .. } => Some(structure),
+            Self::SeqOnly(_) => None,
+        }
+    }
+
+    /// Estimates total heap footprint across all active bindings (`INV-W2A-HANDLE-MEM-ACCOUNTING-2`).
+    #[inline]
+    #[must_use]
+    pub fn estimated_bytes(&self) -> u64 {
+        let seq_bytes = self
+            .seq_binding()
+            .map_or(0, VaultSeqHandleBinding::estimated_bytes);
+        let struct_bytes = self
+            .structure_binding()
+            .map_or(0, StructureHandleBinding::estimated_bytes);
+        seq_bytes.saturating_add(struct_bytes)
+    }
+}
+
+/// Cohesive input parameters for inserting a sequence-bound, structure-bound, or dual handle
+/// into [`ResultSetStore`] without parameter bloat (`INV-W2A-DUAL-HANDLE-1`).
+pub struct DualHandleInsert<'a, S: VaultStorage> {
+    pub vault_name: &'a str,
+    pub reader: &'a VaultReader<S>,
+    pub universe_scope: HandleUniverseScope,
+    pub seq_bitmap: RoaringBitmap,
+    pub query_provenance: Option<Arc<HandleQueryProvenance>>,
+    pub p3d_ptr: Option<usize>,
+    pub structure_chain_bitmap: Option<RoaringBitmap>,
+}
+
+/// In-memory handle representing a non-empty filtered set of sequences and/or `.p3d` structure chains.
+#[derive(Clone, Debug)]
+pub struct ResultSetEntry {
+    pub handle_id: ResultSetHandleId,
+    pub binding: ResultSetBinding,
+}
+
+impl ResultSetEntry {
+    /// Returns the sequence-vault binding if present (`SeqOnly` or `Dual`).
+    #[inline]
+    #[must_use]
+    pub const fn seq_binding(&self) -> Option<&VaultSeqHandleBinding> {
+        self.binding.seq_binding()
+    }
+
+    /// Returns the `.p3d` structure-chain binding if present (`StructureOnly` or `Dual`).
+    #[inline]
+    #[must_use]
+    pub const fn structure_binding(&self) -> Option<&StructureHandleBinding> {
+        self.binding.structure_binding()
+    }
+
+    /// Estimates the in-memory byte footprint of this handle's `RoaringBitmaps`, provenance, and metadata.
+    #[inline]
+    #[must_use]
+    pub fn estimated_bytes(&self) -> u64 {
+        self.binding.estimated_bytes()
     }
 }
 
@@ -1177,6 +1288,43 @@ impl ResultSetStore {
         }
     }
 
+    fn mint_handle_id(&mut self, policy: AuditHandlePolicy) -> Option<ResultSetHandleId> {
+        match policy {
+            AuditHandlePolicy::Enabled => {
+                let id = ResultSetHandleId::Sequential(self.next_seq);
+                self.next_seq = self.next_seq.saturating_add(1);
+                Some(id)
+            }
+            AuditHandlePolicy::RandomCapability => {
+                for _ in 0..8 {
+                    let cand = ResultSetHandleId::mint_random()?;
+                    if !self.handles.contains_key(&cand) {
+                        return Some(cand);
+                    }
+                }
+                None
+            }
+            AuditHandlePolicy::Disabled => None,
+        }
+    }
+
+    fn insert_binding_with_policy(
+        &mut self,
+        policy: AuditHandlePolicy,
+        binding: ResultSetBinding,
+    ) -> Option<ResultSetEntry> {
+        if !policy.permits_handles() {
+            return None;
+        }
+        if binding.estimated_bytes() > self.max_bytes.as_u64() {
+            return None;
+        }
+        let handle_id = self.mint_handle_id(policy)?;
+        let entry = ResultSetEntry { handle_id, binding };
+        self.insert_entry_evicting(entry.clone());
+        Some(entry)
+    }
+
     /// Allocates and stores a bounded `ResultSetEntry` tagged with its owning `vault_name` (`Unmasked`).
     pub fn insert_from_sequences_for_vault<S: VaultStorage>(
         &mut self,
@@ -1206,12 +1354,14 @@ impl ResultSetStore {
         self.next_seq = self.next_seq.saturating_add(1);
         let entry = ResultSetEntry {
             handle_id,
-            vault_name: vault_name.to_owned(),
-            vault_ptr: std::ptr::from_ref(reader) as usize,
-            universe_scope,
-            seq_bitmap,
-            cluster_bitmap,
-            query_provenance: None,
+            binding: ResultSetBinding::SeqOnly(VaultSeqHandleBinding {
+                vault_name: vault_name.to_owned(),
+                vault_ptr: std::ptr::from_ref(reader) as usize,
+                universe_scope,
+                seq_bitmap,
+                cluster_bitmap,
+                query_provenance: None,
+            }),
         };
         self.insert_entry_evicting(entry.clone());
         entry
@@ -1239,9 +1389,9 @@ impl ResultSetStore {
         )
     }
 
-    /// Allocates and stores a bounded `ResultSetEntry` with optional originating-query provenance,
-    /// accounting for provenance bytes strictly before minting or FIFO eviction
-    /// (`INV-E59-HANDLE-PROVENANCE-3`).
+    /// Allocates and stores a bounded `SeqOnly` [`ResultSetEntry`] with optional originating-query
+    /// provenance, enforcing non-emptiness and byte accounting strictly before minting or eviction
+    /// (`INV-E59-HANDLE-PROVENANCE-3`, `INV-G5-HANDLE-NONEMPTY-HYGIENE`).
     pub fn insert_from_sequences_for_vault_with_policy_and_provenance<S: VaultStorage>(
         &mut self,
         policy: AuditHandlePolicy,
@@ -1251,53 +1401,77 @@ impl ResultSetStore {
         seq_bitmap: RoaringBitmap,
         query_provenance: Option<Arc<HandleQueryProvenance>>,
     ) -> Option<ResultSetEntry> {
-        if !policy.permits_handles() {
+        if seq_bitmap.is_empty() || !policy.permits_handles() {
             return None;
         }
         let cluster_bitmap = reader.clusters_for_bitmap(&seq_bitmap);
-        let prov_bytes = query_provenance
-            .as_deref()
-            .map_or(0, HandleQueryProvenance::estimated_bytes);
-        let entry_bytes = 64u64
-            .saturating_add(vault_name.len() as u64)
-            .saturating_add(seq_bitmap.serialized_size() as u64)
-            .saturating_add(cluster_bitmap.serialized_size() as u64)
-            .saturating_add(prov_bytes);
-        if entry_bytes > self.max_bytes.as_u64() {
-            return None;
-        }
-
-        let handle_id = match policy {
-            AuditHandlePolicy::Enabled => {
-                let id = ResultSetHandleId::Sequential(self.next_seq);
-                self.next_seq = self.next_seq.saturating_add(1);
-                id
-            }
-            AuditHandlePolicy::RandomCapability => {
-                let mut minted = None;
-                for _ in 0..8 {
-                    let cand = ResultSetHandleId::mint_random()?;
-                    if !self.handles.contains_key(&cand) {
-                        minted = Some(cand);
-                        break;
-                    }
-                }
-                minted?
-            }
-            AuditHandlePolicy::Disabled => return None,
-        };
-
-        let entry = ResultSetEntry {
-            handle_id,
+        let binding = ResultSetBinding::SeqOnly(VaultSeqHandleBinding {
             vault_name: vault_name.to_owned(),
             vault_ptr: std::ptr::from_ref(reader) as usize,
             universe_scope,
             seq_bitmap,
             cluster_bitmap,
             query_provenance,
+        });
+        self.insert_binding_with_policy(policy, binding)
+    }
+
+    /// Allocates and stores a bounded `StructureOnly` [`ResultSetEntry`] scoped to `p3d_ptr`,
+    /// rejecting empty bitmaps and oversized entries strictly before minting or FIFO eviction
+    /// (`INV-W2A-DUAL-HANDLE-1`, `INV-W2A-HANDLE-MEM-ACCOUNTING-2`).
+    pub fn insert_from_structures_with_policy(
+        &mut self,
+        policy: AuditHandlePolicy,
+        p3d_ptr: usize,
+        chain_bitmap: RoaringBitmap,
+    ) -> Option<ResultSetEntry> {
+        if chain_bitmap.is_empty() || !policy.permits_handles() {
+            return None;
+        }
+        let binding = ResultSetBinding::StructureOnly(StructureHandleBinding {
+            p3d_ptr,
+            chain_bitmap,
+        });
+        self.insert_binding_with_policy(policy, binding)
+    }
+
+    /// Allocates and stores a bounded `Dual`, `SeqOnly`, or `StructureOnly` [`ResultSetEntry`]
+    /// depending on which bitmaps are non-empty, guaranteeing empty and `Some(empty)` states are
+    /// unrepresentable (`INV-W2A-DUAL-HANDLE-1`, `INV-W2A-HANDLE-MEM-ACCOUNTING-2`).
+    pub fn insert_dual_with_policy<S: VaultStorage>(
+        &mut self,
+        policy: AuditHandlePolicy,
+        req: DualHandleInsert<'_, S>,
+    ) -> Option<ResultSetEntry> {
+        if !policy.permits_handles() {
+            return None;
+        }
+        let seq_binding = (!req.seq_bitmap.is_empty()).then(|| {
+            let cluster_bitmap = req.reader.clusters_for_bitmap(&req.seq_bitmap);
+            VaultSeqHandleBinding {
+                vault_name: req.vault_name.to_owned(),
+                vault_ptr: std::ptr::from_ref(req.reader) as usize,
+                universe_scope: req.universe_scope,
+                seq_bitmap: req.seq_bitmap,
+                cluster_bitmap,
+                query_provenance: req.query_provenance,
+            }
+        });
+        let structure_binding = req
+            .p3d_ptr
+            .zip(req.structure_chain_bitmap)
+            .filter(|(_, bm)| !bm.is_empty())
+            .map(|(p3d_ptr, chain_bitmap)| StructureHandleBinding {
+                p3d_ptr,
+                chain_bitmap,
+            });
+        let binding = match (seq_binding, structure_binding) {
+            (Some(seq), Some(structure)) => ResultSetBinding::Dual { seq, structure },
+            (Some(seq), None) => ResultSetBinding::SeqOnly(seq),
+            (None, Some(structure)) => ResultSetBinding::StructureOnly(structure),
+            (None, None) => return None,
         };
-        self.insert_entry_evicting(entry.clone());
-        Some(entry)
+        self.insert_binding_with_policy(policy, binding)
     }
 
     fn insert_entry_evicting(&mut self, entry: ResultSetEntry) {
@@ -1345,30 +1519,63 @@ impl ResultSetStore {
         id: ResultSetHandleId,
         reader: &VaultReader<S>,
         target_vault_name: Option<&str>,
-    ) -> anyhow::Result<&ResultSetEntry> {
+    ) -> anyhow::Result<&VaultSeqHandleBinding> {
         self.get_for_vault_with_policy(AuditHandlePolicy::Enabled, id, reader, target_vault_name)
     }
 
-    /// Resolves `id` enforcing both `policy.allows_result_set_read(id)` and cross-vault isolation.
+    /// Resolves `id` enforcing both `policy.allows_result_set_read(id)` and cross-vault isolation,
+    /// returning the owning [`VaultSeqHandleBinding`] and failing closed on `StructureOnly` handles.
     pub fn get_for_vault_with_policy<S: VaultStorage>(
         &self,
         policy: AuditHandlePolicy,
         id: ResultSetHandleId,
         reader: &VaultReader<S>,
         target_vault_name: Option<&str>,
-    ) -> anyhow::Result<&ResultSetEntry> {
+    ) -> anyhow::Result<&VaultSeqHandleBinding> {
         let entry = self
             .get_with_policy(policy, id)
             .ok_or_else(|| anyhow::anyhow!("Unknown or expired ResultSetHandleId: {id}"))?;
+        let target_label = target_vault_name.unwrap_or("default");
+        let Some(seq) = entry.seq_binding() else {
+            anyhow::bail!(
+                "Handle {id} is structure-only (no sequence-vault bitmap) and cannot be used on sequence vault '{target_label}'; query it with 'FROM structures WHERE {id} ...'"
+            );
+        };
         let expected_ptr = std::ptr::from_ref(reader) as usize;
-        if entry.vault_ptr != expected_ptr {
-            let target_label = target_vault_name.unwrap_or("default");
+        if seq.vault_ptr != expected_ptr {
             anyhow::bail!(
                 "Cross-vault handle mismatch: handle {id} belongs to vault '{}' and cannot be applied to vault '{target_label}'",
-                entry.vault_name
+                seq.vault_name
             );
         }
-        Ok(entry)
+        Ok(seq)
+    }
+
+    /// Resolves `id` enforcing `policy.allows_result_set_read(id)` and `.p3d` pointer identity,
+    /// returning an actionable hint when given a sequence-only handle (`INV-W2A-DUAL-HANDLE-1`).
+    pub fn get_for_structure_vault_with_policy(
+        &self,
+        policy: AuditHandlePolicy,
+        id: ResultSetHandleId,
+        expected_p3d_ptr: usize,
+    ) -> anyhow::Result<&StructureHandleBinding> {
+        let entry = self.get_with_policy(policy, id).ok_or_else(|| {
+            anyhow::anyhow!("Unknown, expired, or unauthorized ResultSetHandleId: {id}")
+        })?;
+        let Some(structure) = entry.structure_binding() else {
+            let vname = entry
+                .seq_binding()
+                .map_or("default", |s| s.vault_name.as_str());
+            anyhow::bail!(
+                "Handle {id} (from sequence vault '{vname}') has no .p3d structure chain bitmap and cannot be used in FROM structures; use 'FROM {vname} WHERE {id} AND has_3d = true' or run pvault_search_homologs(mode='structural_3di', ..., where=...) to mint a structure-scoped handle"
+            );
+        };
+        if structure.p3d_ptr != expected_p3d_ptr {
+            anyhow::bail!(
+                "Cross-structure-vault handle mismatch: handle {id} belongs to a different .p3d structure vault and cannot be applied to the active FROM structures target"
+            );
+        }
+        Ok(structure)
     }
 
     #[must_use]
@@ -1393,7 +1600,7 @@ impl ResultSetStore {
         raw: &str,
         reader: &VaultReader<S>,
         target_vault_name: Option<&str>,
-    ) -> anyhow::Result<Option<&ResultSetEntry>> {
+    ) -> anyhow::Result<Option<&VaultSeqHandleBinding>> {
         self.get_by_str_for_vault_with_policy(
             AuditHandlePolicy::Enabled,
             raw,
@@ -1410,12 +1617,12 @@ impl ResultSetStore {
         raw: &str,
         reader: &VaultReader<S>,
         target_vault_name: Option<&str>,
-    ) -> anyhow::Result<Option<&ResultSetEntry>> {
+    ) -> anyhow::Result<Option<&VaultSeqHandleBinding>> {
         let Ok(id) = raw.parse::<ResultSetHandleId>() else {
             return Ok(None);
         };
-        let entry = self.get_for_vault_with_policy(policy, id, reader, target_vault_name)?;
-        Ok(Some(entry))
+        let seq = self.get_for_vault_with_policy(policy, id, reader, target_vault_name)?;
+        Ok(Some(seq))
     }
 }
 
@@ -1504,27 +1711,35 @@ mod stdio_cap_tests {
         let h_id = ResultSetHandleId::Sequential(NonZeroU64::MIN);
         store_plain.insert_entry_evicting(ResultSetEntry {
             handle_id: h_id,
-            vault_name: "default".to_owned(),
-            vault_ptr: 0x1234,
-            universe_scope: HandleUniverseScope::Unmasked,
-            seq_bitmap: bm.clone(),
-            cluster_bitmap: cbm.clone(),
-            query_provenance: None,
+            binding: ResultSetBinding::SeqOnly(VaultSeqHandleBinding {
+                vault_name: "default".to_owned(),
+                vault_ptr: 0x1234,
+                universe_scope: HandleUniverseScope::Unmasked,
+                seq_bitmap: bm.clone(),
+                cluster_bitmap: cbm.clone(),
+                query_provenance: None,
+            }),
         });
         store_prov.insert_entry_evicting(ResultSetEntry {
             handle_id: h_id,
-            vault_name: "default".to_owned(),
-            vault_ptr: 0x1234,
-            universe_scope: HandleUniverseScope::Unmasked,
-            seq_bitmap: bm,
-            cluster_bitmap: cbm,
-            query_provenance: Some(Arc::new(prov)),
+            binding: ResultSetBinding::SeqOnly(VaultSeqHandleBinding {
+                vault_name: "default".to_owned(),
+                vault_ptr: 0x1234,
+                universe_scope: HandleUniverseScope::Unmasked,
+                seq_bitmap: bm,
+                cluster_bitmap: cbm,
+                query_provenance: Some(Arc::new(prov)),
+            }),
         });
         assert!(
             store_prov.total_bytes() > store_plain.total_bytes(),
             "ResultSetStore must account for HandleQueryProvenance heap bytes"
         );
         let entry = store_prov.handles.get(&h_id).expect("entry");
-        assert!(entry.query_provenance.is_some());
+        assert!(
+            entry
+                .seq_binding()
+                .is_some_and(|s| s.query_provenance.is_some())
+        );
     }
 }

@@ -24,17 +24,32 @@ use pvault_query::dsl::{
 use pvault_query::service::{
     ClusterPageMaterializeOpts, FederatedClusterFilterPageRequest, MetadataFilterSpec,
     QueryStatementExecOptions, QueryStatementOutcome, ResolvedVaultTargets, VaultService,
-    VaultTargetQuery, execute_structures_query_statement, federated_filter_clusters_with_summary,
-    federated_filter_metadata_with_summary, federated_materialize_filtered_cluster_page,
-    federated_materialize_filtered_seq_page, project_cluster_records, project_structure_chains,
-    project_vault_records, validate_cluster_sort_window,
+    VaultTargetQuery, execute_structures_query_statement_with_bitmap,
+    federated_filter_clusters_with_summary, federated_filter_metadata_with_summary,
+    federated_materialize_filtered_cluster_page, federated_materialize_filtered_seq_page,
+    project_cluster_records, project_structure_chains, project_vault_records,
+    validate_cluster_sort_window,
 };
 use pvault_storage::backend::VaultStorage;
 use serde_json::{Value, json};
 
 const MCP_INLINE_SELECT_SEQ_MAX_CHARS: usize = 256;
+const MCP_INLINE_SELECT_SEQ_SINGLE_MAX_CHARS: usize = 4_096;
 const MCP_INLINE_DEFAULT_LIMIT: u16 = 8;
 const MCP_INLINE_MAX_LIMIT: u16 = 16;
+
+/// Inline `SELECT sequence` character budget: returns the full sequence up to `4,096` aa when
+/// `returned_count == 1` (preventing a redundant `pvault_lookup_accession` round-trip while
+/// staying safely inside `INV-5.1`'s `16,384 B` ceiling), keeping the compact `256` aa cap on
+/// multi-row pages.
+#[inline]
+const fn inline_select_seq_max_chars(returned_count: usize) -> usize {
+    if returned_count == 1 {
+        MCP_INLINE_SELECT_SEQ_SINGLE_MAX_CHARS
+    } else {
+        MCP_INLINE_SELECT_SEQ_MAX_CHARS
+    }
+}
 
 #[inline]
 const fn max_mcp_export_u16() -> u16 {
@@ -366,12 +381,69 @@ impl<S: VaultStorage> McpServer<S> {
         Ok(resolved)
     }
 
-    fn execute_mcp_structures_query(&self, ctx: &McpQueryCtx<'_>) -> anyhow::Result<Value> {
-        if expr_contains_session_handle(&ctx.stmt.where_expr) {
-            anyhow::bail!(
-                "Session handles (@h_xxxx) are scoped to a single .pvault and cannot be used in FROM structures"
-            );
+    fn resolve_structures_where_handles(
+        &mut self,
+        where_expr: &FilterExpr,
+        p3d_ptr: usize,
+    ) -> anyhow::Result<(FilterExpr, Option<ResultSetHandleId>)> {
+        let bare_handle_id = match where_expr {
+            FilterExpr::Handle(raw) => raw
+                .as_str()
+                .parse::<ResultSetHandleId>()
+                .ok()
+                .filter(|&id| self.audit_handle_policy.allows_result_set_read(id)),
+            _ => None,
+        };
+        let resolved_where = where_expr.resolve_handles(&mut |raw_handle| {
+            let id: ResultSetHandleId = raw_handle.parse().map_err(|_| {
+                anyhow::anyhow!(
+                    "Invalid result-set handle '@{raw_handle}'; expected '@h_0001' or '@h_<16-hex>'"
+                )
+            })?;
+            let binding = self.handles.get_for_structure_vault_with_policy(
+                self.audit_handle_policy,
+                id,
+                p3d_ptr,
+            )?;
+            Ok(pvault_query::dsl::ScopedBitmap::p3d_chains(
+                std::sync::Arc::new(binding.chain_bitmap.clone()),
+            ))
+        })?;
+        Ok((resolved_where, bare_handle_id))
+    }
+
+    fn export_mcp_structures_query(
+        &mut self,
+        p3d: &pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
+        report: &pvault_query::service::QueryStructuresReportDto,
+        ctx: &McpQueryCtx<'_>,
+        exp: &McpExportSpec,
+    ) -> anyhow::Result<Value> {
+        let payload_bytes = serialize_wide_structure_chains(
+            p3d,
+            &report.chains,
+            exp.format,
+            select_cols_slice(&ctx.stmt.select),
+        )?;
+        let (out_path, download_url) =
+            self.write_or_sink_artifact(Some(&exp.path), payload_bytes)?;
+        let mut out = json!({
+            "kind": "structures",
+            "target": "structures",
+            "query": ctx.raw_stmt,
+            "matched_chain_count": report.matched_chain_count,
+            "exported_rows": report.chains.len(),
+            "format": exp.format.as_str(),
+            "output_path": out_path,
+            "download_url": download_url,
+        });
+        if let Some(clamped_from) = ctx.limit_clamped_from {
+            out["limit_clamped_from"] = json!(clamped_from);
         }
+        Ok(out)
+    }
+
+    fn execute_mcp_structures_query(&mut self, ctx: &McpQueryCtx<'_>) -> anyhow::Result<Value> {
         let Some(p3d) = self
             .p3d_reader
             .clone()
@@ -381,6 +453,12 @@ impl<S: VaultStorage> McpServer<S> {
                 "FROM structures requires an attached .p3d structure vault (pass --p3d or mount structures.p3d)"
             );
         };
+        let p3d_ptr = std::sync::Arc::as_ptr(&p3d) as usize;
+        let (resolved_where, bare_handle_id) =
+            self.resolve_structures_where_handles(&ctx.stmt.where_expr, p3d_ptr)?;
+        let mut resolved_stmt = ctx.stmt.clone();
+        resolved_stmt.where_expr = resolved_where;
+
         let all_svcs = self.catalog.all_query_resolution_services();
         let svc_refs: Vec<&VaultService<S>> = all_svcs.iter().collect();
         let max_exp = max_mcp_export_u16();
@@ -403,36 +481,38 @@ impl<S: VaultStorage> McpServer<S> {
                 default_description_policy: FilterDescriptionPolicy::SkipDescription,
             }
         };
-        let outcome =
-            execute_structures_query_statement(&p3d, &svc_refs, ctx.stmt, ctx.raw_stmt, opts)?;
+        let (outcome, chain_bm) = execute_structures_query_statement_with_bitmap(
+            &p3d,
+            &svc_refs,
+            &resolved_stmt,
+            ctx.raw_stmt,
+            opts,
+        )?;
         let QueryStatementOutcome::Structures(report) = outcome else {
             anyhow::bail!("Unexpected non-structure outcome for FROM structures");
         };
         if let Some(exp) = ctx.export_spec {
-            let payload_bytes = serialize_wide_structure_chains(
-                &p3d,
-                &report.chains,
-                exp.format,
-                select_cols_slice(&ctx.stmt.select),
-            )?;
-            let (out_path, download_url) =
-                self.write_or_sink_artifact(Some(&exp.path), payload_bytes)?;
-            let mut out = json!({
-                "kind": "structures",
-                "target": "structures",
-                "query": ctx.raw_stmt,
-                "matched_chain_count": report.matched_chain_count,
-                "exported_rows": report.chains.len(),
-                "format": exp.format.as_str(),
-                "output_path": out_path,
-                "download_url": download_url,
-            });
-            if let Some(clamped_from) = ctx.limit_clamped_from {
-                out["limit_clamped_from"] = json!(clamped_from);
-            }
-            return Ok(out);
+            return self.export_mcp_structures_query(&p3d, &report, ctx, exp);
         }
-        Ok(format_mcp_structures_inline_envelope(&report, ctx))
+        let (handle_id, handle_omitted_reason) = if let Some(existing_hid) = bare_handle_id {
+            (Some(existing_hid), None)
+        } else if chain_bm.is_empty() {
+            (None, None)
+        } else {
+            let matched_chains = chain_bm.len();
+            match self.store_structure_handle_outcome(p3d_ptr, chain_bm) {
+                crate::HandleMintOutcome::Minted(e) => (Some(e.handle_id), None),
+                crate::HandleMintOutcome::Omitted(reason) => {
+                    (None, reason.wire_message(matched_chains))
+                }
+            }
+        };
+        Ok(format_mcp_structures_inline_envelope(
+            &report,
+            ctx,
+            handle_id,
+            handle_omitted_reason.as_deref(),
+        ))
     }
 
     fn execute_mcp_vaults_query(
@@ -806,7 +886,7 @@ impl<S: VaultStorage> McpServer<S> {
     ) -> anyhow::Result<ResolvedQueryHandleState> {
         let concrete_vault_opt = Some(concrete_vname);
         if let Some(existing_hid) = bare_handle_id
-            && let Ok(existing_entry) = self
+            && let Ok(existing_seq) = self
                 .handles
                 .get_for_vault_with_policy(
                     self.audit_handle_policy,
@@ -817,29 +897,27 @@ impl<S: VaultStorage> McpServer<S> {
                 .cloned()
         {
             let scope_matches = match svc.universe_mask() {
-                None => existing_entry.universe_scope == HandleUniverseScope::Unmasked,
+                None => existing_seq.universe_scope == HandleUniverseScope::Unmasked,
                 Some(umask) => {
-                    existing_entry.universe_scope == HandleUniverseScope::TierMasked
-                        && existing_entry
-                            .vault_name
-                            .eq_ignore_ascii_case(concrete_vname)
-                        && existing_entry.seq_bitmap.is_subset(umask)
+                    existing_seq.universe_scope == HandleUniverseScope::TierMasked
+                        && existing_seq.vault_name.eq_ignore_ascii_case(concrete_vname)
+                        && existing_seq.seq_bitmap.is_subset(umask)
                 }
             };
             if scope_matches {
                 return Ok(ResolvedQueryHandleState {
-                    handle_id: Some(existing_entry.handle_id),
+                    handle_id: Some(existing_hid),
                     handle_omitted_reason: None,
-                    vault_name: existing_entry.vault_name,
-                    seq_bitmap: existing_entry.seq_bitmap,
-                    cluster_bitmap: existing_entry.cluster_bitmap,
+                    vault_name: existing_seq.vault_name,
+                    seq_bitmap: existing_seq.seq_bitmap,
+                    cluster_bitmap: existing_seq.cluster_bitmap,
                 });
             }
             let masked_bm = match svc.universe_mask() {
-                Some(umask) => &existing_entry.seq_bitmap & umask,
-                None => existing_entry.seq_bitmap,
+                Some(umask) => &existing_seq.seq_bitmap & umask,
+                None => existing_seq.seq_bitmap,
             };
-            let propagated = existing_entry.query_provenance;
+            let propagated = existing_seq.query_provenance;
             return Ok(self.mint_or_unmanaged_query_handle_state(
                 svc,
                 concrete_vname,
@@ -924,13 +1002,25 @@ impl<S: VaultStorage> McpServer<S> {
             seq_bitmap.clone(),
             query_provenance,
         ) {
-            crate::HandleMintOutcome::Minted(entry) => ResolvedQueryHandleState {
-                handle_id: Some(entry.handle_id),
-                handle_omitted_reason: None,
-                vault_name: entry.vault_name,
-                seq_bitmap: entry.seq_bitmap,
-                cluster_bitmap: entry.cluster_bitmap,
-            },
+            crate::HandleMintOutcome::Minted(entry) => {
+                let (vname, sbm, cbm) = match entry.binding {
+                    crate::handle_store::ResultSetBinding::SeqOnly(seq)
+                    | crate::handle_store::ResultSetBinding::Dual { seq, .. } => {
+                        (seq.vault_name, seq.seq_bitmap, seq.cluster_bitmap)
+                    }
+                    crate::handle_store::ResultSetBinding::StructureOnly(_) => {
+                        let cbm = svc.reader().clusters_for_bitmap(&seq_bitmap);
+                        (concrete_vname.to_owned(), seq_bitmap, cbm)
+                    }
+                };
+                ResolvedQueryHandleState {
+                    handle_id: Some(entry.handle_id),
+                    handle_omitted_reason: None,
+                    vault_name: vname,
+                    seq_bitmap: sbm,
+                    cluster_bitmap: cbm,
+                }
+            }
             crate::HandleMintOutcome::Omitted(reason) => {
                 let cluster_bitmap = svc.reader().clusters_for_bitmap(&seq_bitmap);
                 ResolvedQueryHandleState {
@@ -1031,7 +1121,7 @@ fn format_projected_single_vault_records<S: VaultStorage>(
         &summary.records,
         cols,
         seqs.as_deref(),
-        Some(MCP_INLINE_SELECT_SEQ_MAX_CHARS),
+        Some(inline_select_seq_max_chars(summary.records.len())),
     );
     let returned_count = projected.len();
     let next_end = summary
@@ -1125,6 +1215,8 @@ fn format_clusters_inline_envelope(
 fn format_mcp_structures_inline_envelope(
     report: &pvault_query::service::QueryStructuresReportDto,
     ctx: &McpQueryCtx<'_>,
+    handle_id: Option<ResultSetHandleId>,
+    handle_omitted_reason: Option<&str>,
 ) -> Value {
     let sort_chain = ctx.stmt.sequence_sort_chain();
     let chains_val = match &ctx.stmt.select {
@@ -1141,7 +1233,7 @@ fn format_mcp_structures_inline_envelope(
                 &report.chains,
                 cols,
                 report.sequences.as_deref(),
-                Some(MCP_INLINE_SELECT_SEQ_MAX_CHARS),
+                Some(inline_select_seq_max_chars(report.chains.len())),
             );
             json!(projected)
         }
@@ -1165,6 +1257,11 @@ fn format_mcp_structures_inline_envelope(
         "has_more": has_more,
         "chains": chains_val,
     });
+    if let Some(hid) = handle_id {
+        out["handle_id"] = json!(hid);
+    } else if let Some(reason) = handle_omitted_reason {
+        out["handle_omitted_reason"] = json!(reason);
+    }
     if let Some(clamped_from) = ctx.limit_clamped_from {
         out["limit_clamped_from"] = json!(clamped_from);
     }
@@ -1209,7 +1306,7 @@ fn format_federated_inline_vault_records<S: VaultStorage>(
             &summary.records,
             cols,
             seqs.as_deref(),
-            Some(MCP_INLINE_SELECT_SEQ_MAX_CHARS),
+            Some(inline_select_seq_max_chars(summary.records.len())),
         );
         let cnt = projected.len();
         (json!(projected), cnt)
@@ -1299,23 +1396,5 @@ fn maybe_attach_non_pfam_family_hint<'a, S: VaultStorage + 'a>(
                 "Vault '{target_label}' does not index Pfam family accessions (its 'family' field holds cluster centroid accessions); query Pfam families with: FROM pfam_a WHERE family = '{pfam_id}'"
             )),
         );
-    }
-}
-
-fn expr_contains_session_handle(expr: &FilterExpr) -> bool {
-    match expr {
-        FilterExpr::Handle(_) => true,
-        FilterExpr::ClustersOf(inner)
-        | FilterExpr::Chain(inner)
-        | FilterExpr::Protein(inner)
-        | FilterExpr::Not(inner) => expr_contains_session_handle(inner),
-        FilterExpr::And(children) | FilterExpr::Or(children) => {
-            children.iter().any(expr_contains_session_handle)
-        }
-        FilterExpr::All
-        | FilterExpr::Empty
-        | FilterExpr::Pred(_)
-        | FilterExpr::Abs(_)
-        | FilterExpr::Bitmap(_) => false,
     }
 }

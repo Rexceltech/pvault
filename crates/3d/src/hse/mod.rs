@@ -125,8 +125,9 @@ pub use self::interchain_disulfide::{
     InterchainDisulfideChainInput, mark_interchain_3d_disulfide_pair,
 };
 pub use self::quality::{
-    MAX_PREDICTED_PLDDT_DIP_CLOSE_AA, MAX_PREDICTED_PLDDT_FLICKER_BRIDGE_AA,
-    mask_low_plddt_backbone_atoms, smooth_predicted_plddt_modeled_mask,
+    MAX_PREDICTED_PLDDT_DIP_CLOSE_AA, MAX_PREDICTED_PLDDT_FLICKER_BRIDGE_AA, dssp_q3_char,
+    format_residue_site_context, mask_low_plddt_backbone_atoms,
+    smooth_predicted_plddt_modeled_mask,
 };
 pub use self::sap_electrostatics::{
     AllAtomChainInput, AllAtomComplexSap, CysRedoxProfile, SapGlobularStatus, SapRadiusMode,

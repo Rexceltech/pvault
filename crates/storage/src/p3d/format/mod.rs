@@ -129,6 +129,13 @@ pub struct ResidueContactMeasurementDto {
     pub r1_aa: char,
     /// Uppercase 1-letter IUPAC amino acid code at `r2` in the evaluated structure (`INV-G3-GEOM-FRAME-TOTALITY`).
     pub r2_aa: char,
+    /// Compact deterministic per-residue 3D site context at `r1` (e.g. `"core,E,pLDDT=96"`,
+    /// `"surf,H,B=18.5"`, `"bnd,C"` from exact burial class, Kabsch–Sander DSSP Q3, and quality track).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub r1_site: Option<String>,
+    /// Compact deterministic per-residue 3D site context at `r2` (same canonical format as `r1_site`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub r2_site: Option<String>,
     pub anchor_blocks_decoded: [usize; 2],
     pub ca_ca_angstroms: f32,
     pub cb_cb_angstroms: f32,

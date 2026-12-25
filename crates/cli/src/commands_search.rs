@@ -443,8 +443,14 @@ fn print_measure_3d_pairs_and_interchain(report: &pvault_query::service::Geometr
                 d.dse_kj_mol, d.sg_sg_dist_a, d.chi1_i, d.chi2_i, d.chi3, d.chi2_j, d.chi1_j
             )
         });
+        let site_tag = match (p.r1_site.as_deref(), p.r2_site.as_deref()) {
+            (Some(s1), Some(s2)) => format!(" [r1={s1}; r2={s2}]"),
+            (Some(s1), None) => format!(" [r1={s1}]"),
+            (None, Some(s2)) => format!(" [r2={s2}]"),
+            (None, None) => String::new(),
+        };
         println!(
-            "  Pair ({}{}, {}{}){partner_tag}: Ca-Ca={:.3} A, Cb-Cb={:.3} A, contact_8A={}{heavy_tag}{dse_tag} [anchors={:?}]",
+            "  Pair ({}{}, {}{}){partner_tag}: Ca-Ca={:.3} A, Cb-Cb={:.3} A, contact_8A={}{heavy_tag}{dse_tag}{site_tag} [anchors={:?}]",
             p.r1_aa,
             p.r1,
             p.r2_aa,
@@ -453,6 +459,20 @@ fn print_measure_3d_pairs_and_interchain(report: &pvault_query::service::Geometr
             p.cb_cb_angstroms,
             p.contact_8a,
             p.anchor_blocks_decoded
+        );
+    }
+    if let Some(ref sc) = report.spatial_conservation
+        && sc.buried_free_cysteines_count > 0
+    {
+        let pos_list: Vec<String> = sc
+            .buried_free_cysteine_positions
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        println!(
+            "  Buried Free Cysteines: count={} positions=[{}]",
+            sc.buried_free_cysteines_count,
+            pos_list.join(", ")
         );
     }
     if !report.unresolved_spans.is_empty() {

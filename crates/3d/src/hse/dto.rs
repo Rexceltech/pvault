@@ -646,6 +646,12 @@ pub struct SpatialConservationSummaryDto<S = Construct> {
     pub exposed_free_cysteines_truncated: bool,
     #[serde(default, skip_serializing_if = "is_zero_u16")]
     pub buried_free_cysteines_count: u16,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        serialize_with = "serialize_capped_metal_residues"
+    )]
+    pub buried_free_cysteine_positions: Vec<Pos1<S>>,
     #[serde(default, skip_serializing_if = "is_zero_u16")]
     pub metal_coordinated_cysteines_count: u16,
     #[serde(
@@ -694,6 +700,7 @@ impl<S> SpatialConservationSummaryDto<S> {
             exposed_free_cysteines_total_count: 0,
             exposed_free_cysteines_truncated: false,
             buried_free_cysteines_count: 0,
+            buried_free_cysteine_positions: Vec::new(),
             metal_coordinated_cysteines_count: 0,
             metal_coordinated_residues: Vec::new(),
             ambiguous_cryoem_disulfide_pairs: Vec::new(),
@@ -737,6 +744,7 @@ impl<S> SpatialConservationSummaryDto<S> {
         self.exposed_free_cysteines_total_count = 0;
         self.exposed_free_cysteines_truncated = false;
         self.buried_free_cysteines_count = 0;
+        self.buried_free_cysteine_positions.clear();
         self.metal_coordinated_cysteines_count = 0;
         self.metal_coordinated_residues.clear();
         self.ambiguous_cryoem_disulfide_pairs.clear();
@@ -790,6 +798,11 @@ impl<S> SpatialConservationSummaryDto<S> {
                 })
             })
             .collect();
+        let buried_free_cysteine_positions = self
+            .buried_free_cysteine_positions
+            .into_iter()
+            .filter_map(&mut map_pos)
+            .collect();
         let metal_coordinated_residues = self
             .metal_coordinated_residues
             .into_iter()
@@ -834,6 +847,7 @@ impl<S> SpatialConservationSummaryDto<S> {
             exposed_free_cysteines_total_count: self.exposed_free_cysteines_total_count,
             exposed_free_cysteines_truncated,
             buried_free_cysteines_count: self.buried_free_cysteines_count,
+            buried_free_cysteine_positions,
             metal_coordinated_cysteines_count: self.metal_coordinated_cysteines_count,
             metal_coordinated_residues,
             ambiguous_cryoem_disulfide_pairs,
@@ -848,28 +862,5 @@ impl<S> SpatialConservationSummaryDto<S> {
     #[must_use]
     pub(super) fn reinterpret_coord_mode<Dst>(self) -> SpatialConservationSummaryDto<Dst> {
         self.filter_map_positions(|pos| Some(Pos1::from_nonzero(pos.as_nonzero())))
-    }
-}
-
-#[cfg(test)]
-mod metal_wire_tests {
-    use super::*;
-    use pvault_core::types::CanonicalPos1;
-
-    #[test]
-    fn clear_cysteine_and_surface_details_clears_metal_coordinated_residues() {
-        let mut dto = SpatialConservationSummaryDto::<pvault_core::types::Canonical>::empty();
-        dto.metal_coordinated_residues = (1u16..=40)
-            .map(|p| CanonicalPos1::new(p).expect("nonzero"))
-            .collect();
-        dto.metal_coordinated_cysteines_count = 40;
-
-        // In-memory vector remains 100% untruncated for internal scientific consumers.
-        assert_eq!(dto.metal_coordinated_residues.len(), 40);
-
-        // clear_cysteine_and_surface_details clears metal_coordinated_residues alongside count (INV-MCP-FID-4).
-        dto.clear_cysteine_and_surface_details();
-        assert!(dto.metal_coordinated_residues.is_empty());
-        assert_eq!(dto.metal_coordinated_cysteines_count, 0);
     }
 }

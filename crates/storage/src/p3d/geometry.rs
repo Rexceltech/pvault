@@ -192,10 +192,15 @@ pub fn evaluate_3d_geometry_report(
     )
 }
 
+struct MeasuredContactPairs {
+    dtos: Vec<ResidueContactMeasurementDto>,
+    atom_pairs: Vec<(usize, usize)>,
+}
+
 fn measure_requested_contact_pairs(
     input: &GeometryReportEvalInput<'_>,
     canon_gap_runs: &[PolymerGapRun],
-) -> anyhow::Result<Vec<ResidueContactMeasurementDto>> {
+) -> anyhow::Result<MeasuredContactPairs> {
     let seq_len = input.seq_residues.len();
     let state0 = &input.ensemble.state0;
     let mut resolved_indices = Vec::with_capacity(input.contact_pairs.len());
@@ -222,6 +227,7 @@ fn measure_requested_contact_pairs(
     }
 
     let mut pair_distances = Vec::with_capacity(resolved_indices.len());
+    let mut atom_pairs = Vec::with_capacity(resolved_indices.len());
     for (pair, r1_0, r2_0) in resolved_indices {
         let seg1 = state0.reconstruct_segment(input.seq_residues, r1_0..r1_0 + 1)?;
         let seg2 = state0.reconstruct_segment(input.seq_residues, r2_0..r2_0 + 1)?;
@@ -263,6 +269,8 @@ fn measure_requested_contact_pairs(
             r2: pair.r2,
             r1_aa,
             r2_aa,
+            r1_site: None,
+            r2_site: None,
             anchor_blocks_decoded: [
                 state0.anchor_block_index(r1_0),
                 state0.anchor_block_index(r2_0),
@@ -276,8 +284,51 @@ fn measure_requested_contact_pairs(
             partner_atom: None,
             disulfide_dse,
         });
+        atom_pairs.push((r1_0, r2_0));
     }
-    Ok(pair_distances)
+    Ok(MeasuredContactPairs {
+        dtos: pair_distances,
+        atom_pairs,
+    })
+}
+
+fn stamp_intrachain_pair_site_contexts(
+    input: &GeometryReportEvalInput<'_>,
+    measured: &mut MeasuredContactPairs,
+    full_atoms0: &[BackboneResidueAtoms],
+    canon_gap_runs: &[PolymerGapRun],
+    hotspots: &[pvault_3d::ResidueSpatialHotspot],
+) {
+    if measured.dtos.is_empty() {
+        return;
+    }
+    let quality_track = PerResidue3dQuality::from_quality_q(
+        input.is_experimental,
+        &input.ensemble.state0.quality_q,
+    );
+    let dssp = pvault_3d::compute_dssp_secondary_structure_with_gaps(
+        full_atoms0,
+        Some(input.seq_residues),
+        canon_gap_runs,
+    );
+    for (dto, &(r1_0, r2_0)) in measured.dtos.iter_mut().zip(measured.atom_pairs.iter()) {
+        if let (Some(h1), Some(&ss1)) = (hotspots.get(r1_0), dssp.states.get(r1_0)) {
+            dto.r1_site = Some(pvault_3d::format_residue_site_context(
+                h1.hse_up,
+                ss1,
+                quality_track,
+                r1_0,
+            ));
+        }
+        if let (Some(h2), Some(&ss2)) = (hotspots.get(r2_0), dssp.states.get(r2_0)) {
+            dto.r2_site = Some(pvault_3d::format_residue_site_context(
+                h2.hse_up,
+                ss2,
+                quality_track,
+                r2_0,
+            ));
+        }
+    }
 }
 
 /// Evaluates 3D residue pair distances, `3Di` state prefixes, conformational comparison, and
@@ -339,14 +390,17 @@ fn evaluate_variant_conformation_comparison(
     }))
 }
 
+struct SpatialAndCofactorSummary {
+    hotspots: Vec<pvault_3d::ResidueSpatialHotspot>,
+    spatial_summary: pvault_3d::SpatialConservationSummaryDto<Canonical>,
+    cofactor_contact_positions: Vec<CanonicalPos1>,
+}
+
 fn build_spatial_and_cofactor_summary(
     input: &GeometryReportEvalInput<'_>,
     full_atoms0: &[BackboneResidueAtoms],
     canon_gap_runs: &[PolymerGapRun],
-) -> (
-    pvault_3d::SpatialConservationSummaryDto<Canonical>,
-    Vec<CanonicalPos1>,
-) {
+) -> SpatialAndCofactorSummary {
     let seq_len = input.seq_residues.len();
     let coord_mode = if input.ref_segments.is_empty() {
         HseCoordinateMode::PolymerRebased {
@@ -399,7 +453,7 @@ fn build_spatial_and_cofactor_summary(
         input.is_experimental,
         &input.ensemble.state0.quality_q,
     );
-    let (_, spatial_summary) =
+    let (hotspots, spatial_summary) =
         pvault_3d::compute_spatial_conservation_hse_sap_in_with_centroid_cols::<Canonical>(
             &HseSapInput {
                 residues: Some(input.seq_residues),
@@ -432,7 +486,11 @@ fn build_spatial_and_cofactor_summary(
             CanonicalPos1::new(u16::try_from(pos).ok()?)
         })
         .collect();
-    (spatial_summary, cofactor_contact_positions)
+    SpatialAndCofactorSummary {
+        hotspots,
+        spatial_summary,
+        cofactor_contact_positions,
+    }
 }
 
 /// Evaluates 3D geometry in the homogeneous canonical 1-based coordinate frame rooted at
@@ -443,7 +501,7 @@ pub fn evaluate_3d_geometry_report_rebased(
 ) -> anyhow::Result<Geometry3dReportDto> {
     let seq_len = input.seq_residues.len();
     let canon_gap_runs = canonicalize_polymer_gap_runs(&input.ensemble.state0.gap_runs, seq_len);
-    let pair_distances = measure_requested_contact_pairs(&input, canon_gap_runs.as_ref())?;
+    let mut measured_pairs = measure_requested_contact_pairs(&input, canon_gap_runs.as_ref())?;
     let canonical_span = canonical_envelope_1based_with_segments(
         input.origin_0based,
         seq_len,
@@ -483,8 +541,14 @@ pub fn evaluate_3d_geometry_report_rebased(
 
     let full_atoms0 =
         full_atoms0_state.get_or_reconstruct(&input.ensemble.state0, input.seq_residues)?;
-    let (spatial_summary, cofactor_contact_positions) =
-        build_spatial_and_cofactor_summary(&input, full_atoms0, canon_gap_runs.as_ref());
+    let spatial = build_spatial_and_cofactor_summary(&input, full_atoms0, canon_gap_runs.as_ref());
+    stamp_intrachain_pair_site_contexts(
+        &input,
+        &mut measured_pairs,
+        full_atoms0,
+        canon_gap_runs.as_ref(),
+        &spatial.hotspots,
+    );
     let bound_cofactors = input
         .bound_cofactors
         .iter()
@@ -506,12 +570,12 @@ pub fn evaluate_3d_geometry_report_rebased(
         coordinate_frame: input.coordinate_frame,
         canonical_span,
         anchor_stride: ANCHOR_STRIDE,
-        pair_distances,
+        pair_distances: measured_pairs.dtos,
         state3di_prefix_32,
         conformation_comparison,
-        spatial_conservation: Some(spatial_summary),
+        spatial_conservation: Some(spatial.spatial_summary),
         bound_cofactors,
-        cofactor_contact_positions,
+        cofactor_contact_positions: spatial.cofactor_contact_positions,
         constellation_matched: None,
         constellation_matches: Vec::new(),
         constellation_alternatives: Vec::new(),

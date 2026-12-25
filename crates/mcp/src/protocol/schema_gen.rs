@@ -215,7 +215,7 @@ pub fn build_mcp_tools_payload() -> anyhow::Result<Value> {
         compile_tool_schema::<QueryParams>(
             "pvault_query",
             "Query Protein Vaults & Structures",
-            "Filter sequence vaults or 3D structures with FROM/WHERE/GROUP BY/ORDER BY/SELECT (biophysics, taxonomy, Pfam, motifs, 3D metrics); mints @h_xxxx handles on sequence vaults.",
+            "Filter sequence vaults or 3D structures with FROM/WHERE/GROUP BY/ORDER BY/SELECT (biophysics, taxonomy, Pfam, motifs, 3D metrics); mints @h_xxxx handles.",
         )?,
         compile_tool_schema::<SearchHomologsParams>(
             "pvault_search_homologs",

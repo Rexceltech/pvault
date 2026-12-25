@@ -41,6 +41,7 @@ pub(super) struct SelfInterchainContext<'a> {
     pub(super) p3d_chain_id: Option<P3dChainId>,
     pub(super) residues: &'a [Residue],
     pub(super) frame: &'a AnchoredTorsionFrame,
+    pub(super) is_experimental: bool,
     pub(super) origin_0based: u16,
     pub(super) ref_segments: &'a [RawRefSeqSegment],
     pub(super) ref_segment_target: RefSegmentTarget<'a>,
@@ -51,6 +52,7 @@ struct PreparedPartnerChain {
     residues: Vec<Residue>,
     atoms: Vec<BackboneResidueAtoms>,
     frame: AnchoredTorsionFrame,
+    is_experimental: bool,
     origin_0based: u16,
     canon_gap_runs: Vec<PolymerGapRun>,
     ref_segments: Vec<RawRefSeqSegment>,
@@ -283,11 +285,13 @@ fn build_prepared_partner_from_atoms(
         &loaded.ref_segments,
         RefSegmentTarget::PrimaryAccession,
     );
+    let is_experimental = loaded.source.is_experimental();
     PreparedPartnerChain {
         chain_label,
         residues: loaded.residues,
         atoms,
         frame: loaded.ensemble.state0,
+        is_experimental,
         origin_0based,
         canon_gap_runs,
         ref_segments: loaded.ref_segments,
@@ -647,6 +651,30 @@ fn measure_cross_chain_contact_pairs(
     partner: &PreparedPartnerChain,
     contact_pairs: &[ResidueContactQuery],
 ) -> anyhow::Result<Vec<ResidueContactMeasurementDto>> {
+    if contact_pairs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let self_hse_up = pvault_3d::compute_hse_up_counts(self_view.atoms);
+    let self_dssp = pvault_3d::compute_dssp_secondary_structure_with_gaps(
+        self_view.atoms,
+        Some(self_ctx.residues),
+        self_canon_gaps,
+    );
+    let self_quality = pvault_3d::PerResidue3dQuality::from_quality_q(
+        self_ctx.is_experimental,
+        &self_ctx.frame.quality_q,
+    );
+    let partner_hse_up = pvault_3d::compute_hse_up_counts(&partner.atoms);
+    let partner_dssp = pvault_3d::compute_dssp_secondary_structure_with_gaps(
+        &partner.atoms,
+        Some(&partner.residues),
+        &partner.canon_gap_runs,
+    );
+    let partner_quality = pvault_3d::PerResidue3dQuality::from_quality_q(
+        partner.is_experimental,
+        &partner.frame.quality_q,
+    );
+
     let partner_view = partner.as_heavy_view();
     let mut out = Vec::with_capacity(contact_pairs.len());
     for pair in contact_pairs {
@@ -679,11 +707,23 @@ fn measure_cross_chain_contact_pairs(
             })?;
         let cb_raw = dist_sq(self_view.atoms[r1_0].cb, partner.atoms[r2_0].cb).sqrt();
         let cb_rounded = (cb_raw * 1000.0).round() / 1000.0;
+        let r1_site = self_hse_up
+            .get(r1_0)
+            .zip(self_dssp.states.get(r1_0))
+            .map(|(&up, &ss)| pvault_3d::format_residue_site_context(up, ss, self_quality, r1_0));
+        let r2_site = partner_hse_up
+            .get(r2_0)
+            .zip(partner_dssp.states.get(r2_0))
+            .map(|(&up, &ss)| {
+                pvault_3d::format_residue_site_context(up, ss, partner_quality, r2_0)
+            });
         out.push(ResidueContactMeasurementDto {
             r1: pair.r1,
             r2: pair.r2,
             r1_aa: char::from(self_ctx.residues[r1_0].to_ascii_upper()),
             r2_aa: char::from(partner.residues[r2_0].to_ascii_upper()),
+            r1_site,
+            r2_site,
             anchor_blocks_decoded: [
                 self_ctx.frame.anchor_block_index(r1_0),
                 partner.frame.anchor_block_index(r2_0),
@@ -839,6 +879,7 @@ fn prepare_staged_partner(chain: &StagedChainEntry) -> anyhow::Result<PreparedPa
         residues,
         atoms,
         frame: resolved_3d.ensemble.state0.clone(),
+        is_experimental: chain.source.is_experimental(),
         origin_0based,
         canon_gap_runs,
         ref_segments: resolved_3d.ref_segments.clone(),
@@ -934,6 +975,7 @@ pub(super) fn attach_staged_interchain_geometry(
         p3d_chain_id: None,
         residues: active_residues,
         frame: &resolved_3d.ensemble.state0,
+        is_experimental: self_chain.source.is_experimental(),
         origin_0based,
         ref_segments: &resolved_3d.ref_segments,
         ref_segment_target: RefSegmentTarget::PrimaryAccession,

@@ -18,8 +18,29 @@ pub const MAX_LEAN_HTTP_TOOLS_LIST_BYTES: usize = 9_216;
 /// `INV-MCP-LEAN-OPINIONATED-SURFACE-1`, `INV-PVVEP-OPTIMIZE-4SURFACE-1`).
 pub const MAX_LEAN_STDIO_TOOLS_LIST_BYTES: usize = 9_728;
 
-/// Strips server-local filesystem arguments (`output_path`) from a compiled `tools/list` payload
-/// when serving over [`McpTransportKind::RemoteHttp`] (`INV-MCP-TRANSPORT-SCOPED-SCHEMA-2`).
+/// Transport-scoped remote HTTP parameter description overrides replacing server-local `.pdb/.cif`
+/// file-path wording with `@s_xxxx[#C]` / inline PDB/CIF wording (`INV-MCP-TRANSPORT-SCOPED-SCHEMA-2`).
+const REMOTE_HTTP_PARAM_DESC_OVERRIDES: &[(&str, &str, &str)] = &[
+    (
+        "pvault_search_homologs",
+        "query",
+        "AA seq, 3Di acc/seq, inline PDB/CIF, or @s_xxxx[#C].",
+    ),
+    (
+        "pvault_evaluate_construct",
+        "parent",
+        "Parent (acc/FASTA/AA/inline PDB/CIF/@s_xxxx[#C]).",
+    ),
+    (
+        "pvault_optimize_construct",
+        "target",
+        "Acc, seq/FASTA, inline PDB/CIF, @s_<hex>[#<C>], or cluster.",
+    ),
+];
+
+/// Strips server-local filesystem arguments (`output_path`) and projects transport-scoped
+/// structure-input descriptions from a compiled `tools/list` payload when serving over
+/// [`McpTransportKind::RemoteHttp`] (`INV-MCP-TRANSPORT-SCOPED-SCHEMA-2`).
 pub fn project_tools_payload_for_transport(
     mut payload: Value,
     transport: McpTransportKind,
@@ -29,9 +50,23 @@ pub fn project_tools_payload_for_transport(
     }
     if let Some(tools) = payload.get_mut("tools").and_then(Value::as_array_mut) {
         for tool in tools {
+            let tool_name = tool.get("name").and_then(Value::as_str).map(str::to_owned);
             if let Some(schema) = tool.get_mut("inputSchema").and_then(Value::as_object_mut) {
                 if let Some(props) = schema.get_mut("properties").and_then(Value::as_object_mut) {
                     props.remove("output_path");
+                    if let Some(ref name) = tool_name {
+                        for &(t_name, p_name, http_desc) in REMOTE_HTTP_PARAM_DESC_OVERRIDES {
+                            if name == t_name
+                                && let Some(prop_obj) =
+                                    props.get_mut(p_name).and_then(Value::as_object_mut)
+                            {
+                                prop_obj.insert(
+                                    "description".to_owned(),
+                                    Value::String(http_desc.to_owned()),
+                                );
+                            }
+                        }
+                    }
                 }
                 if let Some(req) = schema.get_mut("required").and_then(Value::as_array_mut) {
                     req.retain(|v| v.as_str() != Some("output_path"));

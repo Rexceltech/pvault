@@ -68,8 +68,9 @@ pub(crate) use discovery::{
     federated_search_prosite,
 };
 pub use dto::{
-    BufferZoneVerdict, CleavageMatureProfileDto, ClusterInspectionDto, ConformationComparisonDto,
-    ConformationFilter, ConservedColumnDto, ConstructCompartmentIntent,
+    BufferZoneVerdict, CleavageMatureProfileDto, ClusterColumn3dContext,
+    ClusterColumnConservationRow, ClusterInspectionDto, ClusterInspectionWithColumns,
+    ConformationComparisonDto, ConformationFilter, ConservedColumnDto, ConstructCompartmentIntent,
     ConstructDiagnosticCategory, ExactFallbackDomainOmission, FederatedDedupMode, Geometry3dQuery,
     Geometry3dReportDto, GeometryCoordinateFrame, HomologClusterHitDto, HomologSearchDto,
     HomologSortOrder, HostNDegronOutcomeDto, InterDomainLinkerAuditDto, IsoelectricBufferAuditDto,
@@ -88,8 +89,9 @@ pub use filter::{
     ClusterPageMaterializeOpts, QueryClustersReportDto, QueryStatementExecOptions,
     QueryStatementOutcome, QueryStructureChainDto, QueryStructuresReportDto, QueryVaultsReportDto,
     StructureChainHydration, execute_structures_query_statement,
-    execute_vault_group_query_statement, materialize_structure_chain_dto_with_hydration,
-    round_resolution_angstroms_2dp, select_sorted_p3d_chain_ids,
+    execute_structures_query_statement_with_bitmap, execute_vault_group_query_statement,
+    materialize_structure_chain_dto_with_hydration, round_resolution_angstroms_2dp,
+    select_sorted_p3d_chain_ids,
 };
 pub use pvault_3d::{
     HseSapInput, compute_spatial_conservation_hse_and_sap,

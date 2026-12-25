@@ -401,3 +401,55 @@ pub fn mask_low_plddt_backbone_atoms<'a>(
     }
     Cow::Owned(masked)
 }
+
+/// Canonical Q3 secondary-structure character (`'H'` helix, `'E'` sheet, `'C'` coil/turn).
+#[inline]
+#[must_use]
+pub const fn dssp_q3_char(state: pvault_core::types::SecondaryStructure) -> char {
+    match state {
+        pvault_core::types::SecondaryStructure::Helix => 'H',
+        pvault_core::types::SecondaryStructure::Sheet => 'E',
+        pvault_core::types::SecondaryStructure::Turn
+        | pvault_core::types::SecondaryStructure::Loop => 'C',
+    }
+}
+
+/// Formats compact, deterministic per-residue 3D structural context (`"core,E,pLDDT=96"`,
+/// `"surf,H,B=18.5"`, `"bnd,C"`) from exact already-computed `HSE-up`, Kabsch–Sander DSSP Q3,
+/// and modality-pure [`PerResidue3dQuality`] (`INV-W2A-SCI-EXACTNESS-5`).
+#[must_use]
+pub fn format_residue_site_context(
+    hse_up: u8,
+    dssp: pvault_core::types::SecondaryStructure,
+    quality: PerResidue3dQuality<'_>,
+    atom_idx: usize,
+) -> String {
+    use core::fmt::Write as _;
+    use pvault_core::epistasis::ResidueBurialClass;
+
+    let burial = match ResidueBurialClass::from_hse_up(u16::from(hse_up)) {
+        ResidueBurialClass::Surface => "surf",
+        ResidueBurialClass::Boundary => "bnd",
+        ResidueBurialClass::Core => "core",
+    };
+    let ss = dssp_q3_char(dssp);
+    let mut out = String::with_capacity(20);
+    let _ = write!(out, "{burial},{ss}");
+    match quality {
+        PerResidue3dQuality::Unannotated => {}
+        PerResidue3dQuality::PredictedPlddt(_) => {
+            if let Some(plddt) = quality.decoded_predicted_plddt_at(atom_idx) {
+                let _ = write!(out, ",pLDDT={plddt}");
+            }
+        }
+        PerResidue3dQuality::ExperimentalHalfBFactor(qs) => {
+            if let Some(&q) = qs.get(atom_idx)
+                && q > 0
+            {
+                let b_factor = f32::from(q) * 0.5;
+                let _ = write!(out, ",B={b_factor:.1}");
+            }
+        }
+    }
+    out
+}
