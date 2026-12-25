@@ -553,12 +553,13 @@ fn emit_present_sp_diagnostic(
                     .and_then(|cp| cp.canonical_leader)
                     .is_none()
             {
-                // A8 #3 (`INV-W9B-1`): native non-canonical SP cross-host translocation
-                // compatibility is unmodeled — surface `HOST_COMPATIBILITY_SKIPPED` (`partial`)
-                // instead of silent `no_modeled_flags` (e.g., human EPO `P01588` in `e_coli`).
+                // A8 #3 (`INV-W9B-1`, `INV-W2B-SKIP-BIJECTION-3`): native non-canonical SP
+                // cross-host translocation compatibility is unmodeled — surface dedicated
+                // `NATIVE_LEADER_HOST_UNMODELED` (`partial`) distinct from omitted-host
+                // `HOST_COMPATIBILITY_SKIPPED` (`not_evaluated`).
                 out.emit_skipped_chain(
                     chain.chain_id,
-                    AuditSkippedCode::HostCompatibilitySkipped,
+                    AuditSkippedCode::NativeLeaderHostUnmodeled,
                     format!(
                         "Native non-canonical signal peptide (aa {sp_start}..={sp_end_u16}) compatibility with explicit expression host {} is unmodeled (host leader checks validate canonical recombinant leaders only: pelB, OmpA, IgK, CD33, IL-2, HSA, gp67, melittin, yeast MFα prepro).",
                         host.display_label(),
@@ -624,20 +625,21 @@ impl UnscoredNtermLeaderKind {
 pub(crate) fn format_pvtopo_non_sec_spi_message(
     sig: pvault_core::biophysics::pvtopo::PvTopoSortingSignal,
 ) -> String {
+    use pvault_core::biophysics::PVTOPO05_DISPLAY_LABEL;
     use pvault_core::biophysics::pvtopo::TopoSortingKind;
     let end1 = sig.cleavage_end0.max(1);
     match sig.kind {
         TopoSortingKind::SecSpii => format!(
-            "PVTOPO04 predicted a bacterial Sec/SPII lipoprotein signal peptide (1..={end1}, {end1} aa); Sec/SPI SPase I cleavage was not applied, so reported mature_mw_da and mature_len reflect the uncleaved precursor."
+            "{PVTOPO05_DISPLAY_LABEL} predicted a bacterial Sec/SPII lipoprotein signal peptide (1..={end1}, {end1} aa); Sec/SPI SPase I cleavage was not applied, so reported mature_mw_da and mature_len reflect the uncleaved precursor."
         ),
         TopoSortingKind::Tat => format!(
-            "PVTOPO04 predicted a bacterial Tat twin-arginine signal peptide (1..={end1}, {end1} aa); Sec/SPI SPase I cleavage was not applied, so reported mature_mw_da and mature_len reflect the uncleaved precursor."
+            "{PVTOPO05_DISPLAY_LABEL} predicted a bacterial Tat twin-arginine signal peptide (1..={end1}, {end1} aa); Sec/SPI SPase I cleavage was not applied, so reported mature_mw_da and mature_len reflect the uncleaved precursor."
         ),
         TopoSortingKind::Mtp => format!(
-            "PVTOPO04 predicted a mitochondrial transit peptide (mTP, 1..={end1}, {end1} aa); Sec/SPI SPase I cleavage was not applied, so reported mature_mw_da and mature_len reflect the uncleaved precursor."
+            "{PVTOPO05_DISPLAY_LABEL} predicted a mitochondrial transit peptide (mTP, 1..={end1}, {end1} aa); Sec/SPI SPase I cleavage was not applied, so reported mature_mw_da and mature_len reflect the uncleaved precursor."
         ),
         TopoSortingKind::Ctp => format!(
-            "PVTOPO04 predicted a chloroplast/plastid transit peptide (cTP, 1..={end1}, {end1} aa); Sec/SPI SPase I cleavage was not applied, so reported mature_mw_da and mature_len reflect the uncleaved precursor."
+            "{PVTOPO05_DISPLAY_LABEL} predicted a chloroplast/plastid transit peptide (cTP, 1..={end1}, {end1} aa); Sec/SPI SPase I cleavage was not applied, so reported mature_mw_da and mature_len reflect the uncleaved precursor."
         ),
         TopoSortingKind::SecSpi => String::new(),
     }
@@ -711,11 +713,11 @@ fn emit_pvtopo_cytosolic_organelle_transit_conflict(
     let (leader_label, detail) = match signal.kind {
         TopoSortingKind::Ctp => (
             "chloroplast/plastid transit peptide (cTP)",
-            "PVTOPO04 calibrated cTP N-terminal posterior",
+            "PVTOPO05 calibrated cTP N-terminal posterior",
         ),
         _ => (
             "mitochondrial transit peptide (mTP)",
-            "PVTOPO04 calibrated mTP N-terminal posterior",
+            "PVTOPO05 calibrated mTP N-terminal posterior",
         ),
     };
     let p_clamped = posterior.clamp(0.0, 1.0);
@@ -723,7 +725,7 @@ fn emit_pvtopo_cytosolic_organelle_transit_conflict(
     let cal_ev = pvault_core::biophysics::CalibratedDiagnosticEvidence {
         posterior_probability: Some(p_clamped),
         evidence_terms: vec![pvault_core::biophysics::DiagnosticEvidenceTermDto {
-            source: "pvtopo04_crf".to_owned(),
+            source: pvault_core::biophysics::PVTOPO05_EVIDENCE_SOURCE.to_owned(),
             delta_log_odds: (p_eps / (1.0_f32 - p_eps)).ln(),
             detail: detail.to_owned(),
         }],
@@ -734,7 +736,8 @@ fn emit_pvtopo_cytosolic_organelle_transit_conflict(
             sp_span,
             AuditConflictCode::OrganelleTransitPeptideInCytosolic,
             format!(
-                "PVTOPO04 predicted an uncleaved amphipathic {leader_label} (1..={end1}, {end1} aa) retained under Cytosolic expression intent (organelle MPP/SPP processing is absent in cytosol), shifting mature MW/pI and impairing folding or solubility."
+                "{} predicted an uncleaved amphipathic {leader_label} (1..={end1}, {end1} aa) retained under Cytosolic expression intent (organelle MPP/SPP processing is absent in cytosol), shifting mature MW/pI and impairing folding or solubility.",
+                pvault_core::biophysics::PVTOPO05_DISPLAY_LABEL,
             ),
         )
         .with_opt_typed_action(strip_action)
@@ -759,11 +762,11 @@ fn emit_pvtopo_cytosolic_bacterial_leader_conflict(
     let (leader_label, detail) = match signal.kind {
         TopoSortingKind::SecSpii => (
             "bacterial Sec/SPII lipoprotein export leader",
-            "PVTOPO04 calibrated Sec/SPII N-terminal posterior",
+            "PVTOPO05 calibrated Sec/SPII N-terminal posterior",
         ),
         _ => (
             "bacterial Tat twin-arginine export leader",
-            "PVTOPO04 calibrated Tat N-terminal posterior",
+            "PVTOPO05 calibrated Tat N-terminal posterior",
         ),
     };
     let p_clamped = posterior.clamp(0.0, 1.0);
@@ -771,7 +774,7 @@ fn emit_pvtopo_cytosolic_bacterial_leader_conflict(
     let cal_ev = pvault_core::biophysics::CalibratedDiagnosticEvidence {
         posterior_probability: Some(p_clamped),
         evidence_terms: vec![pvault_core::biophysics::DiagnosticEvidenceTermDto {
-            source: "pvtopo04_crf".to_owned(),
+            source: pvault_core::biophysics::PVTOPO05_EVIDENCE_SOURCE.to_owned(),
             delta_log_odds: (p_eps / (1.0_f32 - p_eps)).ln(),
             detail: detail.to_owned(),
         }],
@@ -782,7 +785,8 @@ fn emit_pvtopo_cytosolic_bacterial_leader_conflict(
             sp_span,
             AuditConflictCode::SignalPeptideInCytosolic,
             format!(
-                "PVTOPO04 predicted a {leader_label} (1..={end1}, {end1} aa) retained under Cytosolic intent; uncleaved hydrophobic/export leader drives misfolding or periplasmic mis-targeting."
+                "{} predicted a {leader_label} (1..={end1}, {end1} aa) retained under Cytosolic intent; uncleaved hydrophobic/export leader drives misfolding or periplasmic mis-targeting.",
+                pvault_core::biophysics::PVTOPO05_DISPLAY_LABEL,
             ),
         )
         .with_opt_typed_action(strip_action)
@@ -975,7 +979,7 @@ fn emit_sp_organelle_transit_observation(
         );
     }
     let predictor_label = match sp_source {
-        pvault_core::biophysics::NtermEvidenceSource::Pvtopo04 => "PVTOPO04 Sec/SPI prediction",
+        pvault_core::biophysics::NtermEvidenceSource::Pvtopo05 => "PVTOPO05 Sec/SPI prediction",
         pvault_core::biophysics::NtermEvidenceSource::SignalpHmm => {
             "1D Sec/SPI signal-peptide HMM hit"
         }
@@ -1057,7 +1061,7 @@ pub(crate) fn append_signal_peptide_diagnostics(
     ) {
         pvault_core::biophysics::NtermEvidenceSource::SignalpHmm
     } else {
-        pvault_core::biophysics::NtermEvidenceSource::Pvtopo04
+        pvault_core::biophysics::NtermEvidenceSource::Pvtopo05
     };
     let sp_source = nterm_evidence.map_or(default_sp_source, |ev| ev.source);
     match ctx.term_arch.signal_peptide {
@@ -1199,8 +1203,8 @@ pub(super) fn build_no_tm_in_membrane_intent_conflict_for_source(
     source: pvault_core::biophysics::NtermEvidenceSource,
 ) -> Option<AuditConflictDto> {
     let method_tag = match source {
-        pvault_core::biophysics::NtermEvidenceSource::Pvtopo04 => {
-            pvault_core::biophysics::PVTOPO04_DISPLAY_LABEL
+        pvault_core::biophysics::NtermEvidenceSource::Pvtopo05 => {
+            pvault_core::biophysics::PVTOPO05_DISPLAY_LABEL
         }
         pvault_core::biophysics::NtermEvidenceSource::SignalpHmm => "Hessa ΔG_app",
     };
@@ -1246,8 +1250,8 @@ fn emit_tm_conflict_withheld_skipped(
     // Cytosolic/Secreted intent — emit an explicit `TOPOLOGY_CHECK_SKIPPED` witness so
     // `no_modeled_flags` cannot misreport a withheld TM conflict as green.
     let method_label = match topo_source {
-        pvault_core::biophysics::NtermEvidenceSource::Pvtopo04 => {
-            pvault_core::biophysics::PVTOPO04_DISPLAY_LABEL
+        pvault_core::biophysics::NtermEvidenceSource::Pvtopo05 => {
+            pvault_core::biophysics::PVTOPO05_DISPLAY_LABEL
         }
         pvault_core::biophysics::NtermEvidenceSource::SignalpHmm => "legacy 1D Hessa + 3D Bayes",
     };
@@ -1270,8 +1274,8 @@ fn cytosolic_tm_method_clause(
     strongest_tm_helix: Option<&pvault_core::biophysics::TmHelixPosterior>,
 ) -> &'static str {
     match topo_source {
-        pvault_core::biophysics::NtermEvidenceSource::Pvtopo04 => {
-            pvault_core::biophysics::PVTOPO04_DISPLAY_LABEL
+        pvault_core::biophysics::NtermEvidenceSource::Pvtopo05 => {
+            pvault_core::biophysics::PVTOPO05_DISPLAY_LABEL
         }
         pvault_core::biophysics::NtermEvidenceSource::SignalpHmm => {
             let has_3d_slab = strongest_tm_helix.is_some_and(|h| {
@@ -1494,6 +1498,51 @@ pub(super) fn append_low_complexity_homopolymer_diagnostic(
             msg,
         ));
     }
+}
+
+/// Emits factual [`AuditObservationCode::LocalizationMotifDiscordance`] whenever a chain carries a
+/// canonical C-terminal `ExPASy` `PS00014` (`@kdel`) ER-luminal retrieval signal AND `PVTOPO05 LOC10`
+/// ranks `extracellular` as its top predicted compartment (`INV-W2B-LOC10-FACTUAL-4`).
+///
+/// Raw calibrated `PVTOPO05 LOC10` probabilities on `chain.subcellular_localization` are never
+/// modified.
+pub(super) fn append_localization_motif_discordance_diagnostic(
+    chain: &ChainViabilityDto,
+    c_term_kdel: Option<super::CTermKdelMotif>,
+    out: &mut DiagnosticSink,
+) {
+    use crate::dto::SubcellularCompartmentDto;
+
+    let Some(kdel) = c_term_kdel else {
+        return;
+    };
+    let Some(loc) = chain.subcellular_localization.as_ref() else {
+        return;
+    };
+    let Some(top) = loc.top_compartments.first() else {
+        return;
+    };
+    if top.compartment != SubcellularCompartmentDto::Extracellular {
+        return;
+    }
+    let p_ext = top.probability;
+    let p_er = loc
+        .compartments
+        .iter()
+        .chain(loc.top_compartments.iter())
+        .find(|s| s.compartment == SubcellularCompartmentDto::Er)
+        .map_or(0.0_f32, |s| s.probability);
+    let motif_str: String = kdel.tetrapeptide.iter().collect();
+    out.emit_observation(AuditObservationDto::for_chain_span(
+        chain.chain_id,
+        Some(kdel.span),
+        AuditObservationCode::LocalizationMotifDiscordance,
+        format!(
+            "Canonical C-terminal ER retrieval motif @kdel (PROSITE PS00014: {motif_str} at aa {}..={}) contradicts PVTOPO05 LOC10 top prediction extracellular (p={p_ext:.3} vs. er p={p_er:.3}); ER-luminal soluble proteins share Sec/SPI signal peptides with secreted proteins and rely on C-terminal KDEL-receptor retrieval (raw LOC10 probabilities preserved unmodified).",
+            kdel.span.start_1based(),
+            kdel.span.end_1based(),
+        ),
+    ));
 }
 
 /// Emits `HOST_COMPATIBILITY_SKIPPED` strictly when `host` was omitted (`None`), guaranteeing

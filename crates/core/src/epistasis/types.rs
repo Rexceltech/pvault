@@ -973,6 +973,31 @@ pub struct DmsSingleMutantEntry {
     pub redox_cys_warning: bool,
 }
 
+/// Compact per-site deleterious/intolerant summary emitted inline on [`WindowedDmsReport`]
+/// (`INV-W2B-DMS-SINGLEPASS-6`), surfacing the most mutationally intolerant sites (`mean_delta_e < 0`)
+/// alongside stabilizing `top_single_mutants` in a single call.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct DmsDeleteriousSiteSummary {
+    /// 1-based construct residue coordinate (`Some` in `Construct` frame).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub construct_pos: Option<ConstructPos1>,
+    /// 1-based cluster centroid column (`Some` when aligned to centroid).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub centroid_col: Option<CentroidCol1>,
+    pub wt_aa: char,
+    /// Mean finite `composite_score` across evaluated substitutions at this site (`< 0.0`).
+    pub mean_delta_e: f32,
+    /// Most deleterious substitution at this site (e.g., `"G12P"`).
+    pub worst_mutation: String,
+    /// Minimum finite `composite_score` at this site.
+    pub worst_delta_e: f32,
+    /// Number of evaluated substitutions at this site with `composite_score < 0.0`.
+    pub deleterious_count: u8,
+    /// Total evaluated finite substitutions at this site (`1..=19`).
+    pub evaluated_count: u8,
+}
+
 /// Windowed in-silico saturation mutagenesis report (`RM-43`, `INV-DMS-FRAME-PARITY-1`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -994,6 +1019,11 @@ pub struct WindowedDmsReport {
     /// `top_single_mutants` while preserving original pre-cap `1..=N` global ranks
     /// (`INV-W1-DMS-GLOBAL-RANK-4`, `INV-W2-DMS-CAP-META-5`).
     pub max_entries_per_site: u8,
+    /// Concise rank-gap note emitted strictly when `max_entries_per_site` capping skips a
+    /// higher-ranked substitution at an already-saturated site, producing non-contiguous `rank`
+    /// numbers in `top_single_mutants`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rank_note: Option<String>,
     pub mutable_columns_count: u16,
     pub locked_columns_count: u16,
     /// Sorted ascending `1-based` locked positions in `coordinate_frame` (`locked_positions.len() == locked_columns_count`).
@@ -1005,6 +1035,10 @@ pub struct WindowedDmsReport {
     /// Stabilizing single-point substitutions (`composite_score > 0.0`, capped at `<= 3` per site,
     /// sorted descending by `composite_score`; empty when no substitution in the window is stabilizing).
     pub top_single_mutants: Vec<DmsSingleMutantEntry>,
+    /// Compact preview (`<= 8`) of the most mutationally intolerant sites (`mean_delta_e < 0.0`)
+    /// in the scanned window, sorted ascending by `mean_delta_e` (`INV-W2B-DMS-SINGLEPASS-6`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub most_deleterious_sites: Vec<DmsDeleteriousSiteSummary>,
     /// Full evaluated finite single-mutant spectrum (including neutral & deleterious `<= 0.0`
     /// mutations, sorted descending by `composite_score`, `len == evaluated_single_mutants <= 1,280`)
     /// retained in-memory for lossless `pvault://audit/{handle}/dms` MCP drill-down without bloating

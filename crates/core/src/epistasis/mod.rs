@@ -269,9 +269,10 @@ pub use self::batch_frame::{
 };
 pub use self::contacts_csr::*;
 pub use self::dms_scan::{
-    FinalizedDmsSpectrum, MAX_DMS_SINGLES_PER_SITE, MAX_DMS_SINGLES_PER_SITE_U8,
-    effective_dms_top_k, finalize_dms_redox_cys_note, finalize_dms_single_mutant_spectrum,
-    sort_truncate_and_rank_dms_singles, validate_dms_window_span,
+    FinalizedDmsSpectrum, MAX_DMS_DELETERIOUS_SITES, MAX_DMS_SINGLES_PER_SITE,
+    MAX_DMS_SINGLES_PER_SITE_U8, effective_dms_top_k, finalize_dms_redox_cys_note,
+    finalize_dms_single_mutant_spectrum, sort_truncate_and_rank_dms_singles,
+    validate_dms_window_span,
 };
 pub use self::evaluator::*;
 pub use self::gemme::*;

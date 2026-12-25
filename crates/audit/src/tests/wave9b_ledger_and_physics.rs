@@ -142,9 +142,14 @@ fn wave9b_a8_native_sp_ecoli_and_partial_3d_ledger_coherence() {
     );
     assert!(
         rep_epo.skipped.iter().any(|s| {
-            s.code == AuditSkippedCode::HostCompatibilitySkipped && s.chain_id == Some(1)
+            s.code == AuditSkippedCode::NativeLeaderHostUnmodeled && s.chain_id == Some(1)
         }),
-        "A8 #3: explicit host + native non-canonical SP must emit chain-scoped HOST_COMPATIBILITY_SKIPPED: {:?}",
+        "A8 #3: explicit host + native non-canonical SP must emit chain-scoped NATIVE_LEADER_HOST_UNMODELED: {:?}",
+        rep_epo.skipped
+    );
+    assert!(
+        !rep_epo.has_skipped_code(AuditSkippedCode::HostCompatibilitySkipped),
+        "A8 #3: explicit host must NOT emit omitted-host HOST_COMPATIBILITY_SKIPPED: {:?}",
         rep_epo.skipped
     );
 

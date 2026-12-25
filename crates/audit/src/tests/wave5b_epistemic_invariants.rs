@@ -30,8 +30,8 @@ fn wave5b_code_enums_are_one_byte_pairwise_disjoint_and_total() {
     assert_eq!(core::mem::size_of::<Option<Structure3dCoverageTier>>(), 1);
 
     assert_eq!(AuditConflictCode::ALL.len(), 29);
-    assert_eq!(AuditObservationCode::ALL.len(), 44);
-    assert_eq!(AuditSkippedCode::ALL.len(), 20);
+    assert_eq!(AuditObservationCode::ALL.len(), 45);
+    assert_eq!(AuditSkippedCode::ALL.len(), 21);
     assert_eq!(core::mem::size_of::<crate::dto::CofactorEvidenceTier>(), 1);
     assert_eq!(
         core::mem::size_of::<Option<crate::dto::CofactorEvidenceTier>>(),
@@ -60,7 +60,7 @@ fn wave5b_code_enums_are_one_byte_pairwise_disjoint_and_total() {
             code.as_str()
         );
     }
-    assert_eq!(seen.len(), 93);
+    assert_eq!(seen.len(), 95);
 }
 
 #[test]

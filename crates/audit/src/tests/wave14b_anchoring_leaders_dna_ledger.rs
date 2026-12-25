@@ -972,9 +972,10 @@ fn wave14b_req4_chimeric_structure_partial_ompa_membrane_and_liability_motifs_ob
     );
     assert_eq!(liab_chain.liability_motifs.len(), 2);
 
-    // 4. `AuditObservationCode::ALL` cardinality locked at 44 (Wave 2 retired
-    //    `ODD_CYSTEINE_COUNT_SECRETED` and `SEQUENCE_LIABILITY_MOTIF_DETECTED`).
-    assert_eq!(AuditObservationCode::ALL.len(), 44);
+    // 4. `AuditObservationCode::ALL` cardinality locked at 45 (Wave 2 retired
+    //    `ODD_CYSTEINE_COUNT_SECRETED` and `SEQUENCE_LIABILITY_MOTIF_DETECTED`; W2-B added
+    //    `LOCALIZATION_MOTIF_DISCORDANCE`).
+    assert_eq!(AuditObservationCode::ALL.len(), 45);
     assert_eq!(
         crate::audit_ledger::observation_ledger_modality(
             AuditObservationCode::InternalWhitespaceStripped

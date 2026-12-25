@@ -144,6 +144,7 @@ fn wave8_a1_a6_a10_b3_surface_diagnostics_wording_truncation_and_coverage() {
         effective_vep_len: 129,
         vep_model_label: None,
         nmr_afdb_idp_summary: None,
+        c_term_kdel_motif: None,
         excised_active_sites: &[],
     })
     .into_emissions();

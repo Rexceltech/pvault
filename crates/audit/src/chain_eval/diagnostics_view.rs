@@ -806,7 +806,7 @@ fn build_chain_evaluated_summary(
         covalent_charge_input,
         membrane_zero_tm_policy,
         topology_predictor_source: if parts.input.spine.pvtopo.is_some() {
-            pvault_core::biophysics::NtermEvidenceSource::Pvtopo04
+            pvault_core::biophysics::NtermEvidenceSource::Pvtopo05
         } else {
             pvault_core::biophysics::NtermEvidenceSource::SignalpHmm
         },
@@ -1180,6 +1180,8 @@ fn emit_slice_for_parts(
         pvault_query::service::VepRuntimeStatus::DisabledByFlag { .. }
         | pvault_query::service::VepRuntimeStatus::Missing { .. } => None,
     };
+    let c_term_kdel_motif =
+        crate::diagnostics::CTermKdelMotif::detect_expressed(&parts.input.expressed_chain.residues);
     emit_slice_diagnostics(&AuditedSlice {
         chain: spec.chain,
         vault_depth: parts.input.vault_depth,
@@ -1217,5 +1219,6 @@ fn emit_slice_for_parts(
         effective_vep_len,
         vep_model_label,
         nmr_afdb_idp_summary: parts.stage3.structural_model.evidence.nmr_afdb_idp_summary,
+        c_term_kdel_motif,
     })
 }

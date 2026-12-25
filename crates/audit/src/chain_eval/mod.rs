@@ -2108,7 +2108,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             lipobox_guard,
         );
         let topology_predictor_source = if input.spine.pvtopo.is_some() {
-            pvault_core::biophysics::NtermEvidenceSource::Pvtopo04
+            pvault_core::biophysics::NtermEvidenceSource::Pvtopo05
         } else {
             pvault_core::biophysics::NtermEvidenceSource::SignalpHmm
         };
@@ -5340,6 +5340,7 @@ fn empty_unaligned_dms_report(
         evaluated_single_mutants: 0,
         beneficial_single_count: Some(0),
         max_entries_per_site: pvault_core::epistasis::MAX_DMS_SINGLES_PER_SITE_U8,
+        rank_note: None,
         mutable_columns_count: 0,
         locked_columns_count: 0,
         locked_positions: Vec::new(),
@@ -5348,6 +5349,7 @@ fn empty_unaligned_dms_report(
         fitness_source,
         score_unit: Some(BatchLeaderboardMeta::SCORE_UNIT_CALIBRATED_NATS.to_owned()),
         top_single_mutants: Vec::new(),
+        most_deleterious_sites: Vec::new(),
         all_single_mutants: Vec::new(),
         oxidizing_redox_cys_note: None,
     }
@@ -5367,6 +5369,26 @@ fn rebase_dms_single_mutant_list(
                 .or_else(|| m.centroid_col.map(pvault_core::types::CentroidCol1::get))
                 .unwrap_or_else(|| local_pos.get());
             m.mutation_code = format!("{}{disp}{}", m.wt_aa, m.mut_aa);
+        }
+    }
+}
+
+fn rebase_dms_deleterious_site_list(
+    entries: &mut [pvault_core::epistasis::DmsDeleteriousSiteSummary],
+    cargo_shift: u16,
+) {
+    for site in entries {
+        if let Some(local_pos) = site.construct_pos {
+            let exp_pos =
+                pvault_core::types::ConstructPos1::new(local_pos.get().saturating_add(cargo_shift));
+            site.construct_pos = exp_pos;
+            let disp = exp_pos
+                .map(pvault_core::types::ConstructPos1::get)
+                .or_else(|| site.centroid_col.map(pvault_core::types::CentroidCol1::get))
+                .unwrap_or_else(|| local_pos.get());
+            if let Some(mut_aa) = site.worst_mutation.chars().last() {
+                site.worst_mutation = format!("{}{disp}{mut_aa}", site.wt_aa);
+            }
         }
     }
 }
@@ -5408,6 +5430,7 @@ fn rebase_dms_report_to_expressed_frame(
     dms.unaligned_positions = unaligned;
     if cargo_shift > 0 {
         rebase_dms_single_mutant_list(&mut dms.top_single_mutants, cargo_shift);
+        rebase_dms_deleterious_site_list(&mut dms.most_deleterious_sites, cargo_shift);
         rebase_dms_single_mutant_list(&mut dms.all_single_mutants, cargo_shift);
     }
     dms

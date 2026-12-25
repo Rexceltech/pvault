@@ -360,7 +360,8 @@ pub(crate) const fn observation_ledger_modality(code: AuditObservationCode) -> A
             M::CleavageAndProteases
         }
 
-        O::LongUnmodeledOrDisordered3d
+        O::LocalizationMotifDiscordance
+        | O::LongUnmodeledOrDisordered3d
         | O::LowComplexityHomopolymer
         | O::OrphanUnverifiedNovelFold
         | O::OuterMembraneBetaBarrelDetected
@@ -402,7 +403,9 @@ pub(crate) const fn skipped_ledger_modality(code: AuditSkippedCode) -> AuditChec
     use AuditSkippedCode as S;
     match code {
         S::DnaOptimizationSkipped => M::InputAndTranslation,
-        S::HostCompatibilitySkipped | S::NonSecSpiLeaderSkipped => M::LeaderAndHost,
+        S::HostCompatibilitySkipped | S::NativeLeaderHostUnmodeled | S::NonSecSpiLeaderSkipped => {
+            M::LeaderAndHost
+        }
         S::CleavageCheckSkipped => M::CleavageAndProteases,
         S::TopologyCheckSkipped | S::TopoDisabledByFlagSkipped | S::PdbNoveltySkipped => {
             M::TopologyAndFold

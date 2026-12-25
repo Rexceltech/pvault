@@ -3358,7 +3358,7 @@ fn test_wave7_blocked_protease_target_core_and_ubq_cterm_gg() {
 mod bayesian_calibration_scope_property_tests {
     use super::super::bayesian::{
         BayesianDecisionTier, CalibratedPosterior, DecisionCostProfile, HeuristicDecisionVerdict,
-        LoopEvidenceInput, PVTOPO04_EVIDENCE_SOURCE, TailAnchoredPrior, Tm3dSlabEvidence,
+        LoopEvidenceInput, PVTOPO05_EVIDENCE_SOURCE, TailAnchoredPrior, Tm3dSlabEvidence,
         TmHelixDomainContext, TmHelixEvidenceInput, TmHelixPosterior, TmInsertionContext,
         TmTopologyFusionInput, fuse_single_tm_helix_posterior, fuse_tm_helix_and_loop_sidedness,
         project_tm_helix_diagnostic_evidence,
@@ -3501,7 +3501,7 @@ mod bayesian_calibration_scope_property_tests {
         }
 
         #[test]
-        fn proptest_pvtopo04_tm_posterior_calibration_and_fail_closed_3d_slab(
+        fn proptest_pvtopo05_tm_posterior_calibration_and_fail_closed_3d_slab(
             p_crf in 0.0_f32..=1.0_f32,
             slab_idx in 0u8..4,
         ) {
@@ -3511,14 +3511,14 @@ mod bayesian_calibration_scope_property_tests {
                 2 => Tm3dSlabEvidence::CorroboratedByAfdbBundleSlab,
                 _ => Tm3dSlabEvidence::DisprovedSolubleNonSlab,
             };
-            let post = TmHelixPosterior::from_pvtopo04(
+            let post = TmHelixPosterior::from_pvtopo05(
                 p_crf,
                 slab,
                 DecisionCostProfile::HighFpCostWarningOrCrop,
             );
-            prop_assert!(post.is_pvtopo04());
+            prop_assert!(post.is_pvtopo05());
             let wire = project_tm_helix_diagnostic_evidence(&post);
-            prop_assert_eq!(wire.evidence_terms[0].source.as_str(), PVTOPO04_EVIDENCE_SOURCE);
+            prop_assert_eq!(wire.evidence_terms[0].source.as_str(), PVTOPO05_EVIDENCE_SOURCE);
             if slab.is_corroborated() {
                 prop_assert_eq!(post.calibrated, CalibratedPosterior::Abstained);
                 prop_assert_eq!(post.tier, BayesianDecisionTier::AmbiguousAbstain);
@@ -3526,7 +3526,7 @@ mod bayesian_calibration_scope_property_tests {
             } else {
                 let is_cal = matches!(post.calibrated, CalibratedPosterior::Calibrated { .. });
                 prop_assert!(is_cal);
-                let p_wire = wire.posterior_probability.expect("pure PVTOPO04 exposed");
+                let p_wire = wire.posterior_probability.expect("pure PVTOPO05 exposed");
                 prop_assert!((p_wire - p_crf).abs() <= 1e-3);
             }
 

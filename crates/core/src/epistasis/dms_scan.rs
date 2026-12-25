@@ -4,9 +4,9 @@
 use super::evaluator::HoistedClusterEpistasisTable;
 use super::site_reliability::{CompartmentRedoxRegime, OXIDIZING_DMS_REDOX_CYS_NOTE};
 use super::types::{
-    BatchEvalOptions, BatchPairwiseEpistasisMode, BatchParentPolicy, DmsSingleMutantEntry,
-    DmsWindowTarget, HoistedConstructSuiteReport, HoistedConstructSuiteRequest, WindowedDmsReport,
-    WindowedDmsScanOptions,
+    BatchEvalOptions, BatchPairwiseEpistasisMode, BatchParentPolicy, DmsDeleteriousSiteSummary,
+    DmsSingleMutantEntry, DmsWindowTarget, HoistedConstructSuiteReport,
+    HoistedConstructSuiteRequest, WindowedDmsReport, WindowedDmsScanOptions,
 };
 use super::{BatchLeaderboardMeta, DEFAULT_DMS_TOP_K, FitnessSource, MAX_DMS_WINDOW_COLS};
 use crate::types::{
@@ -19,6 +19,9 @@ pub const MAX_DMS_SINGLES_PER_SITE: usize = 3;
 /// Exact `u8` mirror of [`MAX_DMS_SINGLES_PER_SITE`] serialized on [`WindowedDmsReport::max_entries_per_site`]
 /// (`INV-W2-DMS-CAP-META-5`).
 pub const MAX_DMS_SINGLES_PER_SITE_U8: u8 = 3;
+/// Maximum most-deleterious/intolerant sites retained inline in
+/// [`WindowedDmsReport::most_deleterious_sites`] (`INV-W2B-DMS-SINGLEPASS-6`).
+pub const MAX_DMS_DELETERIOUS_SITES: usize = 8;
 
 const _: () = assert!(MAX_DMS_SINGLES_PER_SITE == MAX_DMS_SINGLES_PER_SITE_U8 as usize);
 
@@ -146,11 +149,13 @@ impl HoistedClusterEpistasisTable {
             evaluated_single_mutants: spectrum.evaluated_single_mutants,
             beneficial_single_count: Some(spectrum.beneficial_single_count),
             max_entries_per_site: MAX_DMS_SINGLES_PER_SITE_U8,
+            rank_note: spectrum.rank_note,
             mutable_columns_count: mutable_count,
             locked_columns_count: locked_count,
             locked_positions,
             unaligned_positions: ctx.unaligned_positions,
             top_single_mutants: spectrum.top_single_mutants,
+            most_deleterious_sites: spectrum.most_deleterious_sites,
             all_single_mutants: spectrum.all_single_mutants,
             fitness_source: Some(FitnessSource::AnalyticalMsaFallback),
             score_unit: Some(BatchLeaderboardMeta::SCORE_UNIT_CALIBRATED_NATS.to_owned()),
@@ -486,7 +491,108 @@ pub struct FinalizedDmsSpectrum {
     pub evaluated_single_mutants: u32,
     pub beneficial_single_count: u32,
     pub top_single_mutants: Vec<DmsSingleMutantEntry>,
+    pub most_deleterious_sites: Vec<DmsDeleteriousSiteSummary>,
+    pub rank_note: Option<String>,
     pub all_single_mutants: Vec<DmsSingleMutantEntry>,
+}
+
+struct SiteDeleteriousAcc<'a> {
+    key: DmsSiteKey,
+    construct_pos: Option<ConstructPos1>,
+    centroid_col: Option<CentroidCol1>,
+    wt_aa: char,
+    sum_delta_e: f64,
+    worst_mutation: &'a str,
+    worst_delta_e: f32,
+    deleterious_count: u8,
+    evaluated_count: u8,
+}
+
+fn summarize_most_deleterious_sites(
+    all_single_mutants: &[DmsSingleMutantEntry],
+) -> Vec<DmsDeleteriousSiteSummary> {
+    let mut accs: Vec<SiteDeleteriousAcc<'_>> =
+        Vec::with_capacity(usize::from(MAX_DMS_WINDOW_COLS));
+    for entry in all_single_mutants {
+        let Some(key) = DmsSiteKey::from_entry(entry) else {
+            continue;
+        };
+        let is_del = u8::from(entry.composite_score < 0.0);
+        if let Some(acc) = accs.iter_mut().find(|a| a.key == key) {
+            acc.sum_delta_e += f64::from(entry.composite_score);
+            acc.evaluated_count = acc.evaluated_count.saturating_add(1);
+            acc.deleterious_count = acc.deleterious_count.saturating_add(is_del);
+            if entry.composite_score < acc.worst_delta_e
+                || (entry.composite_score.to_bits() == acc.worst_delta_e.to_bits()
+                    && entry.mutation_code.as_str() < acc.worst_mutation)
+            {
+                acc.worst_delta_e = entry.composite_score;
+                acc.worst_mutation = entry.mutation_code.as_str();
+            }
+        } else {
+            accs.push(SiteDeleteriousAcc {
+                key,
+                construct_pos: entry.construct_pos,
+                centroid_col: entry.centroid_col,
+                wt_aa: entry.wt_aa,
+                sum_delta_e: f64::from(entry.composite_score),
+                worst_mutation: entry.mutation_code.as_str(),
+                worst_delta_e: entry.composite_score,
+                deleterious_count: is_del,
+                evaluated_count: 1,
+            });
+        }
+    }
+
+    let mut out: Vec<DmsDeleteriousSiteSummary> = accs
+        .into_iter()
+        .filter_map(|acc| {
+            if acc.evaluated_count == 0 {
+                return None;
+            }
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "mean of finite f32 composite_score values fits cleanly in f32"
+            )]
+            let mean_delta_e = (acc.sum_delta_e / f64::from(acc.evaluated_count)) as f32;
+            if !mean_delta_e.is_finite() || mean_delta_e >= 0.0 {
+                return None;
+            }
+            Some(DmsDeleteriousSiteSummary {
+                construct_pos: acc.construct_pos,
+                centroid_col: acc.centroid_col,
+                wt_aa: acc.wt_aa,
+                mean_delta_e,
+                worst_mutation: acc.worst_mutation.to_owned(),
+                worst_delta_e: acc.worst_delta_e,
+                deleterious_count: acc.deleterious_count,
+                evaluated_count: acc.evaluated_count,
+            })
+        })
+        .collect();
+
+    out.sort_by(|a, b| {
+        a.mean_delta_e
+            .total_cmp(&b.mean_delta_e)
+            .then_with(|| a.worst_delta_e.total_cmp(&b.worst_delta_e))
+            .then_with(|| a.construct_pos.cmp(&b.construct_pos))
+            .then_with(|| a.centroid_col.cmp(&b.centroid_col))
+    });
+    out.truncate(MAX_DMS_DELETERIOUS_SITES);
+    out
+}
+
+#[inline]
+fn build_dms_rank_note(top_single_mutants: &[DmsSingleMutantEntry]) -> Option<String> {
+    let has_rank_gap = top_single_mutants
+        .iter()
+        .enumerate()
+        .any(|(idx, entry)| usize::from(entry.rank) != idx + 1);
+    has_rank_gap.then(|| {
+        format!(
+            "Global ranks (1..=N) reflect the pre-cap spectrum; gaps occur where sites exceeded max_entries_per_site={MAX_DMS_SINGLES_PER_SITE_U8}."
+        )
+    })
 }
 
 #[inline]
@@ -542,11 +648,15 @@ pub fn finalize_dms_single_mutant_spectrum(
         }
         top_single_mutants.push(entry.clone());
     }
+    let most_deleterious_sites = summarize_most_deleterious_sites(&all_single_mutants);
+    let rank_note = build_dms_rank_note(&top_single_mutants);
 
     FinalizedDmsSpectrum {
         evaluated_single_mutants,
         beneficial_single_count,
         top_single_mutants,
+        most_deleterious_sites,
+        rank_note,
         all_single_mutants,
     }
 }
@@ -774,5 +884,70 @@ mod dms_scan_tests {
         ];
         sort_truncate_and_rank_dms_singles(&mut all_neg, 16);
         assert!(all_neg.is_empty());
+    }
+
+    #[test]
+    fn w2b_dms_deleterious_sites_preview_and_rank_gap_note() {
+        let mk_entry = |pos1: u16, wt_aa: char, mut_aa: char, score: f32| DmsSingleMutantEntry {
+            rank: 0,
+            centroid_col: None,
+            construct_pos: ConstructPos1::new(pos1),
+            wt_aa,
+            mut_aa,
+            mutation_code: format!("{wt_aa}{pos1}{mut_aa}"),
+            composite_score: score,
+            evo_delta_e: Some(score),
+            delta_e_epistatic: None,
+            struct3d_delta_e: None,
+            ultraconserved: false,
+            redox_cys_warning: false,
+        };
+
+        // 1. Site 10 has 4 positive substitutions (creating a rank gap 1,2,3 -> 5 for site 11),
+        //    plus 10 intolerant sites (20..=29) with negative mean_delta_e (should cap at 8).
+        let mut raw = vec![
+            mk_entry(10, 'A', 'V', 2.0),
+            mk_entry(10, 'A', 'I', 1.8),
+            mk_entry(10, 'A', 'L', 1.6),
+            mk_entry(10, 'A', 'M', 1.4), // 4th at site 10 -> capped by max_entries_per_site=3!
+            mk_entry(11, 'S', 'T', 1.2), // global rank 5 -> gap!
+        ];
+        for k in 0..10u16 {
+            let p = 20 + k;
+            let base = -5.0 + f32::from(k) * 0.3;
+            raw.push(mk_entry(p, 'G', 'P', base - 0.5));
+            raw.push(mk_entry(p, 'G', 'D', base + 0.5));
+        }
+        let spec = finalize_dms_single_mutant_spectrum(raw, 16);
+        assert!(
+            spec.rank_note
+                .as_deref()
+                .is_some_and(|n| n.contains("max_entries_per_site=3")),
+            "rank gap 1,2,3 -> 5 must emit rank_note: {:?}",
+            spec.rank_note
+        );
+        assert_eq!(spec.most_deleterious_sites.len(), MAX_DMS_DELETERIOUS_SITES);
+        assert_eq!(
+            spec.most_deleterious_sites[0]
+                .construct_pos
+                .map(ConstructPos1::get),
+            Some(20)
+        );
+        assert_eq!(spec.most_deleterious_sites[0].worst_mutation, "G20P");
+        assert_eq!(spec.most_deleterious_sites[0].deleterious_count, 2);
+        assert_eq!(spec.most_deleterious_sites[0].evaluated_count, 2);
+        assert!(
+            spec.most_deleterious_sites
+                .windows(2)
+                .all(|w| w[0].mean_delta_e <= w[1].mean_delta_e)
+        );
+
+        // 2. Contiguous ranks & strictly beneficial sites -> rank_note is None and most_deleterious_sites empty.
+        let clean = finalize_dms_single_mutant_spectrum(
+            vec![mk_entry(1, 'A', 'V', 1.0), mk_entry(2, 'S', 'T', 0.5)],
+            16,
+        );
+        assert!(clean.rank_note.is_none());
+        assert!(clean.most_deleterious_sites.is_empty());
     }
 }

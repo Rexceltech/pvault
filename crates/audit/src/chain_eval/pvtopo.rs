@@ -1194,7 +1194,7 @@ impl PvTopoSpineCache {
             } else {
                 (self.p_sec_spi, self.p_tm1, self.cleavage_end0)
             };
-        NtermTopologyEvidence::from_pvtopo04(
+        NtermTopologyEvidence::from_pvtopo05(
             p_sp_raw,
             p_tm1_raw,
             map_pos,
@@ -1202,7 +1202,7 @@ impl PvTopoSpineCache {
         )
     }
 
-    /// Converts temperature-calibrated `PVTOPO01 v3` CRF marginals into a `Pvtopo01V3Crf`-tagged
+    /// Converts temperature-calibrated `PVTOPO05` CRF marginals into a `Pvtopo05Crf`-tagged
     /// [`NTermSpVsTm1Posterior`] carrying independent Bernoulli marginal logits without `1.0 - p_sp`
     /// clamping (`INV-PVTOPO-NTERM-SSOT`, `INV-AUDIT-BAYESIAN-CALIBRATION-1`).
     #[must_use]
@@ -1213,7 +1213,7 @@ impl PvTopoSpineCache {
             } else {
                 (self.p_sec_spi, self.p_tm1, self.cleavage_end0)
             };
-        NTermSpVsTm1Posterior::from_pvtopo04(
+        NTermSpVsTm1Posterior::from_pvtopo05(
             p_sp_raw,
             p_tm1_raw,
             map_pos,

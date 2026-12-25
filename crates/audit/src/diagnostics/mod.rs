@@ -169,6 +169,50 @@ pub(crate) enum PvTopoLeaderEvidence {
     },
 }
 
+/// Stack-only canonical C-terminal `ExPASy` PROSITE `PS00014` (`@kdel`, `[KRHQSA]-[DENQ]-E-L>`)
+/// ER-luminal retrieval motif detected in 1-based closed expressed-chain coordinates
+/// (`INV-W2B-LOC10-FACTUAL-4`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CTermKdelMotif {
+    pub(crate) span: ConstructSpan1,
+    pub(crate) tetrapeptide: [char; 4],
+}
+
+impl CTermKdelMotif {
+    /// $O(1)$ exact `ExPASy` `PS00014` (`[KRHQSA]-[DENQ]-E-L>`) suffix check on the expressed
+    /// polypeptide chain (zero regex allocation; naturally returns `None` when a C-terminal fusion
+    /// tag masks the native C-terminus or length `< 4`).
+    #[inline]
+    #[must_use]
+    pub(crate) fn detect_expressed(residues: &[pvault_core::types::Residue]) -> Option<Self> {
+        use pvault_core::types::Residue as R;
+        let len = residues.len();
+        if len < 4 {
+            return None;
+        }
+        let tail = &residues[len - 4..];
+        let p0_ok = matches!(tail[0], R::K | R::R | R::H | R::Q | R::S | R::A);
+        let p1_ok = matches!(tail[1], R::D | R::E | R::N | R::Q);
+        let p2_ok = tail[2] == R::E;
+        let p3_ok = tail[3] == R::L;
+        if !(p0_ok && p1_ok && p2_ok && p3_ok) {
+            return None;
+        }
+        let end1 = u16::try_from(len).ok()?;
+        let start1 = end1.checked_sub(3)?;
+        let span = ConstructSpan1::from_raw_1based(start1, end1)?;
+        Some(Self {
+            span,
+            tetrapeptide: [
+                tail[0].to_char(),
+                tail[1].to_char(),
+                tail[2].to_char(),
+                tail[3].to_char(),
+            ],
+        })
+    }
+}
+
 /// Single cohesive read-only consumer view borrowing chain metrics and frozen Stage 1/2/3
 /// outcomes directly for [`emit_slice_diagnostics`] (`INV-W4-1`, `INV-AUDIT-STAGE-SSOT-4`).
 pub(crate) struct AuditedSlice<'a> {
@@ -203,6 +247,7 @@ pub(crate) struct AuditedSlice<'a> {
     pub(crate) effective_vep_len: u16,
     pub(crate) vep_model_label: Option<&'a str>,
     pub(crate) nmr_afdb_idp_summary: Option<crate::structural_model::NmrBoundStateAfdbIdpSummary>,
+    pub(crate) c_term_kdel_motif: Option<CTermKdelMotif>,
 }
 
 /// Single pure write-only diagnostic emitter consuming an [`AuditedSlice`]
@@ -236,6 +281,11 @@ pub(crate) fn emit_slice_diagnostics(slice: &AuditedSlice<'_>) -> DiagnosticSink
     );
     append_chain_nterm_diagnostics(slice, &term_arch, &mut sink);
     append_chain_signal_and_tm_diagnostics(slice, &term_arch, &mut sink);
+    one_d_and_topology::append_localization_motif_discordance_diagnostic(
+        slice.chain,
+        slice.c_term_kdel_motif,
+        &mut sink,
+    );
     if slice.topo_skip == TopoAuditSkipState::DisabledByFlag {
         sink.emit_skipped_chain(
             slice.chain.chain_id,

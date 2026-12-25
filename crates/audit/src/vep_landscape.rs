@@ -148,24 +148,89 @@ impl FunctionalLockReason {
     }
 }
 
-/// One locked functional residue in 1-based full-protein coordinates.
+/// One lossless run-length-encoded functional lock span in 1-based closed full-protein coordinates
+/// (`INV-W2B-RLE-LOSSLESS-1`).
+///
+/// Contiguous 1-based residues sharing identical `(mask, reasons)` are merged into a single
+/// `[start..=end]` span; `wt_aa` is populated iff `start == end` (single-residue span) and omitted
+/// on multi-residue spans for wire compactness.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-pub struct FunctionalSiteLockEntryDto {
-    pub pos_1based: u16,
-    pub wt_aa: String,
+pub struct FunctionalLockSpanDto {
+    pub start: u16,
+    pub end: u16,
     pub mask: u8,
     pub reasons: Vec<FunctionalLockReason>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wt_aa: Option<char>,
 }
 
-/// Per-residue functional lock mask and structured entries reusable by Wave 3 `RM-179`
+impl FunctionalLockSpanDto {
+    /// Exact number of residues covered by this closed 1-based span (`end - start + 1`).
+    #[inline]
+    #[must_use]
+    pub const fn residue_count(&self) -> usize {
+        (self.end.saturating_sub(self.start) as usize).saturating_add(1)
+    }
+
+    /// Returns `true` iff 1-based coordinate `pos1` lies inside `[start..=end]`.
+    #[inline]
+    #[must_use]
+    pub const fn contains_pos1(&self, pos1: u16) -> bool {
+        pos1 >= self.start && pos1 <= self.end
+    }
+}
+
+/// Appends one locked 1-based residue into a sorted ascending RLE span vector, merging strictly
+/// adjacent residues (`prev.end + 1 == pos_1based`) that share identical `(mask, reasons)` and
+/// clearing `wt_aa` when a span grows beyond length 1 (`INV-W2B-RLE-LOSSLESS-1`).
+pub(crate) fn push_rle_functional_lock_site(
+    spans: &mut Vec<FunctionalLockSpanDto>,
+    pos_1based: u16,
+    wt_aa: char,
+    mask: u8,
+    reasons: Vec<FunctionalLockReason>,
+) {
+    if let Some(last) = spans.last_mut()
+        && last.end.checked_add(1) == Some(pos_1based)
+        && last.mask == mask
+        && last.reasons == reasons
+    {
+        last.end = pos_1based;
+        last.wt_aa = None;
+        return;
+    }
+    spans.push(FunctionalLockSpanDto {
+        start: pos_1based,
+        end: pos_1based,
+        mask,
+        reasons,
+        wt_aa: Some(wt_aa),
+    });
+}
+
+/// Closed 1-byte provenance of experimental holo cofactor/metal locks applied on a
+/// [`VepLandscapeResult`] (`INV-W2B-HOLO-SSOT-5`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum HoloCofactorLockSource {
+    #[default]
+    None = 1,
+    PrimaryExperimentalTemplate = 2,
+    ClusterSiblingExperimentalPdbs = 3,
+}
+
+const _: () = assert!(core::mem::size_of::<HoloCofactorLockSource>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<HoloCofactorLockSource>>() == 1);
+
+/// Per-residue functional lock mask and RLE structured spans reusable by Wave 3 `RM-179`
 /// (`optimize-construct`) with zero extraction duplication (`INV-PVVEP05-LANDSCAPE-API-1`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FunctionalSiteLocks {
     /// `[L]` per-residue [`FunctionalLockBits`] bitmask (`bits 0..=3`, `bits 4..=7 == 0`).
     pub per_residue_mask: Vec<u8>,
-    /// Sorted list of locked residues (`pos_1based` ascending).
-    pub locked_sites: Vec<FunctionalSiteLockEntryDto>,
+    /// Sorted, non-overlapping RLE locked spans (`start` ascending).
+    pub locked_sites: Vec<FunctionalLockSpanDto>,
 }
 
 impl FunctionalSiteLocks {
@@ -188,56 +253,86 @@ impl FunctionalSiteLocks {
             .collect()
     }
 
-    /// Slices full-protein locks into half-open window `[ws..we)`, preserving original 1-based
-    /// coordinates on `locked_sites`.
+    /// Slices full-protein locks into half-open window `[ws..we)`, clamping overlapping spans to
+    /// `[ws+1..=we]` in original 1-based coordinates and recomputing `wt_aa` when a clamped span
+    /// collapses to length 1 (`INV-W2B-RLE-LOSSLESS-1`).
     #[must_use]
-    pub fn slice_window(&self, ws: usize, we: usize) -> Self {
+    pub fn slice_window(&self, ws: usize, we: usize, full_wt_residues: &[Residue]) -> Self {
         let end = we.min(self.per_residue_mask.len());
         let start = ws.min(end);
         let mask = self.per_residue_mask[start..end].to_vec();
         let s1 = u16::try_from(start.saturating_add(1)).unwrap_or(u16::MAX);
         let e1 = u16::try_from(end).unwrap_or(u16::MAX);
-        let sites = self
-            .locked_sites
-            .iter()
-            .filter(|e| e.pos_1based >= s1 && e.pos_1based <= e1)
-            .cloned()
-            .collect();
+        let sites = if start >= end {
+            Vec::new()
+        } else {
+            self.locked_sites
+                .iter()
+                .filter_map(|span| {
+                    if span.end < s1 || span.start > e1 {
+                        return None;
+                    }
+                    let clamped_start = span.start.max(s1);
+                    let clamped_end = span.end.min(e1);
+                    let wt_aa = (clamped_start == clamped_end).then(|| {
+                        span.wt_aa.unwrap_or_else(|| {
+                            full_wt_residues
+                                .get(usize::from(clamped_start.saturating_sub(1)))
+                                .copied()
+                                .map_or('X', Residue::to_char)
+                        })
+                    });
+                    Some(FunctionalLockSpanDto {
+                        start: clamped_start,
+                        end: clamped_end,
+                        mask: span.mask,
+                        reasons: span.reasons.clone(),
+                        wt_aa,
+                    })
+                })
+                .collect()
+        };
         Self {
             per_residue_mask: mask,
             locked_sites: sites,
         }
     }
 
-    /// Looks up all distinct locked sites touched by 0-based positions in `positions0`, sorted
-    /// ascending by `pos_1based`.
+    /// RLE-encodes strictly the sorted, deduplicated **touched** locked sites in `positions0`
+    /// (never returning full enclosing spans from `functional_locks`; `INV-W2B-RLE-LOSSLESS-1`),
+    /// matching WASM `collect_lock_hits_for_edits` 1:1.
     #[must_use]
-    pub fn hits_for_positions0(&self, positions0: &[usize]) -> Vec<FunctionalSiteLockEntryDto> {
-        if self.locked_sites.is_empty() || positions0.is_empty() {
+    pub fn hits_for_positions0(
+        &self,
+        positions0: &[usize],
+        wt_residues: &[Residue],
+    ) -> Vec<FunctionalLockSpanDto> {
+        if self.per_residue_mask.is_empty() || positions0.is_empty() {
             return Vec::new();
         }
-        let mut uniq_pos1: Vec<u16> = positions0
+        let mut uniq_pos0: Vec<usize> = positions0
             .iter()
-            .filter_map(|&p0| {
-                let mask = self.per_residue_mask.get(p0).copied().unwrap_or(0);
-                if mask == 0 {
-                    None
-                } else {
-                    u16::try_from(p0.saturating_add(1)).ok()
-                }
-            })
+            .copied()
+            .filter(|&p0| self.per_residue_mask.get(p0).copied().unwrap_or(0) != 0)
             .collect();
-        uniq_pos1.sort_unstable();
-        uniq_pos1.dedup();
-        uniq_pos1
-            .into_iter()
-            .filter_map(|p1| {
-                self.locked_sites
-                    .binary_search_by_key(&p1, |e| e.pos_1based)
-                    .ok()
-                    .map(|idx| self.locked_sites[idx].clone())
-            })
-            .collect()
+        uniq_pos0.sort_unstable();
+        uniq_pos0.dedup();
+        let mut out = Vec::new();
+        for p0 in uniq_pos0 {
+            let Ok(pos_1based) = u16::try_from(p0.saturating_add(1)) else {
+                break;
+            };
+            let bits = self.per_residue_mask[p0] & FunctionalLockBits::KNOWN_MASK;
+            let wt_aa = wt_residues.get(p0).copied().map_or('X', Residue::to_char);
+            push_rle_functional_lock_site(
+                &mut out,
+                pos_1based,
+                wt_aa,
+                bits,
+                FunctionalLockReason::reasons_from_mask(bits),
+            );
+        }
+        out
     }
 }
 
@@ -408,7 +503,7 @@ pub struct VepLandscapeResponseDto {
     pub msa_source: MsaSourceKind,
     pub vep_model_label: String,
     pub functional_lock_mask: Vec<u8>,
-    pub functional_locks: Vec<FunctionalSiteLockEntryDto>,
+    pub functional_locks: Vec<FunctionalLockSpanDto>,
     pub top_stabilizing: Vec<VepStabilizingMutationDto>,
     pub top_couplings: Vec<VepCompensatoryPairDto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -474,7 +569,7 @@ pub struct VepScoredVariantDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evo_delta_e: Option<f32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub lock_hits: Vec<FunctionalSiteLockEntryDto>,
+    pub lock_hits: Vec<FunctionalLockSpanDto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -615,6 +710,7 @@ pub struct VepLandscapeResult {
     pub fused: Box<Pvvep08FusedOutput>,
     pub gnm: GnmDynamicsSummary,
     pub functional_locks: FunctionalSiteLocks,
+    pub(crate) holo_lock_source: HoloCofactorLockSource,
     pub top_stabilizing: Vec<VepStabilizingMutationDto>,
     pub top_couplings: Vec<VepCompensatoryPairDto>,
     /// Retained single-pass 3D template (`Arc` move, zero re-decode) for `RM-179` 3D surface
@@ -1010,6 +1106,34 @@ pub fn extract_functional_site_locks(
     extract_functional_site_locks_with_oligomer(ref_residues, p3d_opt, p3d_reader, tax_reader, None)
 }
 
+fn build_functional_locks_from_mask(
+    ref_residues: &[Residue],
+    mask: Vec<u8>,
+) -> FunctionalSiteLocks {
+    let mut locked_sites = Vec::new();
+    for (i, &bits) in mask.iter().enumerate() {
+        if bits == 0 {
+            continue;
+        }
+        let Ok(pos_1based) = u16::try_from(i.saturating_add(1)) else {
+            break;
+        };
+        let wt_aa = ref_residues.get(i).copied().map_or('X', Residue::to_char);
+        let clean = bits & FunctionalLockBits::KNOWN_MASK;
+        push_rle_functional_lock_site(
+            &mut locked_sites,
+            pos_1based,
+            wt_aa,
+            clean,
+            FunctionalLockReason::reasons_from_mask(clean),
+        );
+    }
+    FunctionalSiteLocks {
+        per_residue_mask: mask,
+        locked_sites,
+    }
+}
+
 pub(crate) fn extract_functional_site_locks_with_oligomer(
     ref_residues: &[Residue],
     p3d_opt: Option<&PrecomputedCluster3d>,
@@ -1024,28 +1148,81 @@ pub(crate) fn extract_functional_site_locks_with_oligomer(
         tax_reader,
         cached_oligomer_mask,
     );
-    let mut locked_sites = Vec::new();
-    for (i, &bits) in mask.iter().enumerate() {
-        if bits == 0 {
-            continue;
+    build_functional_locks_from_mask(ref_residues, mask)
+}
+
+/// Extracts full-protein [`FunctionalSiteLocks`] unified with `evaluate_construct`'s single-source
+/// same-accession / cluster-sibling experimental holo cofactor authority
+/// (`AuditSvc::resolve_validated_chain_holo_cofactors`; `INV-W2B-HOLO-SSOT-5`).
+///
+/// Returns `(full_locks, cluster_holo_pocket_mask_full, holo_lock_source)` in full-protein
+/// coordinates (`0..ref_residues.len()`), ready for `[ws..we]` window projection.
+fn extract_functional_site_locks_with_cluster_holo<S: VaultStorage>(
+    ctx: &VepDriverContext<'_, S>,
+    ref_residues: &[Residue],
+    p3d_opt: Option<&PrecomputedCluster3d>,
+    cached_oligomer_mask: Option<&[bool]>,
+) -> (
+    FunctionalSiteLocks,
+    Option<Vec<bool>>,
+    HoloCofactorLockSource,
+) {
+    let cof_bit = FunctionalLockBits::COFACTOR_METAL_CONTACT.bits();
+    let mut mask = extract_functional_lock_mask_fast(
+        ref_residues,
+        p3d_opt,
+        ctx.p3d_reader.as_deref(),
+        ctx.tax_reader.as_deref(),
+        cached_oligomer_mask,
+    );
+    let primary_is_exp = p3d_opt.is_some_and(|p| {
+        p.resolved_3d
+            .structure_source
+            .is_some_and(pvault_core::types::StructureSource::is_experimental)
+    });
+    let had_primary_exp_cofactor = primary_is_exp && mask.iter().any(|&b| (b & cof_bit) != 0);
+
+    let mut cluster_holo_pocket: Option<Vec<bool>> = None;
+    let mut added_cluster_holo = false;
+    if let (Some(service), Some(p3d)) = (ctx.service, p3d_opt) {
+        let has_sp = pvault_core::biophysics::has_construct_signal_peptide(
+            PolypeptideSlice::full_length(ref_residues),
+            pvault_core::biophysics::SignalPeptideOverride::Predicted,
+        );
+        let redox_ctx =
+            crate::chain_eval::holo_propagate::SecretoryRedoxContext::from_has_signal_peptide(
+                has_sp,
+            );
+        let holo = crate::AuditSvc(service).resolve_validated_chain_holo_cofactors(
+            ref_residues,
+            Some(p3d),
+            redox_ctx,
+        );
+        let pocket = holo.cofactor_pocket_mask.as_bool_slice();
+        let mut any_pocket = false;
+        for (slot, &locked) in mask.iter_mut().zip(pocket.iter()) {
+            if locked {
+                any_pocket = true;
+                if (*slot & cof_bit) == 0 {
+                    added_cluster_holo = true;
+                }
+                *slot |= cof_bit;
+            }
         }
-        let Ok(pos_1based) = u16::try_from(i.saturating_add(1)) else {
-            break;
-        };
-        let wt_aa = ref_residues
-            .get(i)
-            .map_or_else(|| "X".to_owned(), |r| r.to_char().to_string());
-        locked_sites.push(FunctionalSiteLockEntryDto {
-            pos_1based,
-            wt_aa,
-            mask: bits & FunctionalLockBits::KNOWN_MASK,
-            reasons: FunctionalLockReason::reasons_from_mask(bits),
-        });
+        if any_pocket {
+            cluster_holo_pocket = Some(pocket.to_vec());
+        }
     }
-    FunctionalSiteLocks {
-        per_residue_mask: mask,
-        locked_sites,
-    }
+
+    let holo_lock_source = if had_primary_exp_cofactor {
+        HoloCofactorLockSource::PrimaryExperimentalTemplate
+    } else if added_cluster_holo || cluster_holo_pocket.is_some() {
+        HoloCofactorLockSource::ClusterSiblingExperimentalPdbs
+    } else {
+        HoloCofactorLockSource::None
+    };
+    let full_locks = build_functional_locks_from_mask(ref_residues, mask);
+    (full_locks, cluster_holo_pocket, holo_lock_source)
 }
 
 fn stamp_disulfide_locks(
@@ -2494,7 +2671,7 @@ struct ParsedBatchVariant {
     raw_spec: String,
     kind: VepVariantScoreKind,
     plan: VariantEvalPlan,
-    lock_hits: Vec<FunctionalSiteLockEntryDto>,
+    lock_hits: Vec<FunctionalLockSpanDto>,
 }
 
 enum VariantEvalPlan {
@@ -2663,7 +2840,7 @@ fn classify_validated_edits(
     locks: &FunctionalSiteLocks,
 ) -> ParsedBatchVariant {
     let touched = collect_edit_touched_positions0(edits, wt_residues.len());
-    let lock_hits = locks.hits_for_positions0(&touched);
+    let lock_hits = locks.hits_for_positions0(&touched, wt_residues);
     let mut subs: Vec<(usize, u8)> = Vec::new();
     let mut indel_ops: Vec<&MutationEditOp> = Vec::new();
     for edit in edits {
@@ -2995,7 +3172,7 @@ fn scored_variant_dto(
     raw_spec: String,
     variant_kind: VepVariantScoreKind,
     scores: LocalVariantNats,
-    lock_hits: Vec<FunctionalSiteLockEntryDto>,
+    lock_hits: Vec<FunctionalLockSpanDto>,
 ) -> VepScoredVariantDto {
     VepScoredVariantDto {
         index,
@@ -3083,7 +3260,7 @@ fn abstained_variant_dto(
     label: String,
     raw_spec: String,
     kind: VepVariantScoreKind,
-    lock_hits: Vec<FunctionalSiteLockEntryDto>,
+    lock_hits: Vec<FunctionalLockSpanDto>,
 ) -> VepScoredVariantDto {
     VepScoredVariantDto {
         index,
@@ -3206,17 +3383,17 @@ impl VepLandscapeDriver {
                 ctx.tax_reader.as_deref(),
             )
         });
-        let full_locks = extract_functional_site_locks_with_oligomer(
-            &resolved.residues,
-            resolved.p3d.as_deref(),
-            ctx.p3d_reader.as_deref(),
-            ctx.tax_reader.as_deref(),
-            quaternary_interface_mask.as_deref(),
-        );
+        let (full_locks, cluster_holo_pocket, holo_lock_source) =
+            extract_functional_site_locks_with_cluster_holo(
+                ctx,
+                &resolved.residues,
+                resolved.p3d.as_deref(),
+                quaternary_interface_mask.as_deref(),
+            );
         let win_locks = if ws == 0 && we == full_len {
             full_locks
         } else {
-            full_locks.slice_window(ws, we)
+            full_locks.slice_window(ws, we, &resolved.residues)
         };
 
         let mut cache = ChainVepCache::with_p3d_and_policy(
@@ -3248,7 +3425,13 @@ impl VepLandscapeDriver {
             .map(|i| landscape.is_site_template_mismatch(i))
             .collect();
         let site_cofactor_blind = (0..seq_len)
-            .map(|i| landscape.is_site_cofactor_blind(i))
+            .map(|i| {
+                let cluster_pocket = cluster_holo_pocket
+                    .as_deref()
+                    .and_then(|m| m.get(ws.saturating_add(i)).copied())
+                    .unwrap_or(false);
+                landscape.is_site_cofactor_blind(i) || cluster_pocket
+            })
             .collect();
         let cluster_neff = resolve_single_cluster_neff_for_driver(ctx, resolved.primary_cluster_id);
         let msa_neff = landscape.has_evo().then_some(landscape.neff);
@@ -3268,6 +3451,7 @@ impl VepLandscapeDriver {
             fused: landscape.fused,
             gnm,
             functional_locks: win_locks,
+            holo_lock_source,
             top_stabilizing,
             top_couplings,
             resolved_p3d: resolved.p3d,
@@ -3298,11 +3482,11 @@ impl VepLandscapeDriver {
         }
         let resolved = resolve_vep_target(ctx, target, staged_resolver)?;
         let full_len = resolved.residues.len();
-        let full_locks = extract_functional_site_locks(
+        let (full_locks, _, _) = extract_functional_site_locks_with_cluster_holo(
+            ctx,
             &resolved.residues,
             resolved.p3d.as_deref(),
-            ctx.p3d_reader.as_deref(),
-            ctx.tax_reader.as_deref(),
+            None,
         );
         let parsed: Vec<ParsedBatchVariant> = raw_variants
             .iter()
@@ -4729,6 +4913,52 @@ mod tests {
         assert!(
             best_compensatory_pair_for_edge(&landscape, 0, 1, 1.0, &mat_non_pos_epi).is_none(),
             "viable pair with epi <= 0.0 must be rejected"
+        );
+    }
+
+    #[test]
+    fn w2b_rle_lock_hits_touched_only_and_slice_window_clamps_wt_aa() {
+        let wt_residues: Vec<Residue> = "MTEYKLVVVGAGGVGKSALTIQLIQNHFVDEYDPTIEDSY"
+            .bytes()
+            .map(|b| Residue::from_ascii(b).expect("res"))
+            .collect();
+        let cof_bit = FunctionalLockBits::COFACTOR_METAL_CONTACT.bits();
+        let mut mask = vec![0u8; wt_residues.len()];
+        // Lock KRAS-like P-loop 1-based 10..=18 (0-based 9..=17).
+        for slot in &mut mask[9..=17] {
+            *slot = cof_bit;
+        }
+        let locks = build_functional_locks_from_mask(&wt_residues, mask);
+        assert_eq!(locks.locked_sites.len(), 1);
+        assert_eq!(locks.locked_sites[0].start, 10);
+        assert_eq!(locks.locked_sites[0].end, 18);
+        assert!(locks.locked_sites[0].wt_aa.is_none());
+
+        // Single-site G12D (0-based 11) must emit strictly touched-only 12..=12 with wt_aa == Some('G'),
+        // NOT the enclosing 10..=18 span!
+        let g12_hits = locks.hits_for_positions0(&[11], &wt_residues);
+        assert_eq!(g12_hits.len(), 1);
+        assert_eq!(g12_hits[0].start, 12);
+        assert_eq!(g12_hits[0].end, 12);
+        assert_eq!(g12_hits[0].wt_aa, Some('G'));
+        assert_eq!(g12_hits[0].residue_count(), 1);
+
+        // Contiguous multi-residue deletion touching 11..=13 (0-based 10, 11, 12) merges into 11..=13.
+        let del_hits = locks.hits_for_positions0(&[12, 10, 11, 11], &wt_residues);
+        assert_eq!(del_hits.len(), 1);
+        assert_eq!(del_hits[0].start, 11);
+        assert_eq!(del_hits[0].end, 13);
+        assert!(del_hits[0].wt_aa.is_none());
+        assert_eq!(del_hits[0].residue_count(), 3);
+
+        // Window slicing [17..30) clamps 10..=18 down to single-residue 18..=18 and recomputes wt_aa!
+        let sliced = locks.slice_window(17, 30, &wt_residues);
+        assert_eq!(sliced.locked_sites.len(), 1);
+        assert_eq!(sliced.locked_sites[0].start, 18);
+        assert_eq!(sliced.locked_sites[0].end, 18);
+        assert_eq!(
+            sliced.locked_sites[0].wt_aa,
+            Some(wt_residues[17].to_char())
         );
     }
 

@@ -15,9 +15,9 @@ use crate::dto::MsaSourceKind;
 use crate::projection::AtomConstructProjection;
 use crate::structural_model::Domain3dModality;
 use crate::vep_landscape::{
-    FunctionalLockReason, FunctionalSiteLockEntryDto, VEP_SCORE_UNIT_CALIBRATED_NATS,
-    VepDriverContext, VepLandscapeDriver, VepLandscapeRegime, VepLandscapeRequest,
-    VepLandscapeResult, VepTargetInput,
+    FunctionalLockReason, FunctionalLockSpanDto, HoloCofactorLockSource,
+    VEP_SCORE_UNIT_CALIBRATED_NATS, VepDriverContext, VepLandscapeDriver, VepLandscapeRegime,
+    VepLandscapeRequest, VepLandscapeResult, VepTargetInput, push_rle_functional_lock_site,
 };
 use pvault_3d::hse::{
     CysRedoxState, HseSapInput, PerResidue3dQuality, SAP_8A_PATCH_THRESHOLD, SurfaceSapProfile,
@@ -29,7 +29,8 @@ use pvault_core::biophysics::pvvep::{
 };
 use pvault_core::biophysics::{
     AaComposition, BLACK_MOULD_SHIFTED_HYDROPHOBICITY, ConstructCompartmentIntent, ExpressionHost,
-    PROTEIN_SOL_LOW_THRESHOLD, is_in_ph74_isoelectric_zone, signal_peptide_cleavage_pos,
+    PROTEIN_SOL_LOW_THRESHOLD, is_in_ph74_isoelectric_zone, is_sap_hydrophobic_patch_center,
+    signal_peptide_cleavage_pos,
 };
 use pvault_core::epistasis::{
     ResidueBurialClass, build_tm_helix_mask, clean_zero_f32, project_seq_mask_to_atoms,
@@ -72,7 +73,7 @@ pub const OPTIMIZE_OBJECTIVE_PURE_PVVEP08_NATS: &str = "maximize_pvvep08_total_d
 
 /// Canonical optimization objective statement when opt-in hard developability constraints are
 /// enforced (`DevelopabilityConstraintPolicy::EnforceHardConstraints`).
-pub const OPTIMIZE_OBJECTIVE_CONSTRAINED_PVVEP08_NATS: &str = "maximize_pvvep08_total_delta_e_nats; hard developability constraints enforced (no free Cys, no discordant_msa_3d single edits, no pI 6.9-7.9 precipitation shift)";
+pub const OPTIMIZE_OBJECTIVE_CONSTRAINED_PVVEP08_NATS: &str = "maximize_pvvep08_total_delta_e_nats; hard developability constraints enforced (no free Cys, no discordant_msa_3d single edits, no pI 6.9-7.9 precipitation shift, no SAP-8A >= 0.50 surface hydrophobic patch gain)";
 
 const DEFAULT_BEAM_WIDTH: usize = 16;
 const DEFAULT_MCMC_CHAINS: usize = 4;
@@ -222,8 +223,10 @@ pub enum DevelopabilityConstraintPolicy {
     #[default]
     TelemetryOnly = 1,
     /// Strictly reject candidate edits/constructs that introduce free unpaired Cys, contain any
-    /// `DiscordantMsa3d` single edit, or shift mutant `pI` into (or fail to move away from 7.4
-    /// within) the physiological `6.9..=7.9` isoelectric precipitation zone.
+    /// `DiscordantMsa3d` single edit, shift mutant `pI` into (or fail to move away from 7.4
+    /// within) the physiological `6.9..=7.9` isoelectric precipitation zone, or create/worsen a
+    /// canonical Chennamsetty (2009) `SAP-8Å >= 0.50` globular hydrophobic aggregation patch under
+    /// soluble (`Cytosolic | Secreted`) intent (`INV-W2B-SAP8A-CANONICAL-7`).
     EnforceHardConstraints = 2,
 }
 
@@ -386,7 +389,7 @@ pub struct ConstructOptimizeResponseDto {
     pub total_locked_sites: usize,
     pub mutable_sites_count: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub functional_locks: Vec<FunctionalSiteLockEntryDto>,
+    pub functional_locks: Vec<FunctionalLockSpanDto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lock_coverage_note: Option<String>,
     pub candidates: Vec<OptimizedConstructCandidateDto>,
@@ -709,7 +712,7 @@ struct AssembledSiteConstraints {
     mutable_sites_count: usize,
     forced_sites_count: usize,
     total_locked_sites: usize,
-    functional_locks: Vec<FunctionalSiteLockEntryDto>,
+    functional_locks: Vec<FunctionalLockSpanDto>,
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -1037,7 +1040,7 @@ fn assemble_functional_lock_entries(
     landscape: &VepLandscapeResult,
     lock_policy: FunctionalLockPolicy,
     reason_masks: &[u16],
-) -> Vec<FunctionalSiteLockEntryDto> {
+) -> Vec<FunctionalLockSpanDto> {
     let mut out = Vec::new();
     for (i, &rbits) in reason_masks.iter().enumerate() {
         if rbits == 0 {
@@ -1049,7 +1052,8 @@ fn assemble_functional_lock_entries(
         let wt_aa = landscape
             .wt_residues
             .get(i)
-            .map_or_else(|| "X".to_owned(), |r| r.to_char().to_string());
+            .copied()
+            .map_or('X', Residue::to_char);
         let bio_mask = if lock_policy.is_auto_lock() {
             landscape
                 .functional_locks
@@ -1061,12 +1065,13 @@ fn assemble_functional_lock_entries(
         } else {
             0
         };
-        out.push(FunctionalSiteLockEntryDto {
+        push_rle_functional_lock_site(
+            &mut out,
             pos_1based,
             wt_aa,
-            mask: bio_mask,
-            reasons: expand_reason_bits(rbits),
-        });
+            bio_mask,
+            expand_reason_bits(rbits),
+        );
     }
     out
 }
@@ -1074,6 +1079,7 @@ fn assemble_functional_lock_entries(
 fn apply_developability_constraints_pre_search(
     landscape: &VepLandscapeResult,
     auto_ctx: AutoLockContext,
+    sap_surface: Option<&WtSurface3dBaseline>,
     constraints: &mut [SiteConstraint],
     reason_masks: &mut [u16],
 ) -> anyhow::Result<()> {
@@ -1100,9 +1106,10 @@ fn apply_developability_constraints_pre_search(
         if i >= auto_ctx.mature_start0 && wt != cys_u8 {
             new_mask &= !cys_bit;
         }
-        // (b) Strictly disallow any `DiscordantMsa3d` single edit under `Dual3dEvo` with exact
-        // `evaluate_construct` structural-guard, `c_3d > 0` / `m_evo > 0`, and `cofactor_blind` parity.
-        if check_discordant {
+        // (b) Strictly disallow `DiscordantMsa3d` single edits under `Dual3dEvo` AND $O(1)$ prune
+        // globular surface/boundary hydrophobic patch-center gains on existing `SAP-8Å >= 0.50`
+        // patches under soluble intents (`INV-W2B-SAP8A-CANONICAL-7`, `INV-SAP-MAX-PATCH-PARITY-1`).
+        if check_discordant || sap_surface.is_some() {
             for alt in 0..NUM_AA_CHANNELS {
                 #[expect(
                     clippy::cast_possible_truncation,
@@ -1112,16 +1119,22 @@ fn apply_developability_constraints_pre_search(
                 if alt_u8 == wt || (new_mask & (1u32 << alt)) == 0 {
                     continue;
                 }
-                if landscape.classify_single_edit_for_constraints(i, alt_u8)
-                    == Some(pvault_core::epistasis::MutationalEffectClass::DiscordantMsa3d)
-                {
+                let blocked_discordant = check_discordant
+                    && landscape.classify_single_edit_for_constraints(i, alt_u8)
+                        == Some(pvault_core::epistasis::MutationalEffectClass::DiscordantMsa3d);
+                let blocked_wt_sap_patch = sap_surface.is_some_and(|surf| {
+                    classify_site_hydrophobic_gain_edit(surf, i, wt, alt_u8).is_some_and(|gain| {
+                        gain.is_patch_center_mut && gain.wt_sap >= SAP_8A_PATCH_THRESHOLD
+                    })
+                });
+                if blocked_discordant || blocked_wt_sap_patch {
                     new_mask &= !(1u32 << alt);
                 }
             }
         }
         if !wt_permitted && new_mask == 0 {
             anyhow::bail!(
-                "allowed_aas at position {} conflicts with enforce_developability_constraints (all permitted non-WT substitutions introduce free Cys or are discordant_msa_3d)",
+                "allowed_aas at position {} conflicts with enforce_developability_constraints (all permitted non-WT substitutions introduce free Cys, are discordant_msa_3d, or worsen a SAP-8Å >= 0.50 surface hydrophobic patch)",
                 i + 1
             );
         }
@@ -1139,6 +1152,7 @@ fn build_site_constraints(
     landscape: &VepLandscapeResult,
     validated: &ValidatedOptimizeRequest,
     auto_ctx: AutoLockContext,
+    sap_surface: Option<&WtSurface3dBaseline>,
 ) -> anyhow::Result<AssembledSiteConstraints> {
     let seq_len = landscape.wt_aa.len();
     if seq_len == 0 || seq_len > MAX_VEP_SEQ_LEN {
@@ -1180,6 +1194,7 @@ fn build_site_constraints(
     apply_developability_constraints_pre_search(
         landscape,
         auto_ctx,
+        sap_surface,
         &mut constraints,
         &mut reason_masks,
     )?;
@@ -1197,16 +1212,17 @@ fn build_site_constraints(
     })
 }
 
-fn format_active_lock_summary(functional_locks: &[FunctionalSiteLockEntryDto]) -> Option<String> {
+fn format_active_lock_summary(functional_locks: &[FunctionalLockSpanDto]) -> Option<String> {
     let mut user_locked = 0usize;
     let mut safety_locked = 0usize;
     let mut bio_locked = 0usize;
     for entry in functional_locks {
+        let count = entry.residue_count();
         if entry.reasons.contains(&FunctionalLockReason::UserLocked) {
-            user_locked += 1;
+            user_locked += count;
         }
         if entry.reasons.contains(&FunctionalLockReason::SafetyLocked) {
-            safety_locked += 1;
+            safety_locked += count;
         }
         if entry.reasons.iter().any(|r| {
             matches!(
@@ -1218,7 +1234,7 @@ fn format_active_lock_summary(functional_locks: &[FunctionalSiteLockEntryDto]) -
                     | FunctionalLockReason::SignalPeptide
             )
         }) {
-            bio_locked += 1;
+            bio_locked += count;
         }
     }
     if user_locked == 0 && safety_locked == 0 && bio_locked == 0 {
@@ -1240,16 +1256,18 @@ fn format_active_lock_summary(functional_locks: &[FunctionalSiteLockEntryDto]) -
 fn build_lock_coverage_note(
     landscape: &VepLandscapeResult,
     lock_policy: FunctionalLockPolicy,
-    functional_locks: &[FunctionalSiteLockEntryDto],
+    functional_locks: &[FunctionalLockSpanDto],
 ) -> Option<String> {
-    let user_locked = functional_locks
+    let user_locked: usize = functional_locks
         .iter()
         .filter(|e| e.reasons.contains(&FunctionalLockReason::UserLocked))
-        .count();
-    let safety_locked = functional_locks
+        .map(FunctionalLockSpanDto::residue_count)
+        .sum();
+    let safety_locked: usize = functional_locks
         .iter()
         .filter(|e| e.reasons.contains(&FunctionalLockReason::SafetyLocked))
-        .count();
+        .map(FunctionalLockSpanDto::residue_count)
+        .sum();
     if !lock_policy.is_auto_lock() {
         if user_locked == 0 && safety_locked == 0 {
             return None;
@@ -1259,11 +1277,12 @@ fn build_lock_coverage_note(
         ));
     }
     let cof_bit = FunctionalLockBits::COFACTOR_METAL_CONTACT.bits();
-    let has_cofactor_lock = landscape
-        .functional_locks
-        .per_residue_mask
-        .iter()
-        .any(|&b| (b & cof_bit) != 0)
+    let has_cofactor_lock = landscape.holo_lock_source != HoloCofactorLockSource::None
+        || landscape
+            .functional_locks
+            .per_residue_mask
+            .iter()
+            .any(|&b| (b & cof_bit) != 0)
         || functional_locks.iter().any(|e| {
             e.reasons
                 .contains(&FunctionalLockReason::CofactorMetalContact)
@@ -1286,6 +1305,8 @@ fn build_lock_coverage_note(
     }
     let mut msg = if is_experimental {
         "No experimental 3D holo cofactor/active-site locks were detected on the resolved experimental structure (apo/unliganded template); pass explicit lock_sites for known catalytic or ligand-binding residues.".to_owned()
+    } else if landscape.holo_lock_source == HoloCofactorLockSource::ClusterSiblingExperimentalPdbs {
+        "Predicted primary 3D template; cluster-verified experimental holo PDB cofactor contacts were auto-locked.".to_owned()
     } else {
         "No experimental 3D holo cofactor/active-site locks were available (predicted structure only); pass explicit lock_sites for known catalytic or ligand-binding residues.".to_owned()
     };
@@ -1313,6 +1334,14 @@ struct WtSurface3dBaseline {
     /// Per-atom finite C-alpha coordinate validity (`true` iff `effective_atoms[a].ca[0].is_finite()`),
     /// ensuring excised or non-finite template coordinates are counted as unmodeled, never exposed.
     atom_ca_finite: Vec<bool>,
+    /// WT residues projected onto the 3D atom frame (`[atoms_len]`), reused for lazy post-search
+    /// canonical Chennamsetty (2009) `SAP-8Å` patch-gain re-evaluation (`INV-W2B-SAP8A-CANONICAL-7`).
+    wt_atom_residues: Vec<Residue>,
+    /// Optional excised-SP backbone coordinates (only allocated when `mature_start0 > 0`); when
+    /// `None`, lazy mutant `SAP-8Å` re-evaluation borrows `&p3d.atoms0` directly with zero clone.
+    excised_atoms_owned: Option<Vec<pvault_3d::nerf::BackboneResidueAtoms>>,
+    membrane_tm_atom_mask: Option<Vec<bool>>,
+    excised_sp_atom_mask: Option<Vec<bool>>,
     profile: SurfaceSapProfile,
     /// Calibrated per-atom predicted pLDDT (`0..=100`, `255` sentinel), present strictly when
     /// `p3d.quality_track()` is [`PerResidue3dQuality::PredictedPlddt`] (`INV-B4`).
@@ -1684,6 +1713,10 @@ fn build_wt_surface_3d_baseline(
     Some(WtSurface3dBaseline {
         ref_to_atom,
         atom_ca_finite,
+        wt_atom_residues,
+        excised_atoms_owned,
+        membrane_tm_atom_mask,
+        excised_sp_atom_mask,
         profile,
         predicted_plddt,
         mature_start0,
@@ -1842,6 +1875,216 @@ fn format_candidate_surface_3d_note(c: Surface3dNoteCounts) -> String {
         );
     }
     note
+}
+
+#[derive(Copy, Clone, Debug)]
+struct HydrophobicGainSiteHit {
+    atom_idx: usize,
+    wt_sap: f32,
+    is_patch_center_mut: bool,
+}
+
+/// Classifies whether substituting `(pos0, wt -> mut_aa)` is a globular `Surface | Boundary`
+/// hydrophobic gain (`BLACK_MOULD_SHIFTED_HYDROPHOBICITY[mut_aa] > 0.0 && > h_wt`) on the WT 3D
+/// surface baseline (`INV-W2B-SAP8A-CANONICAL-7`, `INV-SAP-MAX-PATCH-PARITY-1`).
+fn classify_site_hydrophobic_gain_edit(
+    surface: &WtSurface3dBaseline,
+    pos0: usize,
+    wt: u8,
+    mut_aa: u8,
+) -> Option<HydrophobicGainSiteHit> {
+    if pos0 < surface.mature_start0 || pos0 < surface.detected_sp_end0 {
+        return None;
+    }
+    let atom_idx = surface.ref_to_atom.get(pos0).copied().flatten()?;
+    if !surface
+        .atom_ca_finite
+        .get(atom_idx)
+        .copied()
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    let &hse_up = surface.profile.hse_up.get(atom_idx)?;
+    let is_low_plddt = surface
+        .predicted_plddt
+        .as_ref()
+        .and_then(|q| q.get(atom_idx).copied())
+        .is_some_and(|q| q < LOW_PLDDT_DISORDERED_CUTOFF);
+    if is_low_plddt {
+        return None;
+    }
+    let is_globular = surface
+        .profile
+        .sap_globular_flags
+        .get(atom_idx)
+        .copied()
+        .unwrap_or(false);
+    if !is_globular {
+        return None;
+    }
+    let burial = classify_folded_site_burial(&surface.profile, atom_idx, hse_up);
+    if !matches!(
+        burial,
+        ResidueBurialClass::Surface | ResidueBurialClass::Boundary
+    ) {
+        return None;
+    }
+    if usize::from(wt) >= NUM_AA_CHANNELS || usize::from(mut_aa) >= NUM_AA_CHANNELS {
+        return None;
+    }
+    let h_wt = BLACK_MOULD_SHIFTED_HYDROPHOBICITY[usize::from(wt)];
+    let h_mut = BLACK_MOULD_SHIFTED_HYDROPHOBICITY[usize::from(mut_aa)];
+    if !(h_mut > 0.0 && h_mut > h_wt) {
+        return None;
+    }
+    let wt_sap = surface
+        .profile
+        .sap_scores
+        .get(atom_idx)
+        .copied()
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.0);
+    let is_patch_center_mut = Residue::from_u8(mut_aa).is_some_and(is_sap_hydrophobic_patch_center);
+    Some(HydrophobicGainSiteHit {
+        atom_idx,
+        wt_sap,
+        is_patch_center_mut,
+    })
+}
+
+fn mutated_profile_introduces_sap8a_patch(
+    surface: &WtSurface3dBaseline,
+    mut_atom_residues: &[Residue],
+    mut_profile: &SurfaceSapProfile,
+    gain_atoms: &[usize],
+) -> bool {
+    // (a) Reject if any mutated hydrophobic-gain site is a canonical patch center with SAP-8Å >= 0.50.
+    for &atom_k in gain_atoms {
+        let mut_res = mut_atom_residues[atom_k];
+        let mut_sap = mut_profile
+            .sap_scores
+            .get(atom_k)
+            .copied()
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0);
+        if is_sap_hydrophobic_patch_center(mut_res) && mut_sap >= SAP_8A_PATCH_THRESHOLD {
+            return true;
+        }
+    }
+    // (b) Reject if any globular canonical patch center newly crosses SAP-8Å < 0.50 -> >= 0.50.
+    for (j, &mut_res) in mut_atom_residues.iter().enumerate() {
+        let is_glob = surface
+            .profile
+            .sap_globular_flags
+            .get(j)
+            .copied()
+            .unwrap_or(false)
+            && mut_profile
+                .sap_globular_flags
+                .get(j)
+                .copied()
+                .unwrap_or(false);
+        if !is_glob || !is_sap_hydrophobic_patch_center(mut_res) {
+            continue;
+        }
+        let wt_sap = surface
+            .profile
+            .sap_scores
+            .get(j)
+            .copied()
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0);
+        let mut_sap = mut_profile
+            .sap_scores
+            .get(j)
+            .copied()
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0);
+        if wt_sap < SAP_8A_PATCH_THRESHOLD && mut_sap >= SAP_8A_PATCH_THRESHOLD {
+            return true;
+        }
+    }
+    false
+}
+
+fn candidate_passes_sap8a_patch_constraint(
+    landscape: &VepLandscapeResult,
+    baseline: &DevelopabilityBaseline,
+    cand: &OptimizedConstruct,
+    mut_atom_residues_scratch: &mut Vec<Residue>,
+) -> bool {
+    if !matches!(
+        baseline.intent,
+        ConstructCompartmentIntent::Cytosolic | ConstructCompartmentIntent::Secreted
+    ) {
+        return true;
+    }
+    let Some(surface) = baseline.surface_3d.as_ref() else {
+        return true;
+    };
+    let mut gain_atoms = [0usize; 16];
+    let mut gain_count = 0usize;
+    for m in &cand.mutations {
+        let Some(hit) =
+            classify_site_hydrophobic_gain_edit(surface, usize::from(m.pos), m.wt, m.mut_aa)
+        else {
+            continue;
+        };
+        if hit.is_patch_center_mut && hit.wt_sap >= SAP_8A_PATCH_THRESHOLD {
+            return false;
+        }
+        if gain_count < gain_atoms.len() {
+            gain_atoms[gain_count] = hit.atom_idx;
+            gain_count += 1;
+        }
+    }
+    if gain_count == 0 {
+        return true;
+    }
+    let Some(p3d) = landscape.resolved_p3d.as_deref() else {
+        return true;
+    };
+    let active_3d = p3d.active_3d_residues();
+    let atoms_len = surface.wt_atom_residues.len();
+    if atoms_len == 0 || active_3d.len() < atoms_len {
+        return true;
+    }
+    mut_atom_residues_scratch.clear();
+    mut_atom_residues_scratch.extend_from_slice(&surface.wt_atom_residues);
+    for m in &cand.mutations {
+        if let Some(atom_idx) = surface
+            .ref_to_atom
+            .get(usize::from(m.pos))
+            .copied()
+            .flatten()
+            && atom_idx < atoms_len
+            && let Some(mut_res) = Residue::from_u8(m.mut_aa)
+        {
+            mut_atom_residues_scratch[atom_idx] = mut_res;
+        }
+    }
+    let effective_atoms = surface
+        .excised_atoms_owned
+        .as_deref()
+        .unwrap_or(&p3d.atoms0);
+    let mut input = HseSapInput::new(effective_atoms);
+    input.residues = Some(mut_atom_residues_scratch.as_slice());
+    input.native_residues = Some(&active_3d[..atoms_len]);
+    input.quality_track = p3d.quality_track();
+    input.quaternary_interface_mask = landscape.quaternary_interface_mask.as_deref();
+    input.membrane_tm_atom_mask = surface.membrane_tm_atom_mask.as_deref();
+    input.excised_atom_mask = surface.excised_sp_atom_mask.as_deref();
+    input.polymer_gap_runs = &p3d.resolved_3d.ensemble.state0.gap_runs;
+    input.chi_frame = Domain3dModality::trusted_chi_frame_for_template(p3d);
+
+    let mut_profile = compute_surface_sap_profile(&input);
+    !mutated_profile_introduces_sap8a_patch(
+        surface,
+        mut_atom_residues_scratch,
+        &mut_profile,
+        &gain_atoms[..gain_count],
+    )
 }
 
 fn observe_candidate_surface_3d_site(
@@ -2146,6 +2389,35 @@ fn evaluate_candidate_developability(
 /// Reusable single-pass `PVVEP08` Potts-guided construct optimization service (`RM-179`).
 pub struct PvvepOptimizeService;
 
+fn resolve_effective_mutation_budget(
+    seq_len: usize,
+    validated: &ValidatedOptimizeRequest,
+    assembled: &AssembledSiteConstraints,
+) -> anyhow::Result<(MutationBudget, u16)> {
+    let min_m = usize::from(validated.min_mutations.get());
+    let max_m = usize::from(validated.max_mutations.get());
+    if min_m > assembled.mutable_sites_count {
+        anyhow::bail!(
+            "Unsatisfiable mutation budget: min_mutations ({min_m}) exceeds mutable_sites_count ({}) after locking {} of {seq_len} residues",
+            assembled.mutable_sites_count,
+            assembled.total_locked_sites,
+        );
+    }
+    if assembled.forced_sites_count > max_m {
+        anyhow::bail!(
+            "Unsatisfiable allowed_aas: {} forced-mutation sites (WT excluded) exceed max_mutations ({max_m})",
+            assembled.forced_sites_count
+        );
+    }
+    let mutable_u16 = u16::try_from(assembled.mutable_sites_count).unwrap_or(u16::MAX);
+    let eff_max_u16 = validated.max_mutations.get().min(mutable_u16);
+    let eff_max = NonZeroU16::new(eff_max_u16)
+        .ok_or_else(|| anyhow::anyhow!("Effective max_mutations must be >= 1"))?;
+    let budget = MutationBudget::new(validated.min_mutations, eff_max)
+        .map_err(|e| anyhow::anyhow!("Invalid mutation budget: {e}"))?;
+    Ok((budget, eff_max_u16))
+}
+
 impl PvvepOptimizeService {
     /// Resolves 3D + pooled MSA + `PVVEP08` landscape + [`FunctionalSiteLocks`] in one single pass
     /// via [`VepLandscapeDriver::compute_landscape`], merges functional/safety/user constraints,
@@ -2193,35 +2465,25 @@ impl PvvepOptimizeService {
             developability_constraints: req.developability_constraints,
             mature_start0,
         };
-        let assembled = build_site_constraints(landscape, validated, auto_ctx)?;
-        let min_m = usize::from(validated.min_mutations.get());
-        let max_m = usize::from(validated.max_mutations.get());
-        if min_m > assembled.mutable_sites_count {
-            anyhow::bail!(
-                "Unsatisfiable mutation budget: min_mutations ({min_m}) exceeds mutable_sites_count ({}) after locking {} of {} residues",
-                assembled.mutable_sites_count,
-                assembled.total_locked_sites,
-                landscape.wt_aa.len()
-            );
-        }
-        if assembled.forced_sites_count > max_m {
-            anyhow::bail!(
-                "Unsatisfiable allowed_aas: {} forced-mutation sites (WT excluded) exceed max_mutations ({max_m})",
-                assembled.forced_sites_count
-            );
-        }
-        let mutable_u16 = u16::try_from(assembled.mutable_sites_count).unwrap_or(u16::MAX);
-        let eff_max_u16 = validated.max_mutations.get().min(mutable_u16);
-        let eff_max = NonZeroU16::new(eff_max_u16)
-            .ok_or_else(|| anyhow::anyhow!("Effective max_mutations must be >= 1"))?;
-        let budget = MutationBudget::new(validated.min_mutations, eff_max)
-            .map_err(|e| anyhow::anyhow!("Invalid mutation budget: {e}"))?;
-
         let need_baseline =
             req.developability_mode.is_enabled() || req.developability_constraints.is_enforced();
         let baseline = need_baseline.then(|| {
             build_developability_baseline(landscape, req.intent, req.host, detected_sp_end1)
         });
+        let sap_surface_for_constraints = if req.developability_constraints.is_enforced()
+            && matches!(
+                req.intent,
+                ConstructCompartmentIntent::Cytosolic | ConstructCompartmentIntent::Secreted
+            ) {
+            baseline.as_ref().and_then(|b| b.surface_3d.as_ref())
+        } else {
+            None
+        };
+        let assembled =
+            build_site_constraints(landscape, validated, auto_ctx, sap_surface_for_constraints)?;
+        let (budget, eff_max_u16) =
+            resolve_effective_mutation_budget(landscape.wt_aa.len(), validated, &assembled)?;
+
         let raw_candidates = run_optimize_with_diversity_floor(&DiversityOptimizeSpec {
             landscape,
             site_constraints: &assembled.constraints,
@@ -2298,14 +2560,20 @@ fn candidate_passes_pi_constraint(pi_wt: f32, pi_mutant: f32) -> bool {
     (pi_mutant - PH74_ISOELECTRIC_CENTER).abs() > (pi_wt - PH74_ISOELECTRIC_CENTER).abs()
 }
 
+struct ConstraintEvalScratch {
+    seq_residues: Vec<Residue>,
+    atom_residues: Vec<Residue>,
+}
+
 fn candidate_passes_hard_constraints(
     landscape: &VepLandscapeResult,
     baseline: &DevelopabilityBaseline,
     cand: &OptimizedConstruct,
-    scratch: &mut [Residue],
+    scratch: &mut ConstraintEvalScratch,
 ) -> bool {
     let cys_u8 = Residue::C.as_u8();
     let check_discordant = landscape.regime == VepLandscapeRegime::Dual3dEvo;
+    // Gate 1 & 2 (O(|m|)): Free Cys + DiscordantMsa3d.
     for m in &cand.mutations {
         let pos0 = usize::from(m.pos);
         if pos0 >= baseline.mature_start0 && m.mut_aa == cys_u8 && m.wt != cys_u8 {
@@ -2318,22 +2586,33 @@ fn candidate_passes_hard_constraints(
             return false;
         }
     }
+    // Gate 3 (O(L) arithmetic): physiological pH 7.4 ± 0.5 isoelectric zone.
     for m in &cand.mutations {
         let pos0 = usize::from(m.pos);
-        if let (Some(mut_res), Some(slot)) = (Residue::from_u8(m.mut_aa), scratch.get_mut(pos0)) {
+        if let (Some(mut_res), Some(slot)) = (
+            Residue::from_u8(m.mut_aa),
+            scratch.seq_residues.get_mut(pos0),
+        ) {
             *slot = mut_res;
         }
     }
     let pi_mutant = clean_finite_f32(
-        AaComposition::from_residues(&scratch[baseline.mature_start0..]).isoelectric_point(),
+        AaComposition::from_residues(&scratch.seq_residues[baseline.mature_start0..])
+            .isoelectric_point(),
     );
     for m in &cand.mutations {
         let pos0 = usize::from(m.pos);
-        if let (Some(wt_res), Some(slot)) = (Residue::from_u8(m.wt), scratch.get_mut(pos0)) {
+        if let (Some(wt_res), Some(slot)) =
+            (Residue::from_u8(m.wt), scratch.seq_residues.get_mut(pos0))
+        {
             *slot = wt_res;
         }
     }
-    candidate_passes_pi_constraint(baseline.pi_wt, pi_mutant)
+    if !candidate_passes_pi_constraint(baseline.pi_wt, pi_mutant) {
+        return false;
+    }
+    // Gate 4 & 5 (O(1) WT patch-center check -> lazy canonical Chennamsetty 2009 SAP-8Å >= 0.50).
+    candidate_passes_sap8a_patch_constraint(landscape, baseline, cand, &mut scratch.atom_residues)
 }
 
 struct DiversityOptimizeSpec<'a> {
@@ -2350,14 +2629,26 @@ fn filter_candidates_if_constrained(
     landscape: &VepLandscapeResult,
     constraint_filter: Option<&DevelopabilityBaseline>,
     raw: Vec<OptimizedConstruct>,
-    scratch: &mut [Residue],
+    target_limit: usize,
+    existing: &[OptimizedConstruct],
+    scratch: &mut ConstraintEvalScratch,
 ) -> Vec<OptimizedConstruct> {
     let Some(baseline) = constraint_filter else {
         return raw;
     };
-    raw.into_iter()
-        .filter(|cand| candidate_passes_hard_constraints(landscape, baseline, cand, scratch))
-        .collect()
+    let mut kept = Vec::with_capacity(target_limit.min(raw.len()));
+    for cand in raw {
+        if kept.len() >= target_limit {
+            break;
+        }
+        if existing.iter().any(|prev| prev.mutations == cand.mutations) {
+            continue;
+        }
+        if candidate_passes_hard_constraints(landscape, baseline, &cand, scratch) {
+            kept.push(cand);
+        }
+    }
+    kept
 }
 
 fn assemble_candidate_dtos(
@@ -2434,10 +2725,13 @@ fn run_optimize_with_diversity_floor(
         min_pairwise_hamming: preferred_hamming,
         strategy: spec.strategy,
     };
-    let mut scratch = if spec.constraint_filter.is_some() {
-        spec.landscape.wt_residues.clone()
-    } else {
-        Vec::new()
+    let mut scratch = ConstraintEvalScratch {
+        seq_residues: if spec.constraint_filter.is_some() {
+            spec.landscape.wt_residues.clone()
+        } else {
+            Vec::new()
+        },
+        atom_residues: Vec::new(),
     };
     let primary_raw = optimize_constructs(
         &spec.landscape.fused,
@@ -2449,6 +2743,8 @@ fn run_optimize_with_diversity_floor(
         spec.landscape,
         spec.constraint_filter,
         primary_raw,
+        spec.top_k.get(),
+        &[],
         &mut scratch,
     );
 
@@ -2473,10 +2769,13 @@ fn run_optimize_with_diversity_floor(
             &fallback_config,
         )
         .map_err(|e| anyhow::anyhow!("PVVEP08 construct optimization failed: {e}"))?;
+        let remaining = spec.top_k.get().saturating_sub(selected.len());
         let fallback = filter_candidates_if_constrained(
             spec.landscape,
             spec.constraint_filter,
             fallback_raw,
+            remaining,
+            &selected,
             &mut scratch,
         );
         for cand in fallback {
@@ -2730,19 +3029,25 @@ mod tests {
         let fused = build_synthetic_fused_landscape(&wt_aa, h_i);
 
         let mut per_residue_mask = vec![0u8; l];
-        let mut locked_sites = Vec::new();
         for &(pos1, reason) in locked_reasons {
             let idx = usize::from(pos1 - 1);
             let bits = reason.bit().bits();
             per_residue_mask[idx] |= bits;
-            locked_sites.push(FunctionalSiteLockEntryDto {
-                pos_1based: pos1,
-                wt_aa: wt_residues[idx].to_char().to_string(),
-                mask: per_residue_mask[idx],
-                reasons: FunctionalLockReason::reasons_from_mask(per_residue_mask[idx]),
-            });
         }
-        locked_sites.sort_by_key(|e| e.pos_1based);
+        let mut locked_sites = Vec::new();
+        for (idx, &bits) in per_residue_mask.iter().enumerate() {
+            if bits == 0 {
+                continue;
+            }
+            let pos1 = u16::try_from(idx + 1).expect("pos1 u16");
+            push_rle_functional_lock_site(
+                &mut locked_sites,
+                pos1,
+                wt_residues[idx].to_char(),
+                bits,
+                FunctionalLockReason::reasons_from_mask(bits),
+            );
+        }
 
         let mut site_can_score = vec![true; l];
         for &i in unscoreable {
@@ -2775,6 +3080,7 @@ mod tests {
                 per_residue_mask,
                 locked_sites,
             },
+            holo_lock_source: HoloCofactorLockSource::None,
             top_stabilizing: Vec::new(),
             top_couplings: Vec::new(),
             resolved_p3d: p3d,
@@ -2874,7 +3180,17 @@ mod tests {
             .expect("clamped max_mutations=2 should succeed");
         assert_eq!(resp.mutable_sites_count, 2);
         assert_eq!(resp.total_locked_sites, 8);
-        assert_eq!(resp.functional_locks.len(), resp.total_locked_sites);
+        assert_eq!(
+            resp.functional_locks
+                .iter()
+                .map(FunctionalLockSpanDto::residue_count)
+                .sum::<usize>(),
+            resp.total_locked_sites
+        );
+        assert_eq!(resp.functional_locks.len(), 1);
+        assert_eq!(resp.functional_locks[0].start, 1);
+        assert_eq!(resp.functional_locks[0].end, 8);
+        assert!(resp.functional_locks[0].wt_aa.is_none());
         assert_eq!(resp.max_mutations, 2);
         assert!(resp.candidates.iter().all(|c| c.hamming_from_wt <= 2));
 
@@ -3186,11 +3502,18 @@ mod tests {
                 .expect("sec opt");
         assert!(
             resp_sec.functional_locks.iter().any(|l| {
-                l.pos_1based == 1 && l.reasons.contains(&FunctionalLockReason::SignalPeptide)
+                l.contains_pos1(1) && l.reasons.contains(&FunctionalLockReason::SignalPeptide)
             }),
             "Secreted intent must auto-lock SP prefix under auto_lock_functional"
         );
-        assert_eq!(resp_sec.functional_locks.len(), resp_sec.total_locked_sites);
+        assert_eq!(
+            resp_sec
+                .functional_locks
+                .iter()
+                .map(FunctionalLockSpanDto::residue_count)
+                .sum::<usize>(),
+            resp_sec.total_locked_sites
+        );
         for cand in &resp_sec.candidates {
             assert!(
                 cand.mutations.iter().all(|m| m.pos_1based > 18),
@@ -3228,9 +3551,12 @@ mod tests {
             PvvepOptimizeService::optimize_from_landscape(&partial_evo, &req20, &val20, None)
                 .expect("unaligned opt");
         assert_eq!(resp_unaligned.total_locked_sites, 6);
-        assert_eq!(resp_unaligned.functional_locks.len(), 6);
+        assert_eq!(resp_unaligned.functional_locks.len(), 1);
+        assert_eq!(resp_unaligned.functional_locks[0].start, 15);
+        assert_eq!(resp_unaligned.functional_locks[0].end, 20);
+        assert!(resp_unaligned.functional_locks[0].wt_aa.is_none());
         assert!(resp_unaligned.functional_locks.iter().all(|l| {
-            l.pos_1based >= 15 && l.reasons.contains(&FunctionalLockReason::UnalignedSegment)
+            l.start >= 15 && l.reasons.contains(&FunctionalLockReason::UnalignedSegment)
         }));
         assert!(resp_unaligned.lock_coverage_note.is_some());
 
@@ -3260,9 +3586,12 @@ mod tests {
                 .expect("plddt opt");
         // Atoms 18..24 have pLDDT=35 in build_synthetic_surface_p3d -> C-terminal tail 19..=24 locked!
         assert_eq!(resp_plddt.total_locked_sites, 6);
-        assert_eq!(resp_plddt.functional_locks.len(), 6);
+        assert_eq!(resp_plddt.functional_locks.len(), 1);
+        assert_eq!(resp_plddt.functional_locks[0].start, 19);
+        assert_eq!(resp_plddt.functional_locks[0].end, 24);
+        assert!(resp_plddt.functional_locks[0].wt_aa.is_none());
         assert!(resp_plddt.functional_locks.iter().all(|l| {
-            l.pos_1based >= 19
+            l.start >= 19
                 && l.reasons
                     .contains(&FunctionalLockReason::LowPlddtDisorderedTail)
         }));
@@ -3363,9 +3692,11 @@ mod tests {
         let resp = PvvepOptimizeService::optimize_from_landscape(&landscape, &req, &val, None)
             .expect("opt");
         assert_eq!(resp.total_locked_sites, 3);
-        assert_eq!(resp.functional_locks.len(), 3);
+        assert_eq!(resp.functional_locks.len(), 1);
+        assert_eq!(resp.functional_locks[0].start, 1);
+        assert_eq!(resp.functional_locks[0].end, 3);
         assert!(resp.functional_locks.iter().all(|l| {
-            (1..=3).contains(&l.pos_1based) && l.reasons.contains(&FunctionalLockReason::UserLocked)
+            l.start >= 1 && l.end <= 3 && l.reasons.contains(&FunctionalLockReason::UserLocked)
         }));
         assert_eq!(resp.candidates.len(), 5);
         for w in resp.candidates.windows(2) {
@@ -3682,7 +4013,8 @@ mod tests {
         for pos1 in 1..=26u16 {
             assert!(
                 resp.functional_locks.iter().any(|l| {
-                    l.pos_1based == pos1 && l.reasons.contains(&FunctionalLockReason::SignalPeptide)
+                    l.contains_pos1(pos1)
+                        && l.reasons.contains(&FunctionalLockReason::SignalPeptide)
                 }),
                 "Q8IWF2 SP position {pos1} must be auto-locked as SignalPeptide"
             );
@@ -4061,6 +4393,10 @@ mod tests {
             profile,
             predicted_plddt: Some(vec![95, 95, 95, 95]),
             atom_ca_finite: vec![true, true, true, true],
+            wt_atom_residues: wt_res.to_vec(),
+            excised_atoms_owned: None,
+            membrane_tm_atom_mask: None,
+            excised_sp_atom_mask: None,
             ref_to_atom: vec![Some(0), Some(1), Some(2), Some(3)],
             mature_start0: 0,
             detected_sp_end0: 0,
@@ -4217,6 +4553,7 @@ mod tests {
                 per_residue_mask: vec![0; l],
                 locked_sites: Vec::new(),
             },
+            holo_lock_source: HoloCofactorLockSource::None,
             top_stabilizing: Vec::new(),
             top_couplings: Vec::new(),
             resolved_p3d: None,
@@ -4300,7 +4637,7 @@ mod tests {
                 .expect("cyto opt");
         assert!(
             resp_cyto.functional_locks.iter().any(|l| {
-                l.pos_1based == 1 && l.reasons.contains(&FunctionalLockReason::SignalPeptide)
+                l.contains_pos1(1) && l.reasons.contains(&FunctionalLockReason::SignalPeptide)
             }),
             "Cytosolic intent must auto-lock SP prefix with FunctionalLockReason::SignalPeptide"
         );
@@ -4323,6 +4660,10 @@ mod tests {
             },
             predicted_plddt: Some(vec![95; 24]),
             atom_ca_finite: (0..24).map(|i| i != 20).collect(),
+            wt_atom_residues: vec![Residue::S; 24],
+            excised_atoms_owned: None,
+            membrane_tm_atom_mask: None,
+            excised_sp_atom_mask: None,
             ref_to_atom: (0..24).map(Some).collect(),
             mature_start0: 0,
             detected_sp_end0: 18,
@@ -4372,11 +4713,12 @@ mod tests {
             Some(p3d_exp.clone()),
             ref_to_atom.clone(),
         );
-        let holo_locks = vec![FunctionalSiteLockEntryDto {
-            pos_1based: 5,
-            wt_aa: "K".to_owned(),
+        let holo_locks = vec![FunctionalLockSpanDto {
+            start: 5,
+            end: 5,
             mask: FunctionalLockBits::COFACTOR_METAL_CONTACT.bits(),
             reasons: vec![FunctionalLockReason::CofactorMetalContact],
+            wt_aa: Some('K'),
         }];
         assert!(
             build_lock_coverage_note(
@@ -4391,17 +4733,19 @@ mod tests {
         // 2. Experimental apo PDB (no holo cofactor locks) with active UserLocked + SafetyLocked
         //    must NEVER claim "predicted structure only" and MUST reflect active user/safety locks.
         let user_and_safety_locks = vec![
-            FunctionalSiteLockEntryDto {
-                pos_1based: 3,
-                wt_aa: "K".to_owned(),
+            FunctionalLockSpanDto {
+                start: 3,
+                end: 3,
                 mask: 0,
                 reasons: vec![FunctionalLockReason::UserLocked],
+                wt_aa: Some('K'),
             },
-            FunctionalSiteLockEntryDto {
-                pos_1based: 4,
-                wt_aa: "K".to_owned(),
+            FunctionalLockSpanDto {
+                start: 4,
+                end: 4,
                 mask: 0,
                 reasons: vec![FunctionalLockReason::SafetyLocked],
+                wt_aa: Some('K'),
             },
         ];
         let apo_note = build_lock_coverage_note(
@@ -4602,5 +4946,117 @@ mod tests {
             );
             assert_eq!(srv_cls, expected, "server class mismatch for alt={alt}");
         }
+    }
+
+    #[test]
+    fn w2b_enforce_developability_constraints_canonical_sap8a_patch_center_and_membrane_exemption()
+    {
+        // Build a 24-aa helical surface backbone where residues 0..18 have folded pLDDT=92:
+        // - Site 5 (WT='K', polar) sits directly adjacent in 3D space (< 8 Å) to exposed F/V
+        //   residues on a neutral Gly background (`H_BM(G) = 0.0`), so mutating site 5 -> 'W'
+        //   pushes canonical Chennamsetty (2009) SAP-8Å cleanly across >= 0.50 centered on 'W'
+        //   (`INV-W2B-SAP8A-CANONICAL-7`).
+        // - Site 12 (WT='D', polar, surrounded by polar/Gly) mutated -> 'E' keeps SAP-8Å < 0.50.
+        let p3d = build_synthetic_surface_p3d(24);
+        let wt_seq = "GGFVVKVVFGGGDGGGGEGGGGGG";
+        let l = wt_seq.len();
+        let ref_to_atom: Vec<Option<usize>> = (0..l).map(Some).collect();
+        let mut land =
+            build_synthetic_landscape(wt_seq, &[], &[], &[], &[], Some(p3d), ref_to_atom);
+
+        // Give site 5 -> 'W' (idx 18) a huge +8.0 nats score so it ALWAYS wins unconstrained,
+        // and give site 12 -> 'E' (idx 3) a solid +3.0 nats clean score.
+        let w_idx = usize::from(Residue::W.as_u8());
+        let e_idx = usize::from(Residue::E.as_u8());
+        let p_idx = usize::from(Residue::P.as_u8());
+        land.fused.fused_single_de_nats[5][w_idx] = 8.0;
+        land.fused.fused_single_de_nats[12][e_idx] = 3.0;
+        if let Some(s3d) = land.fused.struct3d.as_mut() {
+            s3d.h_i[5][w_idx] = 8.0;
+            s3d.h_i[12][e_idx] = 3.0;
+        }
+
+        // 1. Default TelemetryOnly (enforce_developability_constraints = false): K6W wins!
+        let mut req_tel =
+            PvvepOptimizeRequest::with_defaults(VepTargetInput::SequenceOrFasta(wt_seq));
+        req_tel.min_mutations = 1;
+        req_tel.max_mutations = 1;
+        req_tel.top_k = 5;
+        req_tel.strategy = OptimizeStrategyKind::Beam;
+        req_tel.intent = ConstructCompartmentIntent::Cytosolic;
+        req_tel.developability_constraints = DevelopabilityConstraintPolicy::TelemetryOnly;
+        let val_tel = validate_request_pre_landscape(&req_tel).expect("val tel");
+        let resp_tel =
+            PvvepOptimizeService::optimize_from_landscape(&land, &req_tel, &val_tel, None)
+                .expect("tel opt");
+        assert_eq!(resp_tel.candidates[0].mutation_summary, "K6W");
+
+        // 2. Opt-in EnforceHardConstraints under Cytosolic intent: MUST reject K6W (SAP-8Å >= 0.50
+        //    hydrophobic patch creation) and select clean polar substitution!
+        let mut req_enf = req_tel;
+        req_enf.developability_constraints = DevelopabilityConstraintPolicy::EnforceHardConstraints;
+        let val_enf = validate_request_pre_landscape(&req_enf).expect("val enf");
+        let resp_enf =
+            PvvepOptimizeService::optimize_from_landscape(&land, &req_enf, &val_enf, None)
+                .expect("enf opt");
+        assert_eq!(
+            resp_enf.objective,
+            OPTIMIZE_OBJECTIVE_CONSTRAINED_PVVEP08_NATS
+        );
+        assert!(
+            resp_enf
+                .candidates
+                .iter()
+                .all(|c| c.mutation_summary != "K6W"),
+            "EnforceHardConstraints under Cytosolic intent must reject K6W SAP-8Å >= 0.50 patch: {:?}",
+            resp_enf
+                .candidates
+                .iter()
+                .map(|c| &c.mutation_summary)
+                .collect::<Vec<_>>()
+        );
+
+        // 3. Membrane intent exemption: K6W is permitted under Membrane intent (lipid-facing surface).
+        let mut req_mem = req_enf;
+        req_mem.intent = ConstructCompartmentIntent::Membrane;
+        let val_mem = validate_request_pre_landscape(&req_mem).expect("val mem");
+        let resp_mem =
+            PvvepOptimizeService::optimize_from_landscape(&land, &req_mem, &val_mem, None)
+                .expect("mem opt");
+        assert_eq!(
+            resp_mem.candidates[0].mutation_summary, "K6W",
+            "Membrane intent must exempt surface hydrophobic substitutions from soluble SAP-8Å rejection"
+        );
+
+        // 4. INV-SAP-MAX-PATCH-PARITY-1: Non-patch-center Pro substitution on a polar patch
+        //    where all {F,I,W,Y,L,V,M,C} centers remain < 0.50 must NOT be falsely rejected!
+        let polar_wt = "KKKKKKKKKKKKDKKKKEKKKKKK";
+        let p3d_polar = build_synthetic_surface_p3d(24);
+        let mut polar_land = build_synthetic_landscape(
+            polar_wt,
+            &[],
+            &[],
+            &[],
+            &[],
+            Some(p3d_polar),
+            (0..24).map(Some).collect(),
+        );
+        polar_land.fused.fused_single_de_nats[12][p_idx] = 6.0;
+        if let Some(s3d) = polar_land.fused.struct3d.as_mut() {
+            s3d.h_i[12][p_idx] = 6.0;
+        }
+        let mut req_pro =
+            PvvepOptimizeRequest::with_defaults(VepTargetInput::SequenceOrFasta(polar_wt));
+        req_pro.min_mutations = 1;
+        req_pro.max_mutations = 1;
+        req_pro.top_k = 3;
+        req_pro.strategy = OptimizeStrategyKind::Beam;
+        req_pro.allowed_aas = Some("13=P");
+        req_pro.developability_constraints = DevelopabilityConstraintPolicy::EnforceHardConstraints;
+        let val_pro = validate_request_pre_landscape(&req_pro).expect("val pro");
+        let resp_pro =
+            PvvepOptimizeService::optimize_from_landscape(&polar_land, &req_pro, &val_pro, None)
+                .expect("pro opt");
+        assert_eq!(resp_pro.candidates[0].mutation_summary, "D13P");
     }
 }

@@ -245,6 +245,7 @@ define_closed_code_enum! {
             InternalWhitespaceStripped => ("INTERNAL_WHITESPACE_STRIPPED", InputValidation),
             IsoelectricCrashPh74 => ("ISOELECTRIC_CRASH_PH74", BufferAndIsoelectric),
             LigandContactDisrupted => ("LIGAND_CONTACT_DISRUPTED", ChemicalLiability),
+            LocalizationMotifDiscordance => ("LOCALIZATION_MOTIF_DISCORDANCE", TopologyAndIntent),
             LongUnmodeledOrDisordered3d => ("LONG_UNMODELED_OR_DISORDERED_3D", TopologyAndIntent),
             LowComplexityHomopolymer => ("LOW_COMPLEXITY_HOMOPOLYMER", TopologyAndIntent),
             MissingInitiatorMet => ("MISSING_INITIATOR_MET", CleavageAndTermini),
@@ -273,8 +274,8 @@ define_closed_code_enum! {
 }
 
 define_closed_code_enum! {
-    /// Closed 1-byte registry of skipped-check abstention codes emitted in
-    /// [`crate::dto::ConstructAuditReportDto::skipped`] (every variant ends in `*_SKIPPED`).
+    /// Closed 1-byte registry of skipped/unmodeled-check abstention codes emitted in
+    /// [`crate::dto::ConstructAuditReportDto::skipped`].
     pub enum AuditSkippedCode {
         schema_name: "AuditSkippedCode",
         schema_id: "pvault_audit::AuditSkippedCode",
@@ -290,6 +291,7 @@ define_closed_code_enum! {
             HomomerCoevolutionSkipped => "HOMOMER_COEVOLUTION_SKIPPED",
             HostCompatibilitySkipped => "HOST_COMPATIBILITY_SKIPPED",
             MultimerPairingSkipped => "MULTIMER_PAIRING_SKIPPED",
+            NativeLeaderHostUnmodeled => "NATIVE_LEADER_HOST_UNMODELED",
             NonSecSpiLeaderSkipped => "NON_SEC_SPI_LEADER_SKIPPED",
             ParentMutationsOutsideScoredDomainSkipped => "PARENT_MUTATIONS_OUTSIDE_SCORED_DOMAIN_SKIPPED",
             PdbNoveltySkipped => "PDB_NOVELTY_SKIPPED",
@@ -312,8 +314,8 @@ mod tests {
     #[test]
     fn code_registries_are_sorted_disjoint_and_roundtrip() {
         assert_eq!(AuditConflictCode::ALL.len(), 29);
-        assert_eq!(AuditObservationCode::ALL.len(), 44);
-        assert_eq!(AuditSkippedCode::ALL.len(), 20);
+        assert_eq!(AuditObservationCode::ALL.len(), 45);
+        assert_eq!(AuditSkippedCode::ALL.len(), 21);
         assert!(
             AuditConflictCode::WIRE_NAMES
                 .windows(2)
@@ -363,12 +365,13 @@ mod tests {
                 serde_json::from_str(&wire).expect("deserialize skipped code");
             assert_eq!(parsed, code);
             assert!(
-                code.as_str().ends_with("_SKIPPED"),
-                "{} must end with _SKIPPED",
+                code.as_str().ends_with("_SKIPPED")
+                    || code == AuditSkippedCode::NativeLeaderHostUnmodeled,
+                "{} must end with _SKIPPED or be NATIVE_LEADER_HOST_UNMODELED",
                 code.as_str()
             );
             assert!(seen.insert(code.as_str()), "duplicate {}", code.as_str());
         }
-        assert_eq!(seen.len(), 93);
+        assert_eq!(seen.len(), 95);
     }
 }

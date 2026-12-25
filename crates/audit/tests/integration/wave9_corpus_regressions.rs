@@ -578,7 +578,8 @@ fn check_wave9b_a5_a6_a8_a9(corpus: &ProdCorpusHandle) {
         rep_epo.audit_checks.leader_and_host,
         AuditCheckStatus::Partial
     );
-    assert!(rep_epo.has_skipped_code(AuditSkippedCode::HostCompatibilitySkipped));
+    assert!(rep_epo.has_skipped_code(AuditSkippedCode::NativeLeaderHostUnmodeled));
+    assert!(!rep_epo.has_skipped_code(AuditSkippedCode::HostCompatibilitySkipped));
 
     // 8. A8 #4: p53 (`P04637`, Partial 3D coverage) -> `disulfides_and_surface_3d == Partial` +
     //    `TemplateCaveatSkipped`, preserving `EXPOSED_FREE_CYSTEINE_3D`.

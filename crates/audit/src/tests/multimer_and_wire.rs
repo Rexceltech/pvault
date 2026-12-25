@@ -2897,7 +2897,7 @@ fn wave3_glassbox_factual_nglyc_spans_and_curated_sp_abstention() {
 
     // 4b. PVTOPO04 NtermTopologyEvidence bypasses SignalP-HMM T=1.0982, emits "pvtopo04"
     //     wire source, and drives PVTOPO04 TM/SP diagnostic prose.
-    let pv_ev = pvault_core::biophysics::NtermTopologyEvidence::from_pvtopo04(
+    let pv_ev = pvault_core::biophysics::NtermTopologyEvidence::from_pvtopo05(
         0.80,
         0.05,
         Some(20),
@@ -2912,7 +2912,7 @@ fn wave3_glassbox_factual_nglyc_spans_and_curated_sp_abstention() {
         });
     pv_spec.bayesian_evidence.nterm_topology = Some(pv_ev);
     pv_spec.bayesian_evidence.topology_predictor_source =
-        pvault_core::biophysics::NtermEvidenceSource::Pvtopo04;
+        pvault_core::biophysics::NtermEvidenceSource::Pvtopo05;
     let pv_flat = pv_spec.emit();
     let pv_diag =
         find_code(&pv_flat, AuditConflictCode::SignalPeptideInCytosolic).expect("pvtopo sp");
@@ -2923,7 +2923,7 @@ fn wave3_glassbox_factual_nglyc_spans_and_curated_sp_abstention() {
     );
     assert_eq!(
         pv_diag.evidence_terms[0].source,
-        pvault_core::biophysics::PVTOPO04_EVIDENCE_SOURCE
+        pvault_core::biophysics::PVTOPO05_EVIDENCE_SOURCE
     );
 
     // PVTOPO04 TM prose on Cytosolic & Membrane intents uses "(PVTOPO04)", not "(Hessa ΔG_app)".
@@ -2933,12 +2933,12 @@ fn wave3_glassbox_factual_nglyc_spans_and_curated_sp_abstention() {
         TestDiagFixtureSpec::new(&pv_tm_ch).intent(ConstructCompartmentIntent::Cytosolic);
     pv_tm_spec.tm_spans = vec![cspan(40, 60)];
     pv_tm_spec.bayesian_evidence.topology_predictor_source =
-        pvault_core::biophysics::NtermEvidenceSource::Pvtopo04;
+        pvault_core::biophysics::NtermEvidenceSource::Pvtopo05;
     let pv_tm_flat = pv_tm_spec.emit();
     let pv_tm_diag = find_code(&pv_tm_flat, AuditConflictCode::TmInCytosolic).expect("pvtopo tm");
     assert!(
-        pv_tm_diag.message.contains("PVTOPO04") && !pv_tm_diag.message.contains("Hessa ΔG_app"),
-        "PVTOPO04 TM diagnostic must not hardcode Hessa ΔG_app: {}",
+        pv_tm_diag.message.contains("PVTOPO05") && !pv_tm_diag.message.contains("Hessa ΔG_app"),
+        "PVTOPO05 TM diagnostic must not hardcode Hessa ΔG_app: {}",
         pv_tm_diag.message
     );
 
@@ -2946,13 +2946,13 @@ fn wave3_glassbox_factual_nglyc_spans_and_curated_sp_abstention() {
     let mut pv_zero_spec =
         TestDiagFixtureSpec::new(&pv_zero_ch).intent(ConstructCompartmentIntent::Membrane);
     pv_zero_spec.bayesian_evidence.topology_predictor_source =
-        pvault_core::biophysics::NtermEvidenceSource::Pvtopo04;
+        pvault_core::biophysics::NtermEvidenceSource::Pvtopo05;
     let pv_zero_flat = pv_zero_spec.emit();
     let pv_zero_diag =
         find_code(&pv_zero_flat, AuditConflictCode::NoTmInMembraneIntent).expect("pvtopo 0tm");
     assert!(
-        pv_zero_diag.message.contains("PVTOPO04") && !pv_zero_diag.message.contains("Hessa ΔG_app"),
-        "PVTOPO04 0-TM diagnostic must not hardcode Hessa ΔG_app: {}",
+        pv_zero_diag.message.contains("PVTOPO05") && !pv_zero_diag.message.contains("Hessa ΔG_app"),
+        "PVTOPO05 0-TM diagnostic must not hardcode Hessa ΔG_app: {}",
         pv_zero_diag.message
     );
 }

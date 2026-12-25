@@ -469,7 +469,7 @@
             "type": "string"
           },
           "enforce_developability_constraints": {
-            "description": "Filter free Cys, discordant_msa_3d, pI 6.9-7.9.",
+            "description": "Filter free Cys, discordant_msa_3d, pI 6.9-7.9, SAP-8A>=0.50 patch.",
             "type": "boolean"
           },
           "intent": {

@@ -1483,6 +1483,9 @@ fn append_dms_window_text(
             "    Top Single Mutants ({}):",
             dms.top_single_mutants.len()
         );
+        if let Some(ref note) = dms.rank_note {
+            let _ = writeln!(out, "      Note: {note}");
+        }
         for m in dms.top_single_mutants.iter().take(top_k) {
             let struct3d_clause = m
                 .struct3d_delta_e
@@ -1496,6 +1499,30 @@ fn append_dms_window_text(
                 fmt_opt(m.evo_delta_e),
                 fmt_opt(m.delta_e_epistatic),
                 m.ultraconserved,
+            );
+        }
+    }
+    if !dms.most_deleterious_sites.is_empty() {
+        let _ = writeln!(
+            out,
+            "    Most Deleterious / Intolerant Sites ({}):",
+            dms.most_deleterious_sites.len()
+        );
+        for site in &dms.most_deleterious_sites {
+            let pos = site
+                .construct_pos
+                .map(pvault_core::types::ConstructPos1::get)
+                .or_else(|| site.centroid_col.map(pvault_core::types::CentroidCol1::get))
+                .unwrap_or(0);
+            let _ = writeln!(
+                out,
+                "      {}{pos:<4} mean={:+.3} worst={} ({:+.3}) deleterious={}/{}",
+                site.wt_aa,
+                site.mean_delta_e,
+                site.worst_mutation,
+                site.worst_delta_e,
+                site.deleterious_count,
+                site.evaluated_count,
             );
         }
     }

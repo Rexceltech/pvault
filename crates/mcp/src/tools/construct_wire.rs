@@ -866,6 +866,9 @@ fn trim_one_executive_summary_entry(summary: &mut McpAuditExecutiveSummaryRespon
         return true;
     }
     if let Some(ref mut dms) = summary.dms_window {
+        if dms.most_deleterious_sites.pop().is_some() {
+            return true;
+        }
         if dms.top_single_mutants.pop().is_some() {
             summary.omitted_dms_count = summary.omitted_dms_count.saturating_add(1);
             return true;
@@ -1977,11 +1980,13 @@ mod tests {
                     .unwrap_or(u32::MAX),
             ),
             max_entries_per_site: pvault_core::epistasis::MAX_DMS_SINGLES_PER_SITE_U8,
+            rank_note: None,
             mutable_columns_count: 20,
             locked_columns_count: 0,
             locked_positions: Vec::new(),
             unaligned_positions: Vec::new(),
             top_single_mutants: singles.clone(),
+            most_deleterious_sites: Vec::new(),
             all_single_mutants: singles,
             fitness_source: Some(FitnessSource::PvvepDual3dEvo),
             score_unit: Some(
@@ -2097,11 +2102,13 @@ mod tests {
             evaluated_single_mutants: spectrum.evaluated_single_mutants,
             beneficial_single_count: Some(spectrum.beneficial_single_count),
             max_entries_per_site: pvault_core::epistasis::MAX_DMS_SINGLES_PER_SITE_U8,
+            rank_note: spectrum.rank_note,
             mutable_columns_count: 12,
             locked_columns_count: 3,
             locked_positions: vec![68, 71, 75],
             unaligned_positions: Vec::new(),
             top_single_mutants: spectrum.top_single_mutants,
+            most_deleterious_sites: spectrum.most_deleterious_sites,
             all_single_mutants: spectrum.all_single_mutants,
             fitness_source: Some(FitnessSource::PvvepDual3dEvo),
             score_unit: Some(

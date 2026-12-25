@@ -1184,6 +1184,7 @@ fn wave2_rca4_and_rca6_and_rca5_contract_invariants() {
         centroid_span: None,
         window_cols: 20,
         max_entries_per_site: MAX_DMS_SINGLES_PER_SITE_U8,
+        rank_note: None,
         evaluated_single_mutants: 0,
         beneficial_single_count: None,
         mutable_columns_count: 0,
@@ -1194,6 +1195,7 @@ fn wave2_rca4_and_rca6_and_rca5_contract_invariants() {
         score_unit: None,
         oxidizing_redox_cys_note: None,
         top_single_mutants: Vec::new(),
+        most_deleterious_sites: Vec::new(),
         all_single_mutants: Vec::new(),
     };
     let dms_json = serde_json::to_value(&dms).expect("serialize WindowedDmsReport");

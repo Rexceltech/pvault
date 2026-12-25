@@ -25,7 +25,7 @@ use proptest::prelude::*;
 use pvault_3d::{DisulfideCysPairDto, MAX_REPORTED_CYS_AUDIT_ENTRIES};
 use pvault_core::biophysics::{
     ConstructCompartmentIntent, DecisionCostProfile, EffectiveExpressionHost,
-    MembraneNTermTopology, NTermSpVsTm1Posterior, PVTOPO04_DISPLAY_LABEL, PVTOPO04_EVIDENCE_SOURCE,
+    MembraneNTermTopology, NTermSpVsTm1Posterior, PVTOPO05_DISPLAY_LABEL, PVTOPO05_EVIDENCE_SOURCE,
     project_sp_vs_tm1_diagnostic_evidence,
 };
 use pvault_core::types::{
@@ -40,32 +40,35 @@ fn pos1(v: u16) -> ConstructPos1 {
 }
 
 #[test]
-fn wave14a_pvtopo04_evidence_source_ssot_across_core_and_audit() {
-    assert_eq!(PVTOPO04_EVIDENCE_SOURCE, "pvtopo04");
-    assert_eq!(PVTOPO04_DISPLAY_LABEL, "PVTOPO04");
+fn wave14a_pvtopo05_evidence_source_ssot_across_core_and_audit() {
+    assert_eq!(PVTOPO05_EVIDENCE_SOURCE, "pvtopo05");
+    assert_eq!(PVTOPO05_DISPLAY_LABEL, "PVTOPO05");
 
     let post =
-        NTermSpVsTm1Posterior::from_pvtopo04(0.95, 0.02, Some(20), DecisionCostProfile::default());
-    assert!(post.is_pvtopo04());
+        NTermSpVsTm1Posterior::from_pvtopo05(0.95, 0.02, Some(20), DecisionCostProfile::default());
+    assert!(post.is_pvtopo05());
     let wire_ev = project_sp_vs_tm1_diagnostic_evidence(&post, false);
     assert!(
         !wire_ev.evidence_terms.is_empty(),
-        "PVTOPO04 evidence must emit structured evidence_terms"
+        "PVTOPO05 evidence must emit structured evidence_terms"
     );
-    assert_eq!(wire_ev.evidence_terms[0].source, PVTOPO04_EVIDENCE_SOURCE);
+    assert_eq!(wire_ev.evidence_terms[0].source, PVTOPO05_EVIDENCE_SOURCE);
     assert!(
         wire_ev.evidence_terms[0]
             .detail
-            .contains(PVTOPO04_DISPLAY_LABEL),
-        "evidence detail must cite PVTOPO04: {}",
+            .contains(PVTOPO05_DISPLAY_LABEL),
+        "evidence detail must cite PVTOPO05: {}",
         wire_ev.evidence_terms[0].detail
     );
     assert!(
         wire_ev
             .evidence_terms
             .iter()
-            .all(|t| t.source != "pvtopo01_v2" && !t.detail.contains("PVTOPO01 v2")),
-        "PVTOPO04 evidence must carry zero legacy pvtopo01_v2 / PVTOPO01 v2 strings"
+            .all(|t| t.source != "pvtopo01_v2"
+                && !t.detail.contains("PVTOPO01 v2")
+                && t.source != "pvtopo04"
+                && !t.detail.contains("PVTOPO04")),
+        "PVTOPO05 evidence must carry zero legacy pvtopo01_v2 / PVTOPO04 strings"
     );
 }
 
@@ -749,4 +752,167 @@ proptest! {
             .expect("canonical 20-aa buffer_audit");
         prop_assert!(buf.active_pi.is_finite());
     }
+}
+
+fn run_kdel_loc10_slice_emissions(
+    chain: &crate::ChainViabilityDto,
+    kdel: Option<crate::diagnostics::CTermKdelMotif>,
+) -> Vec<crate::diagnostics::CheckEmission> {
+    use crate::chain_eval::{
+        AuditSuiteRequest, ChainBiologyClass, CladeEvalOutcome, ComplexStoichiometryKind,
+        DomainCompleteness, EvaluatedChainKind, FitnessEvalOutcome, MembraneZeroTmPolicy,
+        OneDDiagnosticsContext, SurfaceCysEval, VaultDepthClass,
+    };
+    use crate::diagnostics::{
+        AuditedSlice, PvTopoLeaderEvidence, TopoAuditSkipState, VepAuditSkipState,
+        emit_slice_diagnostics,
+    };
+
+    let coord_map = crate::fasta_input::RawToExpressedCoordMap::identity(chain.seq_len);
+    let clade = CladeEvalOutcome::default();
+    let fitness = FitnessEvalOutcome::default();
+    let surf = SurfaceCysEval::default();
+    emit_slice_diagnostics(&AuditedSlice {
+        chain,
+        vault_depth: VaultDepthClass::CuratedReference,
+        chain_kind: EvaluatedChainKind::FullProtein,
+        policy: crate::AuditPolicyContext::new(ConstructCompartmentIntent::Secreted, None, false),
+        stoichiometry: ComplexStoichiometryKind::Monomer,
+        buffer_ionizable_ambiguous: pvault_core::biophysics::IonizableAmbiguousMask::EMPTY,
+        suite: AuditSuiteRequest::default(),
+        biology: ChainBiologyClass::default(),
+        one_d_ctx: OneDDiagnosticsContext::default(),
+        tm_spans: &[],
+        liability_motifs: &[],
+        selenocysteine_positions: &[],
+        pyrrolysine_positions: &[],
+        coord_map: &coord_map,
+        parent_domain_slice_span: None,
+        bayesian_evidence: crate::chain_eval::ChainBayesianEvidence::default(),
+        clade_outcome: &clade,
+        fitness_outcome: &fitness,
+        surface_cys_eval: &surf,
+        excised_active_sites: &[],
+        domain_completeness: DomainCompleteness::NotApplicable,
+        severed_pfam_domain_label: None,
+        membrane_zero_tm_policy: MembraneZeroTmPolicy::ConflictSwitchToCytosolic,
+        has_resolved_3d_template: false,
+        vep_skip: VepAuditSkipState::ActiveOrNotApplicable,
+        topo_skip: TopoAuditSkipState::ActiveOrNotApplicable,
+        pvtopo_leader_evidence: PvTopoLeaderEvidence::Unavailable,
+        effective_vep_len: u16::try_from(chain.seq_len).expect("len"),
+        vep_model_label: None,
+        nmr_afdb_idp_summary: None,
+        c_term_kdel_motif: kdel,
+    })
+    .into_emissions()
+}
+
+#[test]
+fn w2b_kdel_ps00014_parity_and_localization_motif_discordance_observation() {
+    use crate::diagnostics::CTermKdelMotif;
+    use crate::dto::{
+        MembraneAssociationKindDto, SubcellularCompartmentDto, SubcellularCompartmentScoreDto,
+        SubcellularLocalizationDto,
+    };
+    use crate::tests::fixtures::make_minimal_chain_dto;
+
+    let parse_seq = |s: &str| -> Vec<Residue> {
+        s.bytes()
+            .map(|b| Residue::from_ascii(b).expect("res"))
+            .collect()
+    };
+
+    // 1. Exact 1:1 parity between O(1) CTermKdelMotif::detect_expressed and PROSITE catalog `kdel` (`PS00014`).
+    for (seq_str, expect_hit) in [
+        ("MKTAYIAKQRQISFVKSHFSRQKEEL", true),
+        ("MKTAYIAKQRQISFVKSHFSRQKDEL", true),
+        ("MKTAYIAKQRQISFVKSHFSRQHDEL", true),
+        ("MKTAYIAKQRQISFVKSHFSRQRDEL", true),
+        ("MKTAYIAKQRQISFVKSHFSRQKEELHHHHHH", false), // C-terminal tag masks '>' anchor!
+        ("MKTAYIAKQRQISFVKSHFSRQKEEA", false),
+        ("DEL", false), // < 4 aa
+    ] {
+        let res = parse_seq(seq_str);
+        let fast_hit = CTermKdelMotif::detect_expressed(&res);
+        let catalog_hits = pvault_core::prosite::scan_sequence_motifs(
+            pvault_core::types::PolypeptideSlice::full_length(&res),
+            None,
+            false,
+        );
+        let cat_kdel = catalog_hits.iter().find(|m| m.id == "kdel");
+        assert_eq!(
+            fast_hit.is_some(),
+            expect_hit,
+            "unexpected PS00014 result for {seq_str}"
+        );
+        assert_eq!(
+            fast_hit.map(|m| m.span),
+            cat_kdel.and_then(|m| m.spans.first().copied()),
+            "CTermKdelMotif must match PROSITE catalog PS00014 1:1 for {seq_str}"
+        );
+    }
+
+    // 2. Discordant case: ERFAD-like C-terminal KEEL + PVTOPO05 LOC10 top == Extracellular
+    //    emits LOCALIZATION_MOTIF_DISCORDANCE without modifying raw LOC10 probabilities.
+    let erfad_seq = parse_seq("MKTAYIAKQRQISFVKSHFSRQKEEL");
+    let kdel = CTermKdelMotif::detect_expressed(&erfad_seq).expect("KEEL");
+    let mut chain = make_minimal_chain_dto(&erfad_seq);
+    chain.subcellular_localization = Some(SubcellularLocalizationDto {
+        top_compartments: vec![SubcellularCompartmentScoreDto {
+            compartment: SubcellularCompartmentDto::Extracellular,
+            probability: 0.812,
+            motif_span: None,
+        }],
+        primary_membrane_association: MembraneAssociationKindDto::Soluble,
+        primary_membrane_association_probability: 0.94,
+        compartments: vec![
+            SubcellularCompartmentScoreDto {
+                compartment: SubcellularCompartmentDto::Extracellular,
+                probability: 0.812,
+                motif_span: None,
+            },
+            SubcellularCompartmentScoreDto {
+                compartment: SubcellularCompartmentDto::Er,
+                probability: 0.145,
+                motif_span: None,
+            },
+        ],
+        membrane_associations: Vec::new(),
+    });
+    let orig_loc = chain.subcellular_localization.clone();
+    let discordant = run_kdel_loc10_slice_emissions(&chain, Some(kdel));
+    let obs = discordant
+        .iter()
+        .filter_map(crate::diagnostics::CheckEmission::as_observation)
+        .find(|o| o.code == AuditObservationCode::LocalizationMotifDiscordance)
+        .expect("discordant @kdel + LOC10 extracellular must emit LOCALIZATION_MOTIF_DISCORDANCE");
+    assert_eq!(obs.spans, vec![kdel.span]);
+    assert!(
+        obs.message.contains("KEEL")
+            && obs.message.contains("0.812")
+            && obs.message.contains("0.145")
+    );
+    assert_eq!(
+        chain.subcellular_localization, orig_loc,
+        "raw PVTOPO05 LOC10 probabilities must remain untouched"
+    );
+
+    // 3. Concordant negative control: same KEEL + LOC10 top == Er -> zero discordance observation.
+    let mut concordant_chain = chain;
+    if let Some(ref mut loc) = concordant_chain.subcellular_localization {
+        loc.top_compartments = vec![SubcellularCompartmentScoreDto {
+            compartment: SubcellularCompartmentDto::Er,
+            probability: 0.88,
+            motif_span: None,
+        }];
+    }
+    let concordant = run_kdel_loc10_slice_emissions(&concordant_chain, Some(kdel));
+    assert!(
+        !concordant
+            .iter()
+            .filter_map(crate::diagnostics::CheckEmission::as_observation)
+            .any(|o| o.code == AuditObservationCode::LocalizationMotifDiscordance),
+        "concordant @kdel + LOC10 er must NOT emit LOCALIZATION_MOTIF_DISCORDANCE"
+    );
 }

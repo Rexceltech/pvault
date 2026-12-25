@@ -13,7 +13,7 @@ use crate::protocol::{
     McpTargetId, OptimizeConstructParams, deserialize_mcp_params, target_text_is_fasta_or_sequence,
 };
 use pvault_audit::ParentInputKind;
-use pvault_audit::vep_landscape::{FunctionalSiteLockEntryDto, VepDriverContext, VepTargetInput};
+use pvault_audit::vep_landscape::{FunctionalLockSpanDto, VepDriverContext, VepTargetInput};
 use pvault_audit::vep_optimize::{
     ConstructDevelopabilityDeltaDto, ConstructOptimizeResponseDto, DevelopabilityCheckMode,
     DevelopabilityConstraintPolicy, FunctionalLockPolicy, OptimizeMutationDto,
@@ -26,8 +26,6 @@ use pvault_query::service::VaultService;
 use pvault_storage::backend::VaultStorage;
 use serde::Serialize;
 use serde_json::Value;
-
-const MAX_MCP_LOCK_PREVIEW: usize = 24;
 
 enum ResolvedMcpOptimizeTarget {
     SequenceOrFasta(String),
@@ -101,7 +99,7 @@ struct McpOptimizePayloadDto {
     auto_lock_functional: bool,
     total_locked_sites: usize,
     mutable_sites_count: usize,
-    functional_locks: Vec<FunctionalSiteLockEntryDto>,
+    functional_locks: Vec<FunctionalLockSpanDto>,
     functional_locks_truncated: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     lock_coverage_note: Option<String>,
@@ -173,9 +171,8 @@ fn build_mcp_optimize_value(
     report: ConstructOptimizeResponseDto,
     req_id: &Value,
 ) -> anyhow::Result<Value> {
-    let total_locks = report.functional_locks.len();
+    let total_lock_spans = report.functional_locks.len();
     let total_candidates = report.candidates.len();
-    let lock_preview_len = total_locks.min(MAX_MCP_LOCK_PREVIEW);
     let mut dto = McpOptimizePayloadDto {
         target_label: report.target_label,
         wt_seq: report.wt_seq,
@@ -197,8 +194,8 @@ fn build_mcp_optimize_value(
         auto_lock_functional: report.auto_lock_functional,
         total_locked_sites: report.total_locked_sites,
         mutable_sites_count: report.mutable_sites_count,
-        functional_locks: report.functional_locks[..lock_preview_len].to_vec(),
-        functional_locks_truncated: total_locks > lock_preview_len,
+        functional_locks: report.functional_locks,
+        functional_locks_truncated: false,
         lock_coverage_note: report.lock_coverage_note,
         total_candidates,
         candidates_truncated: false,
@@ -226,11 +223,12 @@ fn build_mcp_optimize_value(
         return Ok(val);
     }
 
-    // Deterministically shrink functional_locks preview (24 -> 8 -> 0) before popping candidates.
-    for cap in [8usize, 0usize] {
+    // Deterministically shrink RLE functional_locks spans only when a pathological protein exceeds
+    // the 16 KiB MCP ceiling (24 -> 8 -> 0) before popping candidates (`INV-W2B-MCP-BUDGET-2`).
+    for cap in [24usize, 8usize, 0usize] {
         if dto.functional_locks.len() > cap {
             dto.functional_locks.truncate(cap);
-            dto.functional_locks_truncated = total_locks > cap;
+            dto.functional_locks_truncated = total_lock_spans > cap;
             val = serde_json::to_value(&dto)?;
             crate::compaction::normalize_mcp_json_floats(&mut val);
             if wrapped_text_content_len(req_id, &val)? < MAX_MCP_RESPONSE_BYTES {
@@ -686,14 +684,20 @@ mod tests {
         // and verify `build_mcp_optimize_value` trims deterministically so the wrapped
         // TextContentOnly JSON-RPC frame stays strictly < 16,384 B (INV-5.1) without Stage C.
         let wt_seq = "A".repeat(1800);
-        let locks: Vec<FunctionalSiteLockEntryDto> = (1..=60u16)
-            .map(|p| FunctionalSiteLockEntryDto {
-                pos_1based: p,
-                wt_aa: "A".to_owned(),
-                mask: 1,
-                reasons: vec![
-                    pvault_audit::vep_landscape::FunctionalLockReason::CatalyticActiveSite,
-                ],
+        // 60 disconnected single-residue lock spans (odd positions 1, 3, ..., 119) to stress-test
+        // worst-case MCP compaction under RLE encoding.
+        let locks: Vec<FunctionalLockSpanDto> = (0..60u16)
+            .map(|k| {
+                let p = k * 2 + 1;
+                FunctionalLockSpanDto {
+                    start: p,
+                    end: p,
+                    mask: 1,
+                    reasons: vec![
+                        pvault_audit::vep_landscape::FunctionalLockReason::CatalyticActiveSite,
+                    ],
+                    wt_aa: Some('A'),
+                }
             })
             .collect();
         let candidates: Vec<pvault_audit::vep_optimize::OptimizedConstructCandidateDto> = (1
@@ -737,5 +741,105 @@ mod tests {
             !val["candidates"].as_array().expect("candidates").is_empty(),
             "compaction must preserve leading top-ranked candidates rather than falling back to Stage C"
         );
+    }
+
+    #[test]
+    fn test_mcp_optimize_rle_sp_disulfide_and_zn_locks_never_truncate() {
+        use pvault_audit::vep_landscape::FunctionalLockReason;
+
+        let wt_seq = "A".repeat(160);
+        // 26-aa signal peptide (1..=26) + interior disulfide Cys (60, 110) + 4 interior Zn2+
+        // coordination residues (80, 83, 95, 98) = 32 total locked sites across 7 compact RLE spans!
+        let locks = vec![
+            FunctionalLockSpanDto {
+                start: 1,
+                end: 26,
+                mask: 0,
+                reasons: vec![FunctionalLockReason::SignalPeptide],
+                wt_aa: None,
+            },
+            FunctionalLockSpanDto {
+                start: 60,
+                end: 60,
+                mask: 4,
+                reasons: vec![FunctionalLockReason::IntrachainDisulfide],
+                wt_aa: Some('C'),
+            },
+            FunctionalLockSpanDto {
+                start: 80,
+                end: 80,
+                mask: 2,
+                reasons: vec![FunctionalLockReason::CofactorMetalContact],
+                wt_aa: Some('C'),
+            },
+            FunctionalLockSpanDto {
+                start: 83,
+                end: 83,
+                mask: 2,
+                reasons: vec![FunctionalLockReason::CofactorMetalContact],
+                wt_aa: Some('C'),
+            },
+            FunctionalLockSpanDto {
+                start: 95,
+                end: 95,
+                mask: 2,
+                reasons: vec![FunctionalLockReason::CofactorMetalContact],
+                wt_aa: Some('H'),
+            },
+            FunctionalLockSpanDto {
+                start: 98,
+                end: 98,
+                mask: 2,
+                reasons: vec![FunctionalLockReason::CofactorMetalContact],
+                wt_aa: Some('C'),
+            },
+            FunctionalLockSpanDto {
+                start: 110,
+                end: 110,
+                mask: 4,
+                reasons: vec![FunctionalLockReason::IntrachainDisulfide],
+                wt_aa: Some('C'),
+            },
+        ];
+        let total_locked: usize = locks.iter().map(FunctionalLockSpanDto::residue_count).sum();
+        assert_eq!(total_locked, 32);
+        let report = ConstructOptimizeResponseDto {
+            target_label: "erfad_like".to_owned(),
+            wt_seq: wt_seq.clone(),
+            seq_len: wt_seq.len(),
+            regime: pvault_audit::vep_landscape::VepLandscapeRegime::Dual3dEvo,
+            score_unit: "calibrated_nats".to_owned(),
+            objective: pvault_audit::vep_optimize::OPTIMIZE_OBJECTIVE_PURE_PVVEP08_NATS.to_owned(),
+            developability_span: ConstructSpan1::from_raw_1based(27, 160),
+            sigma_fused_nats: 1.0,
+            neff: 80.0,
+            msa_neff: Some(80.0),
+            cluster_neff: Some(40.0),
+            msa_source: pvault_audit::MsaSourceKind::SingleCluster,
+            vep_model_label: "pvvep08".to_owned(),
+            strategy: OptimizeStrategyKind::BeamThenMcmc,
+            min_mutations: 1,
+            max_mutations: 3,
+            seed: 42,
+            auto_lock_functional: true,
+            total_locked_sites: total_locked,
+            mutable_sites_count: wt_seq.len() - total_locked,
+            functional_locks: locks,
+            lock_coverage_note: None,
+            candidates: vec![build_worst_case_mcp_candidate(1, &wt_seq)],
+        };
+        let req_id = json!("req-rle-1");
+        let val = build_mcp_optimize_value(report, &req_id).expect("rle payload");
+        assert_eq!(val["functional_locks_truncated"], json!(false));
+        assert_eq!(val["total_locked_sites"], json!(32));
+        let fl = val["functional_locks"].as_array().expect("rle spans");
+        assert_eq!(fl.len(), 7);
+        assert_eq!(fl[0]["start"], json!(1));
+        assert_eq!(fl[0]["end"], json!(26));
+        assert!(fl[0].get("wt_aa").is_none());
+        assert_eq!(fl[1]["start"], json!(60));
+        assert_eq!(fl[1]["wt_aa"], json!("C"));
+        assert_eq!(fl[6]["start"], json!(110));
+        assert_eq!(fl[6]["reasons"], json!(["intrachain_disulfide"]));
     }
 }

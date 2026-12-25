@@ -3937,7 +3937,8 @@ pub(crate) fn evaluate_pvvep_batch_leaderboard(
         && let Some(leader) = inp.layer2_ctx.and_then(|c| c.predicted_leader)
     {
         let leader_note = format!(
-            "Intent-aware cytosolic leader excision exempted predicted PVTOPO04 {} (1..={}) deletion(s) from trafficking-loss evolutionary penalty; full evolutionary penalty applies under secreted/membrane intent.",
+            "Intent-aware cytosolic leader excision exempted predicted {} {} (1..={}) deletion(s) from trafficking-loss evolutionary penalty; full evolutionary penalty applies under secreted/membrane intent.",
+            pvault_core::biophysics::PVTOPO05_DISPLAY_LABEL,
             leader.kind.display_label(),
             leader.end_1based.get(),
         );
@@ -5321,6 +5322,7 @@ pub(crate) fn scan_pvvep_windowed_dms(
         evaluated_single_mutants: spectrum.evaluated_single_mutants,
         beneficial_single_count: Some(spectrum.beneficial_single_count),
         max_entries_per_site: pvault_core::epistasis::MAX_DMS_SINGLES_PER_SITE_U8,
+        rank_note: spectrum.rank_note,
         mutable_columns_count: mutable_u16,
         locked_columns_count: locked_u16,
         locked_positions,
@@ -5328,6 +5330,7 @@ pub(crate) fn scan_pvvep_windowed_dms(
         fitness_source: Some(landscape.fitness_source),
         score_unit: Some(BatchLeaderboardMeta::SCORE_UNIT_CALIBRATED_NATS.to_owned()),
         top_single_mutants: spectrum.top_single_mutants,
+        most_deleterious_sites: spectrum.most_deleterious_sites,
         all_single_mutants: spectrum.all_single_mutants,
         oxidizing_redox_cys_note,
     })

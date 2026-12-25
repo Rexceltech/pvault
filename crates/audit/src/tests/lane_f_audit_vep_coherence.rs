@@ -478,13 +478,14 @@ fn opt_eval_parity_kras_active_site_and_holo_cofactor_lock_ssot() {
         "SSOT active-site + experimental holo GDP contact mask must lock KRAS P-loop 10..=18"
     );
 
-    // Same mask via `extract_functional_site_locks` (used by `optimize_construct`) must match 1:1.
+    // Same mask via `extract_functional_site_locks` (used by `optimize_construct`) must match 1:1
+    // after lossless RLE expansion.
     let opt_locks =
         crate::vep_landscape::extract_functional_site_locks(&residues, Some(&p3d), None, None);
     let opt_locked_1based: Vec<usize> = opt_locks
         .locked_sites
         .iter()
-        .map(|e| usize::from(e.pos_1based))
+        .flat_map(|e| usize::from(e.start)..=usize::from(e.end))
         .collect();
     assert_eq!(
         opt_locked_1based,
@@ -646,5 +647,195 @@ fn opt_eval_parity_experimental_pdb_preferred_over_afdb_in_vep_landscape_and_opt
     assert!(
         (cand.struct3d_delta_e.expect("opt s3d") - row.struct3d_delta_e.expect("eval s3d")).abs()
             <= 1e-4
+    );
+}
+
+fn build_kras_holo_p3d_reader(
+    dir: &std::path::Path,
+    wt_res: &[Residue],
+) -> Arc<pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>> {
+    use pvault_3d::nerf::{AnchoredTorsionFrame, BackboneResidueAtoms};
+    use pvault_core::types::{
+        CanonicalSpan0, CofactorCode, ExperimentalResolution, RawLigandChemistryDesc,
+        StructureSource, TaxId,
+    };
+    use pvault_storage::p3d::{
+        LocalP3dMmapStorage, P3dChainInput, StructureVaultReader, StructureVaultWriter,
+        format::P3dLigandContactInput,
+    };
+
+    let len_u16 = u16::try_from(wt_res.len()).expect("len u16");
+    let atoms: Vec<BackboneResidueAtoms> = (0..wt_res.len())
+        .map(|i| {
+            let fi = i as f32;
+            let theta = fi * 0.9;
+            let ca = [5.0 * theta.cos(), 5.0 * theta.sin(), fi * 2.2];
+            BackboneResidueAtoms {
+                n: [ca[0] - 0.8, ca[1] - 0.4, ca[2] - 0.4],
+                ca,
+                c: [ca[0] + 0.8, ca[1] + 0.4, ca[2] + 0.4],
+                o: [ca[0] + 1.2, ca[1] + 0.9, ca[2] + 0.5],
+                cb: [ca[0] + 0.4, ca[1] - 0.9, ca[2] + 0.2],
+            }
+        })
+        .collect();
+    let frame = AnchoredTorsionFrame::from_cartesian(wt_res, &atoms, None).expect("frame");
+    let states_3di = pvault_3d::state3di::extract_3di_sequence(&atoms);
+    let gdp = CofactorCode::from_ascii_trimmed("GDP").expect("GDP");
+    let mg = CofactorCode::from_ascii_trimmed("MG").expect("MG");
+    let pocket: Vec<u16> = (9u16..=17u16).collect();
+
+    let p3d_path = dir.join("kras_apo_holo.p3d");
+    let mut pw = StructureVaultWriter::new();
+    for (acc, res_a, is_holo) in [
+        ("9APO_A", 1.10, false),
+        ("8T71_A", 1.90, true),
+        ("8T72_A", 1.90, true),
+    ] {
+        let chain_input = P3dChainInput {
+            accession: acc.to_owned(),
+            secondary_accession: Some("P01116".to_owned()),
+            description: if is_holo {
+                "Holo GDP+MG KRAS"
+            } else {
+                "High-res apo KRAS"
+            }
+            .to_owned(),
+            tax_id: TaxId::new(9606),
+            residues: wt_res.to_vec(),
+            span: CanonicalSpan0::from_raw(0, len_u16).expect("span"),
+            resolution: ExperimentalResolution::from_angstroms(res_a),
+            source: StructureSource::WwPdb,
+            col0_quality_q: 20,
+            col1_worst_quality_q: 25,
+            states_3di: states_3di.clone(),
+            state0_frame: frame.clone(),
+            variants: Vec::new(),
+            bound_cofactors: if is_holo { vec![gdp, mg] } else { Vec::new() },
+            cofactor_contact_positions: if is_holo { pocket.clone() } else { Vec::new() },
+        };
+        if is_holo {
+            let entries = vec![
+                P3dLigandContactInput {
+                    code: gdp,
+                    chemistry: RawLigandChemistryDesc {
+                        donor_atom_count: 6,
+                        cys_donors: 0,
+                        his_asp_glu_donors: 1,
+                        min_dist_tenth_a: 26,
+                        flags: 0,
+                        reserved: 0,
+                    },
+                    contact_positions: pocket.clone(),
+                },
+                P3dLigandContactInput {
+                    code: mg,
+                    chemistry: RawLigandChemistryDesc {
+                        donor_atom_count: 4,
+                        cys_donors: 0,
+                        his_asp_glu_donors: 2,
+                        min_dist_tenth_a: 21,
+                        flags: 0,
+                        reserved: 0,
+                    },
+                    contact_positions: vec![16, 17],
+                },
+            ];
+            pw.add_chain_with_ligand_contacts(chain_input, entries)
+                .expect("add holo chain");
+        } else {
+            pw.add_chain(chain_input).expect("add chain");
+        }
+    }
+    pw.finish(&p3d_path).expect("finish p3d");
+    Arc::new(
+        StructureVaultReader::open(LocalP3dMmapStorage::open(&p3d_path).expect("open p3d"))
+            .expect("reader"),
+    )
+}
+
+fn build_kras_apo_plus_holo_sibling_vault(
+    dir: &std::path::Path,
+    wt_seq: &str,
+) -> VaultService<LocalMmapStorage> {
+    let wt_res: Vec<Residue> = wt_seq
+        .bytes()
+        .map(|b| Residue::from_ascii(b).expect("res"))
+        .collect();
+    let p3d_reader = build_kras_holo_p3d_reader(dir, &wt_res);
+
+    let sto = format!("# STOCKHOLM 1.0\n#=GF ID KRAS_FAM\nP01116 {wt_seq}\n//\n");
+    let vault_path = dir.join("kras_syn.pvault");
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    pvault_test_utils::parse_stockholm_stream(std::io::Cursor::new(sto.as_bytes()), |c| {
+        writer.add_cluster(c)
+    })
+    .expect("parse stockholm");
+    writer.finish(&vault_path).expect("finish vault");
+    let reader = Arc::new(
+        VaultReader::open(LocalMmapStorage::open(&vault_path).expect("open")).expect("reader"),
+    );
+    let model_buf = build_synthetic_pvvep08_buf(SyntheticPvvep08Spec {
+        s3d_hidden_dim: 16,
+        evo_hidden_dim: 16,
+        s3d_num_layers: 1,
+        evo_num_layers: 1,
+        evo_hopfield_rank: 2,
+        ..SyntheticPvvep08Spec::default()
+    });
+    let model_path = dir.join("kras_syn.pvvep");
+    std::fs::write(&model_path, model_buf.as_bytes()).expect("write model");
+    let vep_model = Arc::new(MappedPvvepModel::open(&model_path).expect("open vep"));
+    VaultService::new(reader)
+        .with_vep_model(vep_model)
+        .with_structure_vault(p3d_reader)
+}
+
+#[test]
+fn w2b_optimize_construct_cluster_holo_lock_ssot_parity_on_apo_primary_pdb() {
+    // KRAS-like sequence with Walker A P-loop at 10..=17 (`GAGGVGKS`) and Mg2+/GDP contact at 18 (`A`).
+    let wt_seq = "MTEYKLVVVGAGGVGKSALTIQLIQNHFVDEYDPTIEDSYRKQVVIDGETCLLDILDTAGQEEYSAMRDQYMRTGEGFLCVFAINNTKSFEDIHQYREQIKRVKDSDDVPMVLVGNKCDLAARTVESRQAQDLARSYGIPYIETSAKTRQGVEDAFYTLVREIRQHKLRKLNPPDESGPGCMSCKCVLS";
+    let dir = tempfile::tempdir().expect("tempdir");
+    let svc = build_kras_apo_plus_holo_sibling_vault(dir.path(), wt_seq);
+
+    // 1. `evaluate_construct` windowed DMS over 10..=18 locks all 9 residues (including A18).
+    let mut eval_q = ConstructAuditQuery::new(wt_seq);
+    eval_q.dms_span = pvault_core::types::ConstructSpan1::from_raw_1based(10, 18);
+    let eval_rep = svc.audit_construct(&eval_q).expect("eval");
+    let dms = eval_rep.dms_window.expect("dms");
+    assert_eq!(
+        dms.locked_positions,
+        (10u16..=18u16).collect::<Vec<_>>(),
+        "evaluate_construct DMS must lock full holo P-loop + A18 (10..=18)"
+    );
+
+    // 2. `optimize_construct` must lock the exact same 10..=18 cofactor pocket (including A18!)
+    //    and MUST NOT emit the false apo/unliganded template warning.
+    let ctx = VepDriverContext::from_service(&svc).expect("ctx");
+    let mut opt_req = PvvepOptimizeRequest::with_defaults(VepTargetInput::Accession("P01116"));
+    opt_req.min_mutations = 1;
+    opt_req.max_mutations = 1;
+    opt_req.top_k = 3;
+    opt_req.strategy = OptimizeStrategyKind::Beam;
+    let opt_rep = PvvepOptimizeService::optimize(&ctx, &opt_req).expect("opt");
+    for pos1 in 10u16..=18u16 {
+        assert!(
+            opt_rep.functional_locks.iter().any(|span| {
+                span.contains_pos1(pos1)
+                    && span
+                        .reasons
+                        .contains(&crate::vep_landscape::FunctionalLockReason::CofactorMetalContact)
+            }),
+            "optimize_construct must lock KRAS holo cofactor position {pos1} (10..=18): {:?}",
+            opt_rep.functional_locks
+        );
+    }
+    assert!(
+        opt_rep
+            .lock_coverage_note
+            .as_deref()
+            .is_none_or(|n| !n.contains("apo/unliganded")),
+        "cluster-holo verified KRAS must NOT emit false apo/unliganded note: {:?}",
+        opt_rep.lock_coverage_note
     );
 }

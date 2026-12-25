@@ -1273,7 +1273,9 @@ pub struct OptimizeConstructParams {
     #[serde(default)]
     #[cfg_attr(
         feature = "schema",
-        schemars(description = "Filter free Cys, discordant_msa_3d, pI 6.9-7.9.")
+        schemars(
+            description = "Filter free Cys, discordant_msa_3d, pI 6.9-7.9, SAP-8A>=0.50 patch."
+        )
     )]
     pub enforce_developability_constraints: Option<bool>,
     #[serde(default)]

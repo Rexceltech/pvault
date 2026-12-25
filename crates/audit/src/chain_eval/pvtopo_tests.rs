@@ -245,7 +245,7 @@ fn pvtopo_type1_sp_plus_tm1_preserves_independent_marginals_and_bypasses_signalp
 
     let cache = PvTopoSpineCache::from_cargo_prediction(&pred, 0, 70, None);
     let nterm = cache.nterm_topology_evidence(false);
-    assert_eq!(nterm.source, NtermEvidenceSource::Pvtopo04);
+    assert_eq!(nterm.source, NtermEvidenceSource::Pvtopo05);
     assert!(
         (nterm.p_sp - 0.95).abs() <= 1e-5,
         "p_sp must stay 0.95, got {}",
@@ -263,7 +263,7 @@ fn pvtopo_type1_sp_plus_tm1_preserves_independent_marginals_and_bypasses_signalp
     assert_eq!(wire.evidence_terms.len(), 1);
     assert_eq!(
         wire.evidence_terms[0].source,
-        pvault_core::biophysics::PVTOPO04_EVIDENCE_SOURCE
+        pvault_core::biophysics::PVTOPO05_EVIDENCE_SOURCE
     );
     assert!(
         (wire.posterior_probability.expect("pvtopo p") - 0.95).abs() <= 1e-3,
@@ -271,7 +271,7 @@ fn pvtopo_type1_sp_plus_tm1_preserves_independent_marginals_and_bypasses_signalp
     );
 
     let compat = cache.sp_vs_tm1_posterior(false);
-    assert!(compat.is_pvtopo04());
+    assert!(compat.is_pvtopo05());
     assert!((compat.p_sp - 0.95).abs() <= 1e-5);
     assert!((compat.p_tm1_anchor - 0.95).abs() <= 1e-5);
 }

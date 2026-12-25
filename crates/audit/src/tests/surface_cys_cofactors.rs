@@ -4655,6 +4655,7 @@ fn wave15a_exposed_free_cys_is_factual_geometry_only_and_mpnn_length_skip_emits(
         effective_vep_len: 2527,
         vep_model_label: None,
         nmr_afdb_idp_summary: None,
+        c_term_kdel_motif: None,
         excised_active_sites: &[],
     })
     .into_emissions();
@@ -4750,6 +4751,7 @@ fn wave5a_req7a_excised_disulfide_partner_warning_and_rebase() {
             effective_vep_len: 82,
             vep_model_label: None,
             nmr_afdb_idp_summary: None,
+            c_term_kdel_motif: None,
             excised_active_sites: &[],
         })
         .into_emissions();

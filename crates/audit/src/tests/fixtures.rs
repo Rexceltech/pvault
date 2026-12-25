@@ -255,6 +255,7 @@ pub(super) fn build_test_chain_diagnostics_with_motifs_and_host(
             effective_vep_len: 0,
             vep_model_label: None,
             nmr_afdb_idp_summary: None,
+            c_term_kdel_motif: None,
             excised_active_sites: &[],
         })
         .into_emissions(),
@@ -1551,6 +1552,7 @@ impl<'a> TestDiagFixtureSpec<'a> {
             effective_vep_len: 0,
             vep_model_label: None,
             nmr_afdb_idp_summary: None,
+            c_term_kdel_motif: None,
             excised_active_sites: &[],
         })
         .into_emissions()

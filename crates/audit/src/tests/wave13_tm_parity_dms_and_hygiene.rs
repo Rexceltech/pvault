@@ -90,6 +90,7 @@ fn emit_slice_with_one_d_and_bayes(
         effective_vep_len: u16::try_from(chain.seq_len).unwrap_or(u16::MAX),
         vep_model_label: None,
         nmr_afdb_idp_summary: None,
+        c_term_kdel_motif: None,
         excised_active_sites: &[],
     })
     .into_emissions();
@@ -171,7 +172,7 @@ proptest! {
             ComplexStoichiometryKind::Monomer,
             &ChainBayesianEvidence {
                 nterm_topology: None,
-                topology_predictor_source: NtermEvidenceSource::Pvtopo04,
+                topology_predictor_source: NtermEvidenceSource::Pvtopo05,
                 strongest_tm_helix: Some(post),
             },
             PvTopoLeaderEvidence::EvaluatedNoNonSecSpiLeader,
@@ -506,13 +507,13 @@ fn wave13_a3_and_a4_holo_overlap_multimer_host_parity_and_a12_edge_cases() {
     let mono_skip = rep_mono
         .skipped
         .iter()
-        .find(|s| s.code == AuditSkippedCode::HostCompatibilitySkipped && s.chain_id == Some(1))
-        .expect("mono HOST_COMPATIBILITY_SKIPPED");
+        .find(|s| s.code == AuditSkippedCode::NativeLeaderHostUnmodeled && s.chain_id == Some(1))
+        .expect("mono NATIVE_LEADER_HOST_UNMODELED");
     let multi_skip = rep_multi
         .skipped
         .iter()
-        .find(|s| s.code == AuditSkippedCode::HostCompatibilitySkipped && s.chain_id == Some(1))
-        .expect("multi HOST_COMPATIBILITY_SKIPPED");
+        .find(|s| s.code == AuditSkippedCode::NativeLeaderHostUnmodeled && s.chain_id == Some(1))
+        .expect("multi NATIVE_LEADER_HOST_UNMODELED");
     assert_eq!(mono_skip.reason, multi_skip.reason);
     assert!(
         mono_skip.reason.contains("HSA"),
@@ -758,6 +759,7 @@ fn wave13_a8_and_a9_excised_coord_frame_and_non_iupac_spans() {
         effective_vep_len: u16::try_from(chain.seq_len).unwrap_or(u16::MAX),
         vep_model_label: None,
         nmr_afdb_idp_summary: None,
+        c_term_kdel_motif: None,
         excised_active_sites: &[],
     })
     .into_emissions();

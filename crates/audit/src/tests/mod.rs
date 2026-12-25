@@ -146,6 +146,7 @@ fn category_for_skipped(code: AuditSkippedCode) -> ConstructDiagnosticCategory {
         }
         S::NonSecSpiLeaderSkipped
         | S::HostCompatibilitySkipped
+        | S::NativeLeaderHostUnmodeled
         | S::CleavageCheckSkipped
         | S::TopoDisabledByFlagSkipped
         | S::TopologyCheckSkipped => ConstructDiagnosticCategory::TopologyAndIntent,

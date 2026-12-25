@@ -602,7 +602,13 @@ fn csv_escape(s: &str) -> String {
 fn format_lock_hits_compact(v: &VepScoredVariantDto) -> String {
     v.lock_hits
         .iter()
-        .map(|h| format!("{}{}", h.wt_aa, h.pos_1based))
+        .map(|h| {
+            if h.start == h.end {
+                format!("{}{}", h.wt_aa.unwrap_or('X'), h.start)
+            } else {
+                format!("{}..={}", h.start, h.end)
+            }
+        })
         .collect::<Vec<_>>()
         .join(";")
 }
