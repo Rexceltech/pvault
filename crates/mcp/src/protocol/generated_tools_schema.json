@@ -105,7 +105,7 @@
         "openWorldHint": false,
         "readOnlyHint": true
       },
-      "description": "Search 1D sequence homologs (homolog_align) or 3D structural fold relatives (structural_3di across PDB/AFDB with TM-score and fold_probability); mints @h_xxxx on single-vault or joined 3Di hits.",
+      "description": "Search 1D sequence homologs (homolog_align) or 3D fold relatives (structural_3di across PDB/AFDB with TM-score/fold_probability); mints @h_xxxx.",
       "inputSchema": {
         "properties": {
           "limit": {
@@ -211,7 +211,7 @@
         "openWorldHint": false,
         "readOnlyHint": true
       },
-      "description": "Measure canonical-frame C-alpha/C-beta residue distances, catalytic constellations, inter-chain heavy-atom contacts, surface geometry, and bound cofactor contacts on a 3D structure.",
+      "description": "Measure canonical C-alpha/C-beta residue distances, constellations, inter-chain contacts, surface geometry, and cofactor contacts on a 3D structure.",
       "inputSchema": {
         "properties": {
           "accession": {
@@ -324,7 +324,7 @@
         "openWorldHint": false,
         "readOnlyHint": true
       },
-      "description": "Run biophysical, PVTOPO05 topology/localization, 3D template, and PVVEP08 mutational fitness audits on WT/mutant constructs, rank 1..=128 variants (batch_leaderboard), scan DMS windows, or emit codon-optimized DNA.",
+      "description": "Run biophysical, PVTOPO05 topology/LOC10, 3D template, and PVVEP08 audits on WT/mutants, rank 1..=128 variants (batch_leaderboard), scan DMS, or emit DNA.",
       "inputSchema": {
         "properties": {
           "cluster": {

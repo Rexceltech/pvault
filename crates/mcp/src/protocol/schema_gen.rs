@@ -220,7 +220,7 @@ pub fn build_mcp_tools_payload() -> anyhow::Result<Value> {
         compile_tool_schema::<SearchHomologsParams>(
             "pvault_search_homologs",
             "Search Sequence & 3D Fold Homologs",
-            "Search 1D sequence homologs (homolog_align) or 3D structural fold relatives (structural_3di across PDB/AFDB with TM-score and fold_probability); mints @h_xxxx on single-vault or joined 3Di hits.",
+            "Search 1D sequence homologs (homolog_align) or 3D fold relatives (structural_3di across PDB/AFDB with TM-score/fold_probability); mints @h_xxxx.",
         )?,
         compile_tool_schema::<InspectClusterParams>(
             "pvault_inspect_cluster",
@@ -230,7 +230,7 @@ pub fn build_mcp_tools_payload() -> anyhow::Result<Value> {
         compile_tool_schema::<Measure3dGeometryParams>(
             "pvault_measure_3d_geometry",
             "Measure 3D Structure Geometry",
-            "Measure canonical-frame C-alpha/C-beta residue distances, catalytic constellations, inter-chain heavy-atom contacts, surface geometry, and bound cofactor contacts on a 3D structure.",
+            "Measure canonical C-alpha/C-beta residue distances, constellations, inter-chain contacts, surface geometry, and cofactor contacts on a 3D structure.",
         )?,
         compile_tool_schema::<MaterializeMsaParams>(
             "pvault_materialize_msa",
@@ -240,7 +240,7 @@ pub fn build_mcp_tools_payload() -> anyhow::Result<Value> {
         compile_tool_schema::<EvaluateConstructParams>(
             "pvault_evaluate_construct",
             "Evaluate & Audit Protein Construct",
-            "Run biophysical, PVTOPO05 topology/localization, 3D template, and PVVEP08 mutational fitness audits on WT/mutant constructs, rank 1..=128 variants (batch_leaderboard), scan DMS windows, or emit codon-optimized DNA.",
+            "Run biophysical, PVTOPO05 topology/LOC10, 3D template, and PVVEP08 audits on WT/mutants, rank 1..=128 variants (batch_leaderboard), scan DMS, or emit DNA.",
         )?,
         compile_tool_schema::<OptimizeConstructParams>(
             "pvault_optimize_construct",
