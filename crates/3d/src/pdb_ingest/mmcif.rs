@@ -864,15 +864,12 @@ fn push_mmcif_atom_row<'a>(
     };
     let tokens = &sink.row_tokens[..num_tokens];
 
-    let is_hetatm = if cols.group_pdb.is_some() {
-        match MmcifAtomSiteColumns::tok(cols.group_pdb, tokens) {
+    let is_hetatm = cols.group_pdb.is_some()
+        && match MmcifAtomSiteColumns::tok(cols.group_pdb, tokens) {
             Some(b"ATOM") => false,
             Some(b"HETATM") => true,
             _ => return,
-        }
-    } else {
-        false
-    };
+        };
 
     let alt_loc =
         MmcifAtomSiteColumns::tok(cols.alt_id, tokens).map_or(b' ', normalize_alt_loc_byte);

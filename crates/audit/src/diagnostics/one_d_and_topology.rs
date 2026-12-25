@@ -1051,19 +1051,15 @@ pub(crate) fn append_signal_peptide_diagnostics(
         term_arch,
         nterm_evidence,
     };
-    let sp_source = nterm_evidence.map_or_else(
-        || {
-            if matches!(
-                pvtopo_leader_evidence,
-                super::PvTopoLeaderEvidence::Unavailable
-            ) {
-                pvault_core::biophysics::NtermEvidenceSource::SignalpHmm
-            } else {
-                pvault_core::biophysics::NtermEvidenceSource::Pvtopo04
-            }
-        },
-        |ev| ev.source,
-    );
+    let default_sp_source = if matches!(
+        pvtopo_leader_evidence,
+        super::PvTopoLeaderEvidence::Unavailable
+    ) {
+        pvault_core::biophysics::NtermEvidenceSource::SignalpHmm
+    } else {
+        pvault_core::biophysics::NtermEvidenceSource::Pvtopo04
+    };
+    let sp_source = nterm_evidence.map_or(default_sp_source, |ev| ev.source);
     match ctx.term_arch.signal_peptide {
         SignalPeptideOrderStatus::NativeLeading {
             span,

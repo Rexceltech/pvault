@@ -387,7 +387,7 @@ fn check_archetype_report_invariants(
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(32))]
 
-    /// Suite 1: 7 structured archetypes × 3 intents × 5 hosts × {epistasis, emit_dna}.
+    /// Suite 1: 7 structured archetypes × 3 intents × 5 hosts × `{epistasis, emit_dna}`.
     #[test]
     fn prop_archetype_intent_host_invariants(
         arch_idx in 0usize..ALL_ARCHETYPES.len(),
@@ -456,7 +456,7 @@ fn diverse_fitness_fixture() -> &'static AuditOracleFixture {
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(24))]
 
-    /// Suite 2: Single-construct vs parent+mutations vs construct_seqs vs Mode-2 batch parity,
+    /// Suite 2: Single-construct vs `parent+mutations` vs `construct_seqs` vs Mode-2 batch parity,
     /// covering interior MSA substitutions, totally uncovered overhang substitutions, internal
     /// deletions, and internal insertions.
     #[test]

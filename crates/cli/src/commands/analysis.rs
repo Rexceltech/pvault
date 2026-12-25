@@ -186,13 +186,13 @@ pub(crate) fn cmd_lookup(
         );
     };
 
-    let enrichment = args.enrichment.map_or_else(
-        || match args.format {
-            CliLookupFormat::Fasta | CliLookupFormat::Tsv => LookupEnrichment::FastSoa,
-            CliLookupFormat::Json => LookupEnrichment::ExactBiophysics,
-        },
-        LookupEnrichment::from,
-    );
+    let default_enrichment = match args.format {
+        CliLookupFormat::Fasta | CliLookupFormat::Tsv => LookupEnrichment::FastSoa,
+        CliLookupFormat::Json => LookupEnrichment::ExactBiophysics,
+    };
+    let enrichment = args
+        .enrichment
+        .map_or(default_enrichment, LookupEnrichment::from);
     let records = group.lookup(
         query,
         FederatedDedupMode::DeduplicateByAccessionAndLength,

@@ -167,7 +167,7 @@ pub(super) fn compute_pairwise_distance_slab(
     }
 
     let saturated_pair_fraction =
-        (total_pairs > 0).then(|| (saturated_pairs as f32) / (total_pairs as f32));
+        (total_pairs > 0).then_some((saturated_pairs as f32) / (total_pairs as f32));
 
     PairwiseDistanceSlab {
         slab,

@@ -1049,7 +1049,7 @@ impl SyncmerClusterIndex for [pvault_core::types::RawClusterMeta] {
 impl SyncmerClusterIndex for Vec<pvault_core::types::RawClusterMeta> {
     #[inline]
     fn num_clusters(&self) -> usize {
-        self.as_slice().len()
+        self.len()
     }
 
     #[inline]

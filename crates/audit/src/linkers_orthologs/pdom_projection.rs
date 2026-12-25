@@ -1473,19 +1473,17 @@ fn project_canonical_domains_with_parent(
                 mapped_locus,
             );
         }
-        let emitted =
-            if mapped * 10 >= canon_len * 7 && conserved * 2 >= mapped && !mapped_q.is_empty() {
-                push_projected_canonical_runs(
-                    &mut mapped_q,
-                    group.family_name.as_deref(),
-                    group.canonical_len_bounds,
-                    &mut prev_end_1b,
-                    &mut has_canonical_bounds,
-                    &mut out,
-                )
-            } else {
-                false
-            };
+        let emitted = mapped * 10 >= canon_len * 7
+            && conserved * 2 >= mapped
+            && !mapped_q.is_empty()
+            && push_projected_canonical_runs(
+                &mut mapped_q,
+                group.family_name.as_deref(),
+                group.canonical_len_bounds,
+                &mut prev_end_1b,
+                &mut has_canonical_bounds,
+                &mut out,
+            );
         if pre_overlapped || emitted {
             overlap_stats.record_overlap(mapped, exact, canon_len, group.canonical_len_bounds);
         }

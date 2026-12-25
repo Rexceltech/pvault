@@ -441,7 +441,7 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(64))]
 
     /// Verifies exact stoichiometric mass conservation across all 6 non-CNBr cleavage partitions:
-    /// sum(peptide_mono) - (k - 1) * H2O == intact_mono (with CAM disabled).
+    /// `sum(peptide_mono) - (k - 1) * H2O == intact_mono` (with CAM disabled).
     #[test]
     fn prop_digest_mass_conservation_and_prefix_parity(
         seq in prop::collection::vec(0usize..20, 2..=120),

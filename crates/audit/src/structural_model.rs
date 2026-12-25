@@ -2994,10 +2994,9 @@ fn window_template_passes_fold_authority_with_policy(
                 heteromeric,
                 afdb_track,
             )
-    } else if p3d.quality_track().is_predicted() {
-        predicted_window_meets_plddt70_floor(p3d, proj, win_len)
     } else {
-        false
+        p3d.quality_track().is_predicted()
+            && predicted_window_meets_plddt70_floor(p3d, proj, win_len)
     }
 }
 

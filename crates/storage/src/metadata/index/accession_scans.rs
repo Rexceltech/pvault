@@ -344,11 +344,7 @@ impl MetadataIndex {
             } => {
                 let fence = self.bucket_fence(bucket_idx);
                 if let Some((diff_idx, _)) = fence.first_diff_byte_and_lhs(target_fence) {
-                    if diff_idx < target_suffix_len {
-                        fence > target_fence
-                    } else {
-                        false
-                    }
+                    diff_idx < target_suffix_len && fence > target_fence
                 } else if target_suffix_len <= 8 {
                     false
                 } else {
