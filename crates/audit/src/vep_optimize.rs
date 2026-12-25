@@ -70,6 +70,10 @@ pub const DEFAULT_OPTIMIZE_SEED: u64 = 42;
 /// diagnostic telemetry (`INV-OPT-TOWER-UNITS-4`).
 pub const OPTIMIZE_OBJECTIVE_PURE_PVVEP08_NATS: &str = "maximize_pvvep08_total_delta_e_nats; developability is diagnostic telemetry (zero penalty weight)";
 
+/// Canonical optimization objective statement when opt-in hard developability constraints are
+/// enforced (`DevelopabilityConstraintPolicy::EnforceHardConstraints`).
+pub const OPTIMIZE_OBJECTIVE_CONSTRAINED_PVVEP08_NATS: &str = "maximize_pvvep08_total_delta_e_nats; hard developability constraints enforced (no free Cys, no discordant_msa_3d single edits, no pI 6.9-7.9 precipitation shift)";
+
 const DEFAULT_BEAM_WIDTH: usize = 16;
 const DEFAULT_MCMC_CHAINS: usize = 4;
 const DEFAULT_MCMC_STEPS: usize = 600;
@@ -205,6 +209,42 @@ impl DevelopabilityCheckMode {
     #[must_use]
     pub const fn is_enabled(self) -> bool {
         matches!(self, Self::Enabled)
+    }
+}
+
+/// Closed 1-byte policy governing opt-in hard developability constraint enforcement
+/// (`size_of::<Option<Self>>() == 1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum DevelopabilityConstraintPolicy {
+    /// Default: maximize pure `PVVEP08` `total_delta_e` (nats) and report developability as
+    /// zero-weight diagnostic telemetry.
+    #[default]
+    TelemetryOnly = 1,
+    /// Strictly reject candidate edits/constructs that introduce free unpaired Cys, contain any
+    /// `DiscordantMsa3d` single edit, or shift mutant `pI` into (or fail to move away from 7.4
+    /// within) the physiological `6.9..=7.9` isoelectric precipitation zone.
+    EnforceHardConstraints = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<DevelopabilityConstraintPolicy>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<DevelopabilityConstraintPolicy>>() == 1);
+
+impl DevelopabilityConstraintPolicy {
+    #[inline]
+    #[must_use]
+    pub const fn from_bool(enforce: bool) -> Self {
+        if enforce {
+            Self::EnforceHardConstraints
+        } else {
+            Self::TelemetryOnly
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_enforced(self) -> bool {
+        matches!(self, Self::EnforceHardConstraints)
     }
 }
 
@@ -366,6 +406,7 @@ pub struct PvvepOptimizeRequest<'a> {
     pub min_pairwise_hamming: u16,
     pub seed: u64,
     pub developability_mode: DevelopabilityCheckMode,
+    pub developability_constraints: DevelopabilityConstraintPolicy,
     pub intent: ConstructCompartmentIntent,
     pub host: Option<ExpressionHost>,
     pub staged_resolver: Option<&'a dyn StagedStructureResolver>,
@@ -374,7 +415,7 @@ pub struct PvvepOptimizeRequest<'a> {
 impl<'a> PvvepOptimizeRequest<'a> {
     /// Builds a request populated with tuned `RM-179` defaults (`1..=3` mutations,
     /// `AutoLockFunctional`, `BeamThenMcmc`, `top_k = 10`, `min_pairwise_hamming = 1`, `seed = 42`,
-    /// `DevelopabilityCheckMode::Enabled`, `Cytosolic`).
+    /// `DevelopabilityCheckMode::Enabled`, `DevelopabilityConstraintPolicy::TelemetryOnly`, `Cytosolic`).
     #[must_use]
     pub const fn with_defaults(target: VepTargetInput<'a>) -> Self {
         Self {
@@ -389,6 +430,7 @@ impl<'a> PvvepOptimizeRequest<'a> {
             min_pairwise_hamming: DEFAULT_OPTIMIZE_MIN_HAMMING,
             seed: DEFAULT_OPTIMIZE_SEED,
             developability_mode: DevelopabilityCheckMode::Enabled,
+            developability_constraints: DevelopabilityConstraintPolicy::TelemetryOnly,
             intent: ConstructCompartmentIntent::Cytosolic,
             host: None,
             staged_resolver: None,
@@ -674,6 +716,8 @@ struct AssembledSiteConstraints {
 struct AutoLockContext {
     lock_policy: FunctionalLockPolicy,
     detected_sp_end1: Option<u16>,
+    developability_constraints: DevelopabilityConstraintPolicy,
+    mature_start0: usize,
 }
 
 fn apply_safety_and_functional_locks(
@@ -740,16 +784,15 @@ fn apply_safety_and_functional_locks(
     }
 }
 
+/// Detects a cleaved N-terminal Sec/SPI signal peptide (`1..=sp_end`) regardless of
+/// `ConstructCompartmentIntent` (`INV-6`), so `auto_lock_functional` never mutates a native signal
+/// peptide even under default `Cytosolic` intent.
 fn detect_optimizer_sp_cleavage_end<S: VaultStorage>(
     ctx: &VepDriverContext<'_, S>,
     landscape: &VepLandscapeResult,
-    intent: ConstructCompartmentIntent,
+    _intent: ConstructCompartmentIntent,
 ) -> Option<u16> {
-    if !matches!(
-        intent,
-        ConstructCompartmentIntent::Secreted | ConstructCompartmentIntent::Membrane
-    ) || landscape.window_start_1 != 1
-    {
+    if landscape.window_start_1 != 1 {
         return None;
     }
     let wt_residues = &landscape.wt_residues;
@@ -790,16 +833,10 @@ fn detect_optimizer_sp_cleavage_end<S: VaultStorage>(
 #[cfg(test)]
 fn detect_optimizer_sp_cleavage_end_with_modalities(
     wt_residues: &[Residue],
-    intent: ConstructCompartmentIntent,
+    _intent: ConstructCompartmentIntent,
     topo_model: Option<&MappedPvTopoModel>,
     modalities: &PvTopoWtSpModalities<'_>,
 ) -> Option<u16> {
-    if !matches!(
-        intent,
-        ConstructCompartmentIntent::Secreted | ConstructCompartmentIntent::Membrane
-    ) {
-        return None;
-    }
     let end1 = if let Some(model) = topo_model {
         detect_wt_sp_end_with_pvtopo_modalities(model, wt_residues, modalities)?
     } else {
@@ -1034,6 +1071,70 @@ fn assemble_functional_lock_entries(
     out
 }
 
+fn apply_developability_constraints_pre_search(
+    landscape: &VepLandscapeResult,
+    auto_ctx: AutoLockContext,
+    constraints: &mut [SiteConstraint],
+    reason_masks: &mut [u16],
+) -> anyhow::Result<()> {
+    if !auto_ctx.developability_constraints.is_enforced() {
+        return Ok(());
+    }
+    let cys_u8 = Residue::C.as_u8();
+    let cys_bit = 1u32 << cys_u8;
+    let check_discordant = landscape.regime == VepLandscapeRegime::Dual3dEvo;
+    for i in 0..constraints.len() {
+        let orig_mask = match constraints[i] {
+            SiteConstraint::Locked => continue,
+            SiteConstraint::AnyCanonical => CANONICAL_AA_MASK,
+            SiteConstraint::AllowedMask(m) => m & CANONICAL_AA_MASK,
+        };
+        let wt = landscape.wt_aa[i];
+        if usize::from(wt) >= NUM_AA_CHANNELS {
+            continue;
+        }
+        let wt_bit = 1u32 << wt;
+        let wt_permitted = (orig_mask & wt_bit) != 0;
+        let mut new_mask = orig_mask;
+        // (a) Strictly disallow introducing a new free unpaired Cys in the developability span.
+        if i >= auto_ctx.mature_start0 && wt != cys_u8 {
+            new_mask &= !cys_bit;
+        }
+        // (b) Strictly disallow any `DiscordantMsa3d` single edit under `Dual3dEvo` with exact
+        // `evaluate_construct` structural-guard, `c_3d > 0` / `m_evo > 0`, and `cofactor_blind` parity.
+        if check_discordant {
+            for alt in 0..NUM_AA_CHANNELS {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "alt is strictly in 0..NUM_AA_CHANNELS (0..20)"
+                )]
+                let alt_u8 = alt as u8;
+                if alt_u8 == wt || (new_mask & (1u32 << alt)) == 0 {
+                    continue;
+                }
+                if landscape.classify_single_edit_for_constraints(i, alt_u8)
+                    == Some(pvault_core::epistasis::MutationalEffectClass::DiscordantMsa3d)
+                {
+                    new_mask &= !(1u32 << alt);
+                }
+            }
+        }
+        if !wt_permitted && new_mask == 0 {
+            anyhow::bail!(
+                "allowed_aas at position {} conflicts with enforce_developability_constraints (all permitted non-WT substitutions introduce free Cys or are discordant_msa_3d)",
+                i + 1
+            );
+        }
+        if wt_permitted && (new_mask & !wt_bit) == 0 {
+            constraints[i] = SiteConstraint::Locked;
+            reason_masks[i] |= reason_bit(FunctionalLockReason::SafetyLocked);
+        } else if new_mask != orig_mask {
+            constraints[i] = SiteConstraint::AllowedMask(new_mask);
+        }
+    }
+    Ok(())
+}
+
 fn build_site_constraints(
     landscape: &VepLandscapeResult,
     validated: &ValidatedOptimizeRequest,
@@ -1076,6 +1177,12 @@ fn build_site_constraints(
         &mut origins,
         &mut reason_masks,
     )?;
+    apply_developability_constraints_pre_search(
+        landscape,
+        auto_ctx,
+        &mut constraints,
+        &mut reason_masks,
+    )?;
     let (mutable_sites_count, forced_sites_count) =
         count_mutable_and_forced_sites(&landscape.wt_aa, &constraints);
     let total_locked_sites = seq_len.saturating_sub(mutable_sites_count);
@@ -1090,24 +1197,85 @@ fn build_site_constraints(
     })
 }
 
+fn format_active_lock_summary(functional_locks: &[FunctionalSiteLockEntryDto]) -> Option<String> {
+    let mut user_locked = 0usize;
+    let mut safety_locked = 0usize;
+    let mut bio_locked = 0usize;
+    for entry in functional_locks {
+        if entry.reasons.contains(&FunctionalLockReason::UserLocked) {
+            user_locked += 1;
+        }
+        if entry.reasons.contains(&FunctionalLockReason::SafetyLocked) {
+            safety_locked += 1;
+        }
+        if entry.reasons.iter().any(|r| {
+            matches!(
+                r,
+                FunctionalLockReason::CatalyticActiveSite
+                    | FunctionalLockReason::CofactorMetalContact
+                    | FunctionalLockReason::IntrachainDisulfide
+                    | FunctionalLockReason::OligomerInterface
+                    | FunctionalLockReason::SignalPeptide
+            )
+        }) {
+            bio_locked += 1;
+        }
+    }
+    if user_locked == 0 && safety_locked == 0 && bio_locked == 0 {
+        return None;
+    }
+    let mut parts: Vec<String> = Vec::with_capacity(3);
+    if bio_locked > 0 {
+        parts.push(format!("{bio_locked} functional/SP"));
+    }
+    if safety_locked > 0 {
+        parts.push(format!("{safety_locked} safety_locked"));
+    }
+    if user_locked > 0 {
+        parts.push(format!("{user_locked} user_locked"));
+    }
+    Some(format!("Active locks: {}.", parts.join(", ")))
+}
+
 fn build_lock_coverage_note(
     landscape: &VepLandscapeResult,
     lock_policy: FunctionalLockPolicy,
+    functional_locks: &[FunctionalSiteLockEntryDto],
 ) -> Option<String> {
+    let user_locked = functional_locks
+        .iter()
+        .filter(|e| e.reasons.contains(&FunctionalLockReason::UserLocked))
+        .count();
+    let safety_locked = functional_locks
+        .iter()
+        .filter(|e| e.reasons.contains(&FunctionalLockReason::SafetyLocked))
+        .count();
     if !lock_policy.is_auto_lock() {
-        return None;
+        if user_locked == 0 && safety_locked == 0 {
+            return None;
+        }
+        return Some(format!(
+            "Auto functional locking disabled; active locks: {user_locked} user_locked, {safety_locked} safety_locked."
+        ));
     }
     let cof_bit = FunctionalLockBits::COFACTOR_METAL_CONTACT.bits();
     let has_cofactor_lock = landscape
         .functional_locks
         .per_residue_mask
         .iter()
-        .any(|&b| (b & cof_bit) != 0);
+        .any(|&b| (b & cof_bit) != 0)
+        || functional_locks.iter().any(|e| {
+            e.reasons
+                .contains(&FunctionalLockReason::CofactorMetalContact)
+        });
+    let active_summary = format_active_lock_summary(functional_locks);
     let Some(p3d) = landscape.resolved_p3d.as_deref() else {
-        return Some(
-            "No 3D structure was available for holo cofactor/active-site locking (evo_only); pass explicit lock_sites for known catalytic or ligand-binding residues."
-                .to_owned(),
-        );
+        let mut msg = "No 3D structure was available for holo cofactor/active-site locking (evo_only); pass explicit lock_sites for known catalytic or ligand-binding residues.".to_owned();
+        if let Some(summary) = active_summary {
+            msg.push(' ');
+            msg.push_str(&summary);
+        }
+        return Some(msg);
     };
     let is_experimental = p3d
         .resolved_3d
@@ -1116,17 +1284,16 @@ fn build_lock_coverage_note(
     if is_experimental && has_cofactor_lock {
         return None;
     }
-    if is_experimental {
-        Some(
-            "No experimental 3D holo cofactor/active-site locks were detected on the resolved structure (apo/unliganded template); pass explicit lock_sites for known catalytic or ligand-binding residues."
-                .to_owned(),
-        )
+    let mut msg = if is_experimental {
+        "No experimental 3D holo cofactor/active-site locks were detected on the resolved experimental structure (apo/unliganded template); pass explicit lock_sites for known catalytic or ligand-binding residues.".to_owned()
     } else {
-        Some(
-            "No experimental 3D holo cofactor/active-site locks were available (predicted structure only); pass explicit lock_sites for known catalytic or ligand-binding residues."
-                .to_owned(),
-        )
+        "No experimental 3D holo cofactor/active-site locks were available (predicted structure only); pass explicit lock_sites for known catalytic or ligand-binding residues.".to_owned()
+    };
+    if let Some(summary) = active_summary {
+        msg.push(' ');
+        msg.push_str(&summary);
     }
+    Some(msg)
 }
 
 // =============================================================================
@@ -1143,12 +1310,18 @@ struct LiabilityKey {
 
 struct WtSurface3dBaseline {
     ref_to_atom: Vec<Option<usize>>,
+    /// Per-atom finite C-alpha coordinate validity (`true` iff `effective_atoms[a].ca[0].is_finite()`),
+    /// ensuring excised or non-finite template coordinates are counted as unmodeled, never exposed.
+    atom_ca_finite: Vec<bool>,
     profile: SurfaceSapProfile,
     /// Calibrated per-atom predicted pLDDT (`0..=100`, `255` sentinel), present strictly when
     /// `p3d.quality_track()` is [`PerResidue3dQuality::PredictedPlddt`] (`INV-B4`).
     predicted_plddt: Option<Vec<u8>>,
     /// 0-based start of mature polypeptide (`sp_end` under `Secreted` with cleaved SP, else `0`).
     mature_start0: usize,
+    /// 0-based end of detected Sec/SPI signal peptide regardless of `intent` (`0` when absent;
+    /// `INV-6`: mutated SP sites are never counted as `"exposed"` surface residues).
+    detected_sp_end0: usize,
 }
 
 struct DevelopabilityBaseline {
@@ -1413,6 +1586,7 @@ fn build_wt_surface_3d_baseline(
     landscape: &VepLandscapeResult,
     intent: ConstructCompartmentIntent,
     mature_start0: usize,
+    detected_sp_end0: usize,
 ) -> Option<WtSurface3dBaseline> {
     let p3d = landscape.resolved_p3d.as_deref()?;
     let active_3d = p3d.active_3d_residues();
@@ -1503,11 +1677,17 @@ fn build_wt_surface_3d_baseline(
         PerResidue3dQuality::PredictedPlddt(q) => Some(q.to_vec()),
         PerResidue3dQuality::ExperimentalHalfBFactor(_) | PerResidue3dQuality::Unannotated => None,
     };
+    let atom_ca_finite: Vec<bool> = effective_atoms
+        .iter()
+        .map(|a| a.ca[0].is_finite() && a.ca[1].is_finite() && a.ca[2].is_finite())
+        .collect();
     Some(WtSurface3dBaseline {
         ref_to_atom,
+        atom_ca_finite,
         profile,
         predicted_plddt,
         mature_start0,
+        detected_sp_end0,
     })
 }
 
@@ -1518,11 +1698,12 @@ fn build_developability_baseline(
     detected_sp_end1: Option<u16>,
 ) -> DevelopabilityBaseline {
     let seq_len = landscape.wt_residues.len();
+    let detected_sp_end0 = detected_sp_end1
+        .map(usize::from)
+        .filter(|&end| end > 0 && end < seq_len)
+        .unwrap_or(0);
     let mature_start0 = if intent == ConstructCompartmentIntent::Secreted {
-        detected_sp_end1
-            .map(usize::from)
-            .filter(|&end| end > 0 && end < seq_len)
-            .unwrap_or(0)
+        detected_sp_end0
     } else {
         0
     };
@@ -1541,7 +1722,8 @@ fn build_developability_baseline(
         host,
         &mut wt_liabilities,
     );
-    let surface_3d = build_wt_surface_3d_baseline(landscape, intent, mature_start0);
+    let surface_3d =
+        build_wt_surface_3d_baseline(landscape, intent, mature_start0, detected_sp_end0);
     DevelopabilityBaseline {
         mature_start0,
         developability_span,
@@ -1594,6 +1776,7 @@ struct Surface3dNoteCounts {
     buried: u16,
     disordered: u16,
     unmapped: u16,
+    signal_peptide: u16,
     exposed_hydrophobic_gain: u16,
     max_sap: f32,
     any_folded_mapped: bool,
@@ -1622,6 +1805,9 @@ fn format_candidate_surface_3d_note(c: Surface3dNoteCounts) -> String {
         if c.unmapped > 0 {
             let _ = write!(note, ", {} unmodeled", c.unmapped);
         }
+        if c.signal_peptide > 0 {
+            let _ = write!(note, ", {} signal_peptide", c.signal_peptide);
+        }
         if c.exposed_hydrophobic_gain > 0 {
             let _ = write!(
                 note,
@@ -1629,10 +1815,24 @@ fn format_candidate_surface_3d_note(c: Surface3dNoteCounts) -> String {
                 c.exposed_hydrophobic_gain
             );
         }
-    } else if c.disordered > 0 {
-        let _ = write!(note, "{} disordered (pLDDT<50)", c.disordered);
+    } else if c.disordered > 0 || c.signal_peptide > 0 {
+        let mut first = true;
+        if c.disordered > 0 {
+            let _ = write!(note, "{} disordered (pLDDT<50)", c.disordered);
+            first = false;
+        }
+        if c.signal_peptide > 0 {
+            if !first {
+                note.push_str(", ");
+            }
+            let _ = write!(note, "{} signal_peptide", c.signal_peptide);
+            first = false;
+        }
         if c.unmapped > 0 {
-            let _ = write!(note, ", {} unmodeled", c.unmapped);
+            if !first {
+                note.push_str(", ");
+            }
+            let _ = write!(note, "{} unmodeled", c.unmapped);
         }
     } else {
         let _ = write!(
@@ -1644,106 +1844,119 @@ fn format_candidate_surface_3d_note(c: Surface3dNoteCounts) -> String {
     note
 }
 
+fn observe_candidate_surface_3d_site(
+    surface: &WtSurface3dBaseline,
+    m: pvault_core::biophysics::pvvep::SiteMutation,
+    counts: &mut Surface3dNoteCounts,
+) {
+    let pos0 = usize::from(m.pos);
+    if pos0 < surface.mature_start0 {
+        return;
+    }
+    counts.total_mature_muts += 1;
+    // INV-6: Detected cleaved signal-peptide positions are never counted as `"exposed"`
+    // globular surface residues even under Cytosolic intent with `--no-auto-lock-functional`.
+    if pos0 < surface.detected_sp_end0 {
+        counts.signal_peptide = counts.signal_peptide.saturating_add(1);
+        return;
+    }
+    let Some(atom_idx) = surface.ref_to_atom.get(pos0).copied().flatten() else {
+        counts.unmapped = counts.unmapped.saturating_add(1);
+        return;
+    };
+    if !surface
+        .atom_ca_finite
+        .get(atom_idx)
+        .copied()
+        .unwrap_or(false)
+    {
+        counts.unmapped = counts.unmapped.saturating_add(1);
+        return;
+    }
+    let Some(&hse_up) = surface.profile.hse_up.get(atom_idx) else {
+        counts.unmapped = counts.unmapped.saturating_add(1);
+        return;
+    };
+    let is_low_plddt_disordered = surface
+        .predicted_plddt
+        .as_ref()
+        .and_then(|q| q.get(atom_idx).copied())
+        .is_some_and(|q| q < LOW_PLDDT_DISORDERED_CUTOFF);
+    if is_low_plddt_disordered {
+        counts.disordered = counts.disordered.saturating_add(1);
+        return;
+    }
+    counts.any_folded_mapped = true;
+    let site_sap = surface
+        .profile
+        .sap_scores
+        .get(atom_idx)
+        .copied()
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.0);
+    if site_sap > counts.max_sap {
+        counts.max_sap = site_sap;
+    }
+    let burial = classify_folded_site_burial(&surface.profile, atom_idx, hse_up);
+    let is_globular = surface
+        .profile
+        .sap_globular_flags
+        .get(atom_idx)
+        .copied()
+        .unwrap_or(false);
+    let is_hydrophobic_gain = is_globular
+        && usize::from(m.wt) < NUM_AA_CHANNELS
+        && usize::from(m.mut_aa) < NUM_AA_CHANNELS
+        && {
+            let h_wt = BLACK_MOULD_SHIFTED_HYDROPHOBICITY[usize::from(m.wt)];
+            let h_mut = BLACK_MOULD_SHIFTED_HYDROPHOBICITY[usize::from(m.mut_aa)];
+            h_mut > 0.0 && h_mut > h_wt
+        };
+    match burial {
+        ResidueBurialClass::Surface => {
+            counts.exposed = counts.exposed.saturating_add(1);
+            if is_hydrophobic_gain {
+                counts.exposed_hydrophobic_gain = counts.exposed_hydrophobic_gain.saturating_add(1);
+            }
+        }
+        ResidueBurialClass::Boundary => {
+            counts.boundary = counts.boundary.saturating_add(1);
+            if is_hydrophobic_gain && site_sap >= SAP_8A_PATCH_THRESHOLD {
+                counts.exposed_hydrophobic_gain = counts.exposed_hydrophobic_gain.saturating_add(1);
+            }
+        }
+        ResidueBurialClass::Core => {
+            counts.buried = counts.buried.saturating_add(1);
+        }
+    }
+}
+
 fn evaluate_candidate_surface_3d(
     surface: &WtSurface3dBaseline,
     cand: &OptimizedConstruct,
 ) -> Surface3dMutationSummary {
-    let mut exposed = 0u16;
-    let mut boundary = 0u16;
-    let mut buried = 0u16;
-    let mut disordered = 0u16;
-    let mut unmapped = 0u16;
-    let mut exposed_hydrophobic_gain = 0u16;
-    let mut max_sap = 0.0_f32;
-    let mut any_folded_mapped = false;
-    let mut mature_mut_count = 0usize;
-
-    for m in &cand.mutations {
-        let pos0 = usize::from(m.pos);
-        if pos0 < surface.mature_start0 {
-            continue;
-        }
-        mature_mut_count += 1;
-        let Some(atom_idx) = surface.ref_to_atom.get(pos0).copied().flatten() else {
-            unmapped = unmapped.saturating_add(1);
-            continue;
-        };
-        let Some(&hse_up) = surface.profile.hse_up.get(atom_idx) else {
-            unmapped = unmapped.saturating_add(1);
-            continue;
-        };
-        let is_low_plddt_disordered = surface
-            .predicted_plddt
-            .as_ref()
-            .and_then(|q| q.get(atom_idx).copied())
-            .is_some_and(|q| q < LOW_PLDDT_DISORDERED_CUTOFF);
-        if is_low_plddt_disordered {
-            disordered = disordered.saturating_add(1);
-            continue;
-        }
-        any_folded_mapped = true;
-        let site_sap = surface
-            .profile
-            .sap_scores
-            .get(atom_idx)
-            .copied()
-            .filter(|v| v.is_finite())
-            .unwrap_or(0.0);
-        if site_sap > max_sap {
-            max_sap = site_sap;
-        }
-        let burial = classify_folded_site_burial(&surface.profile, atom_idx, hse_up);
-        let is_globular = surface
-            .profile
-            .sap_globular_flags
-            .get(atom_idx)
-            .copied()
-            .unwrap_or(false);
-        let is_hydrophobic_gain = is_globular
-            && usize::from(m.wt) < NUM_AA_CHANNELS
-            && usize::from(m.mut_aa) < NUM_AA_CHANNELS
-            && {
-                let h_wt = BLACK_MOULD_SHIFTED_HYDROPHOBICITY[usize::from(m.wt)];
-                let h_mut = BLACK_MOULD_SHIFTED_HYDROPHOBICITY[usize::from(m.mut_aa)];
-                h_mut > 0.0 && h_mut > h_wt
-            };
-        match burial {
-            ResidueBurialClass::Surface => {
-                exposed = exposed.saturating_add(1);
-                if is_hydrophobic_gain {
-                    exposed_hydrophobic_gain = exposed_hydrophobic_gain.saturating_add(1);
-                }
-            }
-            ResidueBurialClass::Boundary => {
-                boundary = boundary.saturating_add(1);
-                if is_hydrophobic_gain && site_sap >= SAP_8A_PATCH_THRESHOLD {
-                    exposed_hydrophobic_gain = exposed_hydrophobic_gain.saturating_add(1);
-                }
-            }
-            ResidueBurialClass::Core => {
-                buried = buried.saturating_add(1);
-            }
-        }
+    let mut counts = Surface3dNoteCounts {
+        exposed: 0,
+        boundary: 0,
+        buried: 0,
+        disordered: 0,
+        unmapped: 0,
+        signal_peptide: 0,
+        exposed_hydrophobic_gain: 0,
+        max_sap: 0.0_f32,
+        any_folded_mapped: false,
+        total_mature_muts: 0,
+    };
+    for &m in &cand.mutations {
+        observe_candidate_surface_3d_site(surface, m, &mut counts);
     }
-
-    let note = format_candidate_surface_3d_note(Surface3dNoteCounts {
-        exposed,
-        boundary,
-        buried,
-        disordered,
-        unmapped,
-        exposed_hydrophobic_gain,
-        max_sap,
-        any_folded_mapped,
-        total_mature_muts: mature_mut_count,
-    });
-
+    let note = format_candidate_surface_3d_note(counts);
     Surface3dMutationSummary {
-        exposed_mutations_count: exposed,
-        boundary_mutations_count: boundary,
-        buried_mutations_count: buried,
-        exposed_hydrophobic_gain_count: exposed_hydrophobic_gain,
-        max_mutated_site_wt_sap_8a: clean_finite_f32(max_sap),
+        exposed_mutations_count: counts.exposed,
+        boundary_mutations_count: counts.boundary,
+        buried_mutations_count: counts.buried,
+        exposed_hydrophobic_gain_count: counts.exposed_hydrophobic_gain,
+        max_mutated_site_wt_sap_8a: clean_finite_f32(counts.max_sap),
         surface_note: note,
     }
 }
@@ -1965,9 +2178,20 @@ impl PvvepOptimizeService {
         validated: &ValidatedOptimizeRequest,
         detected_sp_end1: Option<u16>,
     ) -> anyhow::Result<ConstructOptimizeResponseDto> {
+        let seq_len = landscape.wt_residues.len();
+        let mature_start0 = if req.intent == ConstructCompartmentIntent::Secreted {
+            detected_sp_end1
+                .map(usize::from)
+                .filter(|&end| end > 0 && end < seq_len)
+                .unwrap_or(0)
+        } else {
+            0
+        };
         let auto_ctx = AutoLockContext {
             lock_policy: req.lock_policy,
             detected_sp_end1,
+            developability_constraints: req.developability_constraints,
+            mature_start0,
         };
         let assembled = build_site_constraints(landscape, validated, auto_ctx)?;
         let min_m = usize::from(validated.min_mutations.get());
@@ -1993,30 +2217,48 @@ impl PvvepOptimizeService {
         let budget = MutationBudget::new(validated.min_mutations, eff_max)
             .map_err(|e| anyhow::anyhow!("Invalid mutation budget: {e}"))?;
 
-        let raw_candidates = run_optimize_with_diversity_floor(
-            landscape,
-            &assembled.constraints,
-            budget,
-            validated.top_k,
-            validated.min_pairwise_hamming,
-            req.strategy.to_core_strategy(req.seed),
-        )?;
-
-        let baseline = req.developability_mode.is_enabled().then(|| {
+        let need_baseline =
+            req.developability_mode.is_enabled() || req.developability_constraints.is_enforced();
+        let baseline = need_baseline.then(|| {
             build_developability_baseline(landscape, req.intent, req.host, detected_sp_end1)
         });
-        let developability_span = baseline.as_ref().and_then(|b| b.developability_span);
-        let candidates = assemble_candidate_dtos(landscape, &raw_candidates, baseline.as_ref());
+        let raw_candidates = run_optimize_with_diversity_floor(&DiversityOptimizeSpec {
+            landscape,
+            site_constraints: &assembled.constraints,
+            budget,
+            top_k: validated.top_k,
+            requested_min_hamming: validated.min_pairwise_hamming,
+            strategy: req.strategy.to_core_strategy(req.seed),
+            constraint_filter: req
+                .developability_constraints
+                .is_enforced()
+                .then_some(baseline.as_ref())
+                .flatten(),
+        })?;
+
+        let telemetry_baseline = req
+            .developability_mode
+            .is_enabled()
+            .then_some(baseline.as_ref())
+            .flatten();
+        let developability_span = telemetry_baseline.and_then(|b| b.developability_span);
+        let candidates = assemble_candidate_dtos(landscape, &raw_candidates, telemetry_baseline);
 
         let wt_seq: String = landscape.wt_residues.iter().map(|r| r.to_char()).collect();
-        let lock_coverage_note = build_lock_coverage_note(landscape, req.lock_policy);
+        let lock_coverage_note =
+            build_lock_coverage_note(landscape, req.lock_policy, &assembled.functional_locks);
+        let objective = if req.developability_constraints.is_enforced() {
+            OPTIMIZE_OBJECTIVE_CONSTRAINED_PVVEP08_NATS
+        } else {
+            OPTIMIZE_OBJECTIVE_PURE_PVVEP08_NATS
+        };
         Ok(ConstructOptimizeResponseDto {
             target_label: landscape.target_label.clone(),
             wt_seq,
             seq_len: landscape.wt_residues.len(),
             regime: landscape.regime,
             score_unit: VEP_SCORE_UNIT_CALIBRATED_NATS.to_owned(),
-            objective: OPTIMIZE_OBJECTIVE_PURE_PVVEP08_NATS.to_owned(),
+            objective: objective.to_owned(),
             developability_span,
             sigma_fused_nats: f64_to_clean_f32(landscape.fused.sigma_fused_nats()),
             neff: clean_finite_f32(landscape.neff),
@@ -2036,6 +2278,86 @@ impl PvvepOptimizeService {
             candidates,
         })
     }
+}
+
+/// Physiological pH 7.4 center used by `EnforceHardConstraints` to verify whether a mutant whose
+/// WT already lies inside `[6.90, 7.90]` strictly moves away from pH 7.4 toward escape (`INV-8`).
+const PH74_ISOELECTRIC_CENTER: f32 = 7.4;
+
+#[inline]
+fn candidate_passes_pi_constraint(pi_wt: f32, pi_mutant: f32) -> bool {
+    if !pi_mutant.is_finite() {
+        return false;
+    }
+    if !is_in_ph74_isoelectric_zone(pi_mutant) {
+        return true;
+    }
+    if !is_in_ph74_isoelectric_zone(pi_wt) {
+        return false;
+    }
+    (pi_mutant - PH74_ISOELECTRIC_CENTER).abs() > (pi_wt - PH74_ISOELECTRIC_CENTER).abs()
+}
+
+fn candidate_passes_hard_constraints(
+    landscape: &VepLandscapeResult,
+    baseline: &DevelopabilityBaseline,
+    cand: &OptimizedConstruct,
+    scratch: &mut [Residue],
+) -> bool {
+    let cys_u8 = Residue::C.as_u8();
+    let check_discordant = landscape.regime == VepLandscapeRegime::Dual3dEvo;
+    for m in &cand.mutations {
+        let pos0 = usize::from(m.pos);
+        if pos0 >= baseline.mature_start0 && m.mut_aa == cys_u8 && m.wt != cys_u8 {
+            return false;
+        }
+        if check_discordant
+            && landscape.classify_single_edit_for_constraints(pos0, m.mut_aa)
+                == Some(pvault_core::epistasis::MutationalEffectClass::DiscordantMsa3d)
+        {
+            return false;
+        }
+    }
+    for m in &cand.mutations {
+        let pos0 = usize::from(m.pos);
+        if let (Some(mut_res), Some(slot)) = (Residue::from_u8(m.mut_aa), scratch.get_mut(pos0)) {
+            *slot = mut_res;
+        }
+    }
+    let pi_mutant = clean_finite_f32(
+        AaComposition::from_residues(&scratch[baseline.mature_start0..]).isoelectric_point(),
+    );
+    for m in &cand.mutations {
+        let pos0 = usize::from(m.pos);
+        if let (Some(wt_res), Some(slot)) = (Residue::from_u8(m.wt), scratch.get_mut(pos0)) {
+            *slot = wt_res;
+        }
+    }
+    candidate_passes_pi_constraint(baseline.pi_wt, pi_mutant)
+}
+
+struct DiversityOptimizeSpec<'a> {
+    landscape: &'a VepLandscapeResult,
+    site_constraints: &'a [SiteConstraint],
+    budget: MutationBudget,
+    top_k: NonZeroUsize,
+    requested_min_hamming: u16,
+    strategy: OptimizeStrategy,
+    constraint_filter: Option<&'a DevelopabilityBaseline>,
+}
+
+fn filter_candidates_if_constrained(
+    landscape: &VepLandscapeResult,
+    constraint_filter: Option<&DevelopabilityBaseline>,
+    raw: Vec<OptimizedConstruct>,
+    scratch: &mut [Residue],
+) -> Vec<OptimizedConstruct> {
+    let Some(baseline) = constraint_filter else {
+        return raw;
+    };
+    raw.into_iter()
+        .filter(|cand| candidate_passes_hard_constraints(landscape, baseline, cand, scratch))
+        .collect()
 }
 
 fn assemble_candidate_dtos(
@@ -2085,44 +2407,80 @@ fn assemble_candidate_dtos(
 }
 
 fn run_optimize_with_diversity_floor(
-    landscape: &VepLandscapeResult,
-    site_constraints: &[SiteConstraint],
-    budget: MutationBudget,
-    top_k: NonZeroUsize,
-    requested_min_hamming: u16,
-    strategy: OptimizeStrategy,
+    spec: &DiversityOptimizeSpec<'_>,
 ) -> anyhow::Result<Vec<OptimizedConstruct>> {
-    let eff_max = budget.max_mutations.get();
-    let base_hamming = requested_min_hamming.min(eff_max);
-    let preferred_hamming = if eff_max >= DIVERSITY_FLOOR_MIN_BUDGET && requested_min_hamming == 1 {
-        2u16.min(eff_max)
+    let eff_max = spec.budget.max_mutations.get();
+    let base_hamming = spec.requested_min_hamming.min(eff_max);
+    let preferred_hamming =
+        if eff_max >= DIVERSITY_FLOOR_MIN_BUDGET && spec.requested_min_hamming == 1 {
+            2u16.min(eff_max)
+        } else {
+            base_hamming
+        };
+    let search_top_k = if spec.constraint_filter.is_some() {
+        let oversampled = spec
+            .top_k
+            .get()
+            .saturating_mul(4)
+            .clamp(spec.top_k.get(), MAX_OPTIMIZE_TOP_K.saturating_mul(4));
+        NonZeroUsize::new(oversampled).unwrap_or(spec.top_k)
     } else {
-        base_hamming
+        spec.top_k
     };
     let primary_config = OptimizeConfig {
-        site_constraints: site_constraints.to_vec(),
-        budget,
-        top_k,
+        site_constraints: spec.site_constraints.to_vec(),
+        budget: spec.budget,
+        top_k: search_top_k,
         min_pairwise_hamming: preferred_hamming,
-        strategy,
+        strategy: spec.strategy,
     };
-    let mut selected = optimize_constructs(&landscape.fused, &landscape.wt_aa, &primary_config)
-        .map_err(|e| anyhow::anyhow!("PVVEP08 construct optimization failed: {e}"))?;
+    let mut scratch = if spec.constraint_filter.is_some() {
+        spec.landscape.wt_residues.clone()
+    } else {
+        Vec::new()
+    };
+    let primary_raw = optimize_constructs(
+        &spec.landscape.fused,
+        &spec.landscape.wt_aa,
+        &primary_config,
+    )
+    .map_err(|e| anyhow::anyhow!("PVVEP08 construct optimization failed: {e}"))?;
+    let mut selected = filter_candidates_if_constrained(
+        spec.landscape,
+        spec.constraint_filter,
+        primary_raw,
+        &mut scratch,
+    );
 
-    if preferred_hamming > base_hamming && selected.len() < top_k.get() {
-        let fallback_top_k =
-            NonZeroUsize::new(top_k.get().saturating_add(selected.len())).unwrap_or(top_k);
+    // INV-8 Single-Solve Diversity-Floor Guard: only run the `base_hamming` fallback solve when
+    // post-filter surviving candidates are strictly `< requested_top_k`.
+    if preferred_hamming > base_hamming && selected.len() < spec.top_k.get() {
+        let fallback_cap = search_top_k
+            .get()
+            .saturating_add(selected.len())
+            .min(MAX_OPTIMIZE_TOP_K.saturating_mul(4));
+        let fallback_top_k = NonZeroUsize::new(fallback_cap).unwrap_or(search_top_k);
         let fallback_config = OptimizeConfig {
-            site_constraints: site_constraints.to_vec(),
-            budget,
+            site_constraints: spec.site_constraints.to_vec(),
+            budget: spec.budget,
             top_k: fallback_top_k,
             min_pairwise_hamming: base_hamming,
-            strategy,
+            strategy: spec.strategy,
         };
-        let fallback = optimize_constructs(&landscape.fused, &landscape.wt_aa, &fallback_config)
-            .map_err(|e| anyhow::anyhow!("PVVEP08 construct optimization failed: {e}"))?;
+        let fallback_raw = optimize_constructs(
+            &spec.landscape.fused,
+            &spec.landscape.wt_aa,
+            &fallback_config,
+        )
+        .map_err(|e| anyhow::anyhow!("PVVEP08 construct optimization failed: {e}"))?;
+        let fallback = filter_candidates_if_constrained(
+            spec.landscape,
+            spec.constraint_filter,
+            fallback_raw,
+            &mut scratch,
+        );
         for cand in fallback {
-            if selected.len() >= top_k.get() {
+            if selected.len() >= spec.top_k.get() {
                 break;
             }
             if !selected.iter().any(|kept| kept.mutations == cand.mutations) {
@@ -2135,6 +2493,7 @@ fn run_optimize_with_diversity_floor(
                 .then_with(|| a.mutations.cmp(&b.mutations))
         });
     }
+    selected.truncate(spec.top_k.get());
     Ok(selected)
 }
 
@@ -3522,10 +3881,10 @@ mod tests {
             ref_to_atom,
         );
         let s3d_far_mature =
-            build_wt_surface_3d_baseline(&land_far, ConstructCompartmentIntent::Secreted, 26)
+            build_wt_surface_3d_baseline(&land_far, ConstructCompartmentIntent::Secreted, 26, 26)
                 .expect("s3d far mature");
         let s3d_near_mature =
-            build_wt_surface_3d_baseline(&land_near, ConstructCompartmentIntent::Secreted, 26)
+            build_wt_surface_3d_baseline(&land_near, ConstructCompartmentIntent::Secreted, 26, 26)
                 .expect("s3d near mature");
         assert_eq!(
             s3d_far_mature.profile.hse_up[26..],
@@ -3539,10 +3898,10 @@ mod tests {
         );
         // Negative control: without SP excision (mature_start0 = 0), nearby SP atoms DO shift HSE!
         let s3d_far_full =
-            build_wt_surface_3d_baseline(&land_far, ConstructCompartmentIntent::Cytosolic, 0)
+            build_wt_surface_3d_baseline(&land_far, ConstructCompartmentIntent::Cytosolic, 0, 0)
                 .expect("s3d far full");
         let s3d_near_full =
-            build_wt_surface_3d_baseline(&land_near, ConstructCompartmentIntent::Cytosolic, 0)
+            build_wt_surface_3d_baseline(&land_near, ConstructCompartmentIntent::Cytosolic, 0, 0)
                 .expect("s3d near full");
         assert_ne!(
             s3d_far_full.profile.hse_up[26..],
@@ -3701,8 +4060,10 @@ mod tests {
         let baseline = WtSurface3dBaseline {
             profile,
             predicted_plddt: Some(vec![95, 95, 95, 95]),
+            atom_ca_finite: vec![true, true, true, true],
             ref_to_atom: vec![Some(0), Some(1), Some(2), Some(3)],
             mature_start0: 0,
+            detected_sp_end0: 0,
         };
         let mk_cand = |pos0: u16, wt: Residue, mut_aa: Residue| OptimizedConstruct {
             mutations: vec![pvault_core::biophysics::pvvep::SiteMutation {
@@ -3908,5 +4269,338 @@ mod tests {
             "uncoupled pair must emit epistatic_delta_e == 0.0, got {}",
             uncoupled.epistatic_delta_e
         );
+    }
+
+    #[test]
+    fn opt_eval_parity_cytosolic_sp_auto_lock_and_surface_note_accounting() {
+        // Canonical HEWL Sec/SPI signal peptide (1..=18 `MRSLLILVLCFLPLAALG`) + mature core.
+        let sp_seq = "MRSLLILVLCFLPLAALGKVFGRCELAAAMKRHGLDNYRGYSLGNWVCAA";
+        let sp_land =
+            build_synthetic_landscape(sp_seq, &[], &[], &[], &[], None, vec![None; sp_seq.len()]);
+        // 1. Default `Cytosolic` intent MUST still detect & auto-lock Sec/SPI SP 1..=18 under
+        //    `auto_lock_functional = true` (`INV-6`).
+        let mut req_cyto =
+            PvvepOptimizeRequest::with_defaults(VepTargetInput::SequenceOrFasta(sp_seq));
+        req_cyto.intent = ConstructCompartmentIntent::Cytosolic;
+        req_cyto.max_mutations = 2;
+        let val_cyto = validate_request_pre_landscape(&req_cyto).expect("val");
+        let sp_end = detect_optimizer_sp_cleavage_end_with_modalities(
+            &sp_land.wt_residues,
+            req_cyto.intent,
+            None,
+            &PvTopoWtSpModalities::default(),
+        );
+        assert!(
+            sp_end.is_some_and(|e| e >= 15),
+            "Cytosolic intent must detect Sec/SPI signal peptide, got {sp_end:?}"
+        );
+        let sp_end_val = sp_end.expect("sp end");
+        let resp_cyto =
+            PvvepOptimizeService::optimize_from_landscape(&sp_land, &req_cyto, &val_cyto, sp_end)
+                .expect("cyto opt");
+        assert!(
+            resp_cyto.functional_locks.iter().any(|l| {
+                l.pos_1based == 1 && l.reasons.contains(&FunctionalLockReason::SignalPeptide)
+            }),
+            "Cytosolic intent must auto-lock SP prefix with FunctionalLockReason::SignalPeptide"
+        );
+        for cand in &resp_cyto.candidates {
+            assert!(
+                cand.mutations.iter().all(|m| m.pos_1based > sp_end_val),
+                "Cytosolic auto-lock must protect SP 1..={sp_end_val}: {:?}",
+                cand.mutations
+            );
+        }
+
+        // 2. Under `evaluate_candidate_surface_3d`, mutating a detected SP position OR a non-finite
+        //    atom MUST NEVER be counted as `exposed` (`INV-6`).
+        let baseline = WtSurface3dBaseline {
+            profile: SurfaceSapProfile {
+                sap_scores: vec![0.10; 24],
+                sap_globular_flags: vec![true; 24],
+                hse_up: vec![2; 24], // all would look Surface if not guarded
+                cys_states: vec![None; 24],
+            },
+            predicted_plddt: Some(vec![95; 24]),
+            atom_ca_finite: (0..24).map(|i| i != 20).collect(),
+            ref_to_atom: (0..24).map(Some).collect(),
+            mature_start0: 0,
+            detected_sp_end0: 18,
+        };
+        // Mutation inside SP (pos0=2 -> pos1=3) -> counted as `signal_peptide`, 0 exposed!
+        let sp_sum = evaluate_candidate_surface_3d(
+            &baseline,
+            &single_mut_candidate(2, Residue::S, Residue::W),
+        );
+        assert_eq!(sp_sum.exposed_mutations_count, 0);
+        assert_eq!(sp_sum.boundary_mutations_count, 0);
+        assert_eq!(sp_sum.buried_mutations_count, 0);
+        assert_eq!(sp_sum.exposed_hydrophobic_gain_count, 0);
+        assert!(
+            sp_sum.surface_note.contains("signal_peptide"),
+            "SP mutation surface_note must report signal_peptide: {}",
+            sp_sum.surface_note
+        );
+        // Mutation at non-finite atom (pos0=20) -> counted as unmapped, 0 exposed!
+        let nan_sum = evaluate_candidate_surface_3d(
+            &baseline,
+            &single_mut_candidate(20, Residue::K, Residue::W),
+        );
+        assert_eq!(nan_sum.exposed_mutations_count, 0);
+        assert_eq!(nan_sum.exposed_hydrophobic_gain_count, 0);
+        assert!(nan_sum.surface_note.contains("0/1"));
+    }
+
+    #[test]
+    fn opt_eval_parity_lock_coverage_note_experimental_user_and_safety_locks() {
+        let wt24 = "KKKKKKKKKKKKKKKKKKKKKKKK";
+        let ref_to_atom: Vec<Option<usize>> = (0..24).map(Some).collect();
+
+        // 1. Experimental holo PDB (with CofactorMetalContact lock) -> note is None (never says
+        //    "predicted structure only").
+        let mut p3d_exp = build_synthetic_surface_p3d(24);
+        Arc::get_mut(&mut p3d_exp)
+            .expect("unique arc")
+            .resolved_3d
+            .structure_source = Some(pvault_core::types::StructureSource::WwPdb);
+        let land_exp = build_synthetic_landscape(
+            wt24,
+            &[],
+            &[],
+            &[],
+            &[],
+            Some(p3d_exp.clone()),
+            ref_to_atom.clone(),
+        );
+        let holo_locks = vec![FunctionalSiteLockEntryDto {
+            pos_1based: 5,
+            wt_aa: "K".to_owned(),
+            mask: FunctionalLockBits::COFACTOR_METAL_CONTACT.bits(),
+            reasons: vec![FunctionalLockReason::CofactorMetalContact],
+        }];
+        assert!(
+            build_lock_coverage_note(
+                &land_exp,
+                FunctionalLockPolicy::AutoLockFunctional,
+                &holo_locks,
+            )
+            .is_none(),
+            "experimental holo PDB with cofactor locks must emit None"
+        );
+
+        // 2. Experimental apo PDB (no holo cofactor locks) with active UserLocked + SafetyLocked
+        //    must NEVER claim "predicted structure only" and MUST reflect active user/safety locks.
+        let user_and_safety_locks = vec![
+            FunctionalSiteLockEntryDto {
+                pos_1based: 3,
+                wt_aa: "K".to_owned(),
+                mask: 0,
+                reasons: vec![FunctionalLockReason::UserLocked],
+            },
+            FunctionalSiteLockEntryDto {
+                pos_1based: 4,
+                wt_aa: "K".to_owned(),
+                mask: 0,
+                reasons: vec![FunctionalLockReason::SafetyLocked],
+            },
+        ];
+        let apo_note = build_lock_coverage_note(
+            &land_exp,
+            FunctionalLockPolicy::AutoLockFunctional,
+            &user_and_safety_locks,
+        )
+        .expect("apo experimental PDB note");
+        assert!(
+            !apo_note.contains("predicted structure only"),
+            "experimental PDB must never say predicted structure only: {apo_note}"
+        );
+        assert!(
+            apo_note.contains("apo/unliganded")
+                && apo_note.contains("user_locked")
+                && apo_note.contains("safety_locked"),
+            "apo experimental note must cite experimental apo + user/safety locks: {apo_note}"
+        );
+
+        // 3. Predicted AFDB with active UserLocked still discloses predicted-structure caveat AND
+        //    user_locked coverage.
+        let p3d_pred = build_synthetic_surface_p3d(24);
+        let land_pred =
+            build_synthetic_landscape(wt24, &[], &[], &[], &[], Some(p3d_pred), ref_to_atom);
+        let pred_note = build_lock_coverage_note(
+            &land_pred,
+            FunctionalLockPolicy::AutoLockFunctional,
+            &user_and_safety_locks,
+        )
+        .expect("predicted AFDB note");
+        assert!(
+            pred_note.contains("predicted structure only") && pred_note.contains("user_locked"),
+            "predicted AFDB note must cite predicted structure + user_locked: {pred_note}"
+        );
+    }
+
+    #[test]
+    fn opt_eval_parity_enforce_developability_constraints_cys_discordant_pi_and_forced_conflict() {
+        // 1. Pre-search free Cys + DiscordantMsa3d pruning + pI precipitation filter.
+        //    Build a Dual3dEvo landscape where:
+        //    - site 0 -> 'C' has huge +5.0 nats (would win unconstrained, introduces free Cys)
+        //    - site 1 -> 'V' has evo = -2.0 nats, struct3d = +2.5 nats, fused = +3.0 nats
+        //      (DiscordantMsa3d! would win unconstrained)
+        //    - site 2 -> 'E' has evo = +1.0 nats, struct3d = +1.0 nats, fused = +1.0 nats (clean)
+        let seq = "DDDDDDDDDDAAAAAAAAAAAA"; // acidic WT (pI ~ 3.2, far outside 6.9..=7.9)
+        let l = seq.len();
+        let mut s3d_h = vec![[0.0_f32; NUM_AA_CHANNELS]; l];
+        let mut evo_h = vec![[0.0_f32; NUM_AA_CHANNELS]; l];
+        let cys_idx = usize::from(Residue::C.as_u8());
+        let val_idx = usize::from(Residue::V.as_u8());
+        let glu_idx = usize::from(Residue::E.as_u8());
+        // Site 0 -> C: huge positive both towers (introduces free Cys).
+        s3d_h[0][cys_idx] = 5.0;
+        evo_h[0][cys_idx] = 5.0;
+        // Site 1 -> V: DiscordantMsa3d (evo = -2.0 < -LN_2, struct3d = +2.5 >= +1.0).
+        s3d_h[1][val_idx] = 2.5;
+        evo_h[1][val_idx] = -2.0;
+        // Site 2 -> E: clean consensus favored.
+        s3d_h[2][glu_idx] = 1.0;
+        evo_h[2][glu_idx] = 1.0;
+
+        let mut land =
+            build_synthetic_dual_or_single_tower_landscape(seq, true, true, s3d_h, evo_h);
+        land.fused.fused_single_de_nats[0][cys_idx] = 5.0;
+        land.fused.fused_single_de_nats[1][val_idx] = 3.0;
+        land.fused.fused_single_de_nats[2][glu_idx] = 1.0;
+
+        // Default (`TelemetryOnly`): picks D1C (+5.0) and D2V (+3.0).
+        let mut req_default =
+            PvvepOptimizeRequest::with_defaults(VepTargetInput::SequenceOrFasta(seq));
+        req_default.min_mutations = 1;
+        req_default.max_mutations = 1;
+        req_default.top_k = 3;
+        req_default.strategy = OptimizeStrategyKind::Beam;
+        let val_def = validate_request_pre_landscape(&req_default).expect("val");
+        let resp_def =
+            PvvepOptimizeService::optimize_from_landscape(&land, &req_default, &val_def, None)
+                .expect("default opt");
+        assert_eq!(resp_def.objective, OPTIMIZE_OBJECTIVE_PURE_PVVEP08_NATS);
+        assert_eq!(resp_def.candidates[0].mutation_summary, "D1C");
+
+        // Constrained (`EnforceHardConstraints`): rejects D1C (free Cys) and D2V (DiscordantMsa3d)!
+        let mut req_hard = req_default;
+        req_hard.developability_constraints =
+            DevelopabilityConstraintPolicy::EnforceHardConstraints;
+        let val_hard = validate_request_pre_landscape(&req_hard).expect("val hard");
+        let resp_hard =
+            PvvepOptimizeService::optimize_from_landscape(&land, &req_hard, &val_hard, None)
+                .expect("hard opt");
+        assert_eq!(
+            resp_hard.objective,
+            OPTIMIZE_OBJECTIVE_CONSTRAINED_PVVEP08_NATS
+        );
+        assert!(!resp_hard.candidates.is_empty());
+        assert_eq!(resp_hard.candidates[0].mutation_summary, "D3E");
+        for cand in &resp_hard.candidates {
+            assert!(
+                cand.mutations.iter().all(|m| m.mut_aa != "C"),
+                "EnforceHardConstraints must reject introduced free Cys: {:?}",
+                cand.mutations
+            );
+            assert!(
+                cand.mutation_summary != "D2V",
+                "EnforceHardConstraints must reject DiscordantMsa3d single edit D2V"
+            );
+            if let Some(ref dev) = cand.developability {
+                assert_eq!(dev.introduced_free_cys_count, 0);
+            }
+        }
+
+        // 2. Fail-closed conflict when forced `allowed_aas` excludes WT and only permits C (free Cys).
+        let mut req_conflict = req_hard;
+        req_conflict.allowed_aas = Some("1=C");
+        let val_conflict = validate_request_pre_landscape(&req_conflict).expect("val conflict");
+        let err = PvvepOptimizeService::optimize_from_landscape(
+            &land,
+            &req_conflict,
+            &val_conflict,
+            None,
+        )
+        .expect_err(
+            "forced allowed_aas=1=C must fail closed under enforce_developability_constraints",
+        );
+        assert!(
+            err.to_string()
+                .contains("enforce_developability_constraints"),
+            "expected explicit conflict error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn opt_eval_parity_pi_precipitation_constraint_rules() {
+        assert!(candidate_passes_pi_constraint(5.8, 6.2));
+        assert!(!candidate_passes_pi_constraint(5.8, 7.2));
+        assert!(!candidate_passes_pi_constraint(5.8, 6.9));
+        assert!(!candidate_passes_pi_constraint(5.8, 7.9));
+        assert!(candidate_passes_pi_constraint(7.3, 6.5));
+        assert!(candidate_passes_pi_constraint(7.3, 7.1));
+        assert!(!candidate_passes_pi_constraint(7.3, 7.35));
+        assert!(!candidate_passes_pi_constraint(7.3, 7.3));
+        assert!(!candidate_passes_pi_constraint(5.8, f32::NAN));
+    }
+
+    #[test]
+    fn opt_eval_parity_afdb_low_plddt_zero_c3d_server_optimizer_parity() {
+        use pvault_core::epistasis::{
+            EffectClassStructuralGuards, FitnessSource, MutationalEffectClass,
+            MutationalEffectClassInput,
+        };
+
+        // Site 0: AFDB low-pLDDT (<= 40.0) modeled in coordinates (`ref_to_atom[0] = Some(0)`)
+        //         but with zero 3D reliability weight (`c_3d[0] = 0.0`, `m_evo[0] = 1.0`).
+        // Verify identical classification across Server (`MutationalEffectClass::classify` with
+        // unmodeled 3D gap) and Optimizer (`VepLandscapeResult::classify_single_edit_for_constraints`).
+        let seq = "ACDEFGHIKLMNPQRSTVWY";
+        let l = seq.len();
+        let mut s3d_h = vec![[0.0_f32; NUM_AA_CHANNELS]; l];
+        let mut evo_h = vec![[0.0_f32; NUM_AA_CHANNELS]; l];
+        // Three test mutations at AFDB low-pLDDT site 0 (WT = 'A' = 0):
+        // - D (2): positive (+1.2 nats) -> MsaFavoredUnmodeled3d
+        // - E (3): neutral  (+0.1 nats) -> Unmodeled3d
+        // - F (4): deleterious (-1.5 nats) -> MsaDisfavoredUnmodeled3d
+        // Give s3d_h wild values (+3.0 / -3.0) to prove c_3d == 0.0 strictly gates out 3D!
+        for &(alt, evo_v, s3d_v) in &[(2usize, 1.2_f32, -3.0_f32), (3, 0.1, 3.0), (4, -1.5, 3.0)] {
+            evo_h[0][alt] = evo_v;
+            s3d_h[0][alt] = s3d_v;
+        }
+        let mut land =
+            build_synthetic_dual_or_single_tower_landscape(seq, true, true, s3d_h, evo_h);
+        land.fused.c_3d[0] = 0.0;
+        land.fused.alpha_3d[0] = 0.0;
+        land.ref_to_atom[0] = Some(0);
+        for &(alt, evo_v) in &[(2usize, 1.2_f64), (3, 0.1), (4, -1.5)] {
+            land.fused.fused_single_de_nats[0][alt] = evo_v;
+        }
+
+        for (alt, evo_v, expected) in [
+            (2u8, 1.2_f32, MutationalEffectClass::MsaFavoredUnmodeled3d),
+            (3u8, 0.1_f32, MutationalEffectClass::Unmodeled3d),
+            (
+                4u8,
+                -1.5_f32,
+                MutationalEffectClass::MsaDisfavoredUnmodeled3d,
+            ),
+        ] {
+            let opt_cls = land.classify_single_edit_for_constraints(0, alt);
+            let srv_cls = MutationalEffectClass::classify(MutationalEffectClassInput {
+                composite_score: evo_v,
+                msa_total_delta_e: Some(evo_v),
+                struct3d_delta_e: None,
+                fitness_source: FitnessSource::PvvepDual3dEvo,
+                guards: EffectClassStructuralGuards::EMPTY.with_unmodeled_3d_gap(),
+            });
+            assert_eq!(
+                opt_cls,
+                Some(expected),
+                "optimizer class mismatch for alt={alt}"
+            );
+            assert_eq!(srv_cls, expected, "server class mismatch for alt={alt}");
+        }
     }
 }

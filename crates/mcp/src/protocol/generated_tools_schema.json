@@ -460,6 +460,10 @@
             "description": "Mutation count 'K' or 'min-max' (default '1-3', max 12).",
             "type": "string"
           },
+          "enforce_developability_constraints": {
+            "description": "Filter free Cys, discordant_msa_3d, pI 6.9-7.9.",
+            "type": "boolean"
+          },
           "intent": {
             "description": "Compartment intent (default: cytosolic).",
             "enum": [

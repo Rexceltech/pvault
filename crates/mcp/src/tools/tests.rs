@@ -80,7 +80,15 @@ const EXPECTED_TOOL_SCHEMAS: &[(&str, &[&str])] = &[
     ),
     (
         "pvault_optimize_construct",
-        &["target", "budget", "top_k", "lock_sites", "intent", "vault"],
+        &[
+            "target",
+            "budget",
+            "top_k",
+            "lock_sites",
+            "intent",
+            "enforce_developability_constraints",
+            "vault",
+        ],
     ),
 ];
 

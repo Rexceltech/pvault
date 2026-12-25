@@ -203,7 +203,7 @@ pub struct SiteMutation {
 }
 
 /// Proposed multi-mutant construct with exact additive + epistatic Potts $\Delta E$ decomposition
-/// in calibrated `T = 1.0` physical nats (`delta_e_bits * LN_2`).
+/// in calibrated `T = 1.0` physical nats (`delta_e_total_nats`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct OptimizedConstruct {
     /// Canonical mutation list strictly sorted by `pos` ascending.
@@ -3253,7 +3253,7 @@ fn finalize_candidates(
 /// fail-closed before indexing, executes deterministically, and guarantees
 /// `additive_delta_e + epistatic_delta_e == total_delta_e` in calibrated `T = 1.0` physical nats
 /// matching [`Pvvep08FusedOutput::score_multi_mutant_nats`] and
-/// [`Pvvep08FusedOutput::score_substitutions_decomposed`] (`delta_e_*_bits / LOG2_E`) within
+/// [`Pvvep08FusedOutput::score_substitutions_decomposed`] (`delta_e_*_nats`) within
 /// `< 1e-5`.
 pub fn optimize_constructs(
     output: &Pvvep08FusedOutput,
@@ -3622,24 +3622,23 @@ mod tests {
             construct.mutations
         );
         let decomp = out.score_substitutions_decomposed(wt_aa, &pairs);
-        let log2_e = core::f64::consts::LOG2_E;
         assert!(
-            (construct.additive_delta_e * log2_e - decomp.delta_e_indep_bits).abs() < 1e-5,
+            (construct.additive_delta_e - decomp.delta_e_indep_nats).abs() < 1e-5,
             "additive mismatch: {} vs {}",
-            construct.additive_delta_e * log2_e,
-            decomp.delta_e_indep_bits
+            construct.additive_delta_e,
+            decomp.delta_e_indep_nats
         );
         assert!(
-            (construct.epistatic_delta_e * log2_e - decomp.delta_e_epistatic_bits).abs() < 1e-5,
+            (construct.epistatic_delta_e - decomp.delta_e_epistatic_nats).abs() < 1e-5,
             "epistatic mismatch: {} vs {}",
-            construct.epistatic_delta_e * log2_e,
-            decomp.delta_e_epistatic_bits
+            construct.epistatic_delta_e,
+            decomp.delta_e_epistatic_nats
         );
         assert!(
-            (construct.total_delta_e * log2_e - decomp.delta_e_total_bits).abs() < 1e-5,
-            "total bits mismatch: {} vs {}",
-            construct.total_delta_e * log2_e,
-            decomp.delta_e_total_bits
+            (construct.total_delta_e - decomp.delta_e_total_nats).abs() < 1e-5,
+            "total nats mismatch: {} vs {}",
+            construct.total_delta_e,
+            decomp.delta_e_total_nats
         );
     }
 

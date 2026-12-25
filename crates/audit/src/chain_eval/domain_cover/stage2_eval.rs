@@ -222,15 +222,15 @@ pub(crate) const fn initial_potts_solve_policy(
 
 /// Resolves the [`EpistasisPoolPass2Policy`] for a primary chain or single-chain audit
 /// (`INV-POOL-PASS2-POLICY-1`, `INV-CORE-UNIFIED-PIPELINE-7`, `INV-F2-EXPLICIT-CLUSTER-PIN-1`):
-/// explicit-cluster pins strictly enforce `Pass1Only` (zero cross-cluster pooling); explicit-parent
-/// (`parent=`), epistasis, batch, and DMS queries execute `FullAdaptive` MSA pooling; unanchored
-/// sequence-only and multimer-chain audits execute `AdaptiveShallow20`.
+/// explicit-cluster pins strictly enforce `Pass1Only` (zero cross-cluster pooling); explicit
+/// `include_epistasis` and mutated-vs-parent queries execute `FullAdaptive` MSA pooling; WT audits
+/// (whether standalone or accompanied by `mutations`/`batch_construct_seqs`/`dms_span`) execute
+/// `AdaptiveShallow20` so WT `homolog_count`/`neff`/`evidence_coverage.homology` are strictly
+/// invariant to whether `mutations` or `dms_span` are supplied (while Stage-4 `PVVEP08` batch/DMS
+/// independently runs `FullAdaptive`).
 #[inline]
 const fn query_requests_full_epistasis_pool(query: &ConstructAuditQuery<'_>) -> bool {
-    query.cluster_selector.is_none()
-        && (query.include_epistasis
-            || query.batch_construct_seqs.is_some()
-            || query.dms_span.is_some())
+    query.cluster_selector.is_none() && query.include_epistasis
 }
 
 /// Returns `true` iff `explicit_parent` differs from tag-stripped `cargo_residues` by at least
@@ -803,6 +803,10 @@ fn finalize_multidomain_stage2(
         ),
         _ => (None, None, None),
     };
+    let stage1_matched_seq_id = stage1_meta
+        .annotations
+        .matched_seq_id
+        .and_then(pvault_core::types::SeqId::new);
     let anchor = ResolvedClusterAnchor::resolve(ResolvedClusterAnchorSpec {
         annotations: stage1_meta.annotations,
         raw_cofactor_hints: stage1_meta.raw_cofactor_hints,
@@ -823,6 +827,11 @@ fn finalize_multidomain_stage2(
         explicit_parent_glocal_crop: fitness.glocal_crop,
         domain_evo_cache,
         parent_fitness_3d: ctx.parent_fitness_3d.clone(),
+        pinned_seq_id: ctx
+            .input
+            .exact_member_anchor
+            .map(|a| a.seq_id)
+            .or(stage1_matched_seq_id),
     }
 }
 
@@ -946,10 +955,17 @@ fn apply_fitness_effect_class_lockstep(
     {
         fit.effect_class = Some(deleterious);
     } else if guard.violation_cap == FitnessViolationSeverityCap::ConservedWarning
-        && fit.effect_class == Some(MutationalEffectClass::Beneficial)
+        && matches!(
+            fit.effect_class,
+            Some(
+                MutationalEffectClass::FavoredConsensus3d
+                    | MutationalEffectClass::MsaFavoredUnmodeled3d
+            )
+        )
     {
         // Never label a construct carrying an active CONSERVED_COLUMN_VIOLATION Warning (e.g.
-        // catalytic Cys->Ala where 3D favors hydrophobic packing) as `Beneficial`.
+        // catalytic Cys->Ala where 3D favors hydrophobic packing) as `FavoredConsensus3d` or
+        // `MsaFavoredUnmodeled3d`.
         fit.effect_class = Some(MutationalEffectClass::NearlyNeutral);
     }
 }
@@ -1079,8 +1095,8 @@ fn evaluate_window_msa_and_vep_fitness<S: VaultStorage>(
     {
         return WindowMsaVepEvalOutcome {
             summary: scored.summary,
-            unblended_msa_indep: scored.evo_indep_bits,
-            unblended_msa_total: scored.evo_total_bits,
+            unblended_msa_indep: scored.evo_indep_nats,
+            unblended_msa_total: scored.evo_total_nats,
             stage2_guards: scored.stage2_guards,
         };
     }
@@ -1179,8 +1195,8 @@ fn resolve_exact_member_fitness_outcome<S: VaultStorage>(
         ) {
         (
             scored.summary,
-            scored.evo_indep_bits,
-            scored.evo_total_bits,
+            scored.evo_indep_nats,
+            scored.evo_total_nats,
             scored.stage2_guards,
         )
     } else {
@@ -2172,8 +2188,9 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let chain = input.chain;
         let query = input.query;
         let vep_model = self.vep_model();
-        let preserve_exact_wt_zero_nn =
-            query.batch_construct_seqs.is_none() && query.dms_span.is_none();
+        // INV-5: Exact WT queries skip building a throwaway `AdaptiveShallow20` neural landscape in
+        // Stage 2; Stage 4 builds strictly one `FullAdaptive` landscape for batch/DMS scoring.
+        let preserve_exact_wt_zero_nn = true;
         let segments = ctx.stage1.domain_arch.segments();
         let will_score_fitness =
             input.explicit_parent.is_some() || ctx.has_explicit_reference_parent;
@@ -2578,8 +2595,9 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         let (chain, query) = (input.chain, input.query);
         let pre_resolved_3d = input.spine.pre_resolved_3d.as_deref();
         let vep_model = self.vep_model();
-        let preserve_exact_wt_zero_nn =
-            query.batch_construct_seqs.is_none() && query.dms_span.is_none();
+        // INV-5: Exact WT queries skip building a throwaway `AdaptiveShallow20` neural landscape in
+        // Stage 2; Stage 4 builds strictly one `FullAdaptive` landscape for batch/DMS scoring.
+        let preserve_exact_wt_zero_nn = true;
         let segments = ctx.stage1.domain_arch.segments();
         let mut pending_windows: Vec<PendingMultidomainWindow> = Vec::with_capacity(segments.len());
         let precomputed_primary_hits = self.build_precomputed_primary_hits(input);
@@ -2937,6 +2955,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 explicit_parent_glocal_crop: ExplicitParentGlocalCrop::default(),
                 domain_evo_cache: Vec::new(),
                 parent_fitness_3d: None,
+                pinned_seq_id: None,
             };
         }
         let target_core = target_core_view_from_stage1(input.chain, stage1);
@@ -3563,8 +3582,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         vep_cache: &mut crate::chain_eval::pvvep::ChainVepCache,
     ) -> ChainHomologyStage2 {
         let input = ctx.input;
-        let preserve_exact_wt_zero_nn =
-            input.query.batch_construct_seqs.is_none() && input.query.dms_span.is_none();
+        let preserve_exact_wt_zero_nn = true;
         let fitness = if is_empty_where {
             FitnessOutcomeWithCrop::no_crop(FitnessEvalOutcome::NotApplicable)
         } else {
@@ -3602,6 +3620,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             explicit_parent_glocal_crop: fitness.glocal_crop,
             domain_evo_cache: Vec::new(),
             parent_fitness_3d: ctx.parent_fitness_3d.clone(),
+            pinned_seq_id: None,
         }
     }
 
@@ -3638,8 +3657,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         vep_cache: &mut crate::chain_eval::pvvep::ChainVepCache,
     ) -> ChainHomologyStage2 {
         let input = ctx.input;
-        let preserve_exact_wt_zero_nn =
-            input.query.batch_construct_seqs.is_none() && input.query.dms_span.is_none();
+        let preserve_exact_wt_zero_nn = true;
         let cluster_homologs = self
             .reader()
             .index_view()
@@ -3698,6 +3716,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             explicit_parent_glocal_crop: fitness.glocal_crop,
             domain_evo_cache: Vec::new(),
             parent_fitness_3d: ctx.parent_fitness_3d.clone(),
+            pinned_seq_id: None,
         }
     }
 
@@ -3915,8 +3934,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
     ) -> ChainHomologyStage2 {
         let input = ctx.input;
         let vep_model = self.vep_model();
-        let preserve_exact_wt_zero_nn =
-            input.query.batch_construct_seqs.is_none() && input.query.dms_span.is_none();
+        let preserve_exact_wt_zero_nn = true;
         let is_empty_where = input
             .query
             .candidate_seqs
@@ -3996,6 +4014,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             explicit_parent_glocal_crop: fitness.glocal_crop,
             domain_evo_cache: Vec::new(),
             parent_fitness_3d: ctx.parent_fitness_3d.clone(),
+            pinned_seq_id,
         }
     }
 }

@@ -1213,7 +1213,7 @@ pub const MAX_MCP_OPTIMIZE_TOP_K: u8 = 20;
 /// Default `top_k` returned by lean MCP `pvault_optimize_construct`.
 pub const DEFAULT_MCP_OPTIMIZE_TOP_K: u8 = 8;
 
-/// Typed lean parameters for `pvault_optimize_construct` (6 parameters, zero `output_path` on
+/// Typed lean parameters for `pvault_optimize_construct` (7 parameters, zero `output_path` on
 /// both transports; `RM-179`, `INV-PVVEP-OPTIMIZE-4SURFACE-1`).
 #[derive(Clone, Debug, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -1248,6 +1248,12 @@ pub struct OptimizeConstructParams {
         schemars(schema_with = "schema_compartment_intent")
     )]
     pub intent: Option<String>,
+    #[serde(default)]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(description = "Filter free Cys, discordant_msa_3d, pI 6.9-7.9.")
+    )]
+    pub enforce_developability_constraints: Option<bool>,
     #[serde(default)]
     #[cfg_attr(feature = "schema", schemars(description = "Vault selector."))]
     pub vault: Option<String>,

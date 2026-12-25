@@ -480,7 +480,10 @@ fn wave4a_multidomain_fitness_permutation_invariance_and_disjoint_windows() {
         mutated_positions: 1,
         delta_e_indep: 0.6,
         delta_e_total: 0.6,
-        effect_class: Some(MutationalEffectClass::Beneficial),
+        evo_delta_e: Some(0.6),
+        struct3d_delta_e: Some(0.6),
+        fitness_source: Some(pvault_core::epistasis::FitnessSource::PvvepDual3dEvo),
+        effect_class: Some(MutationalEffectClass::FavoredConsensus3d),
         ..ConstructFitnessSummary::default()
     };
     let wt = ConstructFitnessSummary::default();
@@ -498,7 +501,7 @@ fn wave4a_multidomain_fitness_permutation_invariance_and_disjoint_windows() {
     assert_eq!(eval_pair(&destab, &benef), eval_pair(&benef, &destab));
     assert_eq!(
         eval_pair(&wt, &benef),
-        Some(MutationalEffectClass::Beneficial)
+        Some(MutationalEffectClass::FavoredConsensus3d)
     );
     assert_eq!(eval_pair(&wt, &benef), eval_pair(&benef, &wt));
 

@@ -645,6 +645,143 @@ pub struct VepLandscapeResult {
 }
 
 impl VepLandscapeResult {
+    /// Evaluates Pass-1 single-site guarded `(fused_nats, evo_nats, struct3d_nats)` and classifies
+    /// `(pos0, alt)` via [`pvault_core::epistasis::MutationalEffectClass::classify`] in exact
+    /// parity with `evaluate_construct` (`INV-V82-POE-FUSION-1`):
+    /// - Gates Pass-1 `struct3d_nats` strictly on `struct3d_col_covered[pos0] && fused.c_3d[pos0] > 0.0
+    ///   && !site_template_mismatch[pos0]` and `evo_nats` strictly on `msa_col_covered[pos0] &&
+    ///   fused.m_evo[pos0] > 0.0`.
+    /// - Applies exact `site_cofactor_blind` clamping (`struct3d <= 0.0`, `fused <= evo` or `<= 0.0`).
+    /// - Populates [`pvault_core::epistasis::EffectClassStructuralGuards`] from
+    ///   `functional_locks.per_residue_mask[pos0]` plus `UNMODELED_3D_GAP` when `Dual3dEvo` lacks
+    ///   positive physical 3D confidence (`!struct3d_col_covered[pos0] || fused.c_3d[pos0] <= 0.0`).
+    #[must_use]
+    pub(crate) fn classify_single_edit_for_constraints(
+        &self,
+        pos0: usize,
+        alt: u8,
+    ) -> Option<pvault_core::epistasis::MutationalEffectClass> {
+        let seq_len = self.wt_aa.len();
+        let alt_idx = usize::from(alt);
+        if pos0 >= seq_len || alt_idx >= NUM_AA_CHANNELS {
+            return None;
+        }
+        let wt_idx = usize::from(self.wt_aa[pos0]);
+        if wt_idx >= NUM_AA_CHANNELS || alt_idx == wt_idx {
+            return None;
+        }
+        let has_3d = self.fused.struct3d.is_some();
+        let has_evo = self.fused.evo.is_some();
+        let s3d_covered = has_3d
+            && self
+                .struct3d_col_covered
+                .get(pos0)
+                .copied()
+                .unwrap_or(false);
+        let c3d_pos = self
+            .fused
+            .c_3d
+            .get(pos0)
+            .copied()
+            .is_some_and(|w| w.is_finite() && w > 0.0);
+        let msa_covered = has_evo && self.msa_col_covered.get(pos0).copied().unwrap_or(false);
+        let m_evo_pos = self
+            .fused
+            .m_evo
+            .get(pos0)
+            .copied()
+            .is_some_and(|w| w.is_finite() && w > 0.0);
+        let is_mismatch = self
+            .site_template_mismatch
+            .get(pos0)
+            .copied()
+            .unwrap_or(false);
+        let is_cof_blind = self.site_cofactor_blind.get(pos0).copied().unwrap_or(false);
+
+        let mut s3d_nats = (s3d_covered && c3d_pos && !is_mismatch)
+            .then(|| {
+                self.fused.struct3d_cond_raw.as_deref().and_then(|raw| {
+                    single_site_tower_de_nats(raw, self.fused.s3d_potts_temp, pos0, wt_idx, alt_idx)
+                })
+            })
+            .flatten();
+        let evo_nats = (msa_covered && m_evo_pos)
+            .then(|| {
+                self.fused.evo_cond_raw.as_deref().and_then(|raw| {
+                    single_site_tower_de_nats(raw, self.fused.evo_potts_temp, pos0, wt_idx, alt_idx)
+                })
+            })
+            .flatten();
+
+        let mut composite = if is_mismatch {
+            evo_nats?
+        } else {
+            let raw_fused = self
+                .fused
+                .fused_single_de_nats
+                .get(pos0)
+                .and_then(|r| r.get(alt_idx))
+                .copied()?;
+            if !raw_fused.is_finite() {
+                return None;
+            }
+            raw_fused
+        };
+        if is_cof_blind {
+            if let Some(s3) = s3d_nats.as_mut()
+                && *s3 > 0.0
+            {
+                *s3 = 0.0;
+            }
+            composite = evo_nats.map_or_else(|| composite.min(0.0), |evo| composite.min(evo));
+        }
+
+        let fitness_source = match self.regime {
+            VepLandscapeRegime::Dual3dEvo => FitnessSource::PvvepDual3dEvo,
+            VepLandscapeRegime::EvoOnly => FitnessSource::PvvepEvoOnly,
+            VepLandscapeRegime::Struct3dOnly => FitnessSource::Pvvep3dOnly,
+        };
+        let guards = self.single_site_structural_guards(pos0, fitness_source, s3d_covered, c3d_pos);
+        Some(pvault_core::epistasis::MutationalEffectClass::classify(
+            pvault_core::epistasis::MutationalEffectClassInput {
+                composite_score: f64_to_clean_f32(composite),
+                msa_total_delta_e: evo_nats.map(f64_to_clean_f32),
+                struct3d_delta_e: s3d_nats.map(f64_to_clean_f32),
+                fitness_source,
+                guards,
+            },
+        ))
+    }
+
+    fn single_site_structural_guards(
+        &self,
+        pos0: usize,
+        fitness_source: FitnessSource,
+        s3d_covered: bool,
+        c3d_pos: bool,
+    ) -> pvault_core::epistasis::EffectClassStructuralGuards {
+        let lock_bits = self
+            .functional_locks
+            .per_residue_mask
+            .get(pos0)
+            .copied()
+            .unwrap_or(0);
+        let mut guards = pvault_core::epistasis::EffectClassStructuralGuards::EMPTY;
+        if (lock_bits & FunctionalLockBits::INTRACHAIN_DISULFIDE.bits()) != 0 {
+            guards = guards.with_disulfide_break();
+        }
+        if (lock_bits & FunctionalLockBits::CATALYTIC_ACTIVE_SITE.bits()) != 0 {
+            guards = guards.with_active_site();
+        }
+        if (lock_bits & FunctionalLockBits::COFACTOR_METAL_CONTACT.bits()) != 0 {
+            guards = guards.with_metal_ligand();
+        }
+        if fitness_source == FitnessSource::PvvepDual3dEvo && (!s3d_covered || !c3d_pos) {
+            guards = guards.with_unmodeled_3d_gap();
+        }
+        guards
+    }
+
     /// Evaluates Pass-1 unattenuated `(evo_delta_e, struct3d_delta_e)` in calibrated physical
     /// **nats** for a candidate substitution list `[(pos0, alt_aa)]`, matching
     /// [`PvvepProteinLandscape::score_substitutions`] SSOT (`INV-OPT-TOWER-UNITS-4`):
@@ -706,13 +843,13 @@ impl VepLandscapeResult {
             s3d_mask,
             msa_mask,
         );
-        if !raw.delta_e_total_bits.is_finite() {
+        if !raw.delta_e_total_nats.is_finite() {
             return (None, None);
         }
         let evo_nats = raw
-            .evo_total_bits
+            .evo_total_nats
             .filter(|v| v.is_finite())
-            .map(|b| f64_to_clean_f32(b * core::f64::consts::LN_2));
+            .map(f64_to_clean_f32);
 
         if any_template_mismatch {
             if !has_evo || covered_msa_count == 0 {
@@ -784,6 +921,40 @@ impl VepLandscapeResult {
 // =============================================================================
 // Functional Site Lock Extraction SSOT
 // =============================================================================
+
+/// Single-source-of-truth boolean mask of catalytic active-site and experimental holo
+/// cofactor/metal contact positions (`CATALYTIC_ACTIVE_SITE | COFACTOR_METAL_CONTACT`) shared
+/// between `VepLandscapeDriver` (`optimize_construct`) and `evaluate_construct` windowed DMS
+/// (`INV-4`, unifying e.g. `KRAS` P-loop `10..=18` lock boundaries across both tools).
+#[must_use]
+pub(crate) fn extract_active_site_and_cofactor_lock_mask(
+    ref_residues: &[Residue],
+    p3d_opt: Option<&PrecomputedCluster3d>,
+    p3d_reader: Option<&StructureVaultReader<LocalP3dMmapStorage>>,
+    include_cofactor_metal: bool,
+) -> Vec<bool> {
+    let l = ref_residues.len();
+    if l == 0 {
+        return Vec::new();
+    }
+    let mut mask = vec![0u8; l];
+    let mut disulfide_partner_pos1: Vec<Option<u16>> = vec![None; l];
+    if let Some(p3d) = p3d_opt {
+        let proj = if p3d.active_3d_residues() == ref_residues && p3d.atoms0.len() == l {
+            AtomConstructProjection::from_offset(l, l, 0, 0, l)
+        } else {
+            AtomConstructProjection::build(p3d, ref_residues)
+        };
+        stamp_disulfide_locks(p3d, &proj, &mut mask, &mut disulfide_partner_pos1);
+        if include_cofactor_metal {
+            stamp_cofactor_metal_locks(p3d, p3d_reader, &proj, &mut mask);
+        }
+    }
+    stamp_prosite_catalytic_locks(ref_residues, &disulfide_partner_pos1, &mut mask);
+    let active_or_cof = FunctionalLockBits::CATALYTIC_ACTIVE_SITE.bits()
+        | FunctionalLockBits::COFACTOR_METAL_CONTACT.bits();
+    mask.into_iter().map(|b| (b & active_or_cof) != 0).collect()
+}
 
 /// Fast per-residue [`FunctionalLockBits`] extractor used on the `pvault audit` hot path
 /// (`INV-VEP-HOTPATH-AUDIT-5`) and shared 1:1 with [`extract_functional_site_locks`].
@@ -1167,7 +1338,8 @@ fn single_site_tower_de_nats(
 }
 
 /// Evaluates calibrated physical-nat `(fused_de, struct3d_de, evo_de)` for single mutation
-/// `(i, alt)` respecting template-mismatch and cofactor-blind safety guards.
+/// `(i, alt)` respecting `INV-V82-POE-FUSION-1` physical coverage weight gating (`c_3d[i] > 0.0`,
+/// `m_evo[i] > 0.0`), template-mismatch, and cofactor-blind safety guards.
 fn eval_guarded_single_nats(
     landscape: &PvvepProteinLandscape,
     i: usize,
@@ -1175,8 +1347,19 @@ fn eval_guarded_single_nats(
 ) -> Option<(f64, Option<f64>, Option<f64>)> {
     let wt = usize::from(landscape.wt_aa[i]);
     let fused = &landscape.fused;
+    let c3d_pos = fused
+        .c_3d
+        .get(i)
+        .copied()
+        .is_some_and(|w| w.is_finite() && w > 0.0);
+    let m_evo_pos = fused
+        .m_evo
+        .get(i)
+        .copied()
+        .is_some_and(|w| w.is_finite() && w > 0.0);
     let s3d_de = (landscape.has_3d()
         && landscape.is_site_covered_by_3d(i)
+        && c3d_pos
         && !landscape.is_site_template_mismatch(i))
     .then(|| {
         fused
@@ -1185,7 +1368,7 @@ fn eval_guarded_single_nats(
             .and_then(|raw| single_site_tower_de_nats(raw, fused.s3d_potts_temp, i, wt, alt))
     })
     .flatten();
-    let evo_de = (landscape.has_evo() && landscape.is_site_covered_by_msa(i))
+    let evo_de = (landscape.has_evo() && landscape.is_site_covered_by_msa(i) && m_evo_pos)
         .then(|| {
             fused
                 .evo_cond_raw
@@ -1468,10 +1651,10 @@ impl PairHopfieldScratch {
     }
 }
 
-/// Minimum calibrated double-mutant fitness in bits (`-1.0`, matching
-/// [`pvault_core::epistasis::MutationalEffectClass::NearlyNeutral`]) required for a positively
-/// epistatic mutant pair to be surfaced as compensatory (`RCA-9a`).
-const COMPENSATORY_PAIR_MIN_TOTAL_BITS: f64 = -1.0;
+/// Minimum calibrated double-mutant fitness in physical nats (`-LN_2 ≈ -0.6931` nats, matching
+/// [`pvault_core::epistasis::MutationalEffectClass::DELETERIOUS_COMPOSITE_NATS`]) required for a
+/// positively epistatic mutant pair to be surfaced as compensatory (`RCA-9a`).
+const COMPENSATORY_PAIR_MIN_TOTAL_NATS: f64 = -core::f64::consts::LN_2;
 
 fn best_compensatory_pair_for_edge(
     landscape: &PvvepProteinLandscape,
@@ -1514,9 +1697,7 @@ fn best_compensatory_pair_for_edge(
                 continue;
             }
             let total = ai + bj + epi;
-            if !total.is_finite()
-                || total * core::f64::consts::LOG2_E < COMPENSATORY_PAIR_MIN_TOTAL_BITS
-            {
+            if !total.is_finite() || total < COMPENSATORY_PAIR_MIN_TOTAL_NATS {
                 continue;
             }
             #[expect(
@@ -1877,6 +2058,38 @@ fn parse_single_sequence_or_fasta(raw: &str) -> anyhow::Result<(String, Vec<Resi
     Ok((label, residues))
 }
 
+/// Resolves the canonical experimental-PDB-preferred primary 3D template for a vault-backed
+/// target via `evaluate_construct`'s single-source-of-truth [`AuditSvc::resolve_primary_3d_template_only`]
+/// (`INV-3`, falling back to AFDB strictly when no qualifying experimental structure covers the
+/// chain/domain, and honoring explicit PDB/AFDB header pins via `HeaderTemplatePin::classify`).
+fn resolve_primary_p3d_template_for_vep_target<S: VaultStorage>(
+    service: &VaultService<S>,
+    header: &str,
+    residues: &[Residue],
+    cluster_id: Option<ClusterId>,
+    pinned_seq_id: Option<SeqId>,
+) -> Option<Arc<PrecomputedCluster3d>> {
+    let exact_member_anchor = pinned_seq_id.map(|sid| {
+        crate::search_seed::ExactMemberAnchor::in_primary(
+            sid,
+            crate::search_seed::ExactMemberMatchFrame::FullLengthVerbatim,
+        )
+    });
+    crate::AuditSvc(service).resolve_primary_3d_template_only(
+        &crate::surface_and_rescue::DualTrackTemplateResolveSpec {
+            header,
+            construct_slice: PolypeptideSlice::full_length(residues),
+            sp_override: pvault_core::biophysics::SignalPeptideOverride::Predicted,
+            leading_trim: pvault_query::service::colabfold::NeoNTermTrimProbe::None,
+            target_cid: cluster_id,
+            exact_member_anchor,
+            structural_hits: &[],
+            monomer_pref:
+                pvault_query::service::structure3d::MonomerAssemblyPreference::PreferSameSpeciesOrMonomer,
+        },
+    )
+}
+
 fn resolve_target_accession<S: VaultStorage>(
     ctx: &VepDriverContext<'_, S>,
     raw_token: &str,
@@ -1913,14 +2126,13 @@ fn resolve_target_accession<S: VaultStorage>(
         if let Some((sid, acc)) = hit {
             let residues = reader.decode_sequence(sid)?;
             let cluster_id = reader.index_view().cluster_id_for_seq(sid);
-            let p3d = service
-                .resolve_p3d_chain_for_seq(sid)
-                .and_then(|join| {
-                    ctx.p3d_reader
-                        .as_deref()
-                        .and_then(|r| load_precomputed_p3d_chain(r, join.chain_id))
-                })
-                .map(Arc::new);
+            let p3d = resolve_primary_p3d_template_for_vep_target(
+                service,
+                &acc,
+                &residues,
+                cluster_id,
+                Some(sid),
+            );
             return Ok(ResolvedVepTarget {
                 label: acc,
                 residues,
@@ -2020,6 +2232,7 @@ fn resolve_single_cluster_neff_for_driver<S: VaultStorage>(
 
 fn resolve_target_p3d_and_cluster_for_sequence<S: VaultStorage>(
     ctx: &VepDriverContext<'_, S>,
+    label: &str,
     residues: &[Residue],
 ) -> (
     Option<Arc<PrecomputedCluster3d>>,
@@ -2030,19 +2243,13 @@ fn resolve_target_p3d_and_cluster_for_sequence<S: VaultStorage>(
     let Some(service) = ctx.service else {
         return (None, cluster_id, pinned_seq_id);
     };
-    let rep_sid = pinned_seq_id.or_else(|| {
-        cluster_id
-            .and_then(|cid| service.reader().index_view().cluster_meta(cid))
-            .and_then(|m| SeqId::new(m.first_seq_id))
-    });
-    let p3d = rep_sid
-        .and_then(|sid| service.resolve_p3d_chain_for_seq(sid))
-        .and_then(|join| {
-            ctx.p3d_reader
-                .as_deref()
-                .and_then(|r| load_precomputed_p3d_chain(r, join.chain_id))
-        })
-        .map(Arc::new);
+    let p3d = resolve_primary_p3d_template_for_vep_target(
+        service,
+        label,
+        residues,
+        cluster_id,
+        pinned_seq_id,
+    );
     (p3d, cluster_id, pinned_seq_id)
 }
 
@@ -2055,7 +2262,7 @@ fn resolve_vep_target<S: VaultStorage>(
         VepTargetInput::SequenceOrFasta(raw) => {
             let (label, residues) = parse_single_sequence_or_fasta(raw)?;
             let (p3d, primary_cluster_id, pinned_seq_id) =
-                resolve_target_p3d_and_cluster_for_sequence(ctx, &residues);
+                resolve_target_p3d_and_cluster_for_sequence(ctx, &label, &residues);
             Ok(ResolvedVepTarget {
                 label,
                 residues,
@@ -2570,13 +2777,12 @@ fn score_subs_on_landscape_nats(
     landscape: &PvvepProteinLandscape,
     local_subs: &[(usize, u8)],
 ) -> Option<LocalVariantNats> {
-    let bits = landscape.score_substitutions(local_subs)?;
-    let inv_log2_e = core::f64::consts::LN_2;
-    let additive = f64::from(bits.delta_e_indep) * inv_log2_e;
-    let epistatic = f64::from(bits.delta_e_epistatic) * inv_log2_e;
+    let scored = landscape.score_substitutions(local_subs)?;
+    let additive = f64::from(scored.delta_e_indep);
+    let epistatic = f64::from(scored.delta_e_epistatic);
     let total = additive + epistatic;
-    let evo = bits.evo_total_bits.map(|b| f64::from(b) * inv_log2_e);
-    let struct3d = bits.struct3d_delta_e.map(|b| f64::from(b) * inv_log2_e);
+    let evo = scored.evo_total_nats.map(f64::from);
+    let struct3d = scored.struct3d_delta_e.map(f64::from);
     Some(LocalVariantNats {
         total,
         additive,
@@ -4514,7 +4720,7 @@ mod tests {
             .expect("viable compensatory pair must be selected");
         assert_eq!((best.mut_i, best.mut_j), (1, 1));
         assert!(best.epistatic_nats > 0.0);
-        assert!(best.total_nats * core::f64::consts::LOG2_E >= COMPENSATORY_PAIR_MIN_TOTAL_BITS);
+        assert!(best.total_nats >= COMPENSATORY_PAIR_MIN_TOTAL_NATS);
 
         // Viable pair with non-positive epistasis (epi <= 0.0) must still be rejected.
         landscape.fused.fused_single_de_nats[0][2] = 1.0;

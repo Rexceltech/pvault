@@ -355,6 +355,7 @@ fn test_optimize_construct_subcommand_cli_parse() {
         "--seed",
         "77",
         "--no-developability",
+        "--enforce-developability-constraints",
         "--intent",
         "secreted",
         "--host",
@@ -368,7 +369,7 @@ fn test_optimize_construct_subcommand_cli_parse() {
             assert_eq!(opt.target.seq.as_deref(), Some("ACDEFGHIKLMNPQRSTVWY"));
             assert_eq!(opt.min_muts, 2);
             assert_eq!(opt.max_muts, 4);
-            assert!(opt.no_auto_lock_functional);
+            assert!(opt.lock_flags.no_auto_lock_functional);
             assert_eq!(opt.lock_sites.as_deref(), Some("1,5-7"));
             assert_eq!(opt.allowed_aas.as_deref(), Some("10=V,I,L"));
             assert_eq!(opt.strategy, CliOptimizeStrategy::Beam);
@@ -376,6 +377,7 @@ fn test_optimize_construct_subcommand_cli_parse() {
             assert_eq!(opt.min_hamming, 2);
             assert_eq!(opt.seed, 77);
             assert!(opt.no_developability);
+            assert!(opt.enforce_developability_constraints);
             assert_eq!(opt.intent, CliCompartmentIntent::Secreted);
             assert_eq!(opt.host, Some(CliExpressionHost::Mammalian));
             assert_eq!(opt.format, CliOptimizeFormat::Fasta);

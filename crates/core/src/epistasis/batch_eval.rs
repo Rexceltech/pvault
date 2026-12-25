@@ -25,7 +25,7 @@ use super::site_context::{
 use super::types::DisulfideRedoxState;
 use super::types::{
     BatchDeletionPolicy, BatchEvalOptions, BatchPairwiseEpistasisMode, BatchParentPolicy,
-    BatchRankingMode, ConstructBatchRankEntry, DISULFIDE_BREAK_MAX_COMPOSITE_BITS,
+    BatchRankingMode, ConstructBatchRankEntry, DISULFIDE_BREAK_MAX_COMPOSITE_NATS,
     DeletionFrameScope, EffectClassStructuralGuards, GLOCAL_MIN_DOMAIN_LEN, MutationalEffectClass,
     MutationalEffectClassInput, TerminalCassetteStripResult, apply_3d_disulfide_break_penalty,
     span0_from_inclusive,
@@ -417,7 +417,7 @@ impl PreparedBatchEvaluator<'_> {
             vep_model: None,
             multi_mutant_mode,
             epistemic_note: BatchLeaderboardMeta::build_epistemic_note(fitness_source, entries),
-            score_unit: Some(BatchLeaderboardMeta::SCORE_UNIT_CALIBRATED_BITS.to_owned()),
+            score_unit: Some(BatchLeaderboardMeta::SCORE_UNIT_CALIBRATED_NATS.to_owned()),
             site_legend: BatchLeaderboardMeta::build_site_legend(entries),
         }
     }
@@ -606,7 +606,7 @@ impl PreparedBatchEvaluator<'_> {
                 } else {
                     0.0
                 };
-                outcome.fused_total - pos_anchor
+                (outcome.fused_total - pos_anchor) * core::f32::consts::LN_2
             }
             None => {
                 let masked = masked_anchor_for_cand(
@@ -631,7 +631,8 @@ impl PreparedBatchEvaluator<'_> {
                         .delta_j_bits
                 });
                 let mut raw_score = clean_zero_f32(
-                    (outcome.fused_total - masked.anchor.fused_total) + potts_comp_delta,
+                    ((outcome.fused_total - masked.anchor.fused_total) + potts_comp_delta)
+                        * core::f32::consts::LN_2,
                 );
                 if let (Some(track), Some(frame)) = (self.site_track, stream.parent_frame) {
                     let s_end = outcome
@@ -2096,13 +2097,13 @@ pub fn scored_batch_rank_entry(spec: ScoredBatchEntrySpec) -> ConstructBatchRank
         .map(|ec| ec.with_3d_disulfide_break(breaks_3d_disulfide));
     let resolved_primary_edit = if breaks_3d_disulfide {
         let display_score = if spec.scored_edit_count <= 1 {
-            composite_score.unwrap_or(DISULFIDE_BREAK_MAX_COMPOSITE_BITS)
+            composite_score.unwrap_or(DISULFIDE_BREAK_MAX_COMPOSITE_NATS)
         } else {
             spec.disulfide_break_individual_score
                 .filter(|s| s.is_finite())
                 .or_else(|| spec.primary_edit.map(PrimaryEditCandidate::score_bits))
                 .or(composite_score)
-                .unwrap_or(DISULFIDE_BREAK_MAX_COMPOSITE_BITS)
+                .unwrap_or(DISULFIDE_BREAK_MAX_COMPOSITE_NATS)
         };
         let site = spec
             .disulfide_break_site
@@ -2168,16 +2169,18 @@ fn compute_parent_anchored_axis_scores(
     let (anc_indep, anc_epi, anc_fused) = eff_anchor.map_or((0.0, 0.0, 0.0), |a| {
         (a.pure_msa_indep, a.effective_msa_epi, a.fused_total)
     });
+    let ln2 = core::f32::consts::LN_2;
     let delta_e_epistatic = (diff.s_msa_count > 0)
-        .then(|| clean_zero_f32((cand.effective_msa_epi - anc_epi) + potts.delta_j_bits));
+        .then(|| clean_zero_f32(((cand.effective_msa_epi - anc_epi) + potts.delta_j_bits) * ln2));
     let evo_delta_e = (diff.s_msa_count > 0).then(|| {
         clean_zero_f32(
-            (cand.pure_msa_indep - anc_indep)
+            ((cand.pure_msa_indep - anc_indep)
                 + (cand.effective_msa_epi - anc_epi)
-                + potts.delta_j_bits,
+                + potts.delta_j_bits)
+                * ln2,
         )
     });
-    let raw_comp = (cand.fused_total - anc_fused) + potts.delta_j_bits;
+    let raw_comp = ((cand.fused_total - anc_fused) + potts.delta_j_bits) * ln2;
     let composite_score = raw_comp.is_finite().then(|| clean_zero_f32(raw_comp));
     ParentAnchoredAxisScores {
         evo_delta_e,
@@ -2464,9 +2467,10 @@ fn build_unanchored_or_divergent_entry(
     let (anc_indep, anc_epi, anc_fused) = ctx.anchor.map_or((0.0, 0.0, 0.0), |a| {
         (a.pure_msa_indep, a.effective_msa_epi, a.fused_total)
     });
-    let msa_i = clean_zero_f32(cand.pure_msa_indep - anc_indep);
-    let msa_e = clean_zero_f32(cand.effective_msa_epi - anc_epi);
-    let comp = clean_zero_f32(cand.fused_total - anc_fused);
+    let ln2 = core::f32::consts::LN_2;
+    let msa_i = clean_zero_f32((cand.pure_msa_indep - anc_indep) * ln2);
+    let msa_e = clean_zero_f32((cand.effective_msa_epi - anc_epi) * ln2);
+    let comp = clean_zero_f32((cand.fused_total - anc_fused) * ln2);
     if !comp.is_finite() {
         return unscored_batch_rank_entry(UnscoredBatchEntrySpec {
             construct_idx: cand.construct_idx,
@@ -2667,12 +2671,13 @@ mod batch_eval_tests {
             }],
             ..ConstructDiffOutcome::default()
         };
+        let ln2 = core::f32::consts::LN_2;
         let scores =
             compute_parent_anchored_axis_scores(&base_cand, &sub_diff, Some(anchor), no_potts);
-        assert_eq!(scores.evo_delta_e, Some(-3.5));
-        assert_eq!(scores.delta_e_epistatic, Some(-1.25));
+        assert_eq!(scores.evo_delta_e, Some(-3.5 * ln2));
+        assert_eq!(scores.delta_e_epistatic, Some(-1.25 * ln2));
         assert_eq!(scores.struct3d_delta_e, None);
-        assert_eq!(scores.composite_score, Some(-3.5));
+        assert_eq!(scores.composite_score, Some(-3.5 * ln2));
 
         let potts_contrib = CandidatePottsContribution {
             delta_j_bits: -1.5,
@@ -2680,9 +2685,9 @@ mod batch_eval_tests {
         };
         let potts_scores =
             compute_parent_anchored_axis_scores(&base_cand, &sub_diff, Some(anchor), potts_contrib);
-        assert_eq!(potts_scores.evo_delta_e, Some(-5.0));
-        assert_eq!(potts_scores.delta_e_epistatic, Some(-2.75));
-        assert_eq!(potts_scores.composite_score, Some(-5.0));
+        assert_eq!(potts_scores.evo_delta_e, Some(-5.0 * ln2));
+        assert_eq!(potts_scores.delta_e_epistatic, Some(-2.75 * ln2));
+        assert_eq!(potts_scores.composite_score, Some(-5.0 * ln2));
     }
 
     #[test]
@@ -2911,15 +2916,15 @@ mod batch_eval_tests {
         assert!(
             entries[0]
                 .composite_score
-                .is_some_and(|s| s <= DISULFIDE_BREAK_MAX_COMPOSITE_BITS),
-            "C75A must carry folded disulfide penalty <= {DISULFIDE_BREAK_MAX_COMPOSITE_BITS}: {:?}",
+                .is_some_and(|s| s <= DISULFIDE_BREAK_MAX_COMPOSITE_NATS),
+            "C75A must carry folded disulfide penalty <= {DISULFIDE_BREAK_MAX_COMPOSITE_NATS}: {:?}",
             entries[0]
         );
         assert!(
             entries[0]
                 .primary_edit
                 .as_deref()
-                .is_some_and(|pe| pe.contains("C75A (SS-break, -5.18)")),
+                .is_some_and(|pe| pe.contains("C75A (SS-break, -3.34)")),
             "C75A primary_edit must reflect penalized score: {:?}",
             entries[0].primary_edit
         );
@@ -3275,7 +3280,7 @@ mod batch_eval_tests {
                 cand_aa: Residue::T,
                 score_bits: s1,
                 display_score: s1,
-                style: PrimaryEditSubStyle::Bits,
+                style: PrimaryEditSubStyle::Nats,
             });
             tracker.observe(PrimaryEditCandidate::Substitution {
                 ref_aa: Residue::F,
@@ -3283,7 +3288,7 @@ mod batch_eval_tests {
                 cand_aa: Residue::L,
                 score_bits: s2,
                 display_score: s2,
-                style: PrimaryEditSubStyle::Bits,
+                style: PrimaryEditSubStyle::Nats,
             });
             let pos_rendered = tracker
                 .resolve_for_combined(s1 + s2 + 20.0)

@@ -2515,17 +2515,8 @@ mod tests {
                 "multi-mutant total mismatch: live={live_tot}, wire={}",
                 wire_dec.total_nats
             );
-            assert!(
-                (live_dec.delta_e_indep_bits / core::f64::consts::LOG2_E - wire_dec.additive_nats)
-                    .abs()
-                    <= 1e-3
-            );
-            assert!(
-                (live_dec.delta_e_epistatic_bits / core::f64::consts::LOG2_E
-                    - wire_dec.epistatic_nats)
-                    .abs()
-                    <= 1e-3
-            );
+            assert!((live_dec.delta_e_indep_nats - wire_dec.additive_nats).abs() <= 1e-3);
+            assert!((live_dec.delta_e_epistatic_nats - wire_dec.epistatic_nats).abs() <= 1e-3);
         }
     }
 

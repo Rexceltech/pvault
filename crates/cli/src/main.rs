@@ -1737,6 +1737,16 @@ impl From<CliOptimizeStrategy> for pvault_audit::vep_optimize::OptimizeStrategyK
     }
 }
 
+#[derive(Args, Debug, Default)]
+pub(crate) struct CliOptimizeLockFlags {
+    /// Lock catalytic, cofactor/metal, disulfide, oligomer interface, and apo-metal sites (default ON)
+    #[arg(long, overrides_with = "no_auto_lock_functional")]
+    pub(crate) auto_lock_functional: bool,
+    /// Disable automatic functional site locking (epistemic and 3D-safety locks remain enforced)
+    #[arg(long, overrides_with = "auto_lock_functional")]
+    pub(crate) no_auto_lock_functional: bool,
+}
+
 #[derive(Args, Debug)]
 pub(crate) struct OptimizeConstructArgs {
     #[command(flatten)]
@@ -1759,12 +1769,8 @@ pub(crate) struct OptimizeConstructArgs {
     /// Maximum mutation count per proposed construct (default `3`, ceiling `12`)
     #[arg(long, default_value_t = pvault_audit::vep_optimize::DEFAULT_OPTIMIZE_MAX_MUTATIONS)]
     pub(crate) max_muts: u16,
-    /// Lock catalytic, cofactor/metal, disulfide, oligomer interface, and apo-metal sites (default ON)
-    #[arg(long, overrides_with = "no_auto_lock_functional")]
-    pub(crate) auto_lock_functional: bool,
-    /// Disable automatic functional site locking (epistemic and 3D-safety locks remain enforced)
-    #[arg(long, overrides_with = "auto_lock_functional")]
-    pub(crate) no_auto_lock_functional: bool,
+    #[command(flatten)]
+    pub(crate) lock_flags: CliOptimizeLockFlags,
     /// Optional 1-based positions/spans to lock (e.g. `"42,67-70"`)
     #[arg(long)]
     pub(crate) lock_sites: Option<String>,
@@ -1786,6 +1792,9 @@ pub(crate) struct OptimizeConstructArgs {
     /// Skip fast 1D/3D biophysical developability cross-checks on proposed constructs
     #[arg(long)]
     pub(crate) no_developability: bool,
+    /// Strictly reject candidates introducing free Cys, `discordant_msa_3d` edits, or physiological pI `6.9..=7.9` shifts
+    #[arg(long)]
+    pub(crate) enforce_developability_constraints: bool,
     /// Compartment intent (`cytosolic`, `secreted`, or `membrane`; default `cytosolic`)
     #[arg(long, value_enum, default_value_t = CliCompartmentIntent::Cytosolic)]
     pub(crate) intent: CliCompartmentIntent,

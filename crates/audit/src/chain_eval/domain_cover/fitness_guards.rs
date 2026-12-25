@@ -523,7 +523,13 @@ pub(crate) fn apply_clade_violation_cap_to_fitness_outcome(
             *verdict = crate::chain_eval::FitnessVerdict::DeleteriousWarning;
         }
         FitnessViolationSeverityCap::ConservedWarning
-            if summary.effect_class == Some(MutationalEffectClass::Beneficial) =>
+            if matches!(
+                summary.effect_class,
+                Some(
+                    MutationalEffectClass::FavoredConsensus3d
+                        | MutationalEffectClass::MsaFavoredUnmodeled3d
+                )
+            ) =>
         {
             summary.effect_class = Some(MutationalEffectClass::NearlyNeutral);
         }

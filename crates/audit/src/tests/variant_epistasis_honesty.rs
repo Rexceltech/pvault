@@ -262,7 +262,7 @@ fn gap_2_2_multidomain_fitness_accumulator_preserves_discordant_msa_3d() {
         mutated_positions: 1,
         delta_e_indep: 0.0,
         delta_e_epistatic: 0.0,
-        delta_e_total: -2.0,
+        delta_e_total: -1.2,
         effect_class: Some(MutationalEffectClass::DiscordantMsa3d),
         struct3d_delta_e: Some(-5.5),
         fitness_source: Some(FitnessSource::PvvepDual3dEvo),

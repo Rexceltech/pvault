@@ -1498,8 +1498,9 @@ impl HoistedClusterEpistasisTable {
             &parent_scan,
             mut_scan.aligned_positions,
         );
-        let delta_e_indep = mut_scan.delta_e_indep - parent_kept_indep;
-        let delta_e_epistatic = mut_scan.delta_e_epistatic - parent_kept_epi;
+        let delta_e_indep = (mut_scan.delta_e_indep - parent_kept_indep) * core::f32::consts::LN_2;
+        let delta_e_epistatic =
+            (mut_scan.delta_e_epistatic - parent_kept_epi) * core::f32::consts::LN_2;
         let delta_e_total = delta_e_indep + delta_e_epistatic;
         ConstructFitnessSummary {
             mutated_positions: pair_id.total_mutated_positions,
@@ -1609,11 +1610,13 @@ impl HoistedClusterEpistasisTable {
                 ..ConstructFitnessSummary::default()
             };
         }
-        let delta_e_total = scan.delta_e_indep + scan.delta_e_epistatic;
+        let delta_e_indep = scan.delta_e_indep * core::f32::consts::LN_2;
+        let delta_e_epistatic = scan.delta_e_epistatic * core::f32::consts::LN_2;
+        let delta_e_total = delta_e_indep + delta_e_epistatic;
         ConstructFitnessSummary {
             mutated_positions: scan.total_mutated_positions,
-            delta_e_indep: scan.delta_e_indep,
-            delta_e_epistatic: scan.delta_e_epistatic,
+            delta_e_indep,
+            delta_e_epistatic,
             delta_e_epi_struct3d: None,
             delta_e_epi_evo: None,
             delta_e_total,
@@ -2669,14 +2672,16 @@ impl HoistedWtEpistasisContext {
             return WtDeltaFitness::default();
         }
 
-        let mut delta_e_indep = 0.0f32;
-        let mut delta_e_epistatic = 0.0f32;
+        let mut delta_e_indep_bits = 0.0f32;
+        let mut delta_e_epistatic_bits = 0.0f32;
         for &(col_u, wt_u, mut_u) in &mapped {
             let (mut_indep, mut_epi) = table.site_delta_e_parts(col_u, mut_u);
             let (wt_indep, wt_epi) = table.site_delta_e_parts(col_u, wt_u);
-            delta_e_indep += mut_indep - wt_indep;
-            delta_e_epistatic += mut_epi - wt_epi;
+            delta_e_indep_bits += mut_indep - wt_indep;
+            delta_e_epistatic_bits += mut_epi - wt_epi;
         }
+        let delta_e_indep = delta_e_indep_bits * core::f32::consts::LN_2;
+        let delta_e_epistatic = delta_e_epistatic_bits * core::f32::consts::LN_2;
         WtDeltaFitness {
             delta_e_indep,
             delta_e_epistatic,
@@ -2974,18 +2979,21 @@ mod wave_d2_glocal_tests {
                     let expected_indep = single.delta_e_indep - parent_ref_fit.delta_e_indep;
                     let expected_epi = single.delta_e_epistatic - parent_ref_fit.delta_e_epistatic;
                     let expected_comp = expected_indep + expected_epi;
-                    assert_eq!(
-                        entry.evo_delta_e.expect("evo_delta_e").to_bits(),
-                        expected_indep.to_bits()
+                    assert!(
+                        (entry.evo_delta_e.expect("evo_delta_e") - expected_indep).abs() <= 1e-5,
+                        "evo_delta_e mismatch at idx={idx}: got {:?} vs expected {expected_indep}",
+                        entry.evo_delta_e
                     );
-                    assert_eq!(
-                        entry
-                            .delta_e_epistatic
-                            .expect("delta_e_epistatic")
-                            .to_bits(),
-                        expected_epi.to_bits()
+                    assert!(
+                        (entry.delta_e_epistatic.expect("delta_e_epistatic") - expected_epi).abs()
+                            <= 1e-5,
+                        "delta_e_epistatic mismatch at idx={idx}: got {:?} vs expected {expected_epi}",
+                        entry.delta_e_epistatic
                     );
-                    assert_eq!(comp.to_bits(), expected_comp.to_bits());
+                    assert!(
+                        (comp - expected_comp).abs() <= 1e-5,
+                        "composite mismatch at idx={idx}: got {comp} vs expected {expected_comp}"
+                    );
                 }
             }
         }
@@ -3114,7 +3122,7 @@ mod wave_d2_glocal_tests {
         b: &ConstructBatchRankEntry,
     ) {
         use crate::epistasis::types::{
-            DISULFIDE_BREAK_MAX_COMPOSITE_BITS, apply_3d_disulfide_break_penalty,
+            DISULFIDE_BREAK_MAX_COMPOSITE_NATS, apply_3d_disulfide_break_penalty,
         };
         assert_eq!(
             b.breaks_3d_disulfide,
@@ -3127,7 +3135,7 @@ mod wave_d2_glocal_tests {
             let expected = apply_3d_disulfide_break_penalty(raw);
             assert!(
                 (penalized - expected).abs() < 1e-5
-                    && penalized <= DISULFIDE_BREAK_MAX_COMPOSITE_BITS,
+                    && penalized <= DISULFIDE_BREAK_MAX_COMPOSITE_NATS,
                 "disulfide-breaking {lbl}: expected {expected}, got {penalized}"
             );
             assert_eq!(b.effect_class, Some(MutationalEffectClass::Destabilizing3d));

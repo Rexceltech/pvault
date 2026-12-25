@@ -503,7 +503,7 @@ fn test_internal_fitness_guards_tradeoff_cap_and_rebase() {
             delta_e_epi_struct3d: None,
             delta_e_epi_evo: None,
             delta_e_total: 0.4,
-            effect_class: Some(MutationalEffectClass::Beneficial),
+            effect_class: Some(MutationalEffectClass::FavoredConsensus3d),
             reference_accession: Some("6LU7_A".to_owned()),
             reference_pct_id: 99.7,
             struct3d_delta_e: Some(1.2),
@@ -531,7 +531,7 @@ fn test_internal_fitness_guards_tradeoff_cap_and_rebase() {
     {
         assert_ne!(
             summary.effect_class,
-            Some(MutationalEffectClass::Beneficial)
+            Some(MutationalEffectClass::FavoredConsensus3d)
         );
         assert_eq!(verdict, FitnessVerdict::DeleteriousWarning);
     } else {

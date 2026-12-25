@@ -542,7 +542,7 @@ fn wave10_batch_leaderboard_meta_msa_neff_and_epistemic_note_contract() {
         vep_model: Some("pvvep07".to_owned()),
         multi_mutant_mode: None,
         epistemic_note: note,
-        score_unit: Some(BatchLeaderboardMeta::SCORE_UNIT_CALIBRATED_BITS.to_owned()),
+        score_unit: Some(BatchLeaderboardMeta::SCORE_UNIT_CALIBRATED_NATS.to_owned()),
         site_legend: None,
     };
     let json = serde_json::to_value(&meta).expect("ser meta");

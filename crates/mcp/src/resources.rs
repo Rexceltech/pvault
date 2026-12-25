@@ -1863,7 +1863,7 @@ fn read_scientific_accuracy_guide() -> Value {
             "cofactors_3d_vs_apo": "CofactorEvidenceTier: 3D holo prosthetic_or_vetted_metal + catalytic_nucleotide_or_substrate (98.2% prec, 87.5% rec, F1=0.926); small_molecule_or_inhibitor + low_occupancy_or_unvetted_metal facts only; apo family_or_sequence_prior (100.0% prec, 73.4% rec, F1=0.847, 0.0% FPR).",
             "sap_8a": "Black & Mould patch triage (rho=0.316 vs Jain 2017 mAb HIC).",
             "domak_3d": "Contiguous domains (MCC=0.490, 5.0% oversplit FPR); 30.8% recall discontinuous.",
-            "evolution_and_indels": "PVVEP08 v8.2 (Struct3dTowerV4+EvoTowerV6+UnifiedMdi) + PVTOPO05; needs parent/cluster_id; batch<=128. Units: evaluate_construct=calibrated_bits(log2); landscape/optimize=calibrated_nats(ln).",
+            "evolution_and_indels": "PVVEP08 v8.2 (Struct3dTowerV4+EvoTowerV6+UnifiedMdi) + PVTOPO05; needs parent/cluster_id; batch<=128. Units: calibrated_nats(ln) across evaluate/optimize/landscape/score-variants.",
             "site_codes": "surf(<=5)/bnd(6-12)/core(>12) HSE-up; H/E/C=DSSP; cof:/lig:; metal, active_site, ss, ptm:chromophore, TM, SP, idr; iface:<p>@<d>A.",
             "state3di_v2": "CATH-S40 ROC1: Superfamily=0.554, Family=0.978, distant Fold=0.118.",
             "homolog_align": "1D Syncmer+SW anchors exact #1; <40% ID use structural_3di.",
@@ -1871,7 +1871,7 @@ fn read_scientific_accuracy_guide() -> Value {
             "host_and_compartments": "host (e_coli|mammalian|insect|yeast) optional; omitting skips host & emit_dna."
         },
         "interpretation_rules": {
-            "coverage_and_effect": "evidence_coverage; audit_checks; disjoint conflicts[]/observations[]/skipped[]; EXCISED_METAL_OR_CATALYTIC_SITE; tm_orientation. effect_class: destabilizing_3d | active_site_disruption | evolutionarily_intolerant | msa_disfavored_unmodeled_3d | discordant_msa_3d | unmodeled_3d | covalent_ptm_gap | nearly_neutral | beneficial.",
+            "coverage_and_effect": "evidence_coverage; audit_checks; disjoint conflicts[]/observations[]/skipped[]; EXCISED_METAL_OR_CATALYTIC_SITE; tm_orientation. effect_class: destabilizing_3d | active_site_disruption | evolutionarily_intolerant | msa_disfavored_unmodeled_3d | discordant_msa_3d | unmodeled_3d | covalent_ptm_gap | nearly_neutral | msa_favored_unmodeled_3d | favored_consensus_3d.",
             "intentionally_omitted": "No status/severity prose, 3D electrostatics, opt-in @motifs, bare KR/RR (Furin on euk secretory synthetic linkers only), host N-glyc, native SP tax, missing-SP-in-secreted, compartment-hint advice, AFDB-over-PDB erasure, or Assembly-1 guesses."
         }
     })
@@ -2704,7 +2704,8 @@ mod tests {
             "unmodeled_3d",
             "covalent_ptm_gap",
             "nearly_neutral",
-            "beneficial",
+            "msa_favored_unmodeled_3d",
+            "favored_consensus_3d",
         ] {
             assert!(
                 coverage_and_effect.contains(effect_class),

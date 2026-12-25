@@ -153,7 +153,7 @@ impl HoistedClusterEpistasisTable {
             top_single_mutants: spectrum.top_single_mutants,
             all_single_mutants: spectrum.all_single_mutants,
             fitness_source: Some(FitnessSource::AnalyticalMsaFallback),
-            score_unit: Some(BatchLeaderboardMeta::SCORE_UNIT_CALIBRATED_BITS.to_owned()),
+            score_unit: Some(BatchLeaderboardMeta::SCORE_UNIT_CALIBRATED_NATS.to_owned()),
             oxidizing_redox_cys_note,
         })
     }
@@ -405,8 +405,8 @@ impl HoistedClusterEpistasisTable {
                 continue;
             }
             let (cand_indep, cand_epi) = self.site_delta_e_parts(col_idx, cand_aa);
-            let raw_indep = cand_indep - ref_indep;
-            let raw_epi = cand_epi - ref_epi;
+            let raw_indep = (cand_indep - ref_indep) * core::f32::consts::LN_2;
+            let raw_epi = (cand_epi - ref_epi) * core::f32::consts::LN_2;
             let composite_score = raw_indep + raw_epi;
             let mut_char = cand_aa.to_char();
             singles.push(DmsSingleMutantEntry {

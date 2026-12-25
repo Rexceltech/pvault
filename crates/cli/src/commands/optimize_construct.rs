@@ -9,8 +9,8 @@ use super::{open_companion_p3d, open_vault_service_with_models};
 use crate::{CliModelOverrides, CliOptimizeFormat, OptimizeConstructArgs};
 use pvault_audit::vep_landscape::VepDriverContext;
 use pvault_audit::vep_optimize::{
-    ConstructOptimizeResponseDto, DevelopabilityCheckMode, FunctionalLockPolicy,
-    PvvepOptimizeRequest, PvvepOptimizeService,
+    ConstructOptimizeResponseDto, DevelopabilityCheckMode, DevelopabilityConstraintPolicy,
+    FunctionalLockPolicy, PvvepOptimizeRequest, PvvepOptimizeService,
 };
 use pvault_query::service::{TopoLoadPolicy, VepLoadPolicy};
 use pvault_storage::backend::LocalMmapStorage;
@@ -51,7 +51,7 @@ pub(crate) fn run_optimize_construct_cli(
         target,
         min_mutations: args.min_muts,
         max_mutations: args.max_muts,
-        lock_policy: FunctionalLockPolicy::from_bool(!args.no_auto_lock_functional),
+        lock_policy: FunctionalLockPolicy::from_bool(!args.lock_flags.no_auto_lock_functional),
         lock_sites: args.lock_sites.as_deref(),
         allowed_aas: args.allowed_aas.as_deref(),
         strategy: args.strategy.into(),
@@ -59,6 +59,9 @@ pub(crate) fn run_optimize_construct_cli(
         min_pairwise_hamming: args.min_hamming,
         seed: args.seed,
         developability_mode: DevelopabilityCheckMode::from_bool(!args.no_developability),
+        developability_constraints: DevelopabilityConstraintPolicy::from_bool(
+            args.enforce_developability_constraints,
+        ),
         intent: args.intent.into(),
         host: args.host.map(Into::into),
         staged_resolver: None,
@@ -347,8 +350,10 @@ mod tests {
             vep_model: Some(model_path),
             min_muts: 1,
             max_muts: 2,
-            auto_lock_functional: true,
-            no_auto_lock_functional: false,
+            lock_flags: crate::CliOptimizeLockFlags {
+                auto_lock_functional: true,
+                no_auto_lock_functional: false,
+            },
             lock_sites: Some("1,2".to_owned()),
             allowed_aas: None,
             strategy: CliOptimizeStrategy::BeamThenMcmc,
@@ -356,6 +361,7 @@ mod tests {
             min_hamming: 1,
             seed: 42,
             no_developability: false,
+            enforce_developability_constraints: false,
             intent: CliCompartmentIntent::Cytosolic,
             host: None,
             format: CliOptimizeFormat::Table,

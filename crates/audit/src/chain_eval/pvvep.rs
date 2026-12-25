@@ -633,6 +633,8 @@ struct LandscapeCacheKey {
     p3d_key: Option<AtomReliabilityCacheKey>,
     cluster_id_tag: u64,
     pool_scope: MsaPoolScope,
+    pass2_policy: EpistasisPoolPass2Policy,
+    pinned_seq_id: Option<SeqId>,
     allow_msa: bool,
     allow_3d: bool,
     model_hash_lo: u64,
@@ -668,6 +670,10 @@ impl LandscapeCacheKey {
             pool_scope: req
                 .msa_ctx
                 .map_or(MsaPoolScope::MultiClusterPooled, |c| c.pool_scope),
+            pass2_policy: req
+                .msa_ctx
+                .map_or(EpistasisPoolPass2Policy::FullAdaptive, |c| c.pass2_policy),
+            pinned_seq_id: req.msa_ctx.and_then(|c| c.pinned_seq_id),
             allow_msa: req.allow_msa,
             allow_3d: req.allow_3d,
             model_hash_lo,
@@ -737,8 +743,8 @@ pub(crate) struct LandscapeSubScore {
     pub(crate) delta_e_epi_struct3d: Option<f32>,
     pub(crate) delta_e_epi_evo: Option<f32>,
     pub(crate) delta_e_total: f32,
-    pub(crate) evo_indep_bits: Option<f32>,
-    pub(crate) evo_total_bits: Option<f32>,
+    pub(crate) evo_indep_nats: Option<f32>,
+    pub(crate) evo_total_nats: Option<f32>,
     pub(crate) struct3d_delta_e: Option<f32>,
     pub(crate) has_template_mismatch_abstained: bool,
 }
@@ -798,10 +804,28 @@ impl PvvepProteinLandscape {
             })
     }
 
+    /// Returns `true` iff `pos0` is mapped on a primary 3D template under `PvvepDual3dEvo` whose
+    /// physical 3D confidence weight `c_3d[pos0]` is zero/non-positive (e.g., `AlphaFoldDB` IDR
+    /// `pLDDT <= 40.0`), matching WASM `vep_batch_dms.rs` and `vep_optimize.rs`
+    /// (`INV-V82-POE-FUSION-1`).
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_site_primary_zero_c3d_dual(&self, pos0: usize) -> bool {
+        self.fitness_source == FitnessSource::PvvepDual3dEvo
+            && self.ref_to_atom.get(pos0).copied().flatten().is_some()
+            && !self
+                .fused
+                .c_3d
+                .get(pos0)
+                .copied()
+                .is_some_and(|w| w.is_finite() && w > 0.0)
+    }
+
     #[inline]
     #[must_use]
     fn is_site_unmodeled_3d(&self, pos0: usize) -> bool {
-        self.has_3d() && !self.is_site_covered_by_3d(pos0)
+        self.has_3d()
+            && (!self.is_site_covered_by_3d(pos0) || self.is_site_primary_zero_c3d_dual(pos0))
     }
 
     #[inline]
@@ -868,8 +892,8 @@ impl PvvepProteinLandscape {
                 delta_e_epi_struct3d: None,
                 delta_e_epi_evo: None,
                 delta_e_total: 0.0,
-                evo_indep_bits: self.has_evo().then_some(0.0),
-                evo_total_bits: self.has_evo().then_some(0.0),
+                evo_indep_nats: self.has_evo().then_some(0.0),
+                evo_total_nats: self.has_evo().then_some(0.0),
                 struct3d_delta_e: self.has_3d().then_some(0.0),
                 has_template_mismatch_abstained: false,
             });
@@ -904,7 +928,7 @@ impl PvvepProteinLandscape {
         }
 
         let raw = self.eval_raw_substitution_score(mutations);
-        if !raw.delta_e_total_bits.is_finite() {
+        if !raw.delta_e_total_nats.is_finite() {
             return None;
         }
 
@@ -913,41 +937,41 @@ impl PvvepProteinLandscape {
         }
 
         let all_sites_unmodeled_3d = self.has_3d() && unmodeled_3d_count == mutations.len();
-        let struct3d_bits = if all_sites_unmodeled_3d {
+        let struct3d_nats = if all_sites_unmodeled_3d {
             None
         } else {
             raw.struct3d_total_nats
                 .filter(|v| v.is_finite())
-                .map(|v| Self::f64_to_clean_f32(v * core::f64::consts::LOG2_E))
+                .map(Self::f64_to_clean_f32)
         };
-        let delta_e_indep = Self::f64_to_clean_f32(raw.delta_e_indep_bits);
-        let delta_e_epistatic = Self::f64_to_clean_f32(raw.delta_e_epistatic_bits);
-        let delta_e_total = Self::f64_to_clean_f32(raw.delta_e_total_bits);
+        let delta_e_indep = Self::f64_to_clean_f32(raw.delta_e_indep_nats);
+        let delta_e_epistatic = Self::f64_to_clean_f32(raw.delta_e_epistatic_nats);
+        let delta_e_total = Self::f64_to_clean_f32(raw.delta_e_total_nats);
         let has_active_evo =
-            self.has_evo() && covered_msa_count > 0 && raw.evo_total_bits.is_some();
+            self.has_evo() && covered_msa_count > 0 && raw.evo_total_nats.is_some();
         let delta_e_epi_struct3d = (is_multi_mutant
             && self.has_3d()
             && !all_sites_unmodeled_3d
-            && raw.delta_e_epi_struct3d_bits.is_finite())
-        .then(|| Self::f64_to_clean_f32(raw.delta_e_epi_struct3d_bits));
+            && raw.delta_e_epi_struct3d_nats.is_finite())
+        .then(|| Self::f64_to_clean_f32(raw.delta_e_epi_struct3d_nats));
         let delta_e_epi_evo =
-            (is_multi_mutant && has_active_evo && raw.delta_e_epi_evo_bits.is_finite())
-                .then(|| Self::f64_to_clean_f32(raw.delta_e_epi_evo_bits));
+            (is_multi_mutant && has_active_evo && raw.delta_e_epi_evo_nats.is_finite())
+                .then(|| Self::f64_to_clean_f32(raw.delta_e_epi_evo_nats));
         let mut score = LandscapeSubScore {
             delta_e_indep,
             delta_e_epistatic,
             delta_e_epi_struct3d,
             delta_e_epi_evo,
             delta_e_total,
-            evo_indep_bits: raw
-                .evo_indep_bits
+            evo_indep_nats: raw
+                .evo_indep_nats
                 .filter(|v| v.is_finite())
                 .map(Self::f64_to_clean_f32),
-            evo_total_bits: raw
-                .evo_total_bits
+            evo_total_nats: raw
+                .evo_total_nats
                 .filter(|v| v.is_finite())
                 .map(Self::f64_to_clean_f32),
-            struct3d_delta_e: struct3d_bits,
+            struct3d_delta_e: struct3d_nats,
             has_template_mismatch_abstained: false,
         };
         if any_cofactor_blind {
@@ -966,8 +990,8 @@ impl PvvepProteinLandscape {
         if !self.has_evo() || covered_msa_count == 0 {
             return None;
         }
-        let evo_indep = raw.evo_indep_bits.filter(|v| v.is_finite())?;
-        let evo_tot = raw.evo_total_bits.filter(|v| v.is_finite())?;
+        let evo_indep = raw.evo_indep_nats.filter(|v| v.is_finite())?;
+        let evo_tot = raw.evo_total_nats.filter(|v| v.is_finite())?;
         let evo_epi = Self::f64_to_clean_f32(evo_tot - evo_indep);
         Some(LandscapeSubScore {
             delta_e_indep: Self::f64_to_clean_f32(evo_indep),
@@ -975,8 +999,8 @@ impl PvvepProteinLandscape {
             delta_e_epi_struct3d: None,
             delta_e_epi_evo: is_multi_mutant.then_some(evo_epi),
             delta_e_total: Self::f64_to_clean_f32(evo_tot),
-            evo_indep_bits: Some(Self::f64_to_clean_f32(evo_indep)),
-            evo_total_bits: Some(Self::f64_to_clean_f32(evo_tot)),
+            evo_indep_nats: Some(Self::f64_to_clean_f32(evo_indep)),
+            evo_total_nats: Some(Self::f64_to_clean_f32(evo_tot)),
             struct3d_delta_e: None,
             has_template_mismatch_abstained: true,
         })
@@ -999,7 +1023,7 @@ impl PvvepProteinLandscape {
             score.delta_e_epistatic = 0.0;
             score.delta_e_epi_struct3d = is_multi_mutant.then_some(0.0);
             score.delta_e_epi_evo = None;
-        } else if let (Some(evo_indep), Some(evo_tot)) = (raw.evo_indep_bits, raw.evo_total_bits)
+        } else if let (Some(evo_indep), Some(evo_tot)) = (raw.evo_indep_nats, raw.evo_total_nats)
             && f64::from(score.delta_e_total) > evo_tot
         {
             let evo_epi = Self::f64_to_clean_f32(evo_tot - evo_indep);
@@ -1071,10 +1095,7 @@ impl PvvepProteinLandscape {
         if !score_nats.is_finite() {
             return None;
         }
-        let total_bits = score_nats * core::f64::consts::LOG2_E;
-        total_bits
-            .is_finite()
-            .then(|| Self::f64_to_clean_f32(total_bits))
+        Some(Self::f64_to_clean_f32(score_nats))
     }
 
     /// Evaluates an indel edit with an optional explicit 0-based `(del_start, del_end, ins_end)`
@@ -1839,6 +1860,10 @@ pub(crate) struct PrimaryChainVepHandoff {
     pub(crate) vep_cache: ChainVepCache,
     pub(crate) primary_3d: Option<Arc<PrecomputedCluster3d>>,
     pub(crate) primary_cluster_id: Option<ClusterId>,
+    /// Exact pinned vault sequence ID resolved in Stage 2, forwarded into Stage-4
+    /// `PvvepMsaStageCtx` for 1:1 MSA stratification parity with `VepLandscapeDriver` /
+    /// `optimize_construct` (`INV-W3B-MSA-PINNED-SEQID-5`, `INV-VEP-UNITS-HOMOGENEITY-6`).
+    pub(crate) pinned_seq_id: Option<SeqId>,
     pub(crate) cargo_residues: Vec<Residue>,
     pub(crate) site_track: pvault_core::epistasis::PerResidue3dSiteTrack,
     /// Stage-4 primary-cargo Layer-2 leader & confirmed-overhang context, borrowed into
@@ -2213,8 +2238,8 @@ pub(super) struct PvvepSingleConstructInput<'a, S: VaultStorage> {
 /// Result of scoring a single construct against a cached [`PvvepProteinLandscape`].
 pub(super) struct PvvepSingleScoredResult {
     pub(crate) summary: ConstructFitnessSummary,
-    pub(crate) evo_indep_bits: Option<f32>,
-    pub(crate) evo_total_bits: Option<f32>,
+    pub(crate) evo_indep_nats: Option<f32>,
+    pub(crate) evo_total_nats: Option<f32>,
     pub(crate) stage2_guards: EffectClassStructuralGuards,
 }
 
@@ -2264,8 +2289,8 @@ pub(super) fn try_evaluate_pvvep_single_fitness<S: VaultStorage>(
                 fitness_scope: None,
                 unscored_out_of_domain_positions: Vec::new(),
             },
-            evo_indep_bits: has_evo.then_some(0.0),
-            evo_total_bits: has_evo.then_some(0.0),
+            evo_indep_nats: has_evo.then_some(0.0),
+            evo_total_nats: has_evo.then_some(0.0),
             stage2_guards: EffectClassStructuralGuards::EMPTY,
         });
     }
@@ -2353,8 +2378,8 @@ fn build_exact_wt_single_result(
             fitness_scope: None,
             unscored_out_of_domain_positions: Vec::new(),
         },
-        evo_indep_bits: landscape.has_evo().then_some(0.0),
-        evo_total_bits: landscape.has_evo().then_some(0.0),
+        evo_indep_nats: landscape.has_evo().then_some(0.0),
+        evo_total_nats: landscape.has_evo().then_some(0.0),
         stage2_guards: EffectClassStructuralGuards::EMPTY,
     }
 }
@@ -2383,7 +2408,7 @@ fn score_pure_substitutions_single_result(
     };
     let effect_class = MutationalEffectClass::classify(MutationalEffectClassInput {
         composite_score: scored.delta_e_total,
-        msa_total_delta_e: scored.evo_total_bits,
+        msa_total_delta_e: scored.evo_total_nats,
         struct3d_delta_e: scored.struct3d_delta_e,
         fitness_source: landscape.fitness_source,
         guards,
@@ -2400,13 +2425,13 @@ fn score_pure_substitutions_single_result(
             reference_accession,
             reference_pct_id: pct_id,
             struct3d_delta_e: scored.struct3d_delta_e,
-            evo_delta_e: scored.evo_total_bits,
+            evo_delta_e: scored.evo_total_nats,
             fitness_source: Some(landscape.fitness_source),
             fitness_scope: None,
             unscored_out_of_domain_positions: Vec::new(),
         },
-        evo_indep_bits: scored.evo_indep_bits,
-        evo_total_bits: scored.evo_total_bits,
+        evo_indep_nats: scored.evo_indep_nats,
+        evo_total_nats: scored.evo_total_nats,
         stage2_guards: guards,
     })
 }
@@ -2460,7 +2485,7 @@ fn score_indel_single_result(
     };
     let effect_class = MutationalEffectClass::classify(MutationalEffectClassInput {
         composite_score: total_bits,
-        msa_total_delta_e: landscape.has_evo().then_some(total_bits),
+        msa_total_delta_e: None,
         struct3d_delta_e: None,
         fitness_source: landscape.fitness_source,
         guards: EffectClassStructuralGuards::EMPTY,
@@ -2482,8 +2507,8 @@ fn score_indel_single_result(
             fitness_scope: None,
             unscored_out_of_domain_positions: Vec::new(),
         },
-        evo_indep_bits: landscape.has_evo().then_some(total_bits),
-        evo_total_bits: landscape.has_evo().then_some(total_bits),
+        evo_indep_nats: landscape.has_evo().then_some(total_bits),
+        evo_total_nats: landscape.has_evo().then_some(total_bits),
         stage2_guards: EffectClassStructuralGuards::EMPTY,
     })
 }
@@ -3928,7 +3953,7 @@ pub(crate) fn evaluate_pvvep_batch_leaderboard(
         vep_model: Some(landscape.vep_model_label.clone()),
         multi_mutant_mode,
         epistemic_note,
-        score_unit: Some(BatchLeaderboardMeta::SCORE_UNIT_CALIBRATED_BITS.to_owned()),
+        score_unit: Some(BatchLeaderboardMeta::SCORE_UNIT_CALIBRATED_NATS.to_owned()),
         site_legend: BatchLeaderboardMeta::build_site_legend(&entries),
     };
     Ok(Some((meta, entries)))
@@ -4109,8 +4134,8 @@ fn score_single_batch_entry(
 #[must_use]
 fn apply_batch_chromophore_triad_abstention(scored: &mut LandscapeSubScore) -> bool {
     if let (Some(evo_indep), Some(evo_tot)) = (
-        scored.evo_indep_bits.filter(|v| v.is_finite()),
-        scored.evo_total_bits.filter(|v| v.is_finite()),
+        scored.evo_indep_nats.filter(|v| v.is_finite()),
+        scored.evo_total_nats.filter(|v| v.is_finite()),
     ) {
         scored.struct3d_delta_e = None;
         scored.delta_e_indep = evo_indep;
@@ -4180,7 +4205,16 @@ fn classify_site_3d_coverage_state(
     cargo_offset0: usize,
     cargo_pos0: usize,
 ) -> Site3dCoverageState {
-    if !landscape.has_3d() || landscape.is_site_covered_by_3d(cargo_pos0) {
+    if !landscape.has_3d() {
+        return Site3dCoverageState::Primary3dScored;
+    }
+    // Primary AFDB low-pLDDT (`c_3d <= 0.0`) sites mapped onto the primary template under
+    // `PvvepDual3dEvo` MUST remain `UnmodeledBackboneGap` and NEVER be misclassified as a
+    // `SecondaryProjected3dDomain` (`INV-V82-POE-FUSION-1`).
+    if landscape.is_site_primary_zero_c3d_dual(cargo_pos0) {
+        return Site3dCoverageState::UnmodeledBackboneGap;
+    }
+    if landscape.is_site_covered_by_3d(cargo_pos0) {
         return Site3dCoverageState::Primary3dScored;
     }
     let exp0 = cargo_offset0.saturating_add(cargo_pos0);
@@ -4276,7 +4310,7 @@ fn classify_batch_sub_effect_class(
         };
     MutationalEffectClass::classify(MutationalEffectClassInput {
         composite_score: scored.delta_e_total,
-        msa_total_delta_e: scored.evo_total_bits,
+        msa_total_delta_e: scored.evo_total_nats,
         struct3d_delta_e: scored.struct3d_delta_e,
         fitness_source: landscape.fitness_source,
         guards,
@@ -4365,7 +4399,7 @@ fn score_batch_substitution_entry(
         mutated_sites: total_mutated_sites,
         scored_edit_count,
         scores: ParentAnchoredAxisScores {
-            evo_delta_e: scored.evo_total_bits,
+            evo_delta_e: scored.evo_total_nats,
             delta_e_epistatic: Some(scored.delta_e_epistatic),
             delta_e_epi_struct3d: scored.delta_e_epi_struct3d,
             delta_e_epi_evo: scored.delta_e_epi_evo,
@@ -4409,12 +4443,12 @@ fn select_batch_substitution_primary_edit(
     Option<(DisulfideBreakSite, f32)>,
 ) {
     let style = if landscape.fitness_source == FitnessSource::Pvvep3dOnly {
-        PrimaryEditSubStyle::Struct3dOnlyBits
+        PrimaryEditSubStyle::Struct3dOnlyNats
     } else {
-        PrimaryEditSubStyle::Bits
+        PrimaryEditSubStyle::Nats
     };
     let display_for = |score: &LandscapeSubScore| -> f32 {
-        if style == PrimaryEditSubStyle::Struct3dOnlyBits {
+        if style == PrimaryEditSubStyle::Struct3dOnlyNats {
             score.struct3d_delta_e.unwrap_or(score.delta_e_total)
         } else {
             score.delta_e_total
@@ -4466,8 +4500,8 @@ fn select_batch_substitution_primary_edit(
         if combined.struct3d_delta_e.is_none()
             && landscape.has_3d()
             && let (Some(evo_indep), Some(evo_tot)) = (
-                site.evo_indep_bits.filter(|v| v.is_finite()),
-                site.evo_total_bits.filter(|v| v.is_finite()),
+                site.evo_indep_nats.filter(|v| v.is_finite()),
+                site.evo_total_nats.filter(|v| v.is_finite()),
             )
         {
             site.struct3d_delta_e = None;
@@ -4959,7 +4993,7 @@ fn finalize_scored_batch_indel_entry(inp: ScoredIndelFinalizeInput<'_>) -> Const
     }
     let effect_class = MutationalEffectClass::classify(MutationalEffectClassInput {
         composite_score: scored.total_bits,
-        msa_total_delta_e: landscape.has_evo().then_some(scored.total_bits),
+        msa_total_delta_e: None,
         struct3d_delta_e: None,
         fitness_source: landscape.fitness_source,
         guards,
@@ -5157,7 +5191,7 @@ fn push_pvvep_dms_site_singles(
             mut_aa: alt_res.to_char(),
             mutation_code: format!("{}{pos1_raw}{}", wt_res.to_char(), alt_res.to_char()),
             composite_score: scored.delta_e_total,
-            evo_delta_e: scored.evo_total_bits,
+            evo_delta_e: scored.evo_total_nats,
             delta_e_epistatic: Some(scored.delta_e_epistatic),
             struct3d_delta_e: scored.struct3d_delta_e,
             ultraconserved: false,
@@ -5292,7 +5326,7 @@ pub(crate) fn scan_pvvep_windowed_dms(
         locked_positions,
         unaligned_positions,
         fitness_source: Some(landscape.fitness_source),
-        score_unit: Some(BatchLeaderboardMeta::SCORE_UNIT_CALIBRATED_BITS.to_owned()),
+        score_unit: Some(BatchLeaderboardMeta::SCORE_UNIT_CALIBRATED_NATS.to_owned()),
         top_single_mutants: spectrum.top_single_mutants,
         all_single_mutants: spectrum.all_single_mutants,
         oxidizing_redox_cys_note,

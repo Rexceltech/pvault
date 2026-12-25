@@ -413,7 +413,7 @@ fn wave12_batch_fitness_only_ledger_reflects_deleterious_variants_and_cluster_mi
     neutral_rep.batch_leaderboard = Some(vec![stub_batch_entry(
         "F64L:S65T",
         1.18,
-        MutationalEffectClass::Beneficial,
+        MutationalEffectClass::FavoredConsensus3d,
     )]);
     finalize_epistemic_ledger(
         &mut neutral_rep,
