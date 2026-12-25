@@ -168,9 +168,48 @@ pub(super) struct RibbonStyleContext<'a> {
     pub(super) valid_target: Option<&'a [u8]>,
     pub(super) states_3di: Option<&'a [State3Di]>,
     pub(super) spatial_report: Option<&'a WorkbenchSpatialProfileReport>,
+    pub(super) col_entropy_mean_std: Option<(f64, f64)>,
     pub(super) plddt_per_res: Option<&'a [f32]>,
     pub(super) b_factor_per_res: Option<&'a [f32]>,
     pub(super) lddt_per_res: Option<&'a [f32]>,
+}
+
+/// Computes `f64` `(mean_h, std_h)` over finite clamped mapped `col_stats` for the 1D fallback
+/// path of `Mode 14` (`INV-HOTSPOT-GETIS-ORD-GSTAR-1`), returning `None` on degenerate/monomorphic
+/// clades (`mapped_count < 3` or `std_h <= 1e-6`).
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "mapped_count <= 65535 < 2^53 is exact in IEEE-754 f64 mantissa"
+)]
+fn compute_col_entropy_mean_std(
+    col_stats: Option<&[WireColumnStat]>,
+    mapped_col_mask: Option<&[bool]>,
+) -> Option<(f64, f64)> {
+    let stats = col_stats?;
+    let mut count = 0usize;
+    let mut sum_h = 0.0f64;
+    for (i, s) in stats.iter().enumerate() {
+        let mask_ok = mapped_col_mask.is_none_or(|m| m.get(i).copied().unwrap_or(false));
+        if mask_ok && s.shannon_entropy_bits.is_finite() {
+            sum_h += f64::from(s.shannon_entropy_bits.clamp(0.0, 4.321_928));
+            count += 1;
+        }
+    }
+    if count < 3 {
+        return None;
+    }
+    let n_f64 = count as f64;
+    let mean_h = sum_h / n_f64;
+    let mut var_sum = 0.0f64;
+    for (i, s) in stats.iter().enumerate() {
+        let mask_ok = mapped_col_mask.is_none_or(|m| m.get(i).copied().unwrap_or(false));
+        if mask_ok && s.shannon_entropy_bits.is_finite() {
+            let diff = f64::from(s.shannon_entropy_bits.clamp(0.0, 4.321_928)) - mean_h;
+            var_sum += diff * diff;
+        }
+    }
+    let std_h = (var_sum / n_f64).sqrt();
+    (std_h.is_finite() && std_h > 1e-6).then_some((mean_h, std_h))
 }
 
 impl<'a> RibbonStyleContext<'a> {
@@ -187,6 +226,12 @@ impl<'a> RibbonStyleContext<'a> {
         let spatial_report = spec
             .spatial_profile_override
             .or(precomputed.owned_spatial.as_ref());
+        let col_entropy_mean_std =
+            if spatial_report.is_none() && spec.color_mode == RibbonColorMode::HotspotQuadrantHse {
+                compute_col_entropy_mean_std(spec.col_stats, spec.mapped_col_mask)
+            } else {
+                None
+            };
         Self {
             seq_len,
             mode: spec.color_mode,
@@ -204,6 +249,7 @@ impl<'a> RibbonStyleContext<'a> {
                 .filter(|t| !t.is_empty() && t.len() <= spec.seq.len()),
             states_3di,
             spatial_report,
+            col_entropy_mean_std,
             plddt_per_res: spec.plddt_per_res,
             b_factor_per_res: spec.b_factor_per_res,
             lddt_per_res: spec.lddt_per_res,
@@ -629,9 +675,19 @@ fn resolve_hotspot_mode_rgba(
     }
     if mapped && let Some(stat) = ctx.col_stats.and_then(|s| s.get(r)) {
         let hse_proxy = if kd >= 0.8 { 14 } else { 6 };
-        hotspot_quadrant_rgba(HotspotQuadrant::classify(
-            stat.shannon_entropy_bits,
-            hse_proxy,
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "Standardized z-score narrows safely to finite f32"
+        )]
+        let g_star_1d = ctx
+            .col_entropy_mean_std
+            .filter(|_| stat.shannon_entropy_bits.is_finite())
+            .map_or(0.0_f32, |(mean_h, std_h)| {
+                let h = f64::from(stat.shannon_entropy_bits.clamp(0.0, 4.321_928));
+                ((mean_h - h) / std_h) as f32
+            });
+        hotspot_quadrant_rgba(HotspotQuadrant::classify_getis_ord_g_star(
+            g_star_1d, hse_proxy,
         ))
     } else {
         UNANNOTATED_QUALITY_RGBA
@@ -708,6 +764,11 @@ pub fn resolve_residue_color_with_target(
     }
     let active_res = resolve_active_residue(&[], None, col_stats, r);
     let single_res = [active_res];
+    let col_entropy_mean_std = if mode == RibbonColorMode::HotspotQuadrantHse {
+        compute_col_entropy_mean_std(col_stats, None)
+    } else {
+        None
+    };
     let ctx = RibbonStyleContext {
         seq_len: seq_len.max(1),
         mode,
@@ -723,6 +784,7 @@ pub fn resolve_residue_color_with_target(
         valid_target: None,
         states_3di: None,
         spatial_report: None,
+        col_entropy_mean_std,
         plddt_per_res: None,
         b_factor_per_res: None,
         lddt_per_res: None,
@@ -1278,6 +1340,11 @@ mod tests {
                         let active_res = super::resolve_active_residue(&[], None, Some(&stats), r);
                         let single_res = [active_res];
                         let ss_slice = vec![ss; r + 1];
+                        let col_entropy_mean_std = if mode == RibbonColorMode::HotspotQuadrantHse {
+                            super::compute_col_entropy_mean_std(Some(&stats), None)
+                        } else {
+                            None
+                        };
                         let slice_ctx = RibbonStyleContext {
                             seq_len: 2001,
                             mode,
@@ -1293,6 +1360,7 @@ mod tests {
                             valid_target: None,
                             states_3di: None,
                             spatial_report: None,
+                            col_entropy_mean_std,
                             plddt_per_res: None,
                             b_factor_per_res: None,
                             lddt_per_res: None,

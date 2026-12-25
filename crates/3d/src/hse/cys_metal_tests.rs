@@ -2389,3 +2389,314 @@ fn ha15_transferrin_tyr_fe_linear_2cys_cu_and_fes_isolation_in_cmm() {
         MetalCoordinationVerdict::OrganicCoAssisted { donor_count: 2 }
     );
 }
+
+fn translate_backbone(bb: BackboneResidueAtoms, delta: [f32; 3]) -> BackboneResidueAtoms {
+    let shift = |p: [f32; 3]| [p[0] + delta[0], p[1] + delta[1], p[2] + delta[2]];
+    BackboneResidueAtoms {
+        n: shift(bb.n),
+        ca: shift(bb.ca),
+        c: shift(bb.c),
+        o: shift(bb.o),
+        cb: shift(bb.cb),
+    }
+}
+
+/// Builds a heavy `His` whose reconstructed `ND1` lands at `target_donor` via `SE(3)` translation.
+fn build_his_with_target_nd1(
+    target_donor: [f32; 3],
+    orient_dir: [f32; 3],
+) -> (BackboneResidueAtoms, [f32; 4]) {
+    let (base_bb, _) = build_cys_with_target_sg([0.0, 0.0, 0.0], orient_dir, 2.10);
+    let chis = [-1.1_f32, -1.3_f32, 0.0, 0.0];
+    let h = reconstruct_his_nd1_ne2(&base_bb, chis[0], chis[1]).expect("His ND1/NE2");
+    let delta = [
+        target_donor[0] - h.nd1[0],
+        target_donor[1] - h.nd1[1],
+        target_donor[2] - h.nd1[2],
+    ];
+    (translate_backbone(base_bb, delta), chis)
+}
+
+/// Builds a heavy `Asp` whose reconstructed `OD1` lands at `target_donor` via `SE(3)` translation.
+fn build_asp_with_target_od1(
+    target_donor: [f32; 3],
+    orient_dir: [f32; 3],
+) -> (BackboneResidueAtoms, [f32; 4]) {
+    use crate::sidechain::reconstruct_residue_heavy_atoms;
+
+    let (base_bb, _) = build_cys_with_target_sg([0.0, 0.0, 0.0], orient_dir, 2.05);
+    let chis = [-1.1_f32, -0.3_f32, 0.0, 0.0];
+    let heavy = reconstruct_residue_heavy_atoms(Residue::D, 0, &base_bb, Some(&chis[..2]));
+    let od1 = heavy
+        .atom_slice()
+        .iter()
+        .find(|a| a.cif_name == "OD1")
+        .expect("Asp OD1")
+        .pos;
+    let delta = [
+        target_donor[0] - od1[0],
+        target_donor[1] - od1[1],
+        target_donor[2] - od1[2],
+    ];
+    (translate_backbone(base_bb, delta), chis)
+}
+
+#[test]
+fn holo_metal_2xwc_dual_zn_split_preserves_all_7_donors_and_c297() {
+    use crate::hse::holo_metal::{HoloCofactorMetalMaskInput, build_holo_cofactor_metal_masks};
+    use pvault_core::types::CofactorCode;
+
+    // Modeled directly on human p73 DBD (`2XWC_A`):
+    // - ZN A1319 (center [0, 0, 0]): C194 (idx 14), H197 (idx 17), C258 (idx 38), C262 (idx 42)
+    // - ZN A1320 (center [9.6, 0, 0]): C295 (idx 55), C297 (idx 57), D301 (idx 61)
+    // The two sites sit close enough that 10.5 Å C_beta single-linkage merges all 7 donors into
+    // one component, yet their heavy-atom donor spheres are > 5.20 Å apart.
+    let n = 70usize;
+    let mut seq = vec![Residue::A; n];
+    let (c194, h197, c258, c262) = (14usize, 17, 38, 42);
+    let (c295, c297, d301) = (55usize, 57, 61);
+    for &c in &[c194, c258, c262, c295, c297] {
+        seq[c] = Residue::C;
+    }
+    seq[h197] = Residue::H;
+    seq[d301] = Residue::D;
+
+    let mut atoms = scaffold_atoms(n);
+    let mut chis = vec![[0.0f32; 4]; n];
+
+    let zn1 = [0.0f32, 0.0, 0.0];
+    let (b194, ch194) = build_cys_with_target_sg(zn1, [-1.0, 1.0, 1.0], 2.31);
+    let (b258, ch258) = build_cys_with_target_sg(zn1, [-1.0, -1.0, -1.0], 2.31);
+    let (b262, ch262) = build_cys_with_target_sg(zn1, [1.0, -1.0, 1.0], 2.31);
+    let h197_target = [1.18, 1.18, -1.18]; // ||h197_target - zn1|| = 2.04 Å
+    let (b197, ch197) = build_his_with_target_nd1(h197_target, [1.0, 1.0, -1.0]);
+    atoms[c194] = b194;
+    chis[c194][0] = ch194;
+    atoms[h197] = b197;
+    chis[h197] = ch197;
+    atoms[c258] = b258;
+    chis[c258][0] = ch258;
+    atoms[c262] = b262;
+    chis[c262][0] = ch262;
+
+    let zn2 = [9.8f32, 0.0, 0.0];
+    let (b295, ch295) = build_cys_with_target_sg(zn2, [-0.45, 0.85, 0.25], 2.31);
+    let (b297, ch297) = build_cys_with_target_sg(zn2, [-0.45, -0.85, -0.25], 2.31);
+    let d301_target = [zn2[0] + 1.95, 0.0, 0.40];
+    let (b301, ch301) = build_asp_with_target_od1(d301_target, [1.0, 0.0, 0.2]);
+    atoms[c295] = b295;
+    chis[c295][0] = ch295;
+    atoms[c297] = b297;
+    chis[c297][0] = ch297;
+    atoms[d301] = b301;
+    chis[d301] = ch301;
+
+    // Confirm the two sites truly merge under 10.50 Å C_beta single-linkage before donor splitting!
+    let d_cb_bridge = dist_sq(atoms[c262].cb, atoms[c297].cb).sqrt();
+    assert!(
+        d_cb_bridge <= 10.50,
+        "2XWC_A fixture must bridge across 10.50 Å C_beta linkage (got {d_cb_bridge:.2} Å)"
+    );
+
+    let frame = build_frame_with_chis(&seq, &atoms, &chis);
+    let zn = CofactorCode::from_ascii_trimmed("ZN").expect("ZN");
+    let masks = build_holo_cofactor_metal_masks(&HoloCofactorMetalMaskInput {
+        atoms: &atoms,
+        template_residues: &seq,
+        construct_atom_residues: None,
+        unmapped_atom_exclude_mask: None,
+        polymer_gap_runs: &[],
+        bound_cofactors: &[zn],
+        raw_cofactor_contacts_0based: &[
+            u16::try_from(c194).unwrap(),
+            u16::try_from(h197).unwrap(),
+            u16::try_from(c258).unwrap(),
+            u16::try_from(c262).unwrap(),
+            u16::try_from(c295).unwrap(),
+            u16::try_from(c297).unwrap(),
+            u16::try_from(d301).unwrap(),
+        ],
+        chi_frame: Some(&frame),
+    });
+    assert_eq!(
+        masks.verified_atom_indices,
+        vec![c194, h197, c258, c262, c295, c297, d301]
+    );
+
+    let (spots, sum) = compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
+        residues: Some(&seq),
+        motif_metal_ligand_mask: masks.metal_mask_slice(),
+        motif_binuclear_ligand_mask: masks.binuclear_mask_slice(),
+        chi_frame: Some(&frame),
+        native_residues: Some(&seq),
+        apo_metal_trilateration_mode: ApoMetalTrilaterationMode::DisabledExperimentalHolo,
+        ..HseSapInput::new(&atoms)
+    });
+    assert_eq!(sum.metal_coordinated_cysteines_count, 5);
+    assert_eq!(sum.metal_coordinated_residues.len(), 7);
+    assert_eq!(sum.exposed_free_cysteines_total_count, 0);
+    assert_eq!(
+        spots[c297].cys_redox_state,
+        Some(CysRedoxState::MetalCoordinated)
+    );
+    assert_eq!(
+        spots[c295].cys_redox_state,
+        Some(CysRedoxState::MetalCoordinated)
+    );
+}
+
+#[test]
+fn holo_metal_orphan_non_cys_elimination_pendant_preemption() {
+    use crate::hse::holo_metal::{HoloCofactorMetalMaskInput, build_holo_cofactor_metal_masks};
+    use pvault_core::types::CofactorCode;
+
+    let zn = CofactorCode::from_ascii_trimmed("ZN").expect("ZN");
+
+    // 1. k = 4 single-edge-bridged heavy orphan Asp inducing loo_cent inversion on bridging Cys_1:
+    //    pendant degree_tier = 1 must preempt Cys_1 (degree_tier = 2) so all 3 true Zn Cys survive
+    //    and the orphan Asp is strictly excluded.
+    let mut seq1 = vec![Residue::A; 30];
+    seq1[4] = Residue::C;
+    seq1[7] = Residue::C;
+    seq1[15] = Residue::C;
+    seq1[22] = Residue::D;
+    let mut atoms1 = scaffold_atoms(30);
+    let mut chis1 = vec![[0.0f32; 4]; 30];
+    let (b1, ch1) = build_cys_with_target_sg([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], 2.31);
+    // Place Cys_2 and Cys_3 in the -Y hemisphere so Cys_1's CB (+Y, +Z) points strictly away
+    // from them, letting a single-edge-bridged orphan Asp on Cys_1's CB side invert loo_cent(Cys_1).
+    let (b2, ch2) = build_cys_with_target_sg([0.0, 0.0, 0.0], [0.8165, -0.4714, -0.3333], 2.31);
+    let (b3, ch3) = build_cys_with_target_sg([0.0, 0.0, 0.0], [-0.8165, -0.4714, -0.3333], 2.31);
+    let sg1 = reconstruct_cys_sg(&b1, ch1).expect("sg1");
+    let sg2 = reconstruct_cys_sg(&b2, ch2).expect("sg2");
+    let sg3 = reconstruct_cys_sg(&b3, ch3).expect("sg3");
+    let cb1_dir = normalize([b1.cb[0] - sg1[0], b1.cb[1] - sg1[1], b1.cb[2] - sg1[2]]);
+    let orphan_od1 = [
+        sg1[0] + 5.05 * cb1_dir[0],
+        sg1[1] + 5.05 * cb1_dir[1],
+        sg1[2] + 5.05 * cb1_dir[2],
+    ];
+    let (bd, chd) = build_asp_with_target_od1(orphan_od1, cb1_dir);
+    atoms1[4] = b1;
+    chis1[4][0] = ch1;
+    atoms1[7] = b2;
+    chis1[7][0] = ch2;
+    atoms1[15] = b3;
+    chis1[15][0] = ch3;
+    atoms1[22] = bd;
+    chis1[22] = chd;
+    let frame1 = build_frame_with_chis(&seq1, &atoms1, &chis1);
+    // Verify exact single-edge-bridged orphan geometry & loo_cent inversion stress condition
+    let asp_heavy = crate::sidechain::reconstruct_modeled_residue_heavy_atoms(
+        Residue::D,
+        0,
+        &atoms1[22],
+        &frame1,
+        30,
+        22,
+    );
+    let asp_ox: Vec<[f32; 3]> = asp_heavy
+        .atom_slice()
+        .iter()
+        .filter(|a| a.cif_name == "OD1" || a.cif_name == "OD2")
+        .map(|a| a.pos)
+        .collect();
+    assert_eq!(asp_ox.len(), 2);
+    let min_d = |target: [f32; 3]| {
+        asp_ox
+            .iter()
+            .map(|&p| dist_sq(p, target).sqrt())
+            .fold(f32::INFINITY, f32::min)
+    };
+    assert!(
+        min_d(sg1) <= 5.20,
+        "orphan Asp must single-edge bridge Cys_1"
+    );
+    assert!(
+        min_d(sg2) > 5.20 && min_d(sg3) > 5.20,
+        "orphan Asp must be pendant (nbr_count == 1)"
+    );
+    let masks1 = build_holo_cofactor_metal_masks(&HoloCofactorMetalMaskInput {
+        atoms: &atoms1,
+        template_residues: &seq1,
+        construct_atom_residues: None,
+        unmapped_atom_exclude_mask: None,
+        polymer_gap_runs: &[],
+        bound_cofactors: &[zn],
+        raw_cofactor_contacts_0based: &[4, 7, 15, 22],
+        chi_frame: Some(&frame1),
+    });
+    assert_eq!(masks1.verified_atom_indices, vec![4, 7, 15]);
+}
+
+#[test]
+fn holo_metal_mixed_modeled_orphan_and_fes_cb_fallback_retention() {
+    use crate::hse::holo_metal::{HoloCofactorMetalMaskInput, build_holo_cofactor_metal_masks};
+    use pvault_core::types::CofactorCode;
+
+    let zn = CofactorCode::from_ascii_trimmed("ZN").expect("ZN");
+    let sf4 = CofactorCode::from_ascii_trimmed("SF4").expect("SF4");
+
+    // 2. Mixed-modeled k = 4 Zn(Cys1Glu2) (!all_non_cys_heavy) + single-edge-bridged heavy orphan Asp:
+    //    pendant preemption drops orphan Asp while retaining all 3 true [C, E, E] ligands.
+    let mut seq2 = vec![Residue::A; 30];
+    seq2[3] = Residue::C;
+    seq2[6] = Residue::E;
+    seq2[10] = Residue::E;
+    seq2[20] = Residue::D;
+    let mut atoms2 = scaffold_atoms(30);
+    let mut chis2 = vec![[f32::NAN; 4]; 30];
+    let (c3_bb, c3_ch1) = build_cys_with_target_sg([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], 2.35);
+    atoms2[3] = c3_bb;
+    chis2[3][0] = c3_ch1;
+    atoms2[6].ca = [-5.0, 4.0, 0.0];
+    atoms2[6].cb = [-4.2, 3.2, 0.0];
+    atoms2[10].ca = [-5.0, -4.0, 0.0];
+    atoms2[10].cb = [-4.2, -3.2, 0.0];
+    let (bd2, chd2) = build_asp_with_target_od1([7.35, 0.0, 0.0], [1.0, 0.0, 0.0]);
+    atoms2[20] = bd2;
+    chis2[20] = chd2;
+    let frame2 = build_frame_with_chis(&seq2, &atoms2, &chis2);
+    let masks2 = build_holo_cofactor_metal_masks(&HoloCofactorMetalMaskInput {
+        atoms: &atoms2,
+        template_residues: &seq2,
+        construct_atom_residues: None,
+        unmapped_atom_exclude_mask: None,
+        polymer_gap_runs: &[],
+        bound_cofactors: &[zn],
+        raw_cofactor_contacts_0based: &[3, 6, 10, 20],
+        chi_frame: Some(&frame2),
+    });
+    assert_eq!(masks2.verified_atom_indices, vec![3, 6, 10]);
+
+    // 3. k = 4 [4Fe-4S] (Cys3His1) with unmodeled His sidechain (CB at R = 5.8 Å -> d(SG, CB) ~ 8.0 Å):
+    //    IronSulfurCluster 9.50 Å mixed heavy-CB tier preserves all 4 ligands.
+    let mut seq3 = vec![Residue::A; 30];
+    seq3[2] = Residue::C;
+    seq3[5] = Residue::C;
+    seq3[8] = Residue::C;
+    seq3[14] = Residue::H;
+    let mut atoms3 = scaffold_atoms(30);
+    let mut chis3 = vec![[f32::NAN; 4]; 30];
+    let fes_dirs = [[1.0f32, 1.0, 1.0], [1.0, -1.0, -1.0], [-1.0, 1.0, -1.0]];
+    for (&idx, &dir) in [2usize, 5, 8].iter().zip(&fes_dirs) {
+        let (bb, c1) = build_cys_with_target_sg([0.0, 0.0, 0.0], dir, 3.95);
+        atoms3[idx] = bb;
+        chis3[idx][0] = c1;
+    }
+    let his_dir = normalize([-1.0, -1.0, 1.0]);
+    atoms3[14].cb = [his_dir[0] * 5.8, his_dir[1] * 5.8, his_dir[2] * 5.8];
+    atoms3[14].ca = [his_dir[0] * 7.2, his_dir[1] * 7.2, his_dir[2] * 7.2];
+    let frame3 = build_frame_with_chis(&seq3, &atoms3, &chis3);
+    let masks3 = build_holo_cofactor_metal_masks(&HoloCofactorMetalMaskInput {
+        atoms: &atoms3,
+        template_residues: &seq3,
+        construct_atom_residues: None,
+        unmapped_atom_exclude_mask: None,
+        polymer_gap_runs: &[],
+        bound_cofactors: &[sf4],
+        raw_cofactor_contacts_0based: &[2, 5, 8, 14],
+        chi_frame: Some(&frame3),
+    });
+    assert_eq!(masks3.verified_atom_indices, vec![2, 5, 8, 14]);
+}

@@ -1,10 +1,12 @@
-//! All-Atom Donor-Shell Geometry Pruning for Crystallographic Holo Metal & Fe-S Sites
-//! (`pvault_3d::hse::holo_metal_sg`).
+//! All-Atom Donor-Shell Geometry Splitting & Pruning for Crystallographic Holo Metal & Fe-S Sites
+//! (`pvault_3d::hse::holo_metal_sg`, `INV-HOLO-METAL-DONOR-SPLIT-4`).
 //!
 //! Reconstructs dimensionally homogeneous donor heavy atoms (`Cys SG`, `His ND1/NE2`, `Asp OD1/OD2`,
-//! `Glu OE1/OE2`), splits multi-cluster Fe-S components via donor-atom distance (`7.20 Å`), and
-//! iteratively peels non-coordinating spectator cysteines pointing outward or exceeding the
-//! coordination shell radius (Harding 2004 *Acta Crystallogr. D* 60:849; Beinert 2000 *JBIC* 5:2).
+//! `Glu OE1/OE2`), splits multi-ion and peripheral-orphan components via Harding (2004) / Beinert
+//! (2000) donor–donor chord bounds (`5.20 Å` non-Fe-S heavy, `7.20 Å` Fe-S heavy, plus dimensionally
+//! homogeneous `CB`-fallback tiers), and iteratively peels non-coordinating spectator cysteines and
+//! orphaned non-Cys donors using permutation-invariant single-core (`k >= 4` pendant preemption)
+//! and closest-candidate polynuclear geometry.
 
 use super::cys_metal::effective_cys_metal_sep;
 use super::holo_metal::sidechains_mutually_converge;
@@ -18,12 +20,110 @@ use crate::state3di::resolve_residue_cb;
 use core::cmp::Reverse;
 use pvault_core::types::{PolymerGapRun, Residue};
 
-/// Reconstructed donor-atom single-linkage split radius (`7.20 Å`) for multi-cluster Fe-S components
-/// (`has_fe_s && k > 4`): keeps intra-cubane `[4Fe-4S]` $d(S_\gamma, S_\gamma) \approx 6.45\text{ \AA}$
+/// Reconstructed heavy-atom single-linkage split radius (`7.20 Å`) for iron-sulfur cluster
+/// components (`IronSulfurCluster`): keeps intra-cubane `[4Fe-4S]` $d(S_\gamma, S_\gamma) \approx 6.45\text{ \AA}$
 /// intact while separating adjacent cubanes in `2[4Fe-4S]` ferredoxins ($d \ge 8.0\text{ \AA}$) and
 /// non-coordinating peripheral loop contacts (Beinert 2000 *JBIC* 5:2).
 const HOLO_FES_DONOR_SPLIT_MAX_A: f32 = 7.20;
 const HOLO_FES_DONOR_SPLIT_MAX_SQ: f32 = HOLO_FES_DONOR_SPLIT_MAX_A * HOLO_FES_DONOR_SPLIT_MAX_A;
+
+/// Mixed heavy-donor to unmodeled-`CB` fallback split radius (`9.50 Å`) for `IronSulfurCluster`
+/// (`6.45 Å` cubane chord + `~3.05 Å` `CB`-to-donor offset, preserving `[4Fe-4S]` `Cys3{His,Asp,Glu}1`
+/// sites with unmodeled non-Cys sidechains).
+const HOLO_FES_MIXED_CB_SPLIT_MAX_A: f32 = 9.50;
+const HOLO_FES_MIXED_CB_SPLIT_MAX_SQ: f32 =
+    HOLO_FES_MIXED_CB_SPLIT_MAX_A * HOLO_FES_MIXED_CB_SPLIT_MAX_A;
+
+/// Unmodeled `CB`-to-`CB` fallback split radius (`10.50 Å`, matching `HOLO_METAL_COMPONENT_MAX_CB_SQ`)
+/// for `IronSulfurCluster`.
+const HOLO_FES_CB_SPLIT_MAX_A: f32 = 10.50;
+const HOLO_FES_CB_SPLIT_MAX_SQ: f32 = HOLO_FES_CB_SPLIT_MAX_A * HOLO_FES_CB_SPLIT_MAX_A;
+
+/// Reconstructed heavy-atom single-linkage split radius (`5.20 Å`) for non-Fe-S transition-metal
+/// components (`NonFeSTransitionMetal`): bounds Harding (2004) Table 2 tetrahedral/octahedral
+/// mononuclear donor–donor chords ($\text{Zn}^{2+}$ $S\text{–}S = 3.77\text{ \AA}$, $\text{Cd}^{2+}$
+/// $S\text{–}S = 4.13\text{ \AA}$, octahedral *trans* $4.40\text{ \AA}$) plus `NeRF` sidechain
+/// reconstruction tolerance ($\le 0.60\text{ \AA}$), keeping bridged `Zn2Cys6`/metallothionein
+/// cages intact while separating distinct adjacent ions (e.g. `2XWC_A` `ZN A1319` vs. `ZN A1320`).
+const HOLO_MONO_DONOR_SPLIT_MAX_A: f32 = 5.20;
+const HOLO_MONO_DONOR_SPLIT_MAX_SQ: f32 = HOLO_MONO_DONOR_SPLIT_MAX_A * HOLO_MONO_DONOR_SPLIT_MAX_A;
+
+/// Mixed heavy-donor to unmodeled-`CB` fallback split radius (`7.50 Å`) for `NonFeSTransitionMetal`
+/// (`3.70 Å` tetrahedral chord + `3.80 Å` max `Glu` `CB`-to-donor offset).
+const HOLO_MONO_MIXED_CB_SPLIT_MAX_A: f32 = 7.50;
+const HOLO_MONO_MIXED_CB_SPLIT_MAX_SQ: f32 =
+    HOLO_MONO_MIXED_CB_SPLIT_MAX_A * HOLO_MONO_MIXED_CB_SPLIT_MAX_A;
+
+/// Unmodeled `CB`-to-`CB` fallback split radius (`8.50 Å`, matching `HOLO_MONONUCLEAR_SUBCORE_MAX_CB_SQ`)
+/// for `NonFeSTransitionMetal`.
+const HOLO_MONO_CB_SPLIT_MAX_A: f32 = 8.50;
+const HOLO_MONO_CB_SPLIT_MAX_SQ: f32 = HOLO_MONO_CB_SPLIT_MAX_A * HOLO_MONO_CB_SPLIT_MAX_A;
+
+/// Closed 1-byte metal-cluster geometry regime governing donor-sphere split chords and centroid
+/// radius bounds inside `holo_metal_sg` (`INV-HOLO-METAL-DONOR-SPLIT-4`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum HoloMetalGeometryClass {
+    IronSulfurCluster = 1,
+    NonFeSTransitionMetal = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<HoloMetalGeometryClass>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<HoloMetalGeometryClass>>() == 1);
+
+impl HoloMetalGeometryClass {
+    #[inline]
+    const fn from_has_fe_s(has_fe_s: bool) -> Self {
+        if has_fe_s {
+            Self::IronSulfurCluster
+        } else {
+            Self::NonFeSTransitionMetal
+        }
+    }
+
+    #[inline]
+    const fn is_fe_s(self) -> bool {
+        matches!(self, Self::IronSulfurCluster)
+    }
+
+    #[inline]
+    const fn single_core_max_len(self) -> usize {
+        match self {
+            Self::IronSulfurCluster => 5,
+            Self::NonFeSTransitionMetal => 4,
+        }
+    }
+
+    #[inline]
+    const fn single_core_max_radius_a(self) -> f32 {
+        match self {
+            Self::IronSulfurCluster => HOLO_FES_MAX_SG_CENTROID_RADIUS_A,
+            Self::NonFeSTransitionMetal => HOLO_MONO_METAL_MAX_SG_CENTROID_RADIUS_A,
+        }
+    }
+
+    #[inline]
+    const fn donor_split_max_sq(self, a_heavy: bool, b_heavy: bool) -> f32 {
+        match (self, a_heavy, b_heavy) {
+            (Self::IronSulfurCluster, true, true) => HOLO_FES_DONOR_SPLIT_MAX_SQ,
+            (Self::IronSulfurCluster, false, false) => HOLO_FES_CB_SPLIT_MAX_SQ,
+            (Self::IronSulfurCluster, _, _) => HOLO_FES_MIXED_CB_SPLIT_MAX_SQ,
+            (Self::NonFeSTransitionMetal, true, true) => HOLO_MONO_DONOR_SPLIT_MAX_SQ,
+            (Self::NonFeSTransitionMetal, false, false) => HOLO_MONO_CB_SPLIT_MAX_SQ,
+            (Self::NonFeSTransitionMetal, _, _) => HOLO_MONO_MIXED_CB_SPLIT_MAX_SQ,
+        }
+    }
+
+    #[inline]
+    const fn polynuclear_cys_chord_max_sq(self, nbr_heavy: bool) -> f32 {
+        match (self, nbr_heavy) {
+            (Self::IronSulfurCluster, true) => HOLO_FES_DONOR_SPLIT_MAX_SQ,
+            (Self::IronSulfurCluster, false) => HOLO_FES_MIXED_CB_SPLIT_MAX_SQ,
+            (Self::NonFeSTransitionMetal, true) => HOLO_POLYNUCLEAR_CHORD_MAX_SQ,
+            (Self::NonFeSTransitionMetal, false) => HOLO_MONO_MIXED_CB_SPLIT_MAX_SQ,
+        }
+    }
+}
 
 /// Maximum $S_\gamma$-to-full-component-centroid radius (`4.80 Å`) for single-core (`k <= 5`)
 /// Fe-S clusters (`[2Fe-2S]` $R \approx 3.3\text{ \AA}$, `[4Fe-4S]` $R \approx 3.95\text{ \AA}$,
@@ -167,7 +267,34 @@ fn min_donor_pair_dist_sq(a: &HoloDonorAtoms, b: &HoloDonorAtoms) -> f32 {
     best
 }
 
-fn split_fes_members_by_donor_distance(members: &[HoloDonorAtoms]) -> Vec<Vec<HoloDonorAtoms>> {
+#[inline]
+fn closest_candidate_to_point(donor: &HoloDonorAtoms, target: [f32; 3]) -> ([f32; 3], f32) {
+    let slice = donor.candidate_slice();
+    let mut best_pt = slice[0];
+    let mut best_sq = f32::INFINITY;
+    for &p in slice {
+        let d = dist_sq(target, p);
+        if d.is_finite() && d < best_sq {
+            best_sq = d;
+            best_pt = p;
+        }
+    }
+    (best_pt, best_sq)
+}
+
+#[inline]
+fn donor_split_edge_ok(
+    a: &HoloDonorAtoms,
+    b: &HoloDonorAtoms,
+    geom_class: HoloMetalGeometryClass,
+) -> bool {
+    min_donor_pair_dist_sq(a, b) <= geom_class.donor_split_max_sq(a.is_heavy, b.is_heavy)
+}
+
+fn split_members_by_donor_distance(
+    members: &[HoloDonorAtoms],
+    geom_class: HoloMetalGeometryClass,
+) -> Vec<Vec<HoloDonorAtoms>> {
     let m = members.len();
     let mut visited = vec![false; m];
     let mut out = Vec::new();
@@ -186,10 +313,7 @@ fn split_fes_members_by_donor_distance(members: &[HoloDonorAtoms]) -> Vec<Vec<Ho
             head += 1;
             comp.push(members[u]);
             for v in 0..m {
-                if !visited[v]
-                    && min_donor_pair_dist_sq(&members[u], &members[v])
-                        <= HOLO_FES_DONOR_SPLIT_MAX_SQ
-                {
+                if !visited[v] && donor_split_edge_ok(&members[u], &members[v], geom_class) {
                     visited[v] = true;
                     queue.push(v);
                 }
@@ -258,7 +382,9 @@ fn quantize_dist_milli_a(dist_a: f32) -> u32 {
 
 #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct SingleCoreOutlierKey {
+    degree_tier: usize,
     inward_ok: bool,
+    radius_ok: bool,
     neg_radius_milli_a: Reverse<u32>,
     atom_idx: usize,
 }
@@ -274,10 +400,10 @@ struct PolynuclearOutlierKey {
     clippy::cast_precision_loss,
     reason = "single-core component size k <= 5 is exact in IEEE-754 f32 mantissa"
 )]
-fn find_worst_single_core_cys_outlier(
+fn find_worst_single_core_donor_outlier(
     members: &[HoloDonorAtoms],
     pts: &[[f32; 3]],
-    has_fe_s: bool,
+    geom_class: HoloMetalGeometryClass,
 ) -> Option<usize> {
     let k = members.len();
     let inv_k = 1.0 / (k as f32);
@@ -293,30 +419,39 @@ fn find_worst_single_core_cys_outlier(
         .iter()
         .filter(|m| m.res != Residue::C)
         .all(|m| m.is_heavy);
-    let max_radius = if has_fe_s {
-        HOLO_FES_MAX_SG_CENTROID_RADIUS_A
-    } else {
-        HOLO_MONO_METAL_MAX_SG_CENTROID_RADIUS_A
-    };
-    let radius_check_active = has_fe_s || all_non_cys_heavy;
+    let max_radius = geom_class.single_core_max_radius_a();
+    let radius_check_active = geom_class.is_fe_s() || all_non_cys_heavy;
 
     let mut worst: Option<(SingleCoreOutlierKey, usize)> = None;
     for (idx, m) in members.iter().enumerate() {
-        if m.res != Residue::C || !m.is_heavy {
-            continue;
-        }
-        let sg = pts[idx];
-        let loo_cent = [
-            (sum[0] - sg[0]) * inv_other,
-            (sum[1] - sg[1]) * inv_other,
-            (sum[2] - sg[2]) * inv_other,
-        ];
-        let inward_ok = dot(sub(sg, m.cb), sub(loo_cent, m.cb)) > HOLO_METAL_SG_INWARD_COS_MIN;
-        let radius_a = dist_sq(sg, full_cent).sqrt();
-        let radius_ok = !radius_check_active || (radius_a.is_finite() && radius_a <= max_radius);
-        if !inward_ok || !radius_ok {
+        let nbr_count = members
+            .iter()
+            .enumerate()
+            .filter(|&(o, other)| o != idx && donor_split_edge_ok(m, other, geom_class))
+            .count();
+        let is_pendant_orphan = nbr_count == 0 || (k >= 4 && nbr_count < 2);
+        let pt = pts[idx];
+        let radius_a = dist_sq(pt, full_cent).sqrt();
+        let inward_ok = if m.res == Residue::C && m.is_heavy {
+            let loo_cent = [
+                (sum[0] - pt[0]) * inv_other,
+                (sum[1] - pt[1]) * inv_other,
+                (sum[2] - pt[2]) * inv_other,
+            ];
+            dot(sub(pt, m.cb), sub(loo_cent, m.cb)) > HOLO_METAL_SG_INWARD_COS_MIN
+        } else {
+            true
+        };
+        let radius_ok = if m.is_heavy && radius_check_active {
+            radius_a.is_finite() && radius_a <= max_radius
+        } else {
+            true
+        };
+        if is_pendant_orphan || !inward_ok || !radius_ok {
             let key = SingleCoreOutlierKey {
+                degree_tier: nbr_count.min(2),
                 inward_ok,
+                radius_ok,
                 neg_radius_milli_a: Reverse(quantize_dist_milli_a(radius_a)),
                 atom_idx: m.atom_idx,
             };
@@ -332,31 +467,24 @@ fn find_worst_single_core_cys_outlier(
     clippy::cast_precision_loss,
     reason = "local neighbor count nbr_count <= 65_535 (< 2^24) is exact in IEEE-754 f32 mantissa"
 )]
-fn find_worst_polynuclear_cys_outlier(
+fn eval_polynuclear_member_outlier(
     members: &[HoloDonorAtoms],
-    pts: &[[f32; 3]],
-    has_fe_s: bool,
-) -> Option<usize> {
-    let chord_sq = if has_fe_s {
-        HOLO_FES_DONOR_SPLIT_MAX_SQ
-    } else {
-        HOLO_POLYNUCLEAR_CHORD_MAX_SQ
-    };
-    let mut worst: Option<(PolynuclearOutlierKey, usize)> = None;
-    for (idx, m) in members.iter().enumerate() {
-        if m.res != Residue::C || !m.is_heavy {
-            continue;
-        }
-        let sg = pts[idx];
-        let mut nbr_count = 0usize;
-        let mut nbr_sum = [0.0f32; 3];
-        let mut d1_sq = f32::INFINITY;
-        let mut d2_sq = f32::INFINITY;
-        for (o, &pt_o) in pts.iter().enumerate() {
+    idx: usize,
+    geom_class: HoloMetalGeometryClass,
+) -> Option<PolynuclearOutlierKey> {
+    let m = &members[idx];
+    let mut nbr_count = 0usize;
+    let mut nbr_sum = [0.0f32; 3];
+    let mut d1_sq = f32::INFINITY;
+    let mut d2_sq = f32::INFINITY;
+
+    if m.res == Residue::C && m.is_heavy {
+        let sg = m.candidates[0];
+        for (o, other) in members.iter().enumerate() {
             if o == idx {
                 continue;
             }
-            let d_sq = dist_sq(sg, pt_o);
+            let (best_pt_o, d_sq) = closest_candidate_to_point(other, sg);
             if d_sq.is_finite() {
                 if d_sq < d1_sq {
                     d2_sq = d1_sq;
@@ -364,11 +492,11 @@ fn find_worst_polynuclear_cys_outlier(
                 } else if d_sq < d2_sq {
                     d2_sq = d_sq;
                 }
-                if d_sq <= chord_sq {
+                if d_sq <= geom_class.polynuclear_cys_chord_max_sq(other.is_heavy) {
                     nbr_count += 1;
-                    nbr_sum[0] += pt_o[0];
-                    nbr_sum[1] += pt_o[1];
-                    nbr_sum[2] += pt_o[2];
+                    nbr_sum[0] += best_pt_o[0];
+                    nbr_sum[1] += best_pt_o[1];
+                    nbr_sum[2] += best_pt_o[2];
                 }
             }
         }
@@ -380,56 +508,103 @@ fn find_worst_polynuclear_cys_outlier(
             false
         };
         if !local_inward_ok {
-            let key = PolynuclearOutlierKey {
+            return Some(PolynuclearOutlierKey {
                 nbr_count,
                 neg_second_dist_milli_a: Reverse(quantize_dist_milli_a(d2_sq.sqrt())),
                 atom_idx: m.atom_idx,
-            };
-            if worst.is_none_or(|(prev_key, _)| key < prev_key) {
-                worst = Some((key, idx));
+            });
+        }
+        return None;
+    }
+
+    for (o, other) in members.iter().enumerate() {
+        if o == idx {
+            continue;
+        }
+        let d_sq = min_donor_pair_dist_sq(m, other);
+        if d_sq.is_finite() {
+            if d_sq < d1_sq {
+                d2_sq = d1_sq;
+                d1_sq = d_sq;
+            } else if d_sq < d2_sq {
+                d2_sq = d_sq;
             }
+            if d_sq <= geom_class.donor_split_max_sq(m.is_heavy, other.is_heavy) {
+                nbr_count += 1;
+            }
+        }
+    }
+    (nbr_count < 2).then(|| PolynuclearOutlierKey {
+        nbr_count,
+        neg_second_dist_milli_a: Reverse(quantize_dist_milli_a(d2_sq.sqrt())),
+        atom_idx: m.atom_idx,
+    })
+}
+
+fn find_worst_polynuclear_donor_outlier(
+    members: &[HoloDonorAtoms],
+    geom_class: HoloMetalGeometryClass,
+) -> Option<usize> {
+    let mut worst: Option<(PolynuclearOutlierKey, usize)> = None;
+    for idx in 0..members.len() {
+        if let Some(key) = eval_polynuclear_member_outlier(members, idx, geom_class)
+            && worst.is_none_or(|(prev_key, _)| key < prev_key)
+        {
+            worst = Some((key, idx));
         }
     }
     worst.map(|(_, pos)| pos)
 }
 
-fn peel_holo_metal_subcomponent(
+fn peel_holo_metal_worklist(
     atoms: &[BackboneResidueAtoms],
     canon_gaps: &[PolymerGapRun],
-    mut sub: Vec<HoloDonorAtoms>,
-    has_fe_s: bool,
-) -> Option<Vec<usize>> {
-    while sub.len() >= 3 {
-        let pts = resolve_donor_shell_points(&sub);
-        let is_single_core = (has_fe_s && sub.len() <= 5) || (!has_fe_s && sub.len() <= 4);
-        let worst = if is_single_core {
-            find_worst_single_core_cys_outlier(&sub, &pts, has_fe_s)
+    initial_members: &[HoloDonorAtoms],
+    geom_class: HoloMetalGeometryClass,
+) -> Vec<Vec<usize>> {
+    let mut worklist = split_members_by_donor_distance(initial_members, geom_class);
+    let mut kept: Vec<Vec<usize>> = Vec::new();
+    while let Some(mut sub) = worklist.pop() {
+        if sub.len() < 2 {
+            continue;
+        }
+        if sub.len() == 2 {
+            let lo = sub[0].atom_idx.min(sub[1].atom_idx);
+            let hi = sub[0].atom_idx.max(sub[1].atom_idx);
+            if (1..=6).contains(&effective_cys_metal_sep(atoms, canon_gaps, lo, hi))
+                && sidechains_mutually_converge(atoms, lo, hi)
+            {
+                kept.push(vec![lo, hi]);
+            }
+            continue;
+        }
+        let worst = if sub.len() <= geom_class.single_core_max_len() {
+            let pts = resolve_donor_shell_points(&sub);
+            find_worst_single_core_donor_outlier(&sub, &pts, geom_class)
         } else {
-            find_worst_polynuclear_cys_outlier(&sub, &pts, has_fe_s)
+            find_worst_polynuclear_donor_outlier(&sub, geom_class)
         };
         if let Some(pos) = worst {
             sub.remove(pos);
+            if sub.len() >= 3 {
+                worklist.extend(split_members_by_donor_distance(&sub, geom_class));
+            } else {
+                worklist.push(sub);
+            }
         } else {
-            break;
+            kept.push(sub.into_iter().map(|m| m.atom_idx).collect());
         }
     }
-    if sub.len() >= 3 {
-        Some(sub.into_iter().map(|m| m.atom_idx).collect())
-    } else if sub.len() == 2 {
-        let lo = sub[0].atom_idx.min(sub[1].atom_idx);
-        let hi = sub[0].atom_idx.max(sub[1].atom_idx);
-        ((1..=6).contains(&effective_cys_metal_sep(atoms, canon_gaps, lo, hi))
-            && sidechains_mutually_converge(atoms, lo, hi))
-        .then_some(vec![lo, hi])
-    } else {
-        None
-    }
+    kept.sort_unstable_by_key(|g| g.first().copied().unwrap_or(usize::MAX));
+    kept
 }
 
-/// Validates and iteratively peels non-coordinating spectator cysteines from a holo transition-metal
-/// or Fe-S contact component using reconstructed donor heavy atoms (`Cys SG`, `His ND1/NE2`,
-/// `Asp OD1/OD2`, `Glu OE1/OE2`), donor-atom multi-cluster Fe-S splitting (`7.20 Å`), inward
-/// leave-one-out orientation, and shell/chord radius bounds (Harding 2004; Beinert 2000).
+/// Validates, splits, and iteratively peels non-coordinating spectator cysteines and orphaned
+/// non-Cys donors from a holo transition-metal or Fe-S contact component using reconstructed donor
+/// heavy atoms (`Cys SG`, `His ND1/NE2`, `Asp OD1/OD2`, `Glu OE1/OE2`), Harding (2004) / Beinert
+/// (2000) donor–donor sub-sphere splitting (`5.20 Å` non-Fe-S / `7.20 Å` Fe-S with `CB`-fallback
+/// tiers), inward leave-one-out orientation, pendant-degree preemption, and shell/chord radius
+/// bounds (`INV-HOLO-METAL-DONOR-SPLIT-4`).
 ///
 /// Shared between [`super::holo_metal::build_holo_cofactor_metal_masks`] and
 /// `pvault-audit::chain_eval::holo_propagate` Stage-2 per-site Fe-S validation.
@@ -449,7 +624,7 @@ pub fn prune_holo_metal_component_by_sg_geometry(
     else {
         return vec![comp];
     };
-    let members: Vec<HoloDonorAtoms> = comp
+    let mut members: Vec<HoloDonorAtoms> = comp
         .iter()
         .copied()
         .filter(|&idx| idx < atoms.len() && idx < template_residues.len())
@@ -458,13 +633,11 @@ pub fn prune_holo_metal_component_by_sg_geometry(
     if members.len() < 3 {
         return vec![comp];
     }
-    let sub_groups = if has_fe_s && members.len() > 4 {
-        split_fes_members_by_donor_distance(&members)
-    } else {
-        vec![members]
-    };
-    sub_groups
-        .into_iter()
-        .filter_map(|sub| peel_holo_metal_subcomponent(atoms, canon_gaps, sub, has_fe_s))
-        .collect()
+    members.sort_unstable_by_key(|d| d.atom_idx);
+    peel_holo_metal_worklist(
+        atoms,
+        canon_gaps,
+        &members,
+        HoloMetalGeometryClass::from_has_fe_s(has_fe_s),
+    )
 }

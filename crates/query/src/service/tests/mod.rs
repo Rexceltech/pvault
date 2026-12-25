@@ -661,9 +661,26 @@ fn build_lane_a_vault_pair(
 )> {
     use pvault_core::types::{TopologyMode, VaultEntityKind};
 
+    let mut var_seq_a: Vec<u8> = LANE_A_DOMAIN_SEQ.as_bytes().to_vec();
+    let mut var_seq_b: Vec<u8> = LANE_A_DOMAIN_SEQ.as_bytes().to_vec();
+    let mut var_seq_c: Vec<u8> = LANE_A_DOMAIN_SEQ.as_bytes().to_vec();
+    let alt_aa_a = b"ACDEFGHIKLMNPQRSTVWY";
+    let alt_aa_b = b"VWYACDEFGHIKLMNPQRST";
+    let alt_aa_c = b"LMNPQRSTVWYACDEFGHIK";
+    for idx in 12..var_seq_a.len() {
+        var_seq_a[idx] = alt_aa_a[idx % alt_aa_a.len()];
+        var_seq_b[idx] = alt_aa_b[idx % alt_aa_b.len()];
+        var_seq_c[idx] = alt_aa_c[idx % alt_aa_c.len()];
+    }
+    let var_str_a = std::str::from_utf8(&var_seq_a)?;
+    let var_str_b = std::str::from_utf8(&var_seq_b)?;
+    let var_str_c = std::str::from_utf8(&var_seq_c)?;
+
     let sto_pf = format!(
         "# STOCKHOLM 1.0\n#=GF ID PF18307_TEST\n#=GF AC PF18307.1\n\
-         tr|S2JR12|S2JR12_MUCC1/397-464 {LANE_A_DOMAIN_SEQ}\n\
+         tr|S2JR12|S2JR12_MUCC1/397-464 {var_str_a}\n\
+         tr|A0A001|VAR1_TEST/1-68       {var_str_b}\n\
+         tr|A0A002|VAR2_TEST/1-68       {var_str_c}\n\
          sp|P87303|TFB2_SCHPO/375-442   {LANE_A_DOMAIN_SEQ}\n//\n\
          # STOCKHOLM 1.0\n#=GF ID PF13738_TEST\n#=GF AC PF13738.1\n\
          sp|Q8IWF2|FXRD2_HUMAN/34-101   {LANE_A_DOMAIN_SEQ}\n//\n\

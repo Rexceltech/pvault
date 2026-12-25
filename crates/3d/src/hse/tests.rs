@@ -9,7 +9,7 @@ use std::f32::consts::PI;
 
 #[test]
 fn test_hotspot_quadrant_uses_3d_pooled_8a_with_isolated_1d_fallback() {
-    let len = 24usize;
+    let len = 48usize;
     let seq = vec![Residue::A; len];
     let angles = vec![(-57.0 * PI / 180.0, -47.0 * PI / 180.0, PI); len];
     let mut atoms = synthesize_ideal_backbone(&seq, &angles);
@@ -27,15 +27,21 @@ fn test_hotspot_quadrant_uses_3d_pooled_8a_with_isolated_1d_fallback() {
         pt[2] += 100.0;
     }
 
-    let mut entropies = vec![0.20f32; len];
+    // Variable background (H = 3.00) with a conserved 8 Å 3D pocket around residue 5
+    // (neighbors 2..=8 at H = 0.20, residue 5 itself at H = 1.65 -> non-hotspot in 1D,
+    // pooled into SurfaceHotspot in 3D via Ord & Getis G_i* >= 1.6448536) plus an
+    // isolated invariant residue at +100 Å (H = 0.0 -> G_i*(3D) == G_i*(1D) >= 1.6448536).
+    let mut entropies = vec![3.00f32; len];
+    for h in &mut entropies[2..=8] {
+        *h = 0.20;
+    }
     entropies[5] = 1.65;
-    entropies[len - 1] = 0.40;
+    entropies[len - 1] = 0.0;
 
     let (hotspots, _) = compute_spatial_conservation_and_hse(&atoms, Some(&entropies));
     let res5 = &hotspots[5];
     assert!(res5.coord_8a > 0);
-    assert!(res5.shannon_entropy_bits > HOTSPOT_ENTROPY_THRESHOLD_BITS);
-    assert!(res5.contact_entropy_8a <= HOTSPOT_ENTROPY_THRESHOLD_BITS);
+    assert!(res5.contact_entropy_8a < res5.shannon_entropy_bits);
     assert_eq!(res5.quadrant, HotspotQuadrant::SurfaceHotspot);
 
     let isolated = &hotspots[len - 1];
@@ -148,7 +154,7 @@ fn test_hse_block_aabb_bit_exact_equivalence_across_lengths() {
         let mut map_ref = init_entropy_mapping(len, Some(&entropies));
         let (m_num_p, m_w_p) =
             accumulate_hse_and_coord_8a_mapped(&mut frames_mapped_pruned, &mut map_pruned);
-        let mut moran_ref = (0.0f32, 0.0f32);
+        let mut moran_ref = (0.0f64, 0.0f64);
         for i in 0..len {
             let (head, tail) = frames_mapped_ref.split_at_mut(i + 1);
             accumulate_hse_span_with_hook(
@@ -174,6 +180,10 @@ fn test_hse_block_aabb_bit_exact_equivalence_across_lengths() {
             assert_eq!(
                 map_pruned.weight_sum[i].to_bits(),
                 map_ref.weight_sum[i].to_bits()
+            );
+            assert_eq!(
+                map_pruned.weight_sq_sum[i].to_bits(),
+                map_ref.weight_sq_sum[i].to_bits()
             );
         }
     }
@@ -455,7 +465,7 @@ fn test_hse_submodule_export_totality_degenerate_boundaries_and_line_budgets() {
     // 2. Verify all public constants & re-exports resolve via crate::hse::*
     assert_eq!(crate::hse::MAX_REPORTED_HOTSPOTS, 8);
     assert_eq!(crate::hse::MAX_REPORTED_CYS_AUDIT_ENTRIES, 32);
-    assert!((crate::hse::HOTSPOT_ENTROPY_THRESHOLD_BITS - 1.20).abs() < 1e-6);
+    assert!((crate::hse::HOTSPOT_GETIS_ORD_G_STAR_Z_THRESHOLD - 1.644_853_6).abs() < 1e-6);
     assert_eq!(crate::hse::HOTSPOT_HSE_UP_THRESHOLD, 10);
     assert_eq!(crate::hse::SURFACE_LIABILITY_HSE_UP_MAX, 12);
     assert!((crate::hse::SAP_8A_PATCH_THRESHOLD - 0.50).abs() < 1e-6);
@@ -937,9 +947,13 @@ fn test_hse_coordinate_mode_polymer_rebased_shifts_all_six_1based_lists_and_keep
 
     let (seq, atoms, metal_mask) = build_hse_coord_mode_fixture();
 
-    let mut entropies = vec![0.20f32; 32];
-    entropies[5] = 1.65;
-    entropies[19] = 1.65;
+    let mut entropies = vec![2.80f32; 32];
+    for h in &mut entropies[3..=7] {
+        *h = 0.10;
+    }
+    for h in &mut entropies[17..=21] {
+        *h = 0.15;
+    }
     let gaps = [PolymerGapRun::new(10, 10)];
     let origin = 40u16;
     let map_expected =
@@ -2853,4 +2867,233 @@ fn lane_a_low_plddt_tail_masking_sap_floor_invariance_and_cys_truncation() {
         + sum_tm.quadrant_counts.surface_mutable
         + sum_tm.quadrant_counts.buried_variable;
     assert_eq!(tm_quads, 24);
+}
+
+fn build_deep_superfamily_hotspot_fixture() -> (Vec<Residue>, Vec<BackboneResidueAtoms>, Vec<f32>) {
+    let n = 60usize;
+    let seq = vec![Residue::A; n];
+    let angles = vec![(-57.0 * PI / 180.0, -47.0 * PI / 180.0, PI); n];
+    let mut atoms = synthesize_ideal_backbone(&seq, &angles);
+    atoms[0] = BackboneResidueAtoms {
+        n: [-1.2, 0.0, 0.0],
+        ca: [0.0, 0.0, 0.0],
+        c: [0.0, 1.2, 0.0],
+        o: [0.0, 2.2, 0.0],
+        cb: [1.5, 0.0, 0.0],
+    };
+    let buried_shell: [[f32; 3]; 12] = [
+        [3.8, 0.0, 0.0],
+        [4.2, 2.5, 0.0],
+        [4.2, -2.5, 0.0],
+        [4.2, 0.0, 2.5],
+        [4.2, 0.0, -2.5],
+        [6.5, 2.0, 2.0],
+        [6.5, -2.0, 2.0],
+        [6.5, 2.0, -2.0],
+        [6.5, -2.0, -2.0],
+        [7.5, 0.0, 0.0],
+        [5.5, 4.0, 0.0],
+        [5.5, -4.0, 0.0],
+    ];
+    for (k, ca) in buried_shell.iter().enumerate() {
+        atoms[1 + k] = BackboneResidueAtoms {
+            n: [ca[0] - 1.2, ca[1], ca[2]],
+            ca: *ca,
+            c: [ca[0] + 1.2, ca[1], ca[2]],
+            o: [ca[0] + 1.2, ca[1] + 1.2, ca[2]],
+            cb: [ca[0] - 1.5, ca[1], ca[2]],
+        };
+    }
+    let surface_coords: [[f32; 3]; 8] = [
+        [0.0, 35.0, 0.0],
+        [3.8, 35.0, 0.0],
+        [0.0, 38.8, 0.0],
+        [3.8, 38.8, 0.0],
+        [8.5, 35.0, 0.0],
+        [8.5, 38.8, 0.0],
+        [-4.8, 35.0, 0.0],
+        [-4.8, 38.8, 0.0],
+    ];
+    for (k, ca) in surface_coords.iter().enumerate() {
+        atoms[20 + k] = BackboneResidueAtoms {
+            n: [ca[0] - 1.2, ca[1], ca[2]],
+            ca: *ca,
+            c: [ca[0] + 1.2, ca[1], ca[2]],
+            o: [ca[0] + 1.2, ca[1] + 1.2, ca[2]],
+            cb: [ca[0], ca[1], ca[2] + 1.5],
+        };
+    }
+    for (k, slot) in atoms.iter_mut().enumerate().skip(28) {
+        #[expect(clippy::cast_precision_loss, reason = "test index k < 60 fits in f32")]
+        let x = ((k - 28) as f32) * 4.5;
+        let ca = [x, -30.0, 50.0];
+        *slot = BackboneResidueAtoms {
+            n: [ca[0] - 1.2, ca[1], ca[2]],
+            ca,
+            c: [ca[0] + 1.2, ca[1], ca[2]],
+            o: [ca[0] + 1.2, ca[1] + 1.2, ca[2]],
+            cb: [ca[0], ca[1], ca[2] + 1.5],
+        };
+    }
+    let mut entropies = vec![3.40f32; n];
+    entropies[0..5].fill(0.80);
+    entropies[20..24].fill(0.90);
+    (seq, atoms, entropies)
+}
+
+#[test]
+fn getis_ord_g_star_deep_superfamily_recovery_and_cross_surface_flank_parity() {
+    let (seq, atoms, entropies) = build_deep_superfamily_hotspot_fixture();
+    let n = seq.len();
+
+    let (spots, sum) =
+        compute_spatial_conservation_hse_and_sap(&atoms, Some(&seq), Some(&entropies));
+    assert!(spots[0].hse_up > HOTSPOT_HSE_UP_THRESHOLD);
+    assert_eq!(spots[0].quadrant, HotspotQuadrant::BuriedCore);
+    assert!(sum.quadrant_counts.buried_core >= 1);
+    for (idx, spot) in spots.iter().enumerate().take(24).skip(20) {
+        assert!(
+            spot.contact_entropy_8a > 1.20,
+            "Surface pocket residue {idx} must have H_8a > 1.20 bits (got {:.3})",
+            spot.contact_entropy_8a
+        );
+        assert_eq!(spot.quadrant, HotspotQuadrant::SurfaceHotspot);
+    }
+    assert!(sum.quadrant_counts.surface_hotspot >= 4);
+    assert!(
+        sum.top_surface_hotspots
+            .iter()
+            .any(|h| (21..=24).contains(&h.residue_num.get()))
+    );
+
+    let mut mapped_mask = vec![true; n];
+    mapped_mask[24] = false;
+    mapped_mask[25] = false;
+    let mut masked_entropies = entropies.clone();
+    masked_entropies[24] = f32::NAN;
+    masked_entropies[25] = f32::NAN;
+    let (spots_m, sum_m) =
+        compute_spatial_conservation_hse_and_sap(&atoms, Some(&seq), Some(&masked_entropies));
+    let wb_m = compute_workbench_spatial_profile(&WorkbenchSpatialProfileInput {
+        atoms: &atoms,
+        active_residues: &seq,
+        shannon_entropies: Some(&entropies),
+        mapped_mask: Some(&mapped_mask),
+        residue_to_msa_col: None,
+        dms_scores: None,
+        sap_mode: SapComputeMode::Disabled,
+    });
+    assert_eq!(wb_m.quadrant_counts, sum_m.quadrant_counts);
+    assert_eq!(
+        wb_m.quadrant,
+        spots_m
+            .iter()
+            .map(|r| r.quadrant.as_u8())
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        wb_m.top_surface_hotspots
+            .iter()
+            .map(|h| h.res_idx0 + 1)
+            .collect::<Vec<_>>(),
+        sum_m
+            .top_surface_hotspots
+            .iter()
+            .map(|h| h.residue_num.get())
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn getis_ord_g_star_textbook_oracle_affine_invariance_and_monomorphic_degeneracy() {
+    use super::exposure::{
+        accumulate_hse_and_coord_8a_mapped, build_hse_frames, compute_getis_ord_g_star_3d,
+        init_entropy_mapping,
+    };
+
+    let (seq, atoms, entropies) = build_deep_superfamily_hotspot_fixture();
+    let n = seq.len();
+    let (spots, sum) =
+        compute_spatial_conservation_hse_and_sap(&atoms, Some(&seq), Some(&entropies));
+
+    let mut frames_oracle = build_hse_frames(&atoms);
+    let mut map_oracle = init_entropy_mapping(n, Some(&entropies));
+    let _ = accumulate_hse_and_coord_8a_mapped(&mut frames_oracle, &mut map_oracle);
+    let x_info: Vec<f64> = entropies
+        .iter()
+        .map(|&h| 4.321_928_f64 - f64::from(h))
+        .collect();
+    #[expect(clippy::cast_precision_loss, reason = "n == 60 is exact in f64")]
+    let n_f64 = n as f64;
+    let mean_x = x_info.iter().sum::<f64>() / n_f64;
+    let s_x = (x_info.iter().map(|&x| (x - mean_x).powi(2)).sum::<f64>() / n_f64).sqrt();
+    for i in 0..n {
+        let mut sum_wx = 0.0f64;
+        let mut sum_w = 0.0f64;
+        let mut sum_w2 = 0.0f64;
+        for j in 0..n {
+            let w = if i == j {
+                1.0f64
+            } else {
+                let d_sq = crate::nerf::dist_sq(atoms[i].ca, atoms[j].ca);
+                if d_sq <= 64.0 && d_sq > 1e-8 {
+                    f64::from((-d_sq / 36.0).exp())
+                } else {
+                    0.0
+                }
+            };
+            sum_wx += w * x_info[j];
+            sum_w += w;
+            sum_w2 += w * w;
+        }
+        let expected_g = (sum_wx - mean_x * sum_w)
+            / (s_x * ((n_f64 * sum_w2 - sum_w * sum_w) / (n_f64 - 1.0)).sqrt());
+        let actual_g = f64::from(compute_getis_ord_g_star_3d(&map_oracle, i));
+        assert!(
+            (actual_g - expected_g).abs() < 1e-5,
+            "Textbook Ord & Getis G_i* mismatch at i={i}: actual={actual_g:.6} expected={expected_g:.6}"
+        );
+    }
+
+    let affine_entropies: Vec<f32> = entropies.iter().map(|&h| 0.65 * h + 1.40).collect();
+    let (spots_aff, sum_aff) =
+        compute_spatial_conservation_hse_and_sap(&atoms, Some(&seq), Some(&affine_entropies));
+    assert_eq!(sum_aff.quadrant_counts, sum.quadrant_counts);
+    assert_eq!(
+        spots_aff.iter().map(|r| r.quadrant).collect::<Vec<_>>(),
+        spots.iter().map(|r| r.quadrant).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        sum_aff
+            .top_surface_hotspots
+            .iter()
+            .map(|h| h.residue_num)
+            .collect::<Vec<_>>(),
+        sum.top_surface_hotspots
+            .iter()
+            .map(|h| h.residue_num)
+            .collect::<Vec<_>>()
+    );
+
+    let seq128 = vec![Residue::A; 128];
+    let angles128 = vec![(-57.0 * PI / 180.0, -47.0 * PI / 180.0, PI); 128];
+    let atoms128 = synthesize_ideal_backbone(&seq128, &angles128);
+    for flat_h in [0.0_f32, 2.30_f32] {
+        let flat = vec![flat_h; 128];
+        let (_, flat_sum) =
+            compute_spatial_conservation_hse_and_sap(&atoms128, Some(&seq128), Some(&flat));
+        assert_eq!(flat_sum.morans_i_8a, None);
+        assert_eq!(flat_sum.quadrant_counts.surface_hotspot, 0);
+        assert_eq!(flat_sum.quadrant_counts.buried_core, 0);
+        assert!(flat_sum.top_surface_hotspots.is_empty());
+    }
+    let (_, small2_sum) = compute_spatial_conservation_hse_and_sap(
+        &atoms128[..2],
+        Some(&seq128[..2]),
+        Some(&[0.0, 3.8]),
+    );
+    assert_eq!(small2_sum.morans_i_8a, None);
+    assert_eq!(small2_sum.quadrant_counts.surface_hotspot, 0);
+    assert_eq!(small2_sum.quadrant_counts.buried_core, 0);
+    assert!(small2_sum.top_surface_hotspots.is_empty());
 }
