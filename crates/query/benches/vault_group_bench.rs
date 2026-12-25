@@ -16,12 +16,12 @@ use pvault_query::dsl::{
 };
 use pvault_query::reader::{HomologSearchParams, LookupQuery, MsaSubsamplingMode, PrositeScanMode};
 use pvault_query::service::{
-    ColabFoldSynthesisOptions, FederatedClusterFilterPageRequest, FederatedDedupMode,
-    LookupEnrichment, MetadataFilterSpec,
+    ChainCachePolicy, ColabFoldChainCache, ColabFoldChainCacheConfig, ColabFoldSynthesisOptions,
+    FederatedClusterFilterPageRequest, FederatedDedupMode, LookupEnrichment, MetadataFilterSpec,
 };
 use std::hint::black_box;
 use std::num::NonZeroU32;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 struct VaultGroupBenchFixture {
     u30_acc: String,
@@ -932,6 +932,136 @@ fn bench_vault_group_search_and_colabfold(c: &mut Criterion) {
         });
     });
     cf_grp.finish();
+
+    // RM-198: Real-corpus cold vs warm Layer-1 (`/ticket/pair` -> `/ticket/msa`) and Layer-2
+    // (multi-binder `A+C` after `A+B` and repeat `A+B`) benchmark group.
+    let u30_reader = common::uniref30_reader();
+    let mut picked_seqs: Vec<String> = Vec::with_capacity(3);
+    for c in u30_reader.index_view().clusters().iter() {
+        if (140..=220).contains(&c.centroid_len)
+            && (80..=300).contains(&c.member_count)
+            && let Some(sid) = SeqId::new(c.first_seq_id)
+            && let Ok(res) = u30_reader.decode_sequence(sid)
+        {
+            let ascii: String = res.iter().map(|r| char::from(r.to_ascii_upper())).collect();
+            if !picked_seqs.contains(&ascii) {
+                picked_seqs.push(ascii);
+                if picked_seqs.len() == 3 {
+                    break;
+                }
+            }
+        }
+    }
+    if picked_seqs.len() == 3 {
+        let fasta_ab = format!(">101\n{}\n>102\n{}\n", picked_seqs[0], picked_seqs[1]);
+        let fasta_ac = format!(">101\n{}\n>102\n{}\n", picked_seqs[0], picked_seqs[2]);
+        let base_svc = if common::swissprot_p3d_path().exists() {
+            common::uniref30_service_with_3d().clone()
+        } else {
+            common::uniref30_service_plain().clone()
+        };
+        let pair_opts = ColabFoldSynthesisOptions {
+            mode: ColabFoldSearchMode::PairedOnly,
+            env_mode: ColabFoldEnvMode::PrimaryOnly,
+            template_mode: pvault_query::colabfold::ColabFoldTemplateMode::Disabled,
+            ..cf_opts_primary
+        };
+        let msa_opts = if common::swissprot_p3d_path().exists() {
+            cf_opts_with_templates
+        } else {
+            cf_opts_primary
+        };
+        let scope = [0x42u8; 32];
+
+        let mut cc_grp = c.benchmark_group("vg_colabfold_chain_cache");
+        MeasurementTier::LargeCorpus.configure_group(&mut cc_grp, None);
+
+        cc_grp.bench_function("cold_unpaired_ab", |b| {
+            b.iter(|| {
+                let bundle = base_svc
+                    .synthesize_colabfold_with_options(black_box(&fasta_ab), black_box(msa_opts))
+                    .expect("cold_unpaired_ab");
+                black_box((bundle.uniref_a3m.len(), bundle.tarball_gz.len()))
+            });
+        });
+
+        cc_grp.bench_function("warm_l1_unpaired_ab_after_pair", |b| {
+            b.iter_batched(
+                || {
+                    let cache = Arc::new(ColabFoldChainCache::new(
+                        ColabFoldChainCacheConfig::default(),
+                    ));
+                    let svc = base_svc
+                        .clone()
+                        .with_colabfold_chain_cache(cache)
+                        .with_colabfold_chain_cache_scope(scope, ChainCachePolicy::Enabled);
+                    let _ = svc
+                        .synthesize_colabfold_with_options(&fasta_ab, pair_opts)
+                        .expect("prewarm pair");
+                    svc
+                },
+                |svc| {
+                    let bundle = svc
+                        .synthesize_colabfold_with_options(
+                            black_box(&fasta_ab),
+                            black_box(msa_opts),
+                        )
+                        .expect("warm_l1_unpaired_ab");
+                    black_box((bundle.uniref_a3m.len(), bundle.tarball_gz.len()))
+                },
+                criterion::BatchSize::LargeInput,
+            );
+        });
+
+        cc_grp.bench_function("warm_l2_multibinder_ac_after_ab", |b| {
+            b.iter_batched(
+                || {
+                    let cache = Arc::new(ColabFoldChainCache::new(
+                        ColabFoldChainCacheConfig::default(),
+                    ));
+                    let svc = base_svc
+                        .clone()
+                        .with_colabfold_chain_cache(cache)
+                        .with_colabfold_chain_cache_scope(scope, ChainCachePolicy::Enabled);
+                    let _ = svc
+                        .synthesize_colabfold_with_options(&fasta_ab, msa_opts)
+                        .expect("prewarm ab");
+                    svc
+                },
+                |svc| {
+                    let bundle = svc
+                        .synthesize_colabfold_with_options(
+                            black_box(&fasta_ac),
+                            black_box(msa_opts),
+                        )
+                        .expect("warm_l2_multibinder_ac");
+                    black_box((bundle.uniref_a3m.len(), bundle.tarball_gz.len()))
+                },
+                criterion::BatchSize::LargeInput,
+            );
+        });
+
+        cc_grp.bench_function("warm_l2_repeat_ab", |b| {
+            let cache = Arc::new(ColabFoldChainCache::new(
+                ColabFoldChainCacheConfig::default(),
+            ));
+            let svc = base_svc
+                .clone()
+                .with_colabfold_chain_cache(cache)
+                .with_colabfold_chain_cache_scope(scope, ChainCachePolicy::Enabled);
+            let _ = svc
+                .synthesize_colabfold_with_options(&fasta_ab, msa_opts)
+                .expect("prewarm repeat ab");
+            b.iter(|| {
+                let bundle = svc
+                    .synthesize_colabfold_with_options(black_box(&fasta_ab), black_box(msa_opts))
+                    .expect("warm_l2_repeat_ab");
+                black_box((bundle.uniref_a3m.len(), bundle.tarball_gz.len()))
+            });
+        });
+
+        cc_grp.finish();
+    }
 }
 
 /// Lazily-initialized benchmark vault group accessor (`u30_only`, `envdb_only`, or the combined group).

@@ -2,8 +2,8 @@
 
 use super::super::{
     ChainQuery, ColabFoldChainPlan, DEFAULT_MAX_CLUSTERS, MAX_COLABFOLD_MSA_ROWS,
-    MAX_PAIRING_CHAINS, MultimerPairCoverage, PairedMsaQuery, ParalogPairingStrategy,
-    build_cluster_expansion_pssm,
+    MAX_PAIRING_CHAINS, MultiClusterMsaQuery, MultimerPairCoverage, PairedMsaQuery,
+    ParalogPairingStrategy, VaultColabFoldExt, build_cluster_expansion_pssm,
 };
 use super::clade_purity::{
     ChainTaxonCladeProfile, CladeProjectionCache, CrossChainDiscordanceMatrix,
@@ -13,8 +13,8 @@ use super::{
     MAX_ALT_CANDIDATES_PER_CHAIN, MAX_CANDIDATE_TUPLES_PER_SPECIES, MAX_OPERON_TUPLES_PER_SPECIES,
 };
 use crate::reader::VaultReader;
-use crate::reader::search::{HomologSearchParams, TransitiveClusterHit, VaultSearchExt};
-use pvault_core::search::{CompositionBiasMode, QueryPssmProfile, ScoringMode};
+use crate::reader::search::TransitiveClusterHit;
+use pvault_core::search::QueryPssmProfile;
 use pvault_core::types::{ClusterId, RawClusterMeta, SeqId, SequenceDelta, TaxId};
 use pvault_storage::backend::VaultStorage;
 use std::collections::HashMap;
@@ -970,25 +970,16 @@ pub(super) fn build_unique_tax_csrs_and_pssms<S: VaultStorage>(
             if let Some(existing) = precomputed_hits.and_then(|s| s.get(rep_idx)).copied() {
                 &existing[..existing.len().min(max_clusters)]
             } else {
-                let mut searched = reader.search_homologous_clusters_with_params(
-                    chain.residues,
-                    &HomologSearchParams {
-                        min_pct_id: query.min_centroid_pct_id.get(),
-                        min_cov: 0,
-                        max_e_value: None,
-                        comp_bias: CompositionBiasMode::LocalSlidingWindow20,
-                        scoring_mode: ScoringMode::StandardBlosum62,
-                        pass_mode: query.pass_mode,
-                        candidate_seqs: None,
-                        external_seed_centroids: &[],
-                        centroid_len_policy:
-                            crate::reader::CentroidLengthPolicy::AdaptiveExcisedHostContainment(
-                                crate::reader::ExcisedHostContainmentConfig::COLABFOLD_DEFAULT,
-                            ),
-                    },
-                );
-                searched.truncate(max_clusters);
-                owned_hits = searched;
+                // Unified onto canonical `search_chain_homologous_clusters` (`select_column_balanced_clusters`
+                // SSOT, `INV-COLABFOLD-CHAIN-CACHE-1`) so standalone `PairedOnly` and direct
+                // `synthesize_paired_msa` match `UnpairedOnly` / `UnpairedAndPaired` cluster selection 100%.
+                let mut q_spec = MultiClusterMsaQuery::new(chain.header, chain.residues);
+                q_spec.min_centroid_pct_id = query.min_centroid_pct_id;
+                q_spec.max_clusters = query.max_clusters_per_chain;
+                q_spec.pass_mode = query.pass_mode;
+                owned_hits = reader
+                    .search_chain_homologous_clusters(&q_spec)
+                    .unwrap_or_default();
                 owned_hits.as_slice()
             };
         let pssm_opt = if precomputed_pssms.get(rep_idx).copied().flatten().is_some() {

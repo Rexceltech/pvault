@@ -1,5 +1,6 @@
 //! `ColabFold` Archive Synthesis (`pvault_query::service::colabfold`).
 
+pub mod chain_cache;
 pub mod hhsearch_db;
 mod orchestrate;
 pub mod template_resolver;
@@ -16,12 +17,17 @@ use crate::colabfold::{
 use crate::reader::MsaSubsamplingMode;
 use crate::reader::search::{SeedCentroidEntry, TransitiveClusterHit};
 use bytes::Bytes;
-use pvault_core::search::HomologSearchPassMode;
+use pvault_core::search::{HomologSearchPassMode, QueryPssmProfile};
 use pvault_storage::p3d::P3dStructuralSearchHitDto;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
 pub use crate::colabfold::{ClonePruneCeiling, ParalogPairingStrategy};
+pub use chain_cache::{
+    ChainCachePolicy, ChainCacheRequestContext, ChainCacheSummaryDto, ColabFoldChainCache,
+    ColabFoldChainCacheConfig, DEFAULT_CHAIN_CACHE_MAX_BYTES, DEFAULT_CHAIN_CACHE_MAX_ENTRIES,
+    DEFAULT_CHAIN_CACHE_TTL,
+};
 pub use template_resolver::NeoNTermTrimProbe;
 pub use templates::{
     AuditTmBackfillChain, boost_shared_quaternary_template_hits, extract_bracket_tag,
@@ -74,7 +80,7 @@ pub(super) struct PairedSynthesisInput<'a> {
     pub(super) parsed_chains: &'a [ParsedFastaChain],
     pub(super) chain_plan: &'a ColabFoldChainPlan,
     pub(super) primary_clusters: &'a ChainClusterHitCsr,
-    pub(super) primary_bundles: &'a [Arc<SynthesizedMsaBundle>],
+    pub(super) unique_pssms: &'a [Option<Arc<QueryPssmProfile>>],
     pub(super) opts: ColabFoldSynthesisOptions,
     pub(super) capped_max_seqs: NonZeroU32,
 }

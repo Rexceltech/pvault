@@ -1089,19 +1089,25 @@ pub(super) struct ChainTemplateSearchSpec<'a> {
     pub seed_policy: TemplateSeedPolicy,
 }
 
+pub(super) struct ChainTemplateSynthContext<'a> {
+    pub(super) parsed_chains: &'a [ParsedFastaChain],
+    pub(super) chain_plan: &'a ColabFoldChainPlan,
+    pub(super) primary_bundles: &'a [Arc<SynthesizedMsaBundle>],
+    pub(super) want_unpaired: bool,
+    pub(super) template_mode: ColabFoldTemplateMode,
+    pub(super) seed_policy: TemplateSeedPolicy,
+    pub(super) layer2_knobs: super::chain_cache::Layer2SynthKnobs,
+    pub(super) active_cache: Option<&'a super::chain_cache::ActiveChainCache<'a>>,
+}
+
 impl<S: VaultStorage> VaultService<S> {
     pub(super) fn synthesize_templates_for_chains(
         &self,
-        parsed_chains: &[ParsedFastaChain],
-        chain_plan: &ColabFoldChainPlan,
-        primary_bundles: &[Arc<SynthesizedMsaBundle>],
-        want_unpaired: bool,
-        template_mode: ColabFoldTemplateMode,
-        seed_policy: TemplateSeedPolicy,
+        ctx: &ChainTemplateSynthContext<'_>,
     ) -> ChainTemplateArtifacts {
         let mut pdb70_m8 = Vec::new();
         let mut template_cifs: Vec<RenderedCifEntry> = Vec::new();
-        if template_mode == ColabFoldTemplateMode::Disabled {
+        if ctx.template_mode == ColabFoldTemplateMode::Disabled {
             return ChainTemplateArtifacts {
                 pdb70_m8,
                 template_cifs,
@@ -1119,32 +1125,26 @@ impl<S: VaultStorage> VaultService<S> {
             };
         };
 
+        let parsed_chains = ctx.parsed_chains;
+        let chain_plan = ctx.chain_plan;
         let is_multimer = parsed_chains.len() >= 2;
+        let chain_arity =
+            super::chain_cache::TemplateChainArity::from_chain_count(parsed_chains.len());
+        let p3d_fp = ctx
+            .active_cache
+            .map(|_| super::chain_cache::structure_vault_fingerprint(p3d, self.p3d_join_policy));
         let unique_reps = chain_plan.unique_rep_chain_indices();
-        let mut unique_hits: Vec<Vec<P3dStructuralSearchHitDto>> =
+        let mut unique_hits: Vec<Arc<[P3dStructuralSearchHitDto]>> =
             Vec::with_capacity(unique_reps.len());
-        for &rep_idx in unique_reps {
-            let chain = &parsed_chains[rep_idx];
-            let acc_hint = chain
-                .header
-                .split_ascii_whitespace()
-                .next()
-                .unwrap_or("query");
-            let msa_bundle = if want_unpaired {
-                primary_bundles.get(rep_idx).map(Arc::as_ref)
-            } else {
-                None
-            };
-            unique_hits.push(
-                self.resolve_p3d_template_hits_for_chain(&ChainTemplateSearchSpec {
-                    p3d,
-                    q_id: acc_hint,
-                    query_residues: &chain.residues,
-                    msa_bundle,
-                    is_multimer,
-                    seed_policy,
-                }),
-            );
+        for (u_idx, &rep_idx) in unique_reps.iter().enumerate() {
+            unique_hits.push(self.resolve_or_cache_chain_template_hits(
+                p3d,
+                ctx,
+                u_idx,
+                rep_idx,
+                chain_arity,
+                p3d_fp,
+            ));
         }
 
         let mut per_chain_hits = ChainStructuralHitCsr::with_chain_capacity(parsed_chains.len());
@@ -1153,7 +1153,7 @@ impl<S: VaultStorage> VaultService<S> {
             per_chain_hits.push_chain_hits(unique_hits[u_idx].iter().cloned());
         }
 
-        if parsed_chains.len() >= 2 {
+        if is_multimer {
             boost_shared_quaternary_template_hits(&mut per_chain_hits);
         }
 
@@ -1165,13 +1165,13 @@ impl<S: VaultStorage> VaultService<S> {
                 p3d,
                 &q_id_str,
                 hits,
-                template_mode,
+                ctx.template_mode,
                 &mut pdb70_m8,
                 &mut bundle_state,
             );
         }
 
-        if template_mode == ColabFoldTemplateMode::M8AndCif
+        if ctx.template_mode == ColabFoldTemplateMode::M8AndCif
             && !bundle_state.pending_cif_slices.is_empty()
         {
             template_cifs = coalesce_pending_cif_slices(&bundle_state.pending_cif_slices);
@@ -1181,6 +1181,68 @@ impl<S: VaultStorage> VaultService<S> {
             template_cifs,
             per_chain_hits,
         }
+    }
+
+    fn resolve_or_cache_chain_template_hits(
+        &self,
+        p3d: &StructureVaultReader<LocalP3dMmapStorage>,
+        ctx: &ChainTemplateSynthContext<'_>,
+        u_idx: usize,
+        rep_idx: usize,
+        chain_arity: super::chain_cache::TemplateChainArity,
+        p3d_fp: Option<[u8; 32]>,
+    ) -> Arc<[P3dStructuralSearchHitDto]> {
+        let chain = &ctx.parsed_chains[rep_idx];
+        let acc_hint = chain
+            .header
+            .split_ascii_whitespace()
+            .next()
+            .unwrap_or("query");
+        let cache_key = if let (Some(ac), Some(fp)) = (ctx.active_cache, p3d_fp)
+            && ctx.want_unpaired
+        {
+            let q_len_u16 = u16::try_from(chain.residues.len()).unwrap_or(u16::MAX);
+            let hdr_fp = super::chain_cache::template_header_hint_fingerprint(
+                p3d,
+                acc_hint,
+                q_len_u16,
+                ctx.seed_policy,
+            );
+            Some(ac.layer2_template_key(
+                u_idx,
+                fp,
+                ctx.layer2_knobs,
+                ctx.seed_policy,
+                chain_arity,
+                hdr_fp,
+            ))
+        } else {
+            None
+        };
+        if let (Some(ac), Some(t_key)) = (ctx.active_cache, cache_key)
+            && let Some(cached_hits) = ac.cache.get_layer2_templates(t_key)
+        {
+            return cached_hits;
+        }
+        let msa_bundle = if ctx.want_unpaired {
+            ctx.primary_bundles.get(rep_idx).map(Arc::as_ref)
+        } else {
+            None
+        };
+        let computed = self.resolve_p3d_template_hits_for_chain(&ChainTemplateSearchSpec {
+            p3d,
+            q_id: acc_hint,
+            query_residues: &chain.residues,
+            msa_bundle,
+            is_multimer: chain_arity == super::chain_cache::TemplateChainArity::Multimer,
+            seed_policy: ctx.seed_policy,
+        });
+        let hits_arc: Arc<[P3dStructuralSearchHitDto]> = Arc::from(computed);
+        if let (Some(ac), Some(t_key)) = (ctx.active_cache, cache_key) {
+            ac.cache
+                .insert_layer2_templates(t_key, Arc::clone(&hits_arc));
+        }
+        hits_arc
     }
 
     /// Emits up to `MAX_COLABFOLD_M8_HITS_PER_CHAIN` 13-column `pdb70.m8` rows and up to `MAX_COLABFOLD_CIF_TEMPLATES_PER_CHAIN`

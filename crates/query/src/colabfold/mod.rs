@@ -1231,6 +1231,110 @@ pub trait VaultColabFoldExt<S: VaultStorage> {
     ) -> anyhow::Result<SynthesizedPairedMsa>;
 }
 
+/// Closed PSSM provenance for [`synthesize_query_msa_from_clusters_with_pssm`], distinguishing
+/// an already-evaluated `None` PSSM (e.g. `< 5 aa` or zero clusters) from an uncomputed PSSM.
+#[derive(Copy, Clone, Debug)]
+pub(crate) enum PrecomputedPssm<'a> {
+    Compute,
+    Cached(Option<&'a std::sync::Arc<QueryPssmProfile>>),
+}
+
+pub(crate) fn synthesize_query_msa_from_clusters_with_pssm<S: VaultStorage>(
+    reader: &VaultReader<S>,
+    query: &MultiClusterMsaQuery<'_>,
+    matched_clusters: Vec<TransitiveClusterHit>,
+    precomputed_pssm: PrecomputedPssm<'_>,
+) -> anyhow::Result<SynthesizedMsaBundle> {
+    let q_res = query.query_residues;
+    let query_ascii: Vec<u8> = q_res.iter().map(|r| r.to_ascii_upper()).collect();
+    let cardinality_header = format!("#{}\t1", q_res.len());
+    let query_header = if query.query_header.is_empty() {
+        "101".to_owned()
+    } else {
+        query.query_header.to_owned()
+    };
+
+    if matched_clusters.is_empty() {
+        return Ok(SynthesizedMsaBundle {
+            cardinality_header,
+            query_header,
+            query_ascii,
+            member_slab: ExportedA3mSlab::default(),
+            matched_clusters,
+            total_candidate_seqs: 0,
+            query_pssm: None,
+        });
+    }
+
+    let row_ceiling = query.filter_mode.max_msa_rows();
+    let max_total = query.max_total_seqs.get().min(row_ceiling) as usize;
+    let max_per_cluster = query.max_seqs_per_cluster.get().min(row_ceiling) as usize;
+    let decode_budget = match query.filter_mode {
+        ColabFoldFilterMode::Filtered => max_total
+            .saturating_mul(2)
+            .min((MAX_COLABFOLD_MSA_ROWS as usize).saturating_mul(2)),
+        ColabFoldFilterMode::NoFilter => max_total,
+    };
+    let query_pssm = match precomputed_pssm {
+        PrecomputedPssm::Compute => build_cluster_expansion_pssm(
+            reader,
+            q_res,
+            &matched_clusters,
+            query.external_seed_centroids,
+            &query.filter,
+        )
+        .map(std::sync::Arc::new),
+        PrecomputedPssm::Cached(pssm) => pssm.cloned(),
+    };
+    let effective_clone_prune = match query.filter_mode {
+        ColabFoldFilterMode::Filtered => query.clone_prune_ceiling,
+        ColabFoldFilterMode::NoFilter => ClonePruneCeiling::Disabled,
+    };
+    let dctx = projection::ClusterDecodeContext {
+        q_res,
+        query_pssm: query_pssm.as_deref(),
+        header_format: query.header_format,
+        clone_prune_ceiling: effective_clone_prune,
+    };
+    let decoded = projection::select_and_decode_stratified_members(
+        reader,
+        &dctx,
+        &matched_clusters,
+        &query.filter,
+        decode_budget,
+        max_per_cluster,
+    )?;
+    let total_candidate_seqs = decoded.total_candidate_seqs;
+    let member_slab = match query.filter_mode {
+        ColabFoldFilterMode::Filtered => {
+            let stratified = projection::filter_and_stratify_scored_projected_slab(
+                query_ascii.len(),
+                decoded.scored_spans,
+                &decoded.cluster_bufs,
+                max_total,
+                decoded.within_cluster_prune,
+                effective_clone_prune,
+            );
+            crate::reader::subsample_exported_a3m_slab(stratified, query.subsampling)
+        }
+        ColabFoldFilterMode::NoFilter => projection::materialize_unfiltered_scored_projected_slab(
+            &decoded.scored_spans,
+            &decoded.cluster_bufs,
+            max_total,
+        ),
+    };
+
+    Ok(SynthesizedMsaBundle {
+        cardinality_header,
+        query_header,
+        query_ascii,
+        member_slab,
+        matched_clusters,
+        total_candidate_seqs,
+        query_pssm,
+    })
+}
+
 impl<S: VaultStorage> VaultColabFoldExt<S> for VaultReader<S> {
     fn search_chain_homologous_clusters(
         &self,
@@ -1262,93 +1366,12 @@ impl<S: VaultStorage> VaultColabFoldExt<S> for VaultReader<S> {
         query: &MultiClusterMsaQuery<'_>,
         matched_clusters: Vec<TransitiveClusterHit>,
     ) -> anyhow::Result<SynthesizedMsaBundle> {
-        let q_res = query.query_residues;
-        let query_ascii: Vec<u8> = q_res.iter().map(|r| r.to_ascii_upper()).collect();
-        let cardinality_header = format!("#{}\t1", q_res.len());
-        let query_header = if query.query_header.is_empty() {
-            "101".to_owned()
-        } else {
-            query.query_header.to_owned()
-        };
-
-        if matched_clusters.is_empty() {
-            return Ok(SynthesizedMsaBundle {
-                cardinality_header,
-                query_header,
-                query_ascii,
-                member_slab: ExportedA3mSlab::default(),
-                matched_clusters,
-                total_candidate_seqs: 0,
-                query_pssm: None,
-            });
-        }
-
-        let row_ceiling = query.filter_mode.max_msa_rows();
-        let max_total = query.max_total_seqs.get().min(row_ceiling) as usize;
-        let max_per_cluster = query.max_seqs_per_cluster.get().min(row_ceiling) as usize;
-        let decode_budget = match query.filter_mode {
-            ColabFoldFilterMode::Filtered => max_total
-                .saturating_mul(2)
-                .min((MAX_COLABFOLD_MSA_ROWS as usize).saturating_mul(2)),
-            ColabFoldFilterMode::NoFilter => max_total,
-        };
-        let query_pssm = build_cluster_expansion_pssm(
+        synthesize_query_msa_from_clusters_with_pssm(
             self,
-            q_res,
-            &matched_clusters,
-            query.external_seed_centroids,
-            &query.filter,
-        )
-        .map(std::sync::Arc::new);
-        let effective_clone_prune = match query.filter_mode {
-            ColabFoldFilterMode::Filtered => query.clone_prune_ceiling,
-            ColabFoldFilterMode::NoFilter => ClonePruneCeiling::Disabled,
-        };
-        let dctx = projection::ClusterDecodeContext {
-            q_res,
-            query_pssm: query_pssm.as_deref(),
-            header_format: query.header_format,
-            clone_prune_ceiling: effective_clone_prune,
-        };
-        let decoded = projection::select_and_decode_stratified_members(
-            self,
-            &dctx,
-            &matched_clusters,
-            &query.filter,
-            decode_budget,
-            max_per_cluster,
-        )?;
-        let total_candidate_seqs = decoded.total_candidate_seqs;
-        let member_slab = match query.filter_mode {
-            ColabFoldFilterMode::Filtered => {
-                let stratified = projection::filter_and_stratify_scored_projected_slab(
-                    query_ascii.len(),
-                    decoded.scored_spans,
-                    &decoded.cluster_bufs,
-                    max_total,
-                    decoded.within_cluster_prune,
-                    effective_clone_prune,
-                );
-                crate::reader::subsample_exported_a3m_slab(stratified, query.subsampling)
-            }
-            ColabFoldFilterMode::NoFilter => {
-                projection::materialize_unfiltered_scored_projected_slab(
-                    &decoded.scored_spans,
-                    &decoded.cluster_bufs,
-                    max_total,
-                )
-            }
-        };
-
-        Ok(SynthesizedMsaBundle {
-            cardinality_header,
-            query_header,
-            query_ascii,
-            member_slab,
+            query,
             matched_clusters,
-            total_candidate_seqs,
-            query_pssm,
-        })
+            PrecomputedPssm::Compute,
+        )
     }
 
     /// Synthesizes a multi-cluster transitive MSA projected onto `query.query_residues` (`[0..|Q|)`),

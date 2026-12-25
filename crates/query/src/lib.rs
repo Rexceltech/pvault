@@ -20,5 +20,7 @@ pub use reader::{
     VaultLookupExt, VaultSearchExt, VaultTreeExt, VaultViewportExt,
 };
 pub use service::{
-    ColabFoldSynthesisOptions, ResolvedVaultTargets, TemplateSeedPolicy, VaultService,
+    ChainCachePolicy, ChainCacheRequestContext, ChainCacheSummaryDto, ColabFoldChainCache,
+    ColabFoldChainCacheConfig, ColabFoldSynthesisOptions, ResolvedVaultTargets, TemplateSeedPolicy,
+    VaultService,
 };

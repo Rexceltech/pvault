@@ -38,8 +38,9 @@ pub use catalog::{
     VaultTargetQuery, parse_audit_request_selector,
 };
 pub use colabfold::{
-    ClonePruneCeiling, ColabFoldArchiveBundle, ColabFoldAuditContext, ColabFoldSynthesisOptions,
-    TemplateSeedPolicy,
+    ChainCachePolicy, ChainCacheRequestContext, ChainCacheSummaryDto, ClonePruneCeiling,
+    ColabFoldArchiveBundle, ColabFoldAuditContext, ColabFoldChainCache, ColabFoldChainCacheConfig,
+    ColabFoldSynthesisOptions, TemplateSeedPolicy,
 };
 pub use cross_cluster::{
     AncestralNodeRequest, CrossClusterInspectOptions, CrossClusterInspectionOutcome,
@@ -197,6 +198,10 @@ pub struct VaultService<S: VaultStorage> {
     pub(crate) topo_model: Option<Arc<MappedPvTopoModel>>,
     /// Closed runtime `PVTOPO01` availability & descriptor state (`INV-VEP-TOPO-FAIL-CLOSED-1`).
     pub(crate) topo_status: TopoRuntimeStatus,
+    /// Optional bounded, byte-capped, short-TTL 2-layer per-chain `ColabFold` LRU cache (`INV-COLABFOLD-CHAIN-CACHE-1`).
+    pub(crate) colabfold_chain_cache: Option<Arc<ColabFoldChainCache>>,
+    /// Request-level tenant scope and zero-retention bypass policy (defaults fail-closed to `Disabled`).
+    pub(crate) colabfold_chain_cache_ctx: ChainCacheRequestContext,
 }
 
 impl<S: VaultStorage> Clone for VaultService<S> {
@@ -218,6 +223,8 @@ impl<S: VaultStorage> Clone for VaultService<S> {
             vep_status: self.vep_status.clone(),
             topo_model: self.topo_model.as_ref().map(Arc::clone),
             topo_status: self.topo_status.clone(),
+            colabfold_chain_cache: self.colabfold_chain_cache.as_ref().map(Arc::clone),
+            colabfold_chain_cache_ctx: self.colabfold_chain_cache_ctx,
         }
     }
 }
@@ -243,7 +250,45 @@ impl<S: VaultStorage> VaultService<S> {
             vep_status: VepRuntimeStatus::default(),
             topo_model: None,
             topo_status: TopoRuntimeStatus::default(),
+            colabfold_chain_cache: None,
+            colabfold_chain_cache_ctx: ChainCacheRequestContext::Disabled,
         }
+    }
+
+    /// Attaches a shared [`ColabFoldChainCache`] handle to this [`VaultService`].
+    ///
+    /// Note that caching remains fail-closed (`ChainCacheRequestContext::Disabled`) until an
+    /// explicit tenant scope digest is bound via [`Self::with_colabfold_chain_cache_scope`] or
+    /// [`Self::with_colabfold_chain_cache_context`].
+    #[must_use]
+    pub fn with_colabfold_chain_cache(mut self, cache: Arc<ColabFoldChainCache>) -> Self {
+        self.colabfold_chain_cache = Some(cache);
+        self
+    }
+
+    /// Binds an explicit [`ChainCacheRequestContext`] (opaque tenant `scope_digest` +
+    /// [`ChainCachePolicy`]) onto this [`VaultService`].
+    #[must_use]
+    pub const fn with_colabfold_chain_cache_context(
+        mut self,
+        ctx: ChainCacheRequestContext,
+    ) -> Self {
+        self.colabfold_chain_cache_ctx = ctx;
+        self
+    }
+
+    /// Convenience builder binding an opaque tenant `scope_digest` and [`ChainCachePolicy`].
+    #[must_use]
+    pub const fn with_colabfold_chain_cache_scope(
+        mut self,
+        scope_digest: [u8; 32],
+        policy: ChainCachePolicy,
+    ) -> Self {
+        self.colabfold_chain_cache_ctx = ChainCacheRequestContext::Scoped {
+            scope_digest,
+            policy,
+        };
+        self
     }
 
     /// Stamps this [`VaultService`] with its canonical vault stem name (stripping any `.pvault`

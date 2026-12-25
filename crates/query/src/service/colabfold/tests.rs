@@ -2321,3 +2321,362 @@ fn a7_database_size_template_bit_score_gate_scopes_strictly_to_unverified_sequen
         "A7: Short high-identity solved peptide must remain preserved"
     );
 }
+
+fn build_rm198_multidom_ssot_vault(
+    d1: &str,
+    d2: &str,
+    seq_b: &str,
+) -> anyhow::Result<(
+    tempfile::TempDir,
+    pvault_storage::reader::VaultReader<pvault_storage::backend::LocalMmapStorage>,
+)> {
+    use pvault_core::types::TopologyMode;
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::reader::VaultReader;
+    use pvault_storage::writer::VaultWriter;
+    use pvault_test_utils::parse_stockholm_stream;
+    use std::fmt::Write as _;
+    use std::io::Cursor;
+
+    let mut sto = String::new();
+    for i in 0..6u32 {
+        let mut dom1 = d1.as_bytes().to_vec();
+        dom1[29 - (i as usize)] = b'A';
+        let dom1_str = String::from_utf8(dom1)?;
+        let _ = write!(
+            sto,
+            "# STOCKHOLM 1.0\n#=GF AC PF9800{i}.1\n#=GF ID Dom1Fam{i}\n"
+        );
+        // 600 members per D1 cluster so 2 D1 clusters saturate `MMSEQS_SEARCH_DIFF` (1000),
+        // causing `select_column_balanced_clusters` to preserve the uncovered D2 domain under
+        // `max_clusters = 4` where naive `.truncate(4)` drops D2 entirely.
+        for m in 0..600u32 {
+            let _ = write!(
+                sto,
+                "#=GS D1_{i}_{m}/1-30 DE TaxID={tax}\nD1_{i}_{m}/1-30 {dom1_str}\n",
+                tax = 1000 + i
+            );
+        }
+        sto.push_str("//\n");
+    }
+    let d2_sub = &d2[..26];
+    let _ = write!(
+        sto,
+        "# STOCKHOLM 1.0\n#=GF AC PF98099.1\n#=GF ID Dom2Fam\n\
+         #=GS D2_7777/1-26 DE TaxID=7777\nD2_7777/1-26 {d2_sub}\n//\n\
+         # STOCKHOLM 1.0\n#=GF AC PF98100.1\n#=GF ID PartnerBFam\n\
+         #=GS B_7777/1-30 DE TaxID=7777\nB_7777/1-30 {seq_b}\n//\n"
+    );
+
+    let dir = tempfile::tempdir()?;
+    let vpath = dir.path().join("multidom_ssot.pvault");
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))?;
+    writer.finish(&vpath)?;
+    let reader = VaultReader::open(LocalMmapStorage::open(&vpath)?)?;
+    Ok((dir, reader))
+}
+
+#[test]
+fn rm198_standalone_paired_only_uses_select_column_balanced_clusters_ssot() -> anyhow::Result<()> {
+    use crate::colabfold::{
+        ChainQuery, PairedMsaQuery, PairedMsaSynthesisOptions, ParalogPairingStrategy,
+        VaultColabFoldExt,
+    };
+    use crate::reader::MsaHeaderFormat;
+    use pvault_core::search::HomologSearchPassMode;
+    use pvault_core::types::Percentage;
+    use std::num::{NonZeroU16, NonZeroU32};
+
+    let d1 = "MKVLWALLVTGACDEFGHIKMNPQRSTVWY";
+    let d2 = "YVWTSRQPNMKIHGFEDCAGTVLLAWLVKM";
+    let seq_a = format!("{d1}{d2}");
+    let seq_b = "ACDEFGHIKLMNPQRSTVWYACDEFGHIKL";
+    let (_dir, reader) = build_rm198_multidom_ssot_vault(d1, d2, seq_b)?;
+
+    let res_a: Vec<Residue> = seq_a.bytes().filter_map(Residue::from_ascii).collect();
+    let res_b: Vec<Residue> = seq_b.bytes().filter_map(Residue::from_ascii).collect();
+    let chains = [
+        ChainQuery {
+            chain_id: 0,
+            header: "101",
+            residues: &res_a,
+        },
+        ChainQuery {
+            chain_id: 1,
+            header: "102",
+            residues: &res_b,
+        },
+    ];
+    let pair_query = PairedMsaQuery {
+        chains: &chains,
+        min_centroid_pct_id: Percentage::new(20).unwrap(),
+        max_clusters_per_chain: NonZeroU16::new(4).unwrap(),
+        max_paired_rows: NonZeroU32::new(64).unwrap(),
+        strategy: ParalogPairingStrategy::BestIdentity,
+        header_format: MsaHeaderFormat::Accession,
+        pass_mode: HomologSearchPassMode::SinglePassFast,
+    };
+    let paired = reader
+        .synthesize_paired_msa_with_options(&pair_query, PairedMsaSynthesisOptions::default())?;
+    assert!(
+        !paired.slab.is_empty(),
+        "Unified select_column_balanced_clusters SSOT must retain D2 (TaxID=7777) under max_clusters=4"
+    );
+
+    let svc = VaultService::new(std::sync::Arc::new(reader));
+    let fasta = format!(">101\n{seq_a}\n>102\n{seq_b}\n");
+    let (_, ctx_pair) = svc.synthesize_colabfold_with_audit_context(
+        &fasta,
+        make_cf_test_opts(
+            ColabFoldSearchMode::PairedOnly,
+            crate::colabfold::ColabFoldEnvMode::PrimaryOnly,
+            ColabFoldTemplateMode::Disabled,
+            crate::colabfold::ColabFoldFilterMode::Filtered,
+        ),
+    )?;
+    let (_, ctx_msa) = svc.synthesize_colabfold_with_audit_context(
+        &fasta,
+        make_cf_test_opts(
+            ColabFoldSearchMode::UnpairedOnly,
+            crate::colabfold::ColabFoldEnvMode::PrimaryOnly,
+            ColabFoldTemplateMode::Disabled,
+            crate::colabfold::ColabFoldFilterMode::Filtered,
+        ),
+    )?;
+    assert_eq!(
+        ctx_pair.primary_clusters.hits_for_chain(0),
+        ctx_msa.primary_clusters.hits_for_chain(0),
+    );
+    assert_eq!(
+        ctx_pair.primary_clusters.hits_for_chain(1),
+        ctx_msa.primary_clusters.hits_for_chain(1),
+    );
+    Ok(())
+}
+
+fn build_rm198_p3d_chain(
+    acc: &str,
+    seq_str: &str,
+    src: StructureSource,
+) -> pvault_storage::p3d::format::P3dChainInput {
+    use pvault_3d::state3di::extract_3di_sequence;
+    use pvault_core::types::{CanonicalSpan0, TaxId};
+
+    let residues: Vec<Residue> = seq_str.bytes().filter_map(Residue::from_ascii).collect();
+    let len = residues.len();
+    let angles = vec![(-1.05f32, -0.78f32, std::f32::consts::PI); len];
+    let atoms = pvault_3d::nerf::synthesize_ideal_backbone(&residues, &angles);
+    let states_3di = extract_3di_sequence(&atoms);
+    let frame = AnchoredTorsionFrame::from_cartesian(&residues, &atoms, None).expect("frame");
+    pvault_storage::p3d::format::P3dChainInput {
+        accession: acc.to_owned(),
+        secondary_accession: None,
+        description: format!("Chain {acc}"),
+        tax_id: TaxId::new(9606),
+        span: CanonicalSpan0::from_raw(0, u16::try_from(len).expect("len")).expect("span"),
+        resolution: src
+            .is_experimental()
+            .then(|| pvault_core::types::ExperimentalResolution::from_hundredths(190))
+            .flatten(),
+        source: src,
+        col0_quality_q: 40,
+        col1_worst_quality_q: 44,
+        residues,
+        states_3di,
+        state0_frame: frame,
+        variants: Vec::new(),
+        bound_cofactors: Vec::new(),
+        cofactor_contact_positions: Vec::new(),
+    }
+}
+
+fn build_rm198_cache_fixture_service(
+    seq_a: &str,
+    seq_b: &str,
+    seq_c: &str,
+) -> anyhow::Result<(
+    tempfile::TempDir,
+    VaultService<pvault_storage::backend::LocalMmapStorage>,
+)> {
+    use pvault_core::types::TopologyMode;
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::p3d::reader::StructureVaultReader;
+    use pvault_storage::p3d::writer::StructureVaultWriter;
+    use pvault_storage::reader::VaultReader;
+    use pvault_storage::writer::VaultWriter;
+    use pvault_test_utils::parse_stockholm_stream;
+    use std::io::Cursor;
+    use std::sync::Arc;
+
+    let primary_sto = format!(
+        "# STOCKHOLM 1.0\n#=GF AC PF99001.1\n#=GF ID FamA\n\
+         #=GS A_9606/1-40 DE TaxID=9606\nA_9606/1-40 {seq_a}\n\
+         #=GS A_562/1-40 DE TaxID=562\nA_562/1-40  MKVLWALLVTGACDEFGHIKMNPQRSTVWYACDEFGHIKR\n//\n\
+         # STOCKHOLM 1.0\n#=GF AC PF99002.1\n#=GF ID FamB\n\
+         #=GS B_9606/1-40 DE TaxID=9606\nB_9606/1-40 {seq_b}\n\
+         #=GS B_562/1-40 DE TaxID=562\nB_562/1-40  MNPQRSTVWYACDEFGHIKLMKVLWALLVTGACDEFGHIR\n//\n\
+         # STOCKHOLM 1.0\n#=GF AC PF99003.1\n#=GF ID FamC\n\
+         #=GS C_9606/1-40 DE TaxID=9606\nC_9606/1-40 {seq_c}\n//\n"
+    );
+    let env_sto = format!(
+        "# STOCKHOLM 1.0\n#=GF AC ENV99001.1\n#=GF ID EnvA\n\
+         #=GS ENVA_1/1-40 DE MetaA\nENVA_1/1-40 {seq_a}\n//\n\
+         # STOCKHOLM 1.0\n#=GF AC ENV99002.1\n#=GF ID EnvB\n\
+         #=GS ENVB_1/1-40 DE MetaB\nENVB_1/1-40 {seq_b}\n//\n\
+         # STOCKHOLM 1.0\n#=GF AC ENV99003.1\n#=GF ID EnvC\n\
+         #=GS ENVC_1/1-40 DE MetaC\nENVC_1/1-40 {seq_c}\n//\n"
+    );
+
+    let dir = tempfile::tempdir()?;
+    let p_path = dir.path().join("primary.pvault");
+    let e_path = dir.path().join("env.pvault");
+    let p3d_path = dir.path().join("structs.p3d");
+
+    let mut pw = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(primary_sto.as_bytes()), |c| pw.add_cluster(c))?;
+    pw.finish(&p_path)?;
+
+    let mut ew = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(env_sto.as_bytes()), |c| ew.add_cluster(c))?;
+    ew.finish(&e_path)?;
+
+    let mut sw = StructureVaultWriter::new().with_spool_dir(dir.path());
+    for (acc, seq) in [
+        ("9ABB_A", seq_a),
+        ("9ABB_B", seq_b),
+        ("9ACC_A", seq_a),
+        ("9ACC_C", seq_c),
+    ] {
+        sw.add_chain(build_rm198_p3d_chain(acc, seq, StructureSource::WwPdb))?;
+    }
+    sw.finish(&p3d_path)?;
+
+    let svc = VaultService::new(Arc::new(VaultReader::open(LocalMmapStorage::open(
+        &p_path,
+    )?)?))
+    .with_env_vault(Arc::new(VaultReader::open(LocalMmapStorage::open(
+        &e_path,
+    )?)?))
+    .with_structure_vault(Arc::new(StructureVaultReader::open_path(&p3d_path)?));
+    Ok((dir, svc))
+}
+
+fn assert_bundle_parity(warm: &ColabFoldArchiveBundle, cold: &ColabFoldArchiveBundle) {
+    assert_eq!(warm.uniref_a3m, cold.uniref_a3m);
+    assert_eq!(warm.env_a3m, cold.env_a3m);
+    assert_eq!(warm.pair_a3m, cold.pair_a3m);
+    assert_eq!(warm.pdb70_m8, cold.pdb70_m8);
+    assert_eq!(warm.template_cifs, cold.template_cifs);
+    assert_eq!(
+        parse_test_ustar_gz(&warm.tarball_gz),
+        parse_test_ustar_gz(&cold.tarball_gz),
+    );
+}
+
+#[test]
+fn rm198_two_layer_cache_pair_msa_multibinder_quaternary_and_isolation() -> anyhow::Result<()> {
+    use super::{ChainCachePolicy, ColabFoldChainCache, ColabFoldChainCacheConfig};
+    use std::num::NonZeroUsize;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Duration;
+
+    let seq_a = "MKVLWALLVTGACDEFGHIKMNPQRSTVWYACDEFGHIKL";
+    let seq_b = "MNPQRSTVWYACDEFGHIKLMKVLWALLVTGACDEFGHIK";
+    let seq_c = "YVWTSRQPNMKIHGFEDCAGQWERTTYYUIOPLKJHGFDS";
+    let (_dir, cold_svc) = build_rm198_cache_fixture_service(seq_a, seq_b, seq_c)?;
+
+    let clock = Arc::new(AtomicU64::new(10_000));
+    let cache = Arc::new(ColabFoldChainCache::with_manual_clock(
+        ColabFoldChainCacheConfig {
+            max_bytes: NonZeroUsize::new(32 * 1024 * 1024).unwrap(),
+            max_entries: NonZeroUsize::new(256).unwrap(),
+            ttl: Duration::from_secs(180),
+        },
+        Arc::clone(&clock),
+    ));
+    let svc_a = cold_svc
+        .clone()
+        .with_colabfold_chain_cache(Arc::clone(&cache))
+        .with_colabfold_chain_cache_scope([0x11u8; 32], ChainCachePolicy::Enabled);
+    let svc_b = cold_svc
+        .clone()
+        .with_colabfold_chain_cache(Arc::clone(&cache))
+        .with_colabfold_chain_cache_scope([0x22u8; 32], ChainCachePolicy::Enabled);
+    let svc_bypass = cold_svc
+        .clone()
+        .with_colabfold_chain_cache(Arc::clone(&cache))
+        .with_colabfold_chain_cache_scope([0x11u8; 32], ChainCachePolicy::Bypass);
+
+    let opts_pair = make_cf_test_opts(
+        ColabFoldSearchMode::PairedOnly,
+        crate::colabfold::ColabFoldEnvMode::PrimaryOnly,
+        ColabFoldTemplateMode::Disabled,
+        crate::colabfold::ColabFoldFilterMode::Filtered,
+    );
+    let opts_msa = make_cf_test_opts(
+        ColabFoldSearchMode::UnpairedOnly,
+        crate::colabfold::ColabFoldEnvMode::IncludeEnvDb,
+        ColabFoldTemplateMode::M8AndCif,
+        crate::colabfold::ColabFoldFilterMode::Filtered,
+    );
+    let fasta_ab_pair = format!(">101\n{seq_a}\n>102\n{seq_b}\n");
+    let fasta_ab_msa = format!(">receptor_A\n{seq_a}\n>binder_B\n{seq_b}\n");
+    let fasta_ca_msa = format!(">binder_C\n{seq_c}\n>receptor_A_again\n{seq_a}\n");
+
+    let cold_pair_ab = cold_svc.synthesize_colabfold_with_options(&fasta_ab_pair, opts_pair)?;
+    let cold_msa_ab = cold_svc.synthesize_colabfold_with_options(&fasta_ab_msa, opts_msa)?;
+    let cold_msa_ca = cold_svc.synthesize_colabfold_with_options(&fasta_ca_msa, opts_msa)?;
+
+    // 1. /ticket/pair -> /ticket/msa hits Layer 1 across env/template/header differences
+    let warm_pair_ab = svc_a.synthesize_colabfold_with_options(&fasta_ab_pair, opts_pair)?;
+    assert_bundle_parity(&warm_pair_ab, &cold_pair_ab);
+    assert_eq!(cache.summary_snapshot().layer1_misses, 2);
+
+    let warm_msa_ab = svc_a.synthesize_colabfold_with_options(&fasta_ab_msa, opts_msa)?;
+    assert_eq!(cache.summary_snapshot().layer1_hits, 2);
+    assert_bundle_parity(&warm_msa_ab, &cold_msa_ab);
+
+    // 2. Reverse direction: /ticket/pair right after /ticket/msa hits Layer 1
+    let warm_pair_ab_2 = svc_a.synthesize_colabfold_with_options(&fasta_ab_pair, opts_pair)?;
+    assert_bundle_parity(&warm_pair_ab_2, &cold_pair_ab);
+    assert_eq!(cache.summary_snapshot().layer1_hits, 4);
+
+    // 3. Multi-binder C+A after A+B: chain A hits Layer 2 Primary + Env + Templates; quaternary
+    //    template boosting & headers stay 100% bit-identical to cold C+A
+    let warm_msa_ca = svc_a.synthesize_colabfold_with_options(&fasta_ca_msa, opts_msa)?;
+    let snap_ac = cache.summary_snapshot();
+    assert_eq!(snap_ac.layer2_primary_hits, 1);
+    assert_eq!(snap_ac.layer2_env_hits, 1);
+    assert_eq!(snap_ac.layer2_template_hits, 1);
+    assert_bundle_parity(&warm_msa_ca, &cold_msa_ca);
+
+    // 4. Bypass neither reads nor writes
+    let before_bypass = cache.summary_snapshot();
+    let bypass_msa = svc_bypass.synthesize_colabfold_with_options(&fasta_ab_msa, opts_msa)?;
+    assert_bundle_parity(&bypass_msa, &cold_msa_ab);
+    assert_eq!(cache.summary_snapshot(), before_bypass);
+
+    // 5. Tenant B sees 0 hits from Tenant A
+    let before_b = cache.summary_snapshot();
+    let _ = svc_b.synthesize_colabfold_with_options(&fasta_ab_msa, opts_msa)?;
+    let after_b = cache.summary_snapshot();
+    assert_eq!(after_b.layer1_hits, before_b.layer1_hits);
+    assert_eq!(after_b.layer2_primary_hits, before_b.layer2_primary_hits);
+    assert_eq!(after_b.layer2_env_hits, before_b.layer2_env_hits);
+    assert_eq!(after_b.layer2_template_hits, before_b.layer2_template_hits);
+
+    // 6. Manual clock TTL expiry invalidates all cached entries
+    clock.store(10_000 + 180_000, Ordering::Release);
+    let before_exp = cache.summary_snapshot();
+    let post_exp = svc_a.synthesize_colabfold_with_options(&fasta_ab_msa, opts_msa)?;
+    let after_exp = cache.summary_snapshot();
+    assert!(after_exp.expirations > before_exp.expirations);
+    assert_eq!(
+        after_exp.layer2_primary_hits,
+        before_exp.layer2_primary_hits
+    );
+    assert_bundle_parity(&post_exp, &cold_msa_ab);
+    Ok(())
+}
