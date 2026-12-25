@@ -2317,6 +2317,43 @@ fn parse_fasta_header_id_and_tax(raw_header: &str, fallback_idx: usize) -> (Stri
     (id, tax_id)
 }
 
+/// Maximum raw byte length permitted for a single FASTA line (header or sequence line)
+/// before failing closed, preventing unbounded single-line allocation on malformed inputs (`INV-1`).
+const MAX_FASTA_LINE_BYTES: usize = 128 * 1024;
+
+fn read_bounded_fasta_line<R: BufRead>(
+    reader: &mut R,
+    out: &mut Vec<u8>,
+    max_bytes: usize,
+) -> anyhow::Result<usize> {
+    out.clear();
+    loop {
+        let avail = reader.fill_buf()?;
+        if avail.is_empty() {
+            return Ok(out.len());
+        }
+        if let Some(nl) = memchr::memchr(b'\n', avail) {
+            let take = nl + 1;
+            if out.len().saturating_add(take) > max_bytes {
+                anyhow::bail!(
+                    "FASTA line exceeds bounded maximum {max_bytes} bytes (possible missing newline or oversized record)"
+                );
+            }
+            out.extend_from_slice(&avail[..take]);
+            reader.consume(take);
+            return Ok(out.len());
+        }
+        let take = avail.len();
+        if out.len().saturating_add(take) > max_bytes {
+            anyhow::bail!(
+                "FASTA line exceeds bounded maximum {max_bytes} bytes (possible missing newline or oversized record)"
+            );
+        }
+        out.extend_from_slice(avail);
+        reader.consume(take);
+    }
+}
+
 /// Parses one or more FASTA records (or a bare amino-acid sequence without `>`) into validated
 /// [`TopoInputRecord`]s.
 pub fn parse_topo_fasta_records(raw: &str) -> anyhow::Result<Vec<TopoInputRecord>> {
@@ -2329,13 +2366,41 @@ pub fn parse_topo_fasta_records(raw: &str) -> anyhow::Result<Vec<TopoInputRecord
     Ok(records)
 }
 
+/// Incrementally parses FASTA records one at a time, failing closed immediately once
+/// `records.len() > max_seqs` or cumulative residues exceed `max_total_residues` (`INV-4`).
+pub fn parse_topo_fasta_records_bounded(
+    raw: &str,
+    max_seqs: usize,
+    max_total_residues: usize,
+) -> anyhow::Result<Vec<TopoInputRecord>> {
+    let mut reader = TopoFastaChunkReader::new(std::io::Cursor::new(raw.as_bytes()), 1, usize::MAX);
+    let mut records = Vec::with_capacity(max_seqs.min(64));
+    let mut total_residues = 0usize;
+    while let Some(rec) = reader.read_one_record()? {
+        if records.len() >= max_seqs {
+            anyhow::bail!("Sequence count exceeds bounded limit {max_seqs}");
+        }
+        total_residues = total_residues.saturating_add(rec.residues.len());
+        if total_residues > max_total_residues {
+            anyhow::bail!(
+                "Total residues ({total_residues}) exceeds bounded limit {max_total_residues}"
+            );
+        }
+        records.push(rec);
+    }
+    if records.is_empty() {
+        anyhow::bail!("Input FASTA contains zero sequence records");
+    }
+    Ok(records)
+}
+
 /// Incremental `BufRead` FASTA chunk reader keeping CLI peak memory strictly $O(\text{chunk\_size})$
 /// across proteome-scale FASTA files and unbounded `stdin` streams (`INV-1`).
 pub struct TopoFastaChunkReader<R: BufRead> {
     reader: R,
     max_seqs: usize,
     max_residues: usize,
-    line_buf: String,
+    line_bytes: Vec<u8>,
     pending_header: Option<String>,
     saw_any_header: bool,
     record_counter: usize,
@@ -2350,7 +2415,7 @@ impl<R: BufRead> TopoFastaChunkReader<R> {
             reader,
             max_seqs: max_seqs.max(1),
             max_residues: max_residues.max(1),
-            line_buf: String::with_capacity(256),
+            line_bytes: Vec::with_capacity(256),
             pending_header: None,
             saw_any_header: false,
             record_counter: 0,
@@ -2364,15 +2429,21 @@ impl<R: BufRead> TopoFastaChunkReader<R> {
         }
         let mut active_header = self.pending_header.take();
         let mut seq_buf = String::new();
+        let mut non_ws_count = 0usize;
 
         loop {
-            self.line_buf.clear();
-            let n = self.reader.read_line(&mut self.line_buf)?;
+            let n = read_bounded_fasta_line(
+                &mut self.reader,
+                &mut self.line_bytes,
+                MAX_FASTA_LINE_BYTES,
+            )?;
             if n == 0 {
                 self.eof = true;
                 break;
             }
-            let trimmed = self.line_buf.trim();
+            let line_str = std::str::from_utf8(&self.line_bytes)
+                .map_err(|err| anyhow::anyhow!("Input FASTA contains invalid UTF-8: {err}"))?;
+            let trimmed = line_str.trim();
             if trimmed.is_empty() {
                 continue;
             }
@@ -2384,6 +2455,22 @@ impl<R: BufRead> TopoFastaChunkReader<R> {
                 self.saw_any_header = true;
                 active_header = Some(trimmed.to_owned());
                 continue;
+            }
+            // Enforce MAX_PVTOPO_SEQ_LEN incrementally while reading lines so a single oversized
+            // record never accumulates multi-megabyte buffers in RAM (`INV-1`).
+            let line_non_ws = trimmed
+                .bytes()
+                .filter(|b| !b.is_ascii_whitespace() && *b != b'*')
+                .count();
+            non_ws_count = non_ws_count.saturating_add(line_non_ws);
+            if non_ws_count > MAX_PVTOPO_SEQ_LEN {
+                let rec_label = active_header.as_deref().map_or_else(
+                    || format!("query_{}", self.record_counter + 1),
+                    |h| parse_fasta_header_id_and_tax(h, self.record_counter + 1).0,
+                );
+                anyhow::bail!(
+                    "Record '{rec_label}' exceeds PVTOPO05 hard limit {MAX_PVTOPO_SEQ_LEN} aa"
+                );
             }
             seq_buf.push_str(trimmed);
         }
@@ -3223,6 +3310,31 @@ MKTLLLTLVVVTIVCLDLGYBZXUOJADEFGHIJKLMNPQRSTVWY
         assert!(parse_topo_sequence_residues("empty", "   * ").is_err());
         let too_long = "A".repeat(MAX_PVTOPO_SEQ_LEN + 1);
         assert!(parse_topo_sequence_residues("giant", &too_long).is_err());
+
+        // Incremental single-record length guard rejects oversized wrapped FASTA early.
+        let mut giant_wrapped = String::from(">giant_wrapped\n");
+        let line_100 = format!("{}\n", "A".repeat(100));
+        for _ in 0..700 {
+            giant_wrapped.push_str(&line_100);
+        }
+        let mut giant_reader =
+            TopoFastaChunkReader::new(std::io::Cursor::new(giant_wrapped.as_bytes()), 16, 131_072);
+        assert!(giant_reader.next_chunk().is_err());
+
+        // Bounded parser stops incrementally when max_seqs or max_total_residues is exceeded.
+        let many_fasta = (0..20).fold(String::new(), |mut acc, i| {
+            use std::fmt::Write as _;
+            let _ = writeln!(acc, ">s{i}\nMKTLLLTLVVVTIVCLDLGY");
+            acc
+        });
+        assert!(parse_topo_fasta_records_bounded(&many_fasta, 5, 10_000).is_err());
+        assert!(parse_topo_fasta_records_bounded(&many_fasta, 64, 50).is_err());
+        assert_eq!(
+            parse_topo_fasta_records_bounded(&many_fasta, 20, 400)
+                .expect("within bounds")
+                .len(),
+            20
+        );
 
         // Chunk reader splits multi-record FASTA across bounded chunks in exact input order.
         let mut multi = String::new();
