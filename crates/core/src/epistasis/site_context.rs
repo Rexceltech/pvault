@@ -285,11 +285,12 @@ pub struct BatchLeaderboardMeta {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub multi_mutant_mode: Option<BatchMultiMutantMode>,
     /// Compact hoisted epistemic scope note emitted when at least one row is
-    /// `msa_disfavored_unmodeled_3d`, `unmodeled_3d`, or scored in an MSA-only regime.
+    /// `msa_disfavored_unmodeled_3d`, `msa_favored_unmodeled_3d`, `unmodeled_3d`, or scored in an
+    /// MSA-only regime.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub epistemic_note: Option<String>,
     /// Physical unit of `composite_score`, `evo_delta_e`, `struct3d_delta_e`, and epistatic terms
-    /// (`"calibrated_bits"`, log2 odds; distinct from `vep_landscape`/`optimize_construct` `"calibrated_nats"`).
+    /// (`"calibrated_nats"`, base-$e$ log-odds, unified with `vep_landscape` / `optimize_construct`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub score_unit: Option<String>,
     /// Compact 1-line legend defining tokens used inside `batch_leaderboard[].site` when at least
@@ -299,9 +300,10 @@ pub struct BatchLeaderboardMeta {
 }
 
 impl BatchLeaderboardMeta {
-    /// Canonical score unit emitted on construct-audit batch leaderboards and DMS windows
-    /// (`log2` calibrated log-odds bits; distinct from `vep_landscape`/`optimize_construct` `"calibrated_nats"`).
-    pub const SCORE_UNIT_CALIBRATED_BITS: &'static str = "calibrated_bits";
+    /// Canonical score unit emitted across all construct-audit batch leaderboards, DMS windows,
+    /// `vep_landscape`, `score-variants`, and `optimize_construct` (`"calibrated_nats"`, base-$e$
+    /// calibrated physical log-odds, `INV-VEP-UNITS-HOMOGENEITY-6`).
+    pub const SCORE_UNIT_CALIBRATED_NATS: &'static str = "calibrated_nats";
 
     /// Canonical compact 1-line legend explaining `batch_leaderboard[].site` tokens.
     pub const SITE_LEGEND: &'static str = "surf/bnd/core=HSE-up(<=5/6-12/>12);H/E/C=DSSP;cof:/lig:=bound ligand;metal/active_site/ss/ptm:chromophore/TM/SP/idr=flags;iface:<partner>@<d>A=contact";
@@ -323,7 +325,7 @@ impl BatchLeaderboardMeta {
 
     /// Builds `epistemic_note` iff `fitness_source` is MSA-only (`PvvepEvoOnly` /
     /// `AnalyticalMsaFallback`) or any leaderboard entry carries `MsaDisfavoredUnmodeled3d` /
-    /// `Unmodeled3d`.
+    /// `MsaFavoredUnmodeled3d` / `Unmodeled3d`.
     #[must_use]
     pub fn build_epistemic_note(
         fitness_source: FitnessSource,
@@ -338,6 +340,7 @@ impl BatchLeaderboardMeta {
                 e.effect_class,
                 Some(
                     super::types::MutationalEffectClass::MsaDisfavoredUnmodeled3d
+                        | super::types::MutationalEffectClass::MsaFavoredUnmodeled3d
                         | super::types::MutationalEffectClass::Unmodeled3d
                 )
             )

@@ -2261,24 +2261,24 @@ fn test_pvvep08_decomposed_with_masks_unmasked_parity_and_wt_zero_point() {
     let unmasked_a = dual.score_substitutions_decomposed(&wt_aa, &muts);
     let unmasked_b = dual.score_substitutions_decomposed_with_masks(&wt_aa, &muts, None, None);
     assert_eq!(
-        unmasked_a.delta_e_indep_bits.to_bits(),
-        unmasked_b.delta_e_indep_bits.to_bits()
+        unmasked_a.delta_e_indep_nats.to_bits(),
+        unmasked_b.delta_e_indep_nats.to_bits()
     );
     assert_eq!(
-        unmasked_a.delta_e_epistatic_bits.to_bits(),
-        unmasked_b.delta_e_epistatic_bits.to_bits()
+        unmasked_a.delta_e_epistatic_nats.to_bits(),
+        unmasked_b.delta_e_epistatic_nats.to_bits()
     );
     assert_eq!(
-        unmasked_a.delta_e_total_bits.to_bits(),
-        unmasked_b.delta_e_total_bits.to_bits()
+        unmasked_a.delta_e_total_nats.to_bits(),
+        unmasked_b.delta_e_total_nats.to_bits()
     );
     assert_eq!(
         unmasked_a.struct3d_total_nats.map(f64::to_bits),
         unmasked_b.struct3d_total_nats.map(f64::to_bits)
     );
     assert_eq!(
-        unmasked_a.evo_total_bits.map(f64::to_bits),
-        unmasked_b.evo_total_bits.map(f64::to_bits)
+        unmasked_a.evo_total_nats.map(f64::to_bits),
+        unmasked_b.evo_total_nats.map(f64::to_bits)
     );
 
     // 2. Empty / WT-identical mutations preserve V7 zero-point (`Some(0.0)` on present towers).
@@ -2288,10 +2288,10 @@ fn test_pvvep08_decomposed_with_masks_unmasked_parity_and_wt_zero_point() {
         Some(&all_true),
         Some(&all_true),
     );
-    assert_eq!(wt_same.delta_e_total_bits, 0.0);
+    assert_eq!(wt_same.delta_e_total_nats, 0.0);
     assert_eq!(wt_same.struct3d_total_nats, Some(0.0));
-    assert_eq!(wt_same.evo_indep_bits, Some(0.0));
-    assert_eq!(wt_same.evo_total_bits, Some(0.0));
+    assert_eq!(wt_same.evo_indep_nats, Some(0.0));
+    assert_eq!(wt_same.evo_total_nats, Some(0.0));
 }
 
 #[test]
@@ -2312,13 +2312,13 @@ fn test_pvvep08_decomposed_with_masks_tower_isolation_and_alt_wt_fallback() {
         single_2.struct3d_total_nats.map(f64::to_bits)
     );
     assert_eq!(
-        masked_3d_5.evo_total_bits.map(f64::to_bits),
-        unmasked.evo_total_bits.map(f64::to_bits)
+        masked_3d_5.evo_total_nats.map(f64::to_bits),
+        unmasked.evo_total_nats.map(f64::to_bits)
     );
     let only_masked_3d =
         dual.score_substitutions_decomposed_with_masks(&wt_aa, &[(5, 11)], Some(&s3d_mask), None);
     assert_eq!(only_masked_3d.struct3d_total_nats, None);
-    assert!(only_masked_3d.evo_total_bits.is_some());
+    assert!(only_masked_3d.evo_total_nats.is_some());
 
     // 2. Masking out site 5 in MSA isolates Evo single-site + Evo epistasis + evo_*_bits.
     let mut msa_mask = vec![true; seq_len];
@@ -2326,13 +2326,13 @@ fn test_pvvep08_decomposed_with_masks_tower_isolation_and_alt_wt_fallback() {
     let masked_msa_5 =
         dual.score_substitutions_decomposed_with_masks(&wt_aa, &muts, None, Some(&msa_mask));
     assert_eq!(
-        masked_msa_5.evo_total_bits.map(f64::to_bits),
-        single_2.evo_total_bits.map(f64::to_bits)
+        masked_msa_5.evo_total_nats.map(f64::to_bits),
+        single_2.evo_total_nats.map(f64::to_bits)
     );
     let only_masked_msa =
         dual.score_substitutions_decomposed_with_masks(&wt_aa, &[(5, 11)], None, Some(&msa_mask));
-    assert_eq!(only_masked_msa.evo_indep_bits, None);
-    assert_eq!(only_masked_msa.evo_total_bits, None);
+    assert_eq!(only_masked_msa.evo_indep_nats, None);
+    assert_eq!(only_masked_msa.evo_total_nats, None);
     assert!(only_masked_msa.struct3d_total_nats.is_some());
 
     // 3. Masking both towers at site 5 yields exact 0.0 fused & collapses double -> single [(2, 7)].
@@ -2342,9 +2342,9 @@ fn test_pvvep08_decomposed_with_masks_tower_isolation_and_alt_wt_fallback() {
         Some(&s3d_mask),
         Some(&msa_mask),
     );
-    assert_eq!(both_masked_5.delta_e_total_bits, 0.0);
+    assert_eq!(both_masked_5.delta_e_total_nats, 0.0);
     assert_eq!(both_masked_5.struct3d_total_nats, None);
-    assert_eq!(both_masked_5.evo_total_bits, None);
+    assert_eq!(both_masked_5.evo_total_nats, None);
     let mixed_both = dual.score_substitutions_decomposed_with_masks(
         &wt_aa,
         &muts,
@@ -2352,10 +2352,10 @@ fn test_pvvep08_decomposed_with_masks_tower_isolation_and_alt_wt_fallback() {
         Some(&msa_mask),
     );
     assert_eq!(
-        mixed_both.delta_e_total_bits.to_bits(),
-        single_2.delta_e_total_bits.to_bits()
+        mixed_both.delta_e_total_nats.to_bits(),
+        single_2.delta_e_total_nats.to_bits()
     );
-    assert_eq!(mixed_both.delta_e_epistatic_bits, 0.0);
+    assert_eq!(mixed_both.delta_e_epistatic_nats, 0.0);
 
     // 4. `!same_wt` fallback with external mask matches active-site recomputation.
     let mut alt_wt = wt_aa;
@@ -2368,10 +2368,10 @@ fn test_pvvep08_decomposed_with_masks_tower_isolation_and_alt_wt_fallback() {
         Some(&msa_mask),
     );
     assert!(
-        (alt_mixed.delta_e_total_bits - alt_single.delta_e_total_bits).abs() < 1e-12,
+        (alt_mixed.delta_e_total_nats - alt_single.delta_e_total_nats).abs() < 1e-12,
         "!same_wt masked path must exclude doubly masked site 5 identically"
     );
-    assert_eq!(alt_mixed.delta_e_epistatic_bits, 0.0);
+    assert_eq!(alt_mixed.delta_e_epistatic_nats, 0.0);
 }
 
 #[test]
@@ -2411,8 +2411,8 @@ fn test_pvvep08_decomposed_with_masks_orphan_and_dual_low_plddt_idr_gating() {
         "orphan low-pLDDT site (c_3d == 0) must abstain on unattenuated struct3d_total_nats"
     );
     assert!(
-        orphan_unmasked.delta_e_total_bits.is_finite()
-            && orphan_unmasked.delta_e_total_bits.abs() > 0.0,
+        orphan_unmasked.delta_e_total_nats.is_finite()
+            && orphan_unmasked.delta_e_total_nats.abs() > 0.0,
         "orphan low-pLDDT site must retain damped fused delta_e_total_bits via alpha_3d floor"
     );
     let mut s3d_mask = vec![true; seq_len];
@@ -2423,7 +2423,7 @@ fn test_pvvep08_decomposed_with_masks_orphan_and_dual_low_plddt_idr_gating() {
         Some(&s3d_mask),
         None,
     );
-    assert_eq!(orphan_masked.delta_e_total_bits, 0.0);
+    assert_eq!(orphan_masked.delta_e_total_nats, 0.0);
     assert_eq!(orphan_masked.struct3d_total_nats, None);
 
     // 2. Dual AF2 low-pLDDT IDR (`m_evo > 0`, `pLDDT = 25 <= 40`):
@@ -2446,7 +2446,7 @@ fn test_pvvep08_decomposed_with_masks_orphan_and_dual_low_plddt_idr_gating() {
     let dual_idr_score =
         dual_idr.score_substitutions_decomposed_with_masks(&wt_aa, &[(3, 9)], None, None);
     assert_eq!(dual_idr_score.struct3d_total_nats, None);
-    assert!(dual_idr_score.evo_total_bits.is_some());
+    assert!(dual_idr_score.evo_total_nats.is_some());
 
     // 3. Pass-1 `c_3d > 0` with `alpha_3d == 0` stays `Some` unmasked and `None` when masked.
     let mut high_plddt = run_v82_full_infer_scenario(
@@ -2466,7 +2466,7 @@ fn test_pvvep08_decomposed_with_masks_orphan_and_dual_low_plddt_idr_gating() {
     let pass1_unmasked =
         high_plddt.score_substitutions_decomposed_with_masks(&wt_aa, &[(3, 9)], None, None);
     assert!(pass1_unmasked.struct3d_total_nats.is_some());
-    assert_eq!(pass1_unmasked.delta_e_total_bits, 0.0);
+    assert_eq!(pass1_unmasked.delta_e_total_nats, 0.0);
     let pass1_masked = high_plddt.score_substitutions_decomposed_with_masks(
         &wt_aa,
         &[(3, 9)],

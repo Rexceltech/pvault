@@ -140,18 +140,14 @@ fn landscape_decomposed_units_and_safety_masks_hold() {
     let wt = land.score_substitutions(&[]).expect("wt score");
     assert_eq!(wt.delta_e_total, 0.0);
     assert_eq!(wt.struct3d_delta_e, Some(0.0));
-    assert_eq!(wt.evo_indep_bits, Some(0.0));
+    assert_eq!(wt.evo_indep_nats, Some(0.0));
 
     // Single mutant: M1A (alt = 0 -> positive 3D + positive evo)
     let m1a = land.score_substitutions(&[(0, 0)]).expect("M1A score");
     assert!(m1a.delta_e_total > 0.0);
     assert_eq!(m1a.delta_e_epistatic, 0.0);
-    assert!(
-        (m1a.struct3d_delta_e.expect("3d bits") - (1.2 * core::f32::consts::LOG2_E)).abs() < 1e-3
-    );
-    assert!(
-        (m1a.evo_indep_bits.expect("evo bits") - (0.5 * core::f32::consts::LOG2_E)).abs() < 1e-3
-    );
+    assert!((m1a.struct3d_delta_e.expect("3d nats") - 1.2).abs() < 1e-3);
+    assert!((m1a.evo_indep_nats.expect("evo nats") - 0.5).abs() < 1e-3);
 
     // Cofactor-blind atom mask clamps positive apo-3D credit to 0.0.
     land.cofactor_blind_atom_mask[0] = true;
@@ -166,7 +162,7 @@ fn landscape_decomposed_units_and_safety_masks_hold() {
         .expect("template mismatch dual");
     assert!(d2a.has_template_mismatch_abstained);
     assert_eq!(d2a.struct3d_delta_e, None);
-    assert!(d2a.evo_indep_bits.is_some());
+    assert!(d2a.evo_indep_nats.is_some());
 
     // Template-mismatch mask under 3D-only abstains cleanly (`None`).
     let mut land_3d = synthetic_v5_landscape("MDEFGHIKLMNPQRSTVWYD", false, true);
@@ -194,16 +190,9 @@ fn commit3_unit_homogeneous_bits_3_number_breakdown_and_threshold_parity() {
         None,
     )
     .expect("dual score");
-    assert_eq!(res_dual.summary.evo_delta_e, res_dual.evo_total_bits);
-    assert!(
-        (res_dual.summary.struct3d_delta_e.expect("3d bits") - (1.2 * core::f32::consts::LOG2_E))
-            .abs()
-            < 1e-3
-    );
-    assert!(
-        (res_dual.summary.evo_delta_e.expect("evo bits") - (0.5 * core::f32::consts::LOG2_E)).abs()
-            < 1e-3
-    );
+    assert_eq!(res_dual.summary.evo_delta_e, res_dual.evo_total_nats);
+    assert!((res_dual.summary.struct3d_delta_e.expect("3d nats") - 1.2).abs() < 1e-3);
+    assert!((res_dual.summary.evo_delta_e.expect("evo nats") - 0.5).abs() < 1e-3);
 
     let land_3d = synthetic_v5_landscape("MDEFGHIKLMNPQRSTVWYD", false, true);
     let res_3d = score_single_construct_on_landscape(
@@ -229,27 +218,21 @@ fn commit3_unit_homogeneous_bits_3_number_breakdown_and_threshold_parity() {
     assert!(res_evo.summary.evo_delta_e.is_some());
     assert_eq!(res_evo.summary.struct3d_delta_e, None);
 
-    // 2. LOG2_E-scaled threshold boundary invariance (0 flips vs legacy nats cutoffs).
+    // 2. Native calibrated-nats threshold boundary invariance.
     let eps = 1e-3_f32;
     assert_eq!(
-        MutationalEffectClass::deleterious_for_struct3d(
-            Some(-core::f32::consts::LOG2_E - eps),
-            false
-        ),
+        MutationalEffectClass::deleterious_for_struct3d(Some(-1.0 - eps), false),
         MutationalEffectClass::Destabilizing3d
     );
     assert_eq!(
-        MutationalEffectClass::deleterious_for_struct3d(
-            Some(-core::f32::consts::LOG2_E + eps),
-            false
-        ),
+        MutationalEffectClass::deleterious_for_struct3d(Some(-1.0 + eps), false),
         MutationalEffectClass::EvolutionarilyIntolerant
     );
     assert_eq!(
         MutationalEffectClass::classify(MutationalEffectClassInput {
             composite_score: -0.4,
             msa_total_delta_e: Some(-2.5),
-            struct3d_delta_e: Some(0.5 * core::f32::consts::LOG2_E + eps),
+            struct3d_delta_e: Some(0.5 + eps),
             fitness_source: FitnessSource::PvvepDual3dEvo,
             guards: EffectClassStructuralGuards::EMPTY,
         }),
@@ -259,7 +242,7 @@ fn commit3_unit_homogeneous_bits_3_number_breakdown_and_threshold_parity() {
         MutationalEffectClass::classify(MutationalEffectClassInput {
             composite_score: -0.4,
             msa_total_delta_e: Some(-2.5),
-            struct3d_delta_e: Some(0.5 * core::f32::consts::LOG2_E - eps),
+            struct3d_delta_e: Some(0.5 - eps),
             fitness_source: FitnessSource::PvvepDual3dEvo,
             guards: EffectClassStructuralGuards::EMPTY,
         }),
@@ -382,10 +365,10 @@ fn multi_mutant_primary_edit_selects_worst_site_and_uses_nats_for_3d_only() {
     .expect("primary edit");
     let rendered = primary.render();
     // Must blame catastrophic site 2 (D2A) rather than benign first mutation M1A, and display
-    // exact calibrated bit units (-4.0 * LOG2_E ≈ -5.77 bits).
+    // exact calibrated nat units (3D=-4.00 nats).
     assert!(
-        rendered.contains("D2A") && rendered.contains("-5.77 bits"),
-        "expected D2A (-5.77 bits), got: {rendered}"
+        rendered.contains("D2A") && rendered.contains("-4.00 nats"),
+        "expected D2A (3D=-4.00 nats), got: {rendered}"
     );
 }
 
@@ -427,7 +410,7 @@ fn build_tagged_disulfide_test_track(len: usize) -> pvault_core::epistasis::PerR
 #[test]
 fn batch_leaderboard_normalizes_tagged_parent_preserves_disulfide_locks_and_dedups_redox() {
     use pvault_core::biophysics::{ConstructCompartmentIntent, DISULFIDE_BOND_H2_MONO_DA};
-    use pvault_core::epistasis::DISULFIDE_BREAK_MAX_COMPOSITE_BITS;
+    use pvault_core::epistasis::DISULFIDE_BREAK_MAX_COMPOSITE_NATS;
 
     let tag = "MGSSHHHHHHSSGENLYFQG"; // 20-aa N-terminal His6-TEV cassette
     let cargo = "MDEFCGHIKLMNPCRSTVWY"; // 20-aa cargo: Cys at cargo 5 & 14 (expressed 25 & 34)
@@ -480,7 +463,7 @@ fn batch_leaderboard_normalizes_tagged_parent_preserves_disulfide_locks_and_dedu
     let c25a = by_label("c25a");
     assert!(
         c25a.composite_score
-            .is_some_and(|s| s <= DISULFIDE_BREAK_MAX_COMPOSITE_BITS)
+            .is_some_and(|s| s <= DISULFIDE_BREAK_MAX_COMPOSITE_NATS)
     );
     assert_eq!(
         c25a.effect_class,
@@ -515,7 +498,7 @@ fn batch_leaderboard_normalizes_tagged_parent_preserves_disulfide_locks_and_dedu
     assert_eq!(del.status, BatchVariantStatus::Scored);
     assert!(
         del.composite_score
-            .is_some_and(|s| s <= DISULFIDE_BREAK_MAX_COMPOSITE_BITS)
+            .is_some_and(|s| s <= DISULFIDE_BREAK_MAX_COMPOSITE_NATS)
     );
     assert!(
         del.primary_edit
@@ -602,7 +585,7 @@ fn eval_v8_evo_m1a_bits(
         fuse_pvvep08_towers(None, Some(evo), wt_aa, &inp, v8_view.config().fusion).expect("fuse");
     fused
         .score_substitutions_decomposed(wt_aa, &[(0, 0)])
-        .delta_e_total_bits
+        .delta_e_total_nats
 }
 
 fn build_v8_evo_test_vault_and_model(
@@ -794,16 +777,16 @@ fn mixed_unmodeled_3d_and_msa_overhang_masks_prevent_score_leakage() {
     // 3. 3D-covered, MSA-uncovered overhang at pos 2 MUST suppress `evo_indep_bits`/`evo_total_bits`
     //    and clamp to `<= 0.0` (not fabricated empty-MSA `evo_tot = +3.5`) when cofactor-blind.
     let overhang = land.score_substitutions(&[(2, 0)]).expect("overhang pos 2");
-    assert_eq!(overhang.evo_indep_bits, None);
-    assert_eq!(overhang.evo_total_bits, None);
+    assert_eq!(overhang.evo_indep_nats, None);
+    assert_eq!(overhang.evo_total_nats, None);
     assert!(overhang.struct3d_delta_e.is_some());
 
     land.cofactor_blind_atom_mask[2] = true;
     let overhang_blind = land
         .score_substitutions(&[(2, 0)])
         .expect("cofactor-blind overhang pos 2");
-    assert_eq!(overhang_blind.evo_indep_bits, None);
-    assert_eq!(overhang_blind.evo_total_bits, None);
+    assert_eq!(overhang_blind.evo_indep_nats, None);
+    assert_eq!(overhang_blind.evo_total_nats, None);
     assert!(
         overhang_blind.delta_e_total <= 0.0,
         "cofactor-blind 3D overhang must clamp delta_e_total <= 0.0, got {}",
@@ -891,8 +874,8 @@ fn single_tower_3d_only_and_evo_only_mask_uncovered_sites_and_report_unscored_po
         .expect("mixed 0+1");
     assert_eq!(e01.delta_e_total.to_bits(), e0.delta_e_total.to_bits());
     assert_eq!(
-        e01.evo_total_bits.map(f32::to_bits),
-        e0.evo_total_bits.map(f32::to_bits)
+        e01.evo_total_nats.map(f32::to_bits),
+        e0.evo_total_nats.map(f32::to_bits)
     );
 
     let seqs = vec!["double:AAEFGHIKLMNPQRSTVWYD".to_owned()];
@@ -1374,8 +1357,7 @@ fn unified_mdi_landscape_matches_wire_bits_and_equal_len_substitutions() {
 
     let expected_nats =
         score_pvvep08_indel_edit_span_unified_mdi_nats(&land.fused, &land.wt_aa, (6, 7), b"");
-    let expected_bits =
-        PvvepProteinLandscape::f64_to_clean_f32(expected_nats * core::f64::consts::LOG2_E);
+    let expected_bits = PvvepProteinLandscape::f64_to_clean_f32(expected_nats);
     assert_eq!(b_del.to_bits(), expected_bits.to_bits());
 
     // Equal-length replacement routed through `score_indel_span_bits` must match
@@ -1409,8 +1391,7 @@ fn unified_mdi_landscape_matches_wire_bits_and_equal_len_substitutions() {
         (6, 7),
         b"",
     );
-    let expected_cal =
-        PvvepProteinLandscape::f64_to_clean_f32(nats_cal * core::f64::consts::LOG2_E);
+    let expected_cal = PvvepProteinLandscape::f64_to_clean_f32(nats_cal);
     assert_eq!(b_cal.to_bits(), expected_cal.to_bits());
 }
 
@@ -1828,12 +1809,12 @@ fn pvvep08_landscape_substitutions_safety_masks_and_unmodeled_leakage() {
     let wt_sc = land.score_substitutions(&[]).expect("wt");
     assert_eq!(wt_sc.delta_e_total, 0.0);
     assert_eq!(wt_sc.struct3d_delta_e, Some(0.0));
-    assert_eq!(wt_sc.evo_indep_bits, Some(0.0));
+    assert_eq!(wt_sc.evo_indep_nats, Some(0.0));
 
     let s0 = land.score_substitutions(&[(0, 0)]).expect("M1A");
     let s01 = land.score_substitutions(&[(0, 0), (3, 1)]).expect("double");
     assert!(s0.delta_e_total.is_finite() && s0.struct3d_delta_e.is_some());
-    assert!(s0.evo_total_bits.is_some() && s01.delta_e_total.is_finite());
+    assert!(s0.evo_total_nats.is_some() && s01.delta_e_total.is_finite());
 
     land.template_mismatch_atom_mask = vec![false; ref_res.len()];
     land.template_mismatch_atom_mask[0] = true;
@@ -1843,7 +1824,7 @@ fn pvvep08_landscape_substitutions_safety_masks_and_unmodeled_leakage() {
     assert!(mm.has_template_mismatch_abstained && mm.struct3d_delta_e.is_none());
     assert_eq!(
         mm.delta_e_total.to_bits(),
-        mm.evo_total_bits.expect("evo").to_bits()
+        mm.evo_total_nats.expect("evo").to_bits()
     );
     land.template_mismatch_atom_mask[0] = false;
 
@@ -1862,8 +1843,8 @@ fn pvvep08_landscape_substitutions_safety_masks_and_unmodeled_leakage() {
         s0.struct3d_delta_e.map(f32::to_bits)
     );
     assert_eq!(
-        mixed.evo_total_bits.map(f32::to_bits),
-        s0.evo_total_bits.map(f32::to_bits)
+        mixed.evo_total_nats.map(f32::to_bits),
+        s0.evo_total_nats.map(f32::to_bits)
     );
 
     land.msa_col_covered[2] = false;
@@ -1884,8 +1865,8 @@ fn pvvep08_landscape_substitutions_safety_masks_and_unmodeled_leakage() {
     let blind = land
         .score_substitutions(&[(2, 0)])
         .expect("cofactor-blind overhang");
-    assert_eq!(blind.evo_indep_bits, None);
-    assert_eq!(blind.evo_total_bits, None);
+    assert_eq!(blind.evo_indep_nats, None);
+    assert_eq!(blind.evo_total_nats, None);
     assert!(blind.delta_e_total <= 0.0 && blind.struct3d_delta_e.is_some_and(|v| v <= 0.0));
 }
 
@@ -1945,8 +1926,7 @@ fn pvvep08_landscape_indels_wire_bits_equal_len_parity_and_c1_vs_c2_propagation(
                 .as_ref()
                 .map(|b| (land_c2.ref_residues.as_slice(), b)),
         );
-    let expected_del_bits =
-        PvvepProteinLandscape::f64_to_clean_f32(expected_del_nats * core::f64::consts::LOG2_E);
+    let expected_del_bits = PvvepProteinLandscape::f64_to_clean_f32(expected_del_nats);
     assert_eq!(del_bits.to_bits(), expected_del_bits.to_bits());
 
     let repl = residues_from_ascii("AW");
@@ -2040,7 +2020,7 @@ fn pvvep08_real_frozen_v82_poe_c2_fold1_smoke_test() {
     assert!(
         sdual.delta_e_total.is_finite()
             && sdual.struct3d_delta_e.is_some()
-            && sdual.evo_total_bits.is_some()
+            && sdual.evo_total_nats.is_some()
     );
     let del_bits = land_dual
         .score_indel_span_bits(6, 8, &[])
@@ -2487,7 +2467,7 @@ fn rm187_cftr_p13569_internal_core_deletion_unattenuated() {
         "internal CFTR core del must be 0 ULP unattenuated"
     );
     assert!(
-        s1 < -1.5
+        s1 < -1.0
             && entries_l2[0]
                 .effect_class
                 .is_some_and(MutationalEffectClass::is_deleterious),

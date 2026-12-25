@@ -285,12 +285,12 @@ pub fn parse_dms_window_spec(spec: &str) -> anyhow::Result<crate::types::Constru
 /// Formatting style for a single-site substitution in [`PrimaryEditCandidate`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum PrimaryEditSubStyle {
-    /// Standard composite / MSA bits readout: `"{ref}{pos}{cand} ({score:+.2})"`.
-    Bits,
-    /// 3D-only overhang under dual MSA+3D scoring: `"{ref}{pos}{cand} (3D:{ddg:+.2} bits)"`.
-    Overhang3dBits,
-    /// Orphan `Pvvep3dOnly` scoring: `"{ref}{pos}{cand} (3D={ddg:+.2} bits)"`.
-    Struct3dOnlyBits,
+    /// Standard composite / MSA nats readout: `"{ref}{pos}{cand} ({score:+.2})"`.
+    Nats,
+    /// 3D-only overhang under dual MSA+3D scoring: `"{ref}{pos}{cand} (3D:{ddg:+.2} nats)"`.
+    Overhang3dNats,
+    /// Orphan `Pvvep3dOnly` scoring: `"{ref}{pos}{cand} (3D={ddg:+.2} nats)"`.
+    Struct3dOnlyNats,
 }
 
 /// Closed indel descriptor for [`PrimaryEditCandidate::Indel`], unifying all deletion rendering
@@ -457,7 +457,7 @@ impl PrimaryEditCandidate {
                 ref_aa,
                 pos,
                 cand_aa,
-                style: PrimaryEditSubStyle::Bits,
+                style: PrimaryEditSubStyle::Nats,
                 ..
             } => Self::Substitution {
                 ref_aa,
@@ -465,7 +465,7 @@ impl PrimaryEditCandidate {
                 cand_aa,
                 score_bits: composite_score,
                 display_score: composite_score,
-                style: PrimaryEditSubStyle::Bits,
+                style: PrimaryEditSubStyle::Nats,
             },
             Self::Substitution {
                 ref_aa,
@@ -474,7 +474,7 @@ impl PrimaryEditCandidate {
                 display_score,
                 style:
                     style
-                    @ (PrimaryEditSubStyle::Overhang3dBits | PrimaryEditSubStyle::Struct3dOnlyBits),
+                    @ (PrimaryEditSubStyle::Overhang3dNats | PrimaryEditSubStyle::Struct3dOnlyNats),
                 ..
             } => Self::Substitution {
                 ref_aa,
@@ -495,9 +495,10 @@ impl PrimaryEditCandidate {
     }
 
     /// Constructs a [`PrimaryEditCandidate`] from centroid-projected mutated sites and indel scan
-    /// outputs (used on Mode 2 / `DivergentOrtholog` or standalone projected scans), selecting the
-    /// worst deleterious edit when any edit is `< 0.0`, else the strongest positive edit, or `None`
-    /// on WT (`INV-W4C-PRIMARY-EDIT-4`).
+    /// outputs (used on Mode 2 / `DivergentOrtholog` or standalone projected scans), converting
+    /// internal bit-space scores to calibrated physical nats (`* LN_2`) and selecting the worst
+    /// deleterious edit when any edit is `< 0.0`, else the strongest positive edit, or `None` on
+    /// WT (`INV-W4C-PRIMARY-EDIT-4`, `INV-VEP-UNITS-HOMOGENEITY-6`).
     #[must_use]
     pub(super) fn from_projected_scan(
         sites: &[ProjectedMutatedSite],
@@ -514,13 +515,14 @@ impl PrimaryEditCandidate {
         let mut observe_site = |site: ProjectedMutatedSite| {
             let raw_pos1 = u16::try_from(site.display_pos_1based()).unwrap_or(u16::MAX);
             if let Some(pos) = ConstructPos1::new(raw_pos1.max(1)) {
+                let score_nats = site.indep_delta_e * core::f32::consts::LN_2;
                 tracker.observe(Self::Substitution {
                     ref_aa: site.wt_aa,
                     pos,
                     cand_aa: site.mut_aa,
-                    score_bits: site.indep_delta_e,
-                    display_score: site.indep_delta_e,
-                    style: PrimaryEditSubStyle::Bits,
+                    score_bits: score_nats,
+                    display_score: score_nats,
+                    style: PrimaryEditSubStyle::Nats,
                 });
             }
         };
@@ -565,7 +567,7 @@ impl PrimaryEditCandidate {
         };
         Some(Self::Indel {
             kind,
-            score_bits: indel.penalty_bits,
+            score_bits: indel.penalty_bits * core::f32::consts::LN_2,
         })
     }
 
@@ -582,18 +584,18 @@ impl PrimaryEditCandidate {
                 style,
                 ..
             } => match style {
-                PrimaryEditSubStyle::Bits => format!(
+                PrimaryEditSubStyle::Nats => format!(
                     "{}{pos}{} ({display_score:+.2})",
                     ref_aa.to_char(),
                     cand_aa.to_char()
                 ),
-                PrimaryEditSubStyle::Overhang3dBits => format!(
-                    "{}{pos}{} (3D:{display_score:+.2} bits)",
+                PrimaryEditSubStyle::Overhang3dNats => format!(
+                    "{}{pos}{} (3D:{display_score:+.2} nats)",
                     ref_aa.to_char(),
                     cand_aa.to_char()
                 ),
-                PrimaryEditSubStyle::Struct3dOnlyBits => format!(
-                    "{}{pos}{} (3D={display_score:+.2} bits)",
+                PrimaryEditSubStyle::Struct3dOnlyNats => format!(
+                    "{}{pos}{} (3D={display_score:+.2} nats)",
                     ref_aa.to_char(),
                     cand_aa.to_char()
                 ),

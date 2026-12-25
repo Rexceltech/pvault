@@ -211,8 +211,10 @@ impl DiffAccumulator<'_> {
             .copied()
             .flatten()
             .filter(|&c| c < table.dms_delta_e.len());
-        let delta_bits_opt = col_opt
-            .map(|col_idx| table.msa_single_site_delta_e_for_defect(col_idx, ref_aa, cand_aa));
+        let delta_nats_opt = col_opt.map(|col_idx| {
+            table.msa_single_site_delta_e_for_defect(col_idx, ref_aa, cand_aa)
+                * core::f32::consts::LN_2
+        });
         if let Some(pos1) = pos1_opt {
             let ev = ConstructMutationEvent::Sub { pos1 };
             self.events.push(ev);
@@ -225,12 +227,12 @@ impl DiffAccumulator<'_> {
                         pos,
                         cand_aa,
                     },
-                    delta_bits_opt,
+                    delta_nats_opt,
                 );
             }
         }
 
-        if let Some(delta_bits) = delta_bits_opt {
+        if let Some(delta_nats) = delta_nats_opt {
             self.s_msa_count = self.s_msa_count.saturating_add(1);
             self.scored_edit_count = self.scored_edit_count.saturating_add(1);
             if let Some(pos) = disp_pos {
@@ -238,9 +240,9 @@ impl DiffAccumulator<'_> {
                     ref_aa,
                     pos,
                     cand_aa,
-                    score_bits: delta_bits,
-                    display_score: delta_bits,
-                    style: PrimaryEditSubStyle::Bits,
+                    score_bits: delta_nats,
+                    display_score: delta_nats,
+                    style: PrimaryEditSubStyle::Nats,
                 });
             }
             return;
@@ -270,7 +272,8 @@ impl DiffAccumulator<'_> {
         let del_span_opt = ConstructSpan1::from_raw_1based(start1.max(1), end1.max(start1.max(1)));
         let any_msa = (start_r..end_r_exclusive)
             .any(|r| frame.pos_to_col.get(r).copied().flatten().is_some());
-        let del_penalty_opt = any_msa.then(|| penalty_hint.unwrap_or(-f32::from(del_len)));
+        let del_penalty_opt =
+            any_msa.then(|| penalty_hint.unwrap_or(-f32::from(del_len)) * core::f32::consts::LN_2);
         if self.disulfide_ctx.event_breaks_disulfide(ev)
             && let Some(span) = del_span_opt
         {
@@ -328,7 +331,7 @@ impl DiffAccumulator<'_> {
         if strictly_in_msa {
             self.s_msa_count = self.s_msa_count.saturating_add(ins_u16);
             self.scored_edit_count = self.scored_edit_count.saturating_add(1);
-            let penalty = penalty_hint.unwrap_or(-f32::from(ins_u16));
+            let penalty = penalty_hint.unwrap_or(-f32::from(ins_u16)) * core::f32::consts::LN_2;
             if let (Some(after), Some(len)) = (
                 ConstructPos1::new(q_after1.max(1)),
                 core::num::NonZeroU16::new(ins_u16),

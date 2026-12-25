@@ -167,10 +167,10 @@ impl EffectClassStructuralGuards {
 pub struct MutationalEffectClassInput {
     /// Authoritative composite $\Delta E$ in bits (`composite_score` / `delta_e_total`).
     pub composite_score: f32,
-    /// Pure unblended evolutionary MSA $\Delta E$ in bits (`evo_delta_e`),
+    /// Pure unblended evolutionary MSA $\Delta E$ in calibrated nats (`evo_delta_e`),
     /// `None` under `Pvvep3dOnly` or when no MSA-covered sites mutated.
     pub msa_total_delta_e: Option<f32>,
-    /// Unattenuated 3D structural pillar $\Delta E$ in calibrated bits (`log2`, `None` when 3D did not score).
+    /// Unattenuated 3D structural pillar $\Delta E$ in calibrated nats (`ln`, `None` when 3D did not score).
     pub struct3d_delta_e: Option<f32>,
     /// Active scoring modality provenance (`PvvepEvoOnly` | `Pvvep3dOnly` | `PvvepDual3dEvo` | `AnalyticalMsaFallback`).
     pub fitness_source: FitnessSource,
@@ -178,35 +178,38 @@ pub struct MutationalEffectClassInput {
     pub guards: EffectClassStructuralGuards,
 }
 
-/// Closed 9-state zero-shot mutational effect classification (`1 byte`, non-zero niche,
-/// `AUDIT-KI-14`, `Gap 2.2`, `INV-SCI-EXTERNAL-ORACLE-1`, `INV-W11B-ACTIVE-SITE-CLASS-2`).
+/// Closed 10-state zero-shot mutational effect classification (`1 byte`, non-zero niche,
+/// `AUDIT-KI-14`, `Gap 2.2`, `INV-SCI-EXTERNAL-ORACLE-1`, `INV-W11B-ACTIVE-SITE-CLASS-2`,
+/// `INV-VEP-UNITS-HOMOGENEITY-6`).
 ///
 /// Ordered from most severe to most favorable (`Destabilizing3d < ActiveSiteDisruption <
 /// EvolutionarilyIntolerant < MsaDisfavoredUnmodeled3d < CovalentPtmGap < DiscordantMsa3d <
-/// Unmodeled3d < NearlyNeutral < Beneficial`) so `.min()` preserves the worst deleterious/caution
-/// classification.
+/// Unmodeled3d < NearlyNeutral < MsaFavoredUnmodeled3d < FavoredConsensus3d`) so `.min()`
+/// preserves the worst deleterious/caution classification.
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum MutationalEffectClass {
-    /// Confirmed 3D thermodynamic fold destabilization (non-discordant `struct3d_delta_e < -1.0`,
-    /// pure `Pvvep3dOnly` $\Delta E < -1.0$, or verified 3D disulfide disruption).
+    /// Confirmed 3D thermodynamic fold destabilization (non-discordant
+    /// `struct3d_delta_e < DELETERIOUS_STRUCT3D_NATS`, pure `Pvvep3dOnly`
+    /// $\Delta E < -\ln 2$, or verified 3D disulfide disruption).
     #[serde(rename = "destabilizing_3d")]
     Destabilizing3d = 1,
-    /// $\Delta E < -1.0$ directly disrupting a verified catalytic active-site residue or direct
-    /// 3D metal-coordinating ligand (excluding structural disulfides, which remain
-    /// `Destabilizing3d`; `INV-W11B-ACTIVE-SITE-CLASS-2`).
+    /// $\Delta E < -\ln 2$ (`-0.6931` nats) directly disrupting a verified catalytic active-site
+    /// residue or direct 3D metal-coordinating ligand (excluding structural disulfides, which
+    /// remain `Destabilizing3d`; `INV-W11B-ACTIVE-SITE-CLASS-2`).
     #[serde(rename = "active_site_disruption")]
     ActiveSiteDisruption = 2,
-    /// $\Delta E < -1.0$ driven by evolutionary conservation / MSA constraint without confirmed 3D
-    /// fold unfolding (`PvvepEvoOnly`, `AnalyticalMsaFallback`, or modeled `struct3d_delta_e >= -1.0`,
-    /// e.g., DNA-contact or non-catalytic conserved functional surfaces).
+    /// $\Delta E < -\ln 2$ (`-0.6931` nats) driven by evolutionary conservation / MSA constraint
+    /// without confirmed 3D fold unfolding (`PvvepEvoOnly`, `AnalyticalMsaFallback`, or modeled
+    /// `struct3d_delta_e >= -1.0` nats, e.g., DNA-contact or non-catalytic conserved functional
+    /// surfaces).
     EvolutionarilyIntolerant = 3,
-    /// $\Delta E < -1.0$ in an unmodeled 3D backbone gap / IDR (`struct3d_delta_e == None` under
-    /// active 3D scoring, without a hard disulfide or metal-ligand lock): reflects cross-species
-    /// MSA conservation only (3D structure and human population allele frequency / clinical
-    /// pathogenicity are not evaluated).
+    /// $\Delta E < -\ln 2$ (`-0.6931` nats) in an unmodeled 3D backbone gap / IDR
+    /// (`struct3d_delta_e == None` under active 3D scoring, without a hard disulfide or
+    /// metal-ligand lock): reflects cross-species MSA conservation only (3D structure and human
+    /// population allele frequency / clinical pathogenicity are not evaluated).
     #[serde(rename = "msa_disfavored_unmodeled_3d")]
     MsaDisfavoredUnmodeled3d = 4,
     /// Mutation disrupts a covalent post-translational modification / chromophore cyclization triad
@@ -214,47 +217,67 @@ pub enum MutationalEffectClass {
     /// unfolding at a modeled co-mutated site.
     CovalentPtmGap = 5,
     /// Evolutionary MSA and 3D structure scoring disagree sharply in direction:
-    /// either MSA is neutral/stabilizing (`>= -0.5`) while fixed-backbone 3D imposes a bounded
-    /// steric clash (`< -1.0`, `composite_score >= -2.0`), or MSA is strongly intolerant (`< -1.0`)
-    /// while ligand-blind apo 3D is favorable (`> 0.5`, pulling `composite_score >= -1.0`)
-    /// without a hard disulfide/metal structural lock.
+    /// either MSA is neutral/stabilizing (`>= -0.5 * LN_2` nats) while fixed-backbone 3D imposes a
+    /// bounded steric clash (`< -1.0` nat, `composite_score >= -2.0 * LN_2` nats), or MSA is
+    /// strongly intolerant (`< -LN_2` nats) while ligand-blind apo 3D is favorable (`> +0.5` nats
+    /// pulling `composite_score >= -LN_2`, or `>= +1.0` nat strong 3D stabilization) without a hard
+    /// disulfide/metal structural lock.
     #[serde(rename = "discordant_msa_3d")]
     DiscordantMsa3d = 6,
-    /// Active 3D scoring encountered a general unmodeled 3D backbone gap on a mutated site while
-    /// MSA alone did not establish evolutionary intolerance (`-1.0 <= composite_score <= 0.5`).
+    /// Active 3D scoring encountered an unmodeled 3D backbone gap on a mutated site while MSA
+    /// alone did not establish evolutionary intolerance or pure-MSA positive consensus
+    /// (`-LN_2 <= composite_score <= +0.50` nats, or mixed modeled/unmodeled multi-mutant).
     #[serde(rename = "unmodeled_3d")]
     Unmodeled3d = 7,
-    /// $-1.0 \le \Delta E \le +0.5$: tolerated / nearly neutral polymorphism.
+    /// $-\ln 2 \le \Delta E \le +0.50$ nats (or single-tower positive under dual-tower scoring
+    /// without directional agreement): tolerated / nearly neutral polymorphism.
     NearlyNeutral = 8,
-    /// $\Delta E > +0.5$: reversion toward clade consensus / predicted beneficial.
-    Beneficial = 9,
+    /// $\Delta E > +0.50$ nats in an unmodeled 3D backbone gap / IDR or MSA-only regime
+    /// (`finite_3d.is_none()`): favored by cross-species MSA consensus only without modeled 3D
+    /// structural corroboration (symmetric to [`Self::MsaDisfavoredUnmodeled3d`]).
+    #[serde(rename = "msa_favored_unmodeled_3d")]
+    MsaFavoredUnmodeled3d = 9,
+    /// $\Delta E > +0.50$ nats ($\ge 1.65\times$ likelihood ratio) with modeled 3D support and
+    /// dual-tower directional agreement (`evo_delta_e > 0.0 && struct3d_delta_e > 0.0` under
+    /// `PvvepDual3dEvo`): favored toward clade consensus with 3D structural corroboration.
+    #[serde(rename = "favored_consensus_3d")]
+    FavoredConsensus3d = 10,
 }
 
 const _: () = assert!(core::mem::size_of::<MutationalEffectClass>() == 1);
 const _: () = assert!(core::mem::size_of::<Option<MutationalEffectClass>>() == 1);
 
 impl MutationalEffectClass {
-    /// Minimum evolutionary MSA $\Delta E$ (`-0.5` bits) for rigid-backbone steric-clash
-    /// discordance (`Direction A`: evolution tolerates/favors the variant while rigid 3D clashes).
-    pub const DISCORDANT_DIR_A_MIN_MSA_BITS: f32 = -0.5;
-    /// Catastrophic composite severity floor (`-2.0` bits) below which `struct3d < DELETERIOUS_STRUCT3D_BITS`
-    /// transitions monotonically from `DiscordantMsa3d` into `Destabilizing3d`.
-    pub const DISCORDANT_DIR_A_MIN_COMPOSITE_BITS: f32 = -2.0;
-    /// Exact $\log_2$-scaled 3D structural destabilization threshold (`-1.0 * LOG2_E ≈ -1.4427` bits,
-    /// mathematically identical to the calibrated `-1.0` nat threshold for zero oracle verdict drift).
-    pub const DELETERIOUS_STRUCT3D_BITS: f32 = -core::f32::consts::LOG2_E;
-    /// Minimum favorable apo-3D $\Delta E$ (`+0.5 * LOG2_E ≈ +0.7213` bits, equivalent to `+0.5` nats)
-    /// for Direction-B discordance when `composite_score >= -1.0` (`msa_total < -1.0` offset by
-    /// favorable 3D without locks).
-    pub const DISCORDANT_DIR_B_MIN_STRUCT3D_BITS: f32 = 0.5 * core::f32::consts::LOG2_E;
-    /// Strong stabilizing 3D $\Delta E$ (`+1.0 * LOG2_E ≈ +1.4427` bits, equivalent to `+1.0` nat)
-    /// for Direction-B discordance even when `composite_score < -1.0` (e.g., non-catalytic
-    /// stabilizing suppressor `p53 N239Y`: `struct3d_delta_e ≈ +1.92` bits, `evo_delta_e = -10.79`
-    /// bits, `INV-W11-DISCORDANT-3D-STABILIZING-8`).
-    pub const DISCORDANT_DIR_B_STRONG_STRUCT3D_BITS: f32 = core::f32::consts::LOG2_E;
+    /// Canonical deleterious composite / evolutionary cutoff in calibrated physical nats
+    /// (`-ln(2) ≈ -0.6931472` nats = exact parity with the prior `-1.0` bit deleterious cutoff).
+    pub const DELETERIOUS_COMPOSITE_NATS: f32 = -core::f32::consts::LN_2;
+    /// Minimum positive composite $\Delta E$ (`+0.50` nats $\approx +0.7213$ bits, likelihood ratio
+    /// $e^{0.50} \ge 1.6487\times$) required to promote a variant to [`Self::FavoredConsensus3d`]
+    /// (with modeled 3D corroboration and dual-tower agreement) or [`Self::MsaFavoredUnmodeled3d`]
+    /// (on unmodeled/MSA-only sites).
+    pub const FAVORED_CONSENSUS_MIN_NATS: f32 = 0.50;
+    /// Minimum evolutionary MSA $\Delta E$ (`-0.5 * LN_2 ≈ -0.3466` nats, exact parity with
+    /// `-0.5` bits) for rigid-backbone steric-clash discordance (`Direction A`).
+    pub const DISCORDANT_DIR_A_MIN_MSA_NATS: f32 = -0.5 * core::f32::consts::LN_2;
+    /// Catastrophic composite severity floor (`-2.0 * LN_2 ≈ -1.3863` nats, exact parity with
+    /// `-2.0` bits) below which `struct3d < DELETERIOUS_STRUCT3D_NATS` transitions monotonically
+    /// from `DiscordantMsa3d` into `Destabilizing3d`.
+    pub const DISCORDANT_DIR_A_MIN_COMPOSITE_NATS: f32 = -2.0 * core::f32::consts::LN_2;
+    /// Calibrated 3D structural destabilization threshold (`-1.0` nat, exact native
+    /// `Struct3dTowerV4` calibration unit matching prior `-LOG2_E` bits with zero oracle drift).
+    pub const DELETERIOUS_STRUCT3D_NATS: f32 = -1.0;
+    /// Minimum favorable apo-3D $\Delta E$ (`+0.5` nats) for Direction-B discordance when
+    /// `composite_score >= DELETERIOUS_COMPOSITE_NATS` (`msa_total < -LN_2` offset by favorable
+    /// 3D without locks).
+    pub const DISCORDANT_DIR_B_MIN_STRUCT3D_NATS: f32 = 0.5;
+    /// Strong stabilizing 3D $\Delta E$ (`+1.0` nat) for Direction-B discordance even when
+    /// `composite_score < DELETERIOUS_COMPOSITE_NATS` (e.g., non-catalytic stabilizing suppressor
+    /// `p53 N239Y`: `struct3d_delta_e ≈ +1.33` nats, `evo_delta_e ≈ -7.48` nats,
+    /// `INV-W11-DISCORDANT-3D-STABILIZING-8`).
+    pub const DISCORDANT_DIR_B_STRONG_STRUCT3D_NATS: f32 = 1.0;
 
     /// Classifies a deleterious variant as [`Self::Destabilizing3d`] when 3D scoring confirms
-    /// thermodynamic fold destabilization (finite `struct3d_delta_e < DELETERIOUS_STRUCT3D_BITS`
+    /// thermodynamic fold destabilization (finite `struct3d_delta_e < DELETERIOUS_STRUCT3D_NATS`
     /// or pure `Pvvep3dOnly`), otherwise [`Self::EvolutionarilyIntolerant`]
     /// (`INV-KI14-4STATE-EFFECT-CLASS-2`).
     #[inline]
@@ -262,7 +285,7 @@ impl MutationalEffectClass {
     pub fn deleterious_for_struct3d(struct3d_delta_e: Option<f32>, is_3d_only: bool) -> Self {
         if is_3d_only
             || struct3d_delta_e
-                .is_some_and(|m| m.is_finite() && m < Self::DELETERIOUS_STRUCT3D_BITS)
+                .is_some_and(|m| m.is_finite() && m < Self::DELETERIOUS_STRUCT3D_NATS)
         {
             Self::Destabilizing3d
         } else {
@@ -270,10 +293,11 @@ impl MutationalEffectClass {
         }
     }
 
-    /// Canonical single-source-of-truth 9-state classifier incorporating catalytic/metal
-    /// active-site disruption, dual-modality discordance, covalent PTM gaps, unmodeled 3D gaps,
-    /// and hard disulfide/metal structural locks (`Gap 2.2`, `INV-SCI-EXTERNAL-ORACLE-1`,
-    /// `INV-VEP-CALIBRATION-UNITS-1`, `INV-W11B-ACTIVE-SITE-CLASS-2`).
+    /// Canonical single-source-of-truth 10-state classifier in calibrated physical **nats**
+    /// incorporating catalytic/metal active-site disruption, dual-modality discordance, covalent
+    /// PTM gaps, unmodeled 3D gap precedence, dual-tower directional agreement, and hard
+    /// disulfide/metal structural locks (`Gap 2.2`, `INV-SCI-EXTERNAL-ORACLE-1`,
+    /// `INV-VEP-UNITS-HOMOGENEITY-6`, `INV-W11B-ACTIVE-SITE-CLASS-2`).
     #[inline]
     #[must_use]
     pub fn classify(inp: MutationalEffectClassInput) -> Self {
@@ -283,7 +307,7 @@ impl MutationalEffectClass {
         if !inp.composite_score.is_finite() {
             return Self::NearlyNeutral;
         }
-        if inp.composite_score < -1.0
+        if inp.composite_score < Self::DELETERIOUS_COMPOSITE_NATS
             && (inp.guards.hits_active_site() || inp.guards.hits_metal_ligand())
         {
             return Self::ActiveSiteDisruption;
@@ -293,11 +317,11 @@ impl MutationalEffectClass {
         let is_dual = inp.fitness_source == FitnessSource::PvvepDual3dEvo;
 
         let direction_a_discordant = is_dual
-            && finite_msa.is_some_and(|m| m >= Self::DISCORDANT_DIR_A_MIN_MSA_BITS)
-            && finite_3d.is_some_and(|d| d < Self::DELETERIOUS_STRUCT3D_BITS)
-            && inp.composite_score >= Self::DISCORDANT_DIR_A_MIN_COMPOSITE_BITS;
+            && finite_msa.is_some_and(|m| m >= Self::DISCORDANT_DIR_A_MIN_MSA_NATS)
+            && finite_3d.is_some_and(|d| d < Self::DELETERIOUS_STRUCT3D_NATS)
+            && inp.composite_score >= Self::DISCORDANT_DIR_A_MIN_COMPOSITE_NATS;
 
-        if finite_3d.is_some_and(|d| d < Self::DELETERIOUS_STRUCT3D_BITS) && !direction_a_discordant
+        if finite_3d.is_some_and(|d| d < Self::DELETERIOUS_STRUCT3D_NATS) && !direction_a_discordant
         {
             return Self::Destabilizing3d;
         }
@@ -309,37 +333,67 @@ impl MutationalEffectClass {
         }
         if is_dual
             && let (Some(msa_total), Some(s3d)) = (finite_msa, finite_3d)
-            && msa_total < -1.0
+            && msa_total < Self::DELETERIOUS_COMPOSITE_NATS
         {
             if inp.guards.hits_metal_ligand() || inp.guards.hits_active_site() {
                 return Self::EvolutionarilyIntolerant;
             }
-            let discordant_dir_b = (inp.composite_score >= -1.0
-                && s3d > Self::DISCORDANT_DIR_B_MIN_STRUCT3D_BITS)
-                || s3d >= Self::DISCORDANT_DIR_B_STRONG_STRUCT3D_BITS;
+            let discordant_dir_b = (inp.composite_score >= Self::DELETERIOUS_COMPOSITE_NATS
+                && s3d > Self::DISCORDANT_DIR_B_MIN_STRUCT3D_NATS)
+                || s3d >= Self::DISCORDANT_DIR_B_STRONG_STRUCT3D_NATS;
             if discordant_dir_b {
                 return Self::DiscordantMsa3d;
             }
         }
-        if inp.composite_score < -1.0 {
+        if inp.composite_score < Self::DELETERIOUS_COMPOSITE_NATS {
             if inp.fitness_source == FitnessSource::Pvvep3dOnly {
-                Self::Destabilizing3d
-            } else if inp.guards.has_unmodeled_3d_gap()
+                return Self::Destabilizing3d;
+            }
+            if inp.guards.has_unmodeled_3d_gap()
                 && !inp.guards.hits_metal_ligand()
                 && !inp.guards.hits_active_site()
                 && finite_3d.is_none()
             {
-                Self::MsaDisfavoredUnmodeled3d
-            } else {
-                Self::EvolutionarilyIntolerant
+                return Self::MsaDisfavoredUnmodeled3d;
             }
-        } else if inp.composite_score > 0.5 {
-            Self::Beneficial
-        } else if inp.guards.has_unmodeled_3d_gap() {
-            Self::Unmodeled3d
-        } else {
-            Self::NearlyNeutral
+            return Self::EvolutionarilyIntolerant;
         }
+        // Step 10: Unmodeled 3D gap precedence strictly BEFORE positive consensus promotion so
+        // unmodeled IDR sites never receive `favored_consensus_3d` with zero 3D support.
+        if inp.guards.has_unmodeled_3d_gap() {
+            if inp.composite_score > Self::FAVORED_CONSENSUS_MIN_NATS
+                && finite_3d.is_none()
+                && finite_msa.is_none_or(|m| m > 0.0)
+            {
+                return Self::MsaFavoredUnmodeled3d;
+            }
+            return Self::Unmodeled3d;
+        }
+        // Step 11: Positive consensus promotion with strict dual-tower directional agreement and
+        // modeled 3D requirement for `FavoredConsensus3d`.
+        if inp.composite_score > Self::FAVORED_CONSENSUS_MIN_NATS {
+            return match inp.fitness_source {
+                FitnessSource::PvvepDual3dEvo => match (finite_msa, finite_3d) {
+                    (Some(m), Some(d)) if m > 0.0 && d > 0.0 => Self::FavoredConsensus3d,
+                    _ => Self::NearlyNeutral,
+                },
+                FitnessSource::Pvvep3dOnly => {
+                    if finite_3d.is_none_or(|d| d > 0.0) {
+                        Self::FavoredConsensus3d
+                    } else {
+                        Self::NearlyNeutral
+                    }
+                }
+                FitnessSource::PvvepEvoOnly | FitnessSource::AnalyticalMsaFallback => {
+                    if finite_msa.is_none_or(|m| m > 0.0) {
+                        Self::MsaFavoredUnmodeled3d
+                    } else {
+                        Self::NearlyNeutral
+                    }
+                }
+            };
+        }
+        Self::NearlyNeutral
     }
 
     /// Single-modality convenience delegator over [`Self::classify`] for `PvvepEvoOnly` /
@@ -405,7 +459,8 @@ impl MutationalEffectClass {
             Self::DiscordantMsa3d => "discordant_msa_3d",
             Self::Unmodeled3d => "unmodeled_3d",
             Self::NearlyNeutral => "nearly_neutral",
-            Self::Beneficial => "beneficial",
+            Self::MsaFavoredUnmodeled3d => "msa_favored_unmodeled_3d",
+            Self::FavoredConsensus3d => "favored_consensus_3d",
         }
     }
 }
@@ -545,26 +600,26 @@ pub enum BatchParentPolicy<'a> {
     ForcedVariantParent(&'a [Residue]),
 }
 
-/// Empirical structural disulfide folding penalty in bits (Pace et al. 1988; Betz 1993:
-/// globular intramolecular disulfide ablation destabilizes folding by ~2.5-5.0 kcal/mol;
-/// `-2.5 / (RT ln 2) ≈ -6.09 bits` at `298.15 K`).
-pub const DISULFIDE_BREAK_PENALTY_BITS: f32 = -6.0;
+/// Empirical structural disulfide folding penalty in calibrated physical nats (Pace et al. 1988;
+/// Betz 1993: globular intramolecular disulfide ablation destabilizes folding by ~2.5-5.0 kcal/mol;
+/// `-2.5 / RT ≈ -4.22` nats at `298.15 K`, scaled linearly from `-6.0` bits by `LN_2 ≈ -4.1589` nats).
+pub const DISULFIDE_BREAK_PENALTY_NATS: f32 = -6.0 * core::f32::consts::LN_2;
 
-/// Strict upper ceiling on `composite_score` (bits) whenever a variant breaks a verified 3D
-/// intramolecular disulfide bond, ensuring strict destabilization well below the `-1.0` deleterious
-/// threshold even under strong clade-reversion MSA bias.
-pub const DISULFIDE_BREAK_MAX_COMPOSITE_BITS: f32 = -2.5;
+/// Strict upper ceiling on `composite_score` (calibrated nats) whenever a variant breaks a verified
+/// 3D intramolecular disulfide bond, ensuring strict destabilization well below the `-ln(2)`
+/// deleterious threshold even under strong clade-reversion MSA bias (`-2.5 * LN_2 ≈ -1.7329` nats).
+pub const DISULFIDE_BREAK_MAX_COMPOSITE_NATS: f32 = -2.5 * core::f32::consts::LN_2;
 
 /// Folds the literature-grounded Pace et al. (1988) / Betz (1993) intramolecular 3D disulfide
-/// breakage penalty directly into `composite_score`:
-/// `min(raw_composite + DISULFIDE_BREAK_PENALTY_BITS, DISULFIDE_BREAK_MAX_COMPOSITE_BITS)`.
+/// breakage penalty directly into `composite_score` (in calibrated physical nats):
+/// `min(raw_composite + DISULFIDE_BREAK_PENALTY_NATS, DISULFIDE_BREAK_MAX_COMPOSITE_NATS)`.
 #[inline]
 #[must_use]
 pub fn apply_3d_disulfide_break_penalty(raw_composite: f32) -> f32 {
     if !raw_composite.is_finite() {
-        return DISULFIDE_BREAK_MAX_COMPOSITE_BITS;
+        return DISULFIDE_BREAK_MAX_COMPOSITE_NATS;
     }
-    (raw_composite + DISULFIDE_BREAK_PENALTY_BITS).min(DISULFIDE_BREAK_MAX_COMPOSITE_BITS)
+    (raw_composite + DISULFIDE_BREAK_PENALTY_NATS).min(DISULFIDE_BREAK_MAX_COMPOSITE_NATS)
 }
 
 /// Converts a `0-based` inclusive `[lo..=hi]` interval into a half-open [`Span0`] (`[lo..hi + 1)`),
@@ -960,8 +1015,8 @@ pub struct WindowedDmsReport {
     /// Scoring modality provenance (`pvvep_evo_only` | `pvvep_3d_only` | `pvvep_dual_3d_evo` | `analytical_msa_fallback`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fitness_source: Option<FitnessSource>,
-    /// Physical unit of `composite_score` (`"calibrated_bits"`, log2 odds; distinct from
-    /// `vep_landscape`/`optimize_construct` `"calibrated_nats"`).
+    /// Physical unit of `composite_score` (`"calibrated_nats"`, base-$e$ log-odds, unified with
+    /// `vep_landscape`, `score-variants`, and `optimize_construct`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub score_unit: Option<String>,
     /// Concise redox advisory emitted strictly when at least one reported DMS single mutant

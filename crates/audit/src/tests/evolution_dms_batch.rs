@@ -1403,6 +1403,7 @@ fn rw12_small_tag_mat_s0_offset_and_bifurcated_fusion_rebasing() {
         ),
         domain_evo_cache: Vec::new(),
         parent_fitness_3d: None,
+        pinned_seq_id: None,
     };
     let mut stage3 = crate::chain_eval::ChainStructureStage3::default();
     frame.rebase_stage2_and_stage3(&mut stage2, &mut stage3);
@@ -1536,7 +1537,7 @@ fn pr5_active_site_defect_and_conserved_warning_effect_class_cap() {
             delta_e_indep: 0.20,
             delta_e_epistatic: 0.40,
             delta_e_total: 0.60,
-            effect_class: Some(MutationalEffectClass::Beneficial),
+            effect_class: Some(MutationalEffectClass::FavoredConsensus3d),
             reference_accession: Some("6LU7_A".to_owned()),
             reference_pct_id: 99.7,
             struct3d_delta_e: Some(1.57),
@@ -1579,7 +1580,7 @@ fn pr5_active_site_defect_and_conserved_warning_effect_class_cap() {
         build_multidomain_fitness_outcome(mk_input(FitnessViolationSeverityCap::None))
             .scored()
             .and_then(|f| f.effect_class),
-        Some(MutationalEffectClass::Beneficial)
+        Some(MutationalEffectClass::FavoredConsensus3d)
     );
 }
 
@@ -1762,7 +1763,7 @@ fn stability_function_tradeoff_emission_matrix() {
         Some((145, 145))
     );
     assert!(
-        flat_diags[0].message.contains("+1.57 bits")
+        flat_diags[0].message.contains("+1.57 nats")
             && flat_diags[0].message.contains("Shoichet et al. 1995")
             && flat_diags[0].message.contains("Tokuriki & Tawfik 2009")
     );
@@ -1777,7 +1778,7 @@ fn stability_function_tradeoff_emission_matrix() {
                 FitnessVerdict::DeleteriousWarning,
             ),
             &fx.clade_err,
-            "+1.29 bits",
+            "+1.29 nats",
         ),
         (
             make_tradeoff_fit(
@@ -1788,7 +1789,7 @@ fn stability_function_tradeoff_emission_matrix() {
                 FitnessVerdict::NeutralOrBeneficial,
             ),
             &fx.clade_warn,
-            "+0.58 bits",
+            "+0.58 nats",
         ),
     ] {
         let mut sink = DiagnosticSink::new();
@@ -2002,6 +2003,7 @@ fn rm145_wave2_r1_cleaved_orphan_dms_and_terminal_truncation() {
     let mut handoff = PrimaryChainVepHandoff {
         primary_3d: Some(p3d),
         primary_cluster_id: None,
+        pinned_seq_id: None,
         cargo_residues: expressed_res.clone(),
         vep_cache: ChainVepCache::default(),
         site_track: pvault_core::epistasis::PerResidue3dSiteTrack::empty(0),
@@ -2129,6 +2131,7 @@ fn rm145_wave2_r1_singleton_batch_mpnn_primary_edit() {
     let mut b_handoff = PrimaryChainVepHandoff {
         primary_3d: Some(p3d),
         primary_cluster_id: Some(ClusterId::ZERO),
+        pinned_seq_id: None,
         cargo_residues: core_res.clone(),
         vep_cache: ChainVepCache::default(),
         site_track: pvault_core::epistasis::PerResidue3dSiteTrack::empty(0),
@@ -2286,6 +2289,7 @@ fn rm158_audit_batch_with_3d_indel() {
     let mut handoff = PrimaryChainVepHandoff {
         primary_3d: Some(Arc::clone(&fx.p3d)),
         primary_cluster_id: Some(ClusterId::ZERO),
+        pinned_seq_id: None,
         cargo_residues: fx.wt_res.clone(),
         vep_cache: ChainVepCache::default(),
         site_track: pvault_core::epistasis::PerResidue3dSiteTrack::empty(0),
@@ -3175,14 +3179,15 @@ fn test_pool_pass2_policy_matrix() {
         stage1_topology_spans: None,
         is_primary_chain: true,
     };
+    // INV-5: Stage-2 WT homology pooling policy is strictly invariant to `dms_span` / `batch_construct_seqs`.
     assert_eq!(
         resolve_segment_pool_pass2_policy(&ctx_dms, &map_long, true, &mut lazy_topo_dms),
-        EpistasisPoolPass2Policy::FullAdaptive
+        EpistasisPoolPass2Policy::AdaptiveShallow20
     );
     assert!(lazy_topo_dms.is_none());
     assert_eq!(
         resolve_segment_pool_pass2_policy(&ctx_dms, &map_long, false, &mut lazy_topo_dms),
-        EpistasisPoolPass2Policy::FullAdaptive
+        EpistasisPoolPass2Policy::AdaptiveShallow15
     );
     assert!(lazy_topo_dms.is_some());
     assert_epistasis_segment_pass2_policy_short_tag_and_long(&residues, &fasta, &parent);

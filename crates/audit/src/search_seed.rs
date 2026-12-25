@@ -407,7 +407,7 @@ pub(crate) struct ExactMemberAnchor {
 impl ExactMemberAnchor {
     #[inline]
     #[must_use]
-    const fn in_primary(seq_id: SeqId, match_frame: ExactMemberMatchFrame) -> Self {
+    pub(crate) const fn in_primary(seq_id: SeqId, match_frame: ExactMemberMatchFrame) -> Self {
         Self {
             seq_id,
             match_frame,

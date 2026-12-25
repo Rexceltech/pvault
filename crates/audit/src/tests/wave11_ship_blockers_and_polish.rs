@@ -51,7 +51,7 @@ use pvault_core::biophysics::{
 };
 use pvault_core::dna::{DnaInputMode, DnaTranslTable, ProkaryoticAltStartCodon};
 use pvault_core::epistasis::{
-    ConstructFitnessSummary, DISULFIDE_BREAK_MAX_COMPOSITE_BITS, EffectClassStructuralGuards,
+    ConstructFitnessSummary, DISULFIDE_BREAK_MAX_COMPOSITE_NATS, EffectClassStructuralGuards,
     FitnessSource, MutationalEffectClass, MutationalEffectClassInput, PerResidue3dSiteTrack,
     Residue3dSiteEntry, Site1dFlags,
 };
@@ -416,11 +416,13 @@ proptest! {
         });
         if guards.breaks_3d_disulfide() {
             prop_assert_eq!(class, MutationalEffectClass::Destabilizing3d);
-        } else if comp < -1.0 && (guards.hits_metal_ligand() || guards.hits_active_site()) {
+        } else if comp < MutationalEffectClass::DELETERIOUS_COMPOSITE_NATS
+            && (guards.hits_metal_ligand() || guards.hits_active_site())
+        {
             prop_assert_eq!(class, MutationalEffectClass::ActiveSiteDisruption);
         } else if !guards.hits_covalent_ptm_gap()
-            && s3d >= MutationalEffectClass::DISCORDANT_DIR_B_STRONG_STRUCT3D_BITS
-            && msa < -1.0
+            && s3d >= MutationalEffectClass::DISCORDANT_DIR_B_STRONG_STRUCT3D_NATS
+            && msa < MutationalEffectClass::DELETERIOUS_COMPOSITE_NATS
         {
             if guards.hits_metal_ligand() || guards.hits_active_site() {
                 prop_assert_eq!(class, MutationalEffectClass::EvolutionarilyIntolerant);
@@ -428,15 +430,15 @@ proptest! {
                 prop_assert_eq!(class, MutationalEffectClass::DiscordantMsa3d);
             }
         } else if !guards.hits_covalent_ptm_gap()
-            && s3d >= MutationalEffectClass::DELETERIOUS_STRUCT3D_BITS
-            && msa < -1.0
+            && s3d >= MutationalEffectClass::DELETERIOUS_STRUCT3D_NATS
+            && msa < MutationalEffectClass::DELETERIOUS_COMPOSITE_NATS
             && (guards.hits_metal_ligand() || guards.hits_active_site())
         {
             prop_assert_eq!(class, MutationalEffectClass::EvolutionarilyIntolerant);
         } else if !guards.hits_covalent_ptm_gap()
-            && s3d >= MutationalEffectClass::DELETERIOUS_STRUCT3D_BITS
-            && msa >= -1.0
-            && comp >= -1.0
+            && s3d >= MutationalEffectClass::DELETERIOUS_STRUCT3D_NATS
+            && msa >= MutationalEffectClass::DELETERIOUS_COMPOSITE_NATS
+            && comp >= MutationalEffectClass::DELETERIOUS_COMPOSITE_NATS
         {
             prop_assert!(!class.is_deleterious());
         }
@@ -935,7 +937,7 @@ fn wave11_single_construct_catalytic_and_n239y_discordant_parity() {
     let n239y = MutationalEffectClass::classify(MutationalEffectClassInput {
         composite_score: -4.96,
         msa_total_delta_e: Some(-10.79),
-        struct3d_delta_e: Some(1.33 * core::f32::consts::LOG2_E),
+        struct3d_delta_e: Some(1.33),
         fitness_source: FitnessSource::PvvepDual3dEvo,
         guards: EffectClassStructuralGuards::EMPTY,
     });
@@ -1193,7 +1195,7 @@ fn wave11_single_construct_double_cys_disulfide_knockout_parity() {
         sum_ss.effect_class,
         Some(MutationalEffectClass::Destabilizing3d)
     );
-    assert!(sum_ss.delta_e_total <= DISULFIDE_BREAK_MAX_COMPOSITE_BITS);
+    assert!(sum_ss.delta_e_total <= DISULFIDE_BREAK_MAX_COMPOSITE_NATS);
 }
 
 #[test]

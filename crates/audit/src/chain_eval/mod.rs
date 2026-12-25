@@ -183,6 +183,10 @@ pub(crate) struct ChainHomologyStage2 {
     /// Parent-anchored primary 3D template resolved strictly when `explicit_parent.is_some()` and
     /// `explicit_parent.residues != cargo_chain.residues` (`INV-W11B-PARENT-FITNESS-3D-SSOT-3`).
     pub(crate) parent_fitness_3d: Option<std::sync::Arc<PrecomputedCluster3d>>,
+    /// Exact pinned vault sequence ID resolved in Stage 2 (`INV-W3B-MSA-PINNED-SEQID-5`), handed
+    /// off into Stage-4 `PrimaryChainVepHandoff` for 1:1 MSA stratification parity with
+    /// `optimize_construct`.
+    pub(crate) pinned_seq_id: Option<pvault_core::types::SeqId>,
 }
 
 /// **Stage 3** read-only producer output: 3.1 Admission + Per-Domain Holo + `.pdom` Backfill +
@@ -401,6 +405,7 @@ pub(crate) struct SingleChainAuditOutput {
     /// `PrimaryChainVepHandoff` (`INV-PR1-STRUCTURAL-MODEL-SSOT-3`).
     pub(crate) primary_3d: Option<std::sync::Arc<PrecomputedCluster3d>>,
     pub(crate) primary_cluster_id: Option<ClusterId>,
+    pub(crate) pinned_seq_id: Option<pvault_core::types::SeqId>,
     /// Flat per-residue 3D/1D site track rebased to expressed coordinates (`RM-171`).
     pub(crate) site_track: PerResidue3dSiteTrack,
     /// Stage-4 primary-cargo Layer-2 leader & confirmed-overhang context (`RM-187`).
@@ -2829,6 +2834,36 @@ fn all_core_edits_modeled_in_site_track(
         })
 }
 
+/// Returns `true` iff any mutated/deleted parent position maps onto a primary predicted AFDB
+/// template atom with calibrated `pLDDT <= 40` (zero `c_3d` physical 3D confidence under
+/// `INV-V82-POE-FUSION-1`), which MUST remain `UNMODELED_3D_GAP` and NEVER be cleared as a
+/// secondary projected experimental domain.
+fn any_edit_maps_to_primary_afdb_zero_c3d(
+    parent_residues: &[Residue],
+    parent_mut_or_del_pos0: &[usize],
+    parent_fitness_3d: Option<&PrecomputedCluster3d>,
+) -> bool {
+    const AFDB_ZERO_C3D_MAX_PLDDT: u8 = 40;
+    let Some(p3d) = parent_fitness_3d else {
+        return false;
+    };
+    let pvault_3d::PerResidue3dQuality::PredictedPlddt(plddt) = p3d.quality_track() else {
+        return false;
+    };
+    if parent_mut_or_del_pos0.is_empty() || p3d.atoms0.is_empty() {
+        return false;
+    }
+    let proj = crate::projection::AtomConstructProjection::<pvault_core::types::Construct>::build(
+        p3d,
+        parent_residues,
+    );
+    parent_mut_or_del_pos0.iter().any(|&p0| {
+        proj.construct_to_atom_usize(p0)
+            .and_then(|a| plddt.get(a).copied())
+            .is_some_and(|q| q <= AFDB_ZERO_C3D_MAX_PLDDT)
+    })
+}
+
 /// Pure reconciliation kernel shared by [`reconcile_single_construct_covalent_ptm_gap_core`] and
 /// Stage-4 [`reconcile_single_construct_structural_guards`] (`A6`, `INV-W4A-3`,
 /// `INV-W11-DISCORDANT-3D-STABILIZING-8`).
@@ -2873,7 +2908,13 @@ pub(crate) fn reconcile_single_construct_structural_guards_core(
         .stage2_guards
         .union(site_track_guards)
         .union(parent_template_guards);
+    let primary_afdb_zero_c3d = any_edit_maps_to_primary_afdb_zero_c3d(
+        inp.parent,
+        &edits.parent_mut_or_del_pos0,
+        inp.parent_fitness_3d,
+    );
     let cleared_secondary_domain_gap = guards.has_unmodeled_3d_gap()
+        && !primary_afdb_zero_c3d
         && all_core_edits_modeled_in_site_track(&edits.core_muts, inp.site_track);
     if cleared_secondary_domain_gap {
         guards = guards.without_unmodeled_3d_gap();
@@ -3303,20 +3344,18 @@ fn assemble_stage4_chain_output(
         stage1.frame,
         &stage3.structural_model,
         cleared_cofactor_pocket_mask,
+        epi_msa.primary_3d.as_deref(),
+        p3d_reader,
     );
     let topology_spans = std::mem::take(&mut stage3.topology_spans);
     let primary_layer2_ctx =
         build_stage4_primary_layer2_context(input, stage1, &stage3, &domains, &topology_spans);
-    let interchain_disulfide_coverage = InterchainDisulfideCoverage::resolve(
-        input.stoichiometry,
-        stage1.bio.cys_count,
-        input.spine.has_shared_3d_co_complex,
-    );
     let annotations = stage2.anchor.take_annotations();
     let primary_cluster_id = input
         .cluster_pin
         .cluster_id()
         .or_else(|| annotations.cluster_id.and_then(ClusterId::new));
+    let pinned_seq_id = stage2.pinned_seq_id;
     let (dto, summary, diagnostics, site_track) = assemble_and_finalize_chain_viability(
         ChainViabilityBuildParts {
             input,
@@ -3344,7 +3383,11 @@ fn assemble_stage4_chain_output(
             epistasis: epi_msa.epistasis,
             biology,
             bayesian_evidence: bundle.bayesian_evidence,
-            interchain_disulfide_coverage,
+            interchain_disulfide_coverage: InterchainDisulfideCoverage::resolve(
+                input.stoichiometry,
+                stage1.bio.cys_count,
+                input.spine.has_shared_3d_co_complex,
+            ),
             redox_scope,
         },
         bundle.motifs.nglyc_sequon_spans,
@@ -3359,6 +3402,7 @@ fn assemble_stage4_chain_output(
         vep_cache: bundle.vep_cache,
         primary_3d: epi_msa.primary_3d,
         primary_cluster_id,
+        pinned_seq_id,
         site_track,
         layer2_ctx: primary_layer2_ctx,
     }
@@ -3610,6 +3654,8 @@ fn resolve_expressed_cofactor_masks<'a>(
     frame: CargoToExpressedFrame,
     structural_model: &ChainStructuralModel,
     cleared_cofactor_pocket_mask: bool,
+    primary_3d: Option<&PrecomputedCluster3d>,
+    p3d_reader: Option<&pvault_storage::p3d::StructureVaultReader>,
 ) -> (std::borrow::Cow<'a, [bool]>, Option<Vec<bool>>) {
     let expressed_len = input.expressed_chain.residues.len();
     let (expanded_spine, mut expressed) = if cleared_cofactor_pocket_mask {
@@ -3623,6 +3669,30 @@ fn resolve_expressed_cofactor_masks<'a>(
         );
         (expanded, expr)
     };
+    // INV-4 (Active-Site / Cofactor Lock Boundary SSOT): Union the canonical catalytic active-site
+    // and primary experimental holo cofactor/metal contact mask shared with `VepLandscapeDriver`
+    // (`optimize_construct`) so both tools enforce identical active-site/cofactor lock boundaries
+    // (e.g., KRAS P-loop + GDP/Mg2+ `10..=18`).
+    if expressed_len > 0 && !input.chain.residues.is_empty() {
+        let ssot_locks = crate::vep_landscape::extract_active_site_and_cofactor_lock_mask(
+            &input.chain.residues,
+            primary_3d,
+            p3d_reader,
+            !cleared_cofactor_pocket_mask,
+        );
+        if ssot_locks.iter().any(|&locked| locked) {
+            let offset0 = frame.cargo_offset0();
+            let mask = expressed.get_or_insert_with(|| vec![false; expressed_len]);
+            if mask.len() < expressed_len {
+                mask.resize(expressed_len, false);
+            }
+            for (cargo0, &locked) in ssot_locks.iter().enumerate() {
+                if locked && let Some(slot) = mask.get_mut(offset0.saturating_add(cargo0)) {
+                    *slot = true;
+                }
+            }
+        }
+    }
     // INV-TRUST-DISULFIDE-LOCK-1: Lock verified 3D disulfide-bonded cysteines in the DMS
     // extra-lock mask so windowed saturation mutagenesis never recommends mutating structural
     // disulfide partners (e.g., TEM-1 C75/C121), without perturbing PROSS/SERp rescue masks.
@@ -4916,7 +4986,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                     query.candidate_seqs,
                     self.universe_mask(),
                 ),
-                pinned_seq_id: None,
+                pinned_seq_id: handoff.pinned_seq_id,
                 pass2_policy: if is_explicit_pin {
                     pvault_query::service::EpistasisPoolPass2Policy::Pass1Only
                 } else {
@@ -5276,7 +5346,7 @@ fn empty_unaligned_dms_report(
         unaligned_positions: (requested_span.start_1based()..=requested_span.end_1based())
             .collect(),
         fitness_source,
-        score_unit: Some(BatchLeaderboardMeta::SCORE_UNIT_CALIBRATED_BITS.to_owned()),
+        score_unit: Some(BatchLeaderboardMeta::SCORE_UNIT_CALIBRATED_NATS.to_owned()),
         top_single_mutants: Vec::new(),
         all_single_mutants: Vec::new(),
         oxidizing_redox_cys_note: None,
@@ -5744,6 +5814,7 @@ mod wave2_periodic_and_topology_tests {
                 vep_cache: pvvep::ChainVepCache::default(),
                 primary_3d: None,
                 primary_cluster_id: pvault_core::types::ClusterId::new(0),
+                pinned_seq_id: None,
                 cargo_residues: giant_cargo.clone(),
                 site_track: pvault_core::epistasis::PerResidue3dSiteTrack::default(),
                 layer2_ctx: None,
@@ -5809,6 +5880,7 @@ mod wave2_periodic_and_topology_tests {
             vep_cache: pvvep::ChainVepCache::default(),
             primary_3d: None,
             primary_cluster_id: pvault_core::types::ClusterId::new(0),
+            pinned_seq_id: None,
             cargo_residues: cargo_res.clone(),
             site_track: pvault_core::epistasis::PerResidue3dSiteTrack::default(),
             layer2_ctx: None,
@@ -5851,6 +5923,7 @@ mod wave2_periodic_and_topology_tests {
             vep_cache: pvvep::ChainVepCache::default(),
             primary_3d: None,
             primary_cluster_id: pvault_core::types::ClusterId::new(0),
+            pinned_seq_id: None,
             cargo_residues: cargo_res.clone(),
             site_track: pvault_core::epistasis::PerResidue3dSiteTrack::default(),
             layer2_ctx: None,

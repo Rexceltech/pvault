@@ -1824,7 +1824,7 @@ mod tests {
             vep_model: Some("PVVEP08".to_owned()),
             multi_mutant_mode: None,
             epistemic_note: None,
-            score_unit: Some(BatchLeaderboardMeta::SCORE_UNIT_CALIBRATED_BITS.to_owned()),
+            score_unit: Some(BatchLeaderboardMeta::SCORE_UNIT_CALIBRATED_NATS.to_owned()),
             site_legend: None,
         });
         rep.batch_leaderboard = Some(
@@ -1842,7 +1842,7 @@ mod tests {
                     delta_e_epi_evo: None,
                     struct3d_delta_e: Some(0.55),
                     ultraconserved_violations: 1,
-                    effect_class: Some(MutationalEffectClass::Beneficial),
+                    effect_class: Some(MutationalEffectClass::FavoredConsensus3d),
                     unscored_positions: Vec::new(),
                     primary_edit: None,
                     site: Some("100:buried".to_owned()),
@@ -1926,7 +1926,11 @@ mod tests {
         ] {
             assert_eq!(row["construct_label"], json!("V00_S100R"), "{surface}");
             assert!(row["composite_score"].as_f64().is_some(), "{surface}");
-            assert_eq!(row["effect_class"], json!("beneficial"), "{surface}");
+            assert_eq!(
+                row["effect_class"],
+                json!("favored_consensus_3d"),
+                "{surface}"
+            );
             assert_eq!(row["ultraconserved_violations"], json!(1), "{surface}");
             for forbidden in ["label", "score", "effect", "violations"] {
                 assert!(
@@ -1981,7 +1985,7 @@ mod tests {
             all_single_mutants: singles,
             fitness_source: Some(FitnessSource::PvvepDual3dEvo),
             score_unit: Some(
-                pvault_core::epistasis::BatchLeaderboardMeta::SCORE_UNIT_CALIBRATED_BITS.to_owned(),
+                pvault_core::epistasis::BatchLeaderboardMeta::SCORE_UNIT_CALIBRATED_NATS.to_owned(),
             ),
             oxidizing_redox_cys_note: None,
         });
@@ -2101,7 +2105,7 @@ mod tests {
             all_single_mutants: spectrum.all_single_mutants,
             fitness_source: Some(FitnessSource::PvvepDual3dEvo),
             score_unit: Some(
-                pvault_core::epistasis::BatchLeaderboardMeta::SCORE_UNIT_CALIBRATED_BITS.to_owned(),
+                pvault_core::epistasis::BatchLeaderboardMeta::SCORE_UNIT_CALIBRATED_NATS.to_owned(),
             ),
             oxidizing_redox_cys_note: None,
         });
@@ -2614,7 +2618,7 @@ mod tests {
             vep_model: Some("PVVEP08".to_owned()),
             multi_mutant_mode: None,
             epistemic_note: None,
-            score_unit: Some(BatchLeaderboardMeta::SCORE_UNIT_CALIBRATED_BITS.to_owned()),
+            score_unit: Some(BatchLeaderboardMeta::SCORE_UNIT_CALIBRATED_NATS.to_owned()),
             site_legend: Some(BatchLeaderboardMeta::SITE_LEGEND.to_owned()),
         });
         rep.chains[0].signal_peptide_cleavage_pos = ConstructPos1::new(21);
@@ -2655,7 +2659,7 @@ mod tests {
         assert_eq!(ch["cofactors"], json!(["HEM", "ZN"]));
         assert_eq!(
             summary["batch_leaderboard_meta"]["score_unit"],
-            json!("calibrated_bits")
+            json!("calibrated_nats")
         );
         assert!(
             summary["batch_leaderboard_meta"]["site_legend"]

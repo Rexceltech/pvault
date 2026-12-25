@@ -4583,7 +4583,7 @@ fn wave4c_req1_batch_overhang_del_ins_and_piecewise_insertion() {
             .primary_edit
             .as_deref()
             .unwrap_or("")
-            .contains("+2 (-2.00)")
+            .contains("+2 (-1.39)")
     );
 }
 

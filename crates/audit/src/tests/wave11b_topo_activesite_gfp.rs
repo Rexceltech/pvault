@@ -290,14 +290,14 @@ proptest! {
         // 1. Disulfide break ALWAYS wins as Destabilizing3d (e.g. TEM-1 C75A).
         if guards.breaks_3d_disulfide() {
             prop_assert_eq!(cls, MutationalEffectClass::Destabilizing3d);
-        } else if composite_score < -1.0
+        } else if composite_score < MutationalEffectClass::DELETERIOUS_COMPOSITE_NATS
             && (guards.hits_active_site() || guards.hits_metal_ligand())
         {
-            // 2. Catalytic active-site or direct 3D metal ligand disruption with composite < -1.0
+            // 2. Catalytic active-site or direct 3D metal ligand disruption with composite < DELETERIOUS_COMPOSITE_NATS
             //    wins as ActiveSiteDisruption BEFORE finite_3d < -1.0 (TEM-1 S68A/K71A/E164A, CA2 H94A).
             prop_assert_eq!(cls, MutationalEffectClass::ActiveSiteDisruption);
         } else {
-            // 3. ActiveSiteDisruption is NEVER emitted without composite < -1.0 and active/metal guard.
+            // 3. ActiveSiteDisruption is NEVER emitted without composite < DELETERIOUS_COMPOSITE_NATS and active/metal guard.
             prop_assert_ne!(cls, MutationalEffectClass::ActiveSiteDisruption);
         }
 
@@ -476,7 +476,7 @@ proptest! {
                 } else {
                     FitnessSource::PvvepDual3dEvo
                 }),
-                effect_class: Some(MutationalEffectClass::Beneficial),
+                effect_class: Some(MutationalEffectClass::FavoredConsensus3d),
                 ..Default::default()
             };
             let mut verdict = FitnessVerdict::NeutralOrBeneficial;
@@ -498,7 +498,7 @@ proptest! {
             if expect_disrupted {
                 prop_assert_eq!(summary.effect_class, Some(MutationalEffectClass::CovalentPtmGap));
             } else {
-                prop_assert_eq!(summary.effect_class, Some(MutationalEffectClass::Beneficial));
+                prop_assert_eq!(summary.effect_class, Some(MutationalEffectClass::FavoredConsensus3d));
                 prop_assert_eq!(summary.struct3d_delta_e, Some(1.24));
             }
         }

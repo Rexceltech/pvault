@@ -325,3 +325,326 @@ fn inv_f2_unpinned_batch_auto_seeded_cluster_pin_preserves_pooling_and_stage4_pa
         "chains[0].msa_neff must match batch_leaderboard_meta.msa_neff without split-brain"
     );
 }
+
+#[test]
+fn opt_eval_parity_wt_homology_mutation_invariance_and_unit_parity() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (svc, wt_seq, _cid0) = build_two_homologous_clusters_with_vep(dir.path());
+
+    // 1. WT-only `evaluate_construct` vs WT + `mutations=[...]` MUST emit identical
+    //    `homolog_count`, `neff`, and `evidence_coverage.homology` (`INV-5`).
+    let q_wt_only = ConstructAuditQuery::new(&wt_seq);
+    let rep_wt = svc.audit_construct(&q_wt_only).expect("wt-only audit");
+    let ch_wt = &rep_wt.chains[0];
+
+    let wt_first = wt_seq.as_bytes()[0] as char;
+    let alt_first = if wt_first == 'V' { 'A' } else { 'V' };
+    let mut_specs = [format!("{wt_first}1{alt_first}")];
+    let mut q_with_muts = ConstructAuditQuery::new(&wt_seq);
+    q_with_muts.mutations = Some(&mut_specs);
+    let rep_muts = svc
+        .audit_construct(&q_with_muts)
+        .expect("wt+mutations audit");
+    let ch_muts = &rep_muts.chains[0];
+
+    assert_eq!(
+        ch_wt.homolog_count, ch_muts.homolog_count,
+        "WT homolog_count must be invariant to whether mutations=[] are supplied"
+    );
+    assert_eq!(
+        ch_wt.neff.map(f32::to_bits),
+        ch_muts.neff.map(f32::to_bits),
+        "WT neff must be bit-identical whether or not mutations=[] are supplied"
+    );
+    assert_eq!(
+        ch_wt.evidence_coverage.homology, ch_muts.evidence_coverage.homology,
+        "WT evidence_coverage.homology must be invariant to mutations=[]"
+    );
+
+    // 2. Unit homogeneity & numerical parity (`INV-2`): `evaluate_construct` batch_leaderboard
+    //    and `optimize_construct` both emit `score_unit = "calibrated_nats"` and agree to <= 1e-4
+    //    nats on the exact same single mutation.
+    let meta = rep_muts
+        .batch_leaderboard_meta
+        .as_ref()
+        .expect("batch_leaderboard_meta");
+    assert_eq!(meta.score_unit.as_deref(), Some("calibrated_nats"));
+    let row = rep_muts
+        .batch_leaderboard
+        .as_ref()
+        .and_then(|lb| lb.iter().find(|e| e.construct_label == mut_specs[0]))
+        .expect("mutation row");
+    let eval_total = row.composite_score.expect("eval composite_score");
+    let eval_evo = row.evo_delta_e.expect("eval evo_delta_e");
+
+    let ctx = VepDriverContext::from_service(&svc).expect("vep ctx");
+    let mut opt_req = PvvepOptimizeRequest::with_defaults(VepTargetInput::SequenceOrFasta(&wt_seq));
+    let allowed = format!("1={alt_first}");
+    opt_req.min_mutations = 1;
+    opt_req.max_mutations = 1;
+    opt_req.top_k = 1;
+    opt_req.allowed_aas = Some(&allowed);
+    opt_req.strategy = OptimizeStrategyKind::Beam;
+    opt_req.developability_mode = DevelopabilityCheckMode::Skipped;
+    let opt_rep = PvvepOptimizeService::optimize(&ctx, &opt_req).expect("opt");
+    assert_eq!(opt_rep.score_unit, "calibrated_nats");
+    let opt_cand = &opt_rep.candidates[0];
+    assert_eq!(opt_cand.mutation_summary, mut_specs[0]);
+    assert!(
+        (opt_cand.total_delta_e - eval_total).abs() <= 1e-4,
+        "optimize_construct total_delta_e ({}) must match evaluate_construct ({eval_total}) in calibrated_nats",
+        opt_cand.total_delta_e
+    );
+    assert!(
+        (opt_cand.evo_delta_e.expect("opt evo") - eval_evo).abs() <= 1e-4,
+        "optimize_construct evo_delta_e ({:?}) must match evaluate_construct ({eval_evo}) in calibrated_nats",
+        opt_cand.evo_delta_e
+    );
+}
+
+#[test]
+fn opt_eval_parity_kras_active_site_and_holo_cofactor_lock_ssot() {
+    use pvault_3d::nerf::{AnchoredTorsionFrame, BackboneResidueAtoms};
+    use pvault_core::types::{CofactorCode, ConstructSpan1, SequenceTermini, StructureSource};
+    use pvault_query::service::discovery::PrecomputedCluster3d;
+    use pvault_storage::p3d::{
+        EnsembleResolutionSource, ResolvedSequenceEnsemble3D, StoredEnsemble3D,
+    };
+
+    // KRAS-like 60-aa sequence containing canonical Walker A / P-loop (`GAGGVGKS` at 1-based 10..=17)
+    // followed by `A18` (1-based 18, index 17) coordinating holo GDP/Mg2+ in an experimental crystal.
+    let seq_str = "MTEYKLVVVGAGGVGKSALTIQLIQNHFVDEYDPTIEDSYRKQVVIDGETCLLDILDTAG";
+    let residues: Vec<Residue> = seq_str
+        .bytes()
+        .map(|b| Residue::from_ascii(b).expect("aa"))
+        .collect();
+    let atoms0: Vec<BackboneResidueAtoms> = (0..residues.len())
+        .map(|i| {
+            let fi = i as f32;
+            let ca = [fi * 3.8, 0.0, 0.0];
+            BackboneResidueAtoms {
+                n: [ca[0] - 0.8, -0.4, 0.0],
+                ca,
+                c: [ca[0] + 0.8, 0.4, 0.0],
+                o: [ca[0] + 1.2, 0.9, 0.0],
+                cb: [ca[0] + 0.4, -0.9, 0.2],
+            }
+        })
+        .collect();
+    let state0 =
+        AnchoredTorsionFrame::from_cartesian_with_gaps(&residues, &atoms0, None, &[]).expect("s0");
+    let resolved_3d = ResolvedSequenceEnsemble3D {
+        source: EnsembleResolutionSource::InlineStructure,
+        structure_source: Some(StructureSource::WwPdb),
+        license: None,
+        chain_residues: residues.clone(),
+        ensemble: StoredEnsemble3D {
+            state0,
+            variant_deltas: Vec::new(),
+        },
+        states_3di: None,
+        span: None,
+        full_chain_len: Some(u16::try_from(residues.len()).expect("len u16")),
+        termini: SequenceTermini::default(),
+        ref_segments: Vec::new(),
+        seqres_n_lead: 0,
+        seqres_c_tail: 0,
+        mean_plddt: None,
+        mean_b_factor: Some(15.0),
+        resolution_angstroms: Some(1.45),
+        primary_accession: Some("4OBE_A".to_owned()),
+        secondary_accession: None,
+        bound_cofactors: vec![CofactorCode::from_ascii_trimmed("GDP").expect("GDP")],
+        // Experimental holo GDP contacts on 0-based indices 9..=17 (1-based 10..=18, including
+        // A18 outside the 1D PROSITE Walker A 10..=17 motif).
+        cofactor_contact_positions: (9u16..=17u16).collect(),
+    };
+    let p3d = PrecomputedCluster3d::new(residues.clone(), resolved_3d, atoms0);
+
+    let ssot_mask = crate::vep_landscape::extract_active_site_and_cofactor_lock_mask(
+        &residues,
+        Some(&p3d),
+        None,
+        true,
+    );
+    let locked_1based: Vec<usize> = ssot_mask
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &b)| b.then_some(i + 1))
+        .collect();
+    assert_eq!(
+        locked_1based,
+        (10..=18).collect::<Vec<_>>(),
+        "SSOT active-site + experimental holo GDP contact mask must lock KRAS P-loop 10..=18"
+    );
+
+    // Same mask via `extract_functional_site_locks` (used by `optimize_construct`) must match 1:1.
+    let opt_locks =
+        crate::vep_landscape::extract_functional_site_locks(&residues, Some(&p3d), None, None);
+    let opt_locked_1based: Vec<usize> = opt_locks
+        .locked_sites
+        .iter()
+        .map(|e| usize::from(e.pos_1based))
+        .collect();
+    assert_eq!(
+        opt_locked_1based,
+        (10..=18).collect::<Vec<_>>(),
+        "optimize_construct functional_locks must match evaluate_construct DMS SSOT 10..=18"
+    );
+    assert!(ConstructSpan1::from_raw_1based(10, 18).is_some());
+}
+
+fn build_exp_vs_afdb_p3d_reader(
+    dir: &std::path::Path,
+    wt_res: &[Residue],
+) -> Arc<pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>> {
+    use pvault_3d::nerf::{AnchoredTorsionFrame, BackboneResidueAtoms};
+    use pvault_core::types::{CanonicalSpan0, ExperimentalResolution, StructureSource, TaxId};
+    use pvault_storage::p3d::{
+        LocalP3dMmapStorage, P3dChainInput, StructureVaultReader, StructureVaultWriter,
+    };
+
+    let len_u16 = u16::try_from(wt_res.len()).expect("len u16");
+    let make_atoms = |pitch_z: f32, radius: f32| -> Vec<BackboneResidueAtoms> {
+        (0..wt_res.len())
+            .map(|i| {
+                let fi = i as f32;
+                let theta = fi * 1.1;
+                let ca = [radius * theta.cos(), radius * theta.sin(), fi * pitch_z];
+                BackboneResidueAtoms {
+                    n: [ca[0] - 0.8, ca[1] - 0.4, ca[2] - 0.4],
+                    ca,
+                    c: [ca[0] + 0.8, ca[1] + 0.4, ca[2] + 0.4],
+                    o: [ca[0] + 1.2, ca[1] + 0.9, ca[2] + 0.5],
+                    cb: [ca[0] + 0.4, ca[1] - 0.9, ca[2] + 0.2],
+                }
+            })
+            .collect()
+    };
+    let atoms_afdb = make_atoms(1.5, 2.3);
+    let atoms_xray = make_atoms(3.2, 4.8);
+    let p3d_path = dir.join("exp_vs_afdb.p3d");
+    let mut pw = StructureVaultWriter::new();
+    let frame_afdb = AnchoredTorsionFrame::from_cartesian(wt_res, &atoms_afdb, None).expect("af");
+    pw.add_chain(P3dChainInput {
+        accession: "AF-PURZ_WT-F1".to_owned(),
+        secondary_accession: Some("PURZ_WT".to_owned()),
+        description: "AFDB predicted model".to_owned(),
+        tax_id: TaxId::new(9606),
+        residues: wt_res.to_vec(),
+        span: CanonicalSpan0::from_raw(0, len_u16).expect("span"),
+        resolution: None,
+        source: StructureSource::AfdbSwissProt,
+        col0_quality_q: 92,
+        col1_worst_quality_q: 88,
+        states_3di: pvault_3d::state3di::extract_3di_sequence(&atoms_afdb),
+        state0_frame: frame_afdb,
+        variants: Vec::new(),
+        bound_cofactors: Vec::new(),
+        cofactor_contact_positions: Vec::new(),
+    })
+    .expect("add afdb");
+    let frame_xray = AnchoredTorsionFrame::from_cartesian(wt_res, &atoms_xray, None).expect("xr");
+    pw.add_chain(P3dChainInput {
+        accession: "2VB1_A".to_owned(),
+        secondary_accession: Some("PURZ_WT".to_owned()),
+        description: "Experimental X-ray crystal".to_owned(),
+        tax_id: TaxId::new(9606),
+        residues: wt_res.to_vec(),
+        span: CanonicalSpan0::from_raw(0, len_u16).expect("span"),
+        resolution: ExperimentalResolution::from_angstroms(0.65),
+        source: StructureSource::WwPdb,
+        col0_quality_q: 15,
+        col1_worst_quality_q: 20,
+        states_3di: pvault_3d::state3di::extract_3di_sequence(&atoms_xray),
+        state0_frame: frame_xray,
+        variants: Vec::new(),
+        bound_cofactors: Vec::new(),
+        cofactor_contact_positions: Vec::new(),
+    })
+    .expect("add xray");
+    pw.finish(&p3d_path).expect("finish p3d");
+    Arc::new(
+        StructureVaultReader::open(LocalP3dMmapStorage::open(&p3d_path).expect("open p3d"))
+            .expect("p3d reader"),
+    )
+}
+
+#[test]
+fn opt_eval_parity_experimental_pdb_preferred_over_afdb_in_vep_landscape_and_optimize() {
+    use pvault_core::biophysics::ConstructCompartmentIntent;
+    use pvault_core::types::StructureSource;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (base_svc, wt_seq, _cid0) = build_two_homologous_clusters_with_vep(dir.path());
+    let wt_res: Vec<Residue> = wt_seq
+        .bytes()
+        .map(|b| Residue::from_ascii(b).expect("aa"))
+        .collect();
+    let svc = base_svc.with_structure_vault(build_exp_vs_afdb_p3d_reader(dir.path(), &wt_res));
+
+    // Both `VepLandscapeDriver` (accession AND raw sequence) and `evaluate_construct` must pick
+    // the experimental X-ray structure `2VB1_A` over `AF-PURZ_WT-F1` (`INV-3`).
+    let ctx = VepDriverContext::from_service(&svc).expect("ctx");
+    for target in [
+        VepTargetInput::Accession("PURZ_WT/1-60"),
+        VepTargetInput::SequenceOrFasta(&wt_seq),
+    ] {
+        let req = crate::vep_landscape::VepLandscapeRequest {
+            target,
+            window: None,
+            top_k_stabilizing: 5,
+            top_k_couplings: 5,
+            intent: ConstructCompartmentIntent::Cytosolic,
+            host: None,
+            staged_resolver: None,
+        };
+        let land =
+            crate::vep_landscape::VepLandscapeDriver::compute_landscape(&ctx, &req).expect("land");
+        let p3d = land.resolved_p3d.as_ref().expect("resolved p3d");
+        assert!(
+            p3d.resolved_3d
+                .structure_source
+                .is_some_and(StructureSource::is_experimental),
+            "VepLandscapeDriver must prefer experimental PDB 2VB1_A over AFDB, got {:?}",
+            p3d.resolved_3d.primary_accession
+        );
+        assert_eq!(p3d.resolved_3d.primary_accession.as_deref(), Some("2VB1_A"));
+    }
+
+    let wt_first = wt_seq.as_bytes()[0] as char;
+    let alt_first = if wt_first == 'V' { 'A' } else { 'V' };
+    let spec = [format!("{wt_first}1{alt_first}")];
+    let mut eval_q = ConstructAuditQuery::new(&wt_seq);
+    eval_q.mutations = Some(&spec);
+    let eval_rep = svc.audit_construct(&eval_q).expect("eval");
+    let row = eval_rep
+        .batch_leaderboard
+        .as_ref()
+        .and_then(|lb| lb.iter().find(|e| e.construct_label == spec[0]))
+        .expect("mut row");
+
+    let mut opt_req =
+        PvvepOptimizeRequest::with_defaults(VepTargetInput::Accession("PURZ_WT/1-60"));
+    let allowed = format!("1={alt_first}");
+    opt_req.min_mutations = 1;
+    opt_req.max_mutations = 1;
+    opt_req.top_k = 1;
+    opt_req.allowed_aas = Some(&allowed);
+    opt_req.strategy = OptimizeStrategyKind::Beam;
+    let opt_rep = PvvepOptimizeService::optimize(&ctx, &opt_req).expect("opt");
+    assert!(
+        opt_rep
+            .lock_coverage_note
+            .as_deref()
+            .is_none_or(|n| !n.contains("predicted structure only")),
+        "experimental 2VB1_A must never claim 'predicted structure only': {:?}",
+        opt_rep.lock_coverage_note
+    );
+    let cand = &opt_rep.candidates[0];
+    assert!((cand.total_delta_e - row.composite_score.expect("comp")).abs() <= 1e-4);
+    assert!(
+        (cand.struct3d_delta_e.expect("opt s3d") - row.struct3d_delta_e.expect("eval s3d")).abs()
+            <= 1e-4
+    );
+}

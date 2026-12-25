@@ -2801,6 +2801,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
             vep_cache,
             primary_3d,
             primary_cluster_id,
+            pinned_seq_id,
             site_track,
             layer2_ctx,
         } = self.evaluate_single_chain_audit(&single_input);
@@ -2811,6 +2812,7 @@ impl<S: VaultStorage> AuditSvc<'_, S> {
                     vep_cache,
                     primary_3d,
                     primary_cluster_id,
+                    pinned_seq_id,
                     cargo_residues: rep_valid.cargo_chain.residues.clone(),
                     site_track,
                     layer2_ctx,

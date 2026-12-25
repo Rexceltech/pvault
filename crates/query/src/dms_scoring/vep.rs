@@ -12,8 +12,8 @@
 //!   ([`VepScoreUnit::CrossGeneUnitRmsZ`]) for direct Spearman/AUROC ranking across `ProteinGym` and
 //!   `ClinVar` cohorts.
 //! * **`pvault audit` (`ConstructFitnessSummary::delta_e_total`)**: converts the exact same
-//!   underlying tower outputs into calibrated log-odds bits ([`VepScoreUnit::CalibratedLogOddsBits`])
-//!   via the exact affine map `audit_bits = score_dms_z * fused.sigma_fused_nats() * LOG2_E`,
+//!   underlying tower outputs into calibrated physical log-odds nats ([`VepScoreUnit::CalibratedLogOddsNats`])
+//!   via the exact affine map `audit_nats = score_dms_z * fused.sigma_fused_nats()`,
 //!   guaranteeing identical within-protein variant ordering (zero silent unit divergence).
 
 use super::scorers::{
@@ -45,15 +45,15 @@ use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::Path;
 
 /// Closed 1-byte score unit discriminator explicitly distinguishing `score-dms` cross-gene
-/// benchmark units from `pvault audit` calibrated bit units (`size_of == 1`, `size_of::<Option<_>>() == 1`).
+/// benchmark units from `pvault audit` calibrated physical nat units (`size_of == 1`, `size_of::<Option<_>>() == 1`).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum VepScoreUnit {
     /// `PVVEP08` `score-dms` cross-gene unit-RMS standardized score (`z`; convert to `pvault audit`
-    /// bits via `z * fused.sigma_fused_nats() * LOG2_E`).
+    /// nats via `z * fused.sigma_fused_nats()`).
     CrossGeneUnitRmsZ = 1,
-    /// `pvault audit` calibrated log-odds mutational fitness units (`bits`, `delta_e_total`).
-    CalibratedLogOddsBits = 2,
+    /// `pvault audit` calibrated physical log-odds mutational fitness units (`nats`, `delta_e_total`).
+    CalibratedLogOddsNats = 2,
 }
 
 const _: () = assert!(core::mem::size_of::<VepScoreUnit>() == 1);
@@ -67,13 +67,13 @@ impl VepScoreUnit {
         Self::CrossGeneUnitRmsZ
     }
 
-    /// Converts a `score-dms` raw score into exact `pvault audit` calibrated log-odds bits.
+    /// Converts a `score-dms` raw score into exact `pvault audit` calibrated physical log-odds nats.
     #[inline]
     #[must_use]
-    pub fn to_audit_calibrated_bits(self, raw_score: f64, scale_bits: f64) -> f64 {
+    pub fn to_audit_calibrated_nats(self, raw_score: f64, scale_nats: f64) -> f64 {
         match self {
-            Self::CrossGeneUnitRmsZ => raw_score * scale_bits,
-            Self::CalibratedLogOddsBits => raw_score,
+            Self::CrossGeneUnitRmsZ => raw_score * scale_nats,
+            Self::CalibratedLogOddsNats => raw_score,
         }
     }
 }
@@ -1494,25 +1494,25 @@ mod tests {
     }
 
     #[test]
-    fn vep_score_unit_exact_affine_parity_with_pvault_audit_bits() {
-        let scale_bits = 1.75_f64;
+    fn vep_score_unit_exact_affine_parity_with_pvault_audit_nats() {
+        let scale_nats = 1.75_f64;
         let z_sub = -2.4_f64;
         let z_indel = -1.85_f64;
         assert!(
-            (VepScoreUnit::CrossGeneUnitRmsZ.to_audit_calibrated_bits(z_sub, scale_bits)
-                - z_sub * scale_bits)
+            (VepScoreUnit::CrossGeneUnitRmsZ.to_audit_calibrated_nats(z_sub, scale_nats)
+                - z_sub * scale_nats)
                 .abs()
                 <= 1e-12
         );
         assert!(
-            (VepScoreUnit::CrossGeneUnitRmsZ.to_audit_calibrated_bits(z_indel, scale_bits)
-                - z_indel * scale_bits)
+            (VepScoreUnit::CrossGeneUnitRmsZ.to_audit_calibrated_nats(z_indel, scale_nats)
+                - z_indel * scale_nats)
                 .abs()
                 <= 1e-12
         );
         assert_eq!(
-            VepScoreUnit::CalibratedLogOddsBits
-                .to_audit_calibrated_bits(-4.25, scale_bits)
+            VepScoreUnit::CalibratedLogOddsNats
+                .to_audit_calibrated_nats(-4.25, scale_nats)
                 .to_bits(),
             (-4.25_f64).to_bits()
         );

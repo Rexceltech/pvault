@@ -904,7 +904,7 @@ fn test_durbin_hmm_deletions_affine_dampening_and_truncations() {
     sub_only[5] = Residue::A;
     let fit_sub = table.evaluate_construct_residues(&sub_only);
     assert_eq!(fit_sub.mutated_positions, 1);
-    assert!((fit_sub.delta_e_indep - (-1.5)).abs() < 1e-6);
+    assert!((fit_sub.delta_e_indep - (-1.5 * core::f32::consts::LN_2)).abs() < 1e-5);
 
     let mut del_core = centroid.clone();
     del_core.remove(10);
@@ -1110,7 +1110,7 @@ fn test_hoisted_wt_epistasis_context_internal_insertion_parity_and_512_fallback(
     let hoisted_big = ctx.evaluate_wt_delta_construct_mutations(&table, &big_muts);
     // Every mutated position is a substitution with delta_e = -0.5 -> sum must equal -(mapped * 0.5),
     // proving WT's internal insertion penalty (>2.0 bits) cancels identically in the 512-site fallback.
-    let expected_big = -0.5f32 * f32::from(hoisted_big.mapped_mutations);
+    let expected_big = -0.5f32 * core::f32::consts::LN_2 * f32::from(hoisted_big.mapped_mutations);
     assert!(
         (hoisted_big.delta_e_indep - expected_big).abs() < 1e-4,
         "512-site fallback must preserve WT insertion cancellation: got {} vs expected {expected_big}",
@@ -1867,7 +1867,8 @@ fn test_s3a_retired_additive_pmi_zero_epistatic_delta_e_on_unobserved_lethal_mut
     let fit = table.evaluate_construct_residues(&lethal_double);
     assert_eq!(fit.delta_e_epistatic.to_bits(), 0.0f32.to_bits());
     assert_eq!(fit.delta_e_total.to_bits(), fit.delta_e_indep.to_bits());
-    assert!((fit.delta_e_total - (-15.5)).abs() < 1e-5);
+    let expected_lethal_nats = -15.5 * core::f32::consts::LN_2;
+    assert!((fit.delta_e_total - expected_lethal_nats).abs() < 1e-5);
 
     let wt_ctx = table.prepare_wt_epistasis_context(&centroid);
     let wt_delta =
@@ -1877,7 +1878,7 @@ fn test_s3a_retired_additive_pmi_zero_epistatic_delta_e_on_unobserved_lethal_mut
         wt_delta.delta_e_total.to_bits(),
         wt_delta.delta_e_indep.to_bits()
     );
-    assert!((wt_delta.delta_e_total - (-15.5)).abs() < 1e-5);
+    assert!((wt_delta.delta_e_total - expected_lethal_nats).abs() < 1e-5);
 
     assert_eq!(
         table.evaluate_single_mutation_epistasis(&lethal_double, 1, Residue::V),
@@ -3400,104 +3401,62 @@ fn rw3_batch_kras_divergent_ortholog_fallback() {
 
 #[test]
 fn audit_ki14_4state_mutational_effect_class_matrix() {
-    // 1. MSA-only (no 3D confirmation) -> evolutionarily_intolerant (never destabilizing_3d).
-    assert_eq!(
-        MutationalEffectClass::from_delta_e_and_struct3d(-3.2, None, false),
-        MutationalEffectClass::EvolutionarilyIntolerant
-    );
-    // 2. Conserved DNA-contact / functional site (e.g. p53 R248Q): strong negative MSA ΔE,
-    //    neutral/mild 3D (>= -1.0) -> evolutionarily_intolerant.
-    assert_eq!(
-        MutationalEffectClass::from_delta_e_and_struct3d(-3.197, Some(-0.2), false),
-        MutationalEffectClass::EvolutionarilyIntolerant
-    );
-    assert_eq!(
-        MutationalEffectClass::from_delta_e_and_struct3d(-2.0, Some(-1.0), false),
-        MutationalEffectClass::EvolutionarilyIntolerant
-    );
-    // 3. Buried core unfolding (e.g. p53 R175H / C176F): negative ΔE AND struct3d < -1.0 -> destabilizing_3d.
-    assert_eq!(
-        MutationalEffectClass::from_delta_e_and_struct3d(-4.116, Some(-2.4), false),
-        MutationalEffectClass::Destabilizing3d
-    );
-    // 4. Pure Pvvep3dOnly mode -> destabilizing_3d even when raw struct3d_delta_e is None (3D indel).
-    assert_eq!(
-        MutationalEffectClass::from_delta_e_and_struct3d(-1.5, None, true),
-        MutationalEffectClass::Destabilizing3d
-    );
-    // 5. Boundary, unconditional 3D destabilization, disulfide guardrail & NaN fail-closed checks.
-    assert_eq!(
-        MutationalEffectClass::from_delta_e_and_struct3d(-1.0, Some(-3.0), false),
-        MutationalEffectClass::Destabilizing3d
-    );
-    assert_eq!(
-        MutationalEffectClass::from_delta_e_and_struct3d(
-            0.8,
-            Some(-1.075 * core::f32::consts::LOG2_E),
-            false
+    use MutationalEffectClass as C;
+    let cases = [
+        (-3.2, None, false, C::EvolutionarilyIntolerant),
+        (-3.197, Some(-0.2), false, C::EvolutionarilyIntolerant),
+        (-2.0, Some(-1.0), false, C::EvolutionarilyIntolerant),
+        (-4.116, Some(-2.4), false, C::Destabilizing3d),
+        (-1.5, None, true, C::Destabilizing3d),
+        (-1.0, Some(-3.0), false, C::Destabilizing3d),
+        (0.8, Some(-1.075), false, C::Destabilizing3d),
+        (-0.69, Some(-1.0), false, C::NearlyNeutral),
+        (-0.69, Some(f32::NEG_INFINITY), false, C::NearlyNeutral),
+        (0.5, Some(0.0), false, C::NearlyNeutral),
+        (0.51, Some(0.4), true, C::FavoredConsensus3d),
+        (0.51, Some(0.4), false, C::NearlyNeutral),
+        (0.51, None, false, C::MsaFavoredUnmodeled3d),
+        (f32::NAN, Some(-5.0), false, C::NearlyNeutral),
+        (f32::INFINITY, Some(-5.0), false, C::NearlyNeutral),
+        (-2.5, Some(f32::NAN), false, C::EvolutionarilyIntolerant),
+        (
+            -2.5,
+            Some(f32::NEG_INFINITY),
+            false,
+            C::EvolutionarilyIntolerant,
         ),
-        MutationalEffectClass::Destabilizing3d
+    ];
+    for (de, s3d, is_3d_only, exp) in cases {
+        assert_eq!(C::from_delta_e_and_struct3d(de, s3d, is_3d_only), exp);
+    }
+    assert_eq!(
+        C::FavoredConsensus3d.with_3d_disulfide_break(true),
+        C::Destabilizing3d
     );
     assert_eq!(
-        MutationalEffectClass::from_delta_e_and_struct3d(-1.0, Some(-1.0), false),
-        MutationalEffectClass::NearlyNeutral
+        C::MsaFavoredUnmodeled3d.with_3d_disulfide_break(true),
+        C::Destabilizing3d
     );
     assert_eq!(
-        MutationalEffectClass::from_delta_e_and_struct3d(-1.0, Some(f32::NEG_INFINITY), false),
-        MutationalEffectClass::NearlyNeutral
+        C::NearlyNeutral.with_3d_disulfide_break(true),
+        C::Destabilizing3d
     );
     assert_eq!(
-        MutationalEffectClass::from_delta_e_and_struct3d(0.5, Some(0.0), false),
-        MutationalEffectClass::NearlyNeutral
+        C::FavoredConsensus3d.with_3d_disulfide_break(false),
+        C::FavoredConsensus3d
     );
+    assert!(C::Destabilizing3d < C::EvolutionarilyIntolerant);
+    assert!(C::EvolutionarilyIntolerant < C::NearlyNeutral);
+    assert!(C::NearlyNeutral < C::MsaFavoredUnmodeled3d);
+    assert!(C::MsaFavoredUnmodeled3d < C::FavoredConsensus3d);
+    assert!(C::Destabilizing3d.is_deleterious());
+    assert!(C::EvolutionarilyIntolerant.is_deleterious());
+    assert!(!C::NearlyNeutral.is_deleterious());
+    assert!(!C::MsaFavoredUnmodeled3d.is_deleterious());
+    assert!(!C::FavoredConsensus3d.is_deleterious());
+    assert_eq!(C::Destabilizing3d.as_str(), "destabilizing_3d");
     assert_eq!(
-        MutationalEffectClass::from_delta_e_and_struct3d(0.51, None, false),
-        MutationalEffectClass::Beneficial
-    );
-    assert_eq!(
-        MutationalEffectClass::from_delta_e_and_struct3d(f32::NAN, Some(-5.0), false),
-        MutationalEffectClass::NearlyNeutral
-    );
-    assert_eq!(
-        MutationalEffectClass::from_delta_e_and_struct3d(f32::INFINITY, Some(-5.0), false),
-        MutationalEffectClass::NearlyNeutral
-    );
-    assert_eq!(
-        MutationalEffectClass::from_delta_e_and_struct3d(-2.5, Some(f32::NAN), false),
-        MutationalEffectClass::EvolutionarilyIntolerant
-    );
-    assert_eq!(
-        MutationalEffectClass::from_delta_e_and_struct3d(-2.5, Some(f32::NEG_INFINITY), false),
-        MutationalEffectClass::EvolutionarilyIntolerant
-    );
-    assert_eq!(
-        MutationalEffectClass::Beneficial.with_3d_disulfide_break(true),
-        MutationalEffectClass::Destabilizing3d
-    );
-    assert_eq!(
-        MutationalEffectClass::NearlyNeutral.with_3d_disulfide_break(true),
-        MutationalEffectClass::Destabilizing3d
-    );
-    assert_eq!(
-        MutationalEffectClass::Beneficial.with_3d_disulfide_break(false),
-        MutationalEffectClass::Beneficial
-    );
-    // 6. Ordering (.min() preserves worst deleterious class), wire strings, and is_deleterious().
-    assert!(
-        MutationalEffectClass::Destabilizing3d < MutationalEffectClass::EvolutionarilyIntolerant
-    );
-    assert!(MutationalEffectClass::EvolutionarilyIntolerant < MutationalEffectClass::NearlyNeutral);
-    assert!(MutationalEffectClass::NearlyNeutral < MutationalEffectClass::Beneficial);
-    assert!(MutationalEffectClass::Destabilizing3d.is_deleterious());
-    assert!(MutationalEffectClass::EvolutionarilyIntolerant.is_deleterious());
-    assert!(!MutationalEffectClass::NearlyNeutral.is_deleterious());
-    assert!(!MutationalEffectClass::Beneficial.is_deleterious());
-    assert_eq!(
-        MutationalEffectClass::Destabilizing3d.as_str(),
-        "destabilizing_3d"
-    );
-    assert_eq!(
-        MutationalEffectClass::EvolutionarilyIntolerant.as_str(),
+        C::EvolutionarilyIntolerant.as_str(),
         "evolutionarily_intolerant"
     );
 }
@@ -4779,7 +4738,14 @@ fn audit_ki14_serde_wire_strings_match_as_str() {
             "evolutionarily_intolerant",
         ),
         (MutationalEffectClass::NearlyNeutral, "nearly_neutral"),
-        (MutationalEffectClass::Beneficial, "beneficial"),
+        (
+            MutationalEffectClass::MsaFavoredUnmodeled3d,
+            "msa_favored_unmodeled_3d",
+        ),
+        (
+            MutationalEffectClass::FavoredConsensus3d,
+            "favored_consensus_3d",
+        ),
     ] {
         assert_eq!(variant.as_str(), expected);
         let serialized = serde_json::to_string(&variant).expect("serialize");
@@ -4855,7 +4821,10 @@ fn wave4c_a9f_primary_edit_wt_null_beneficial_and_mixed() {
 
     let b1 = by_label("BEN1");
     let b1_score = b1.composite_score.expect("b1 score");
-    assert!(b1_score > 2.0, "expected beneficial score, got {b1_score}");
+    assert!(
+        b1_score > 2.0 * core::f32::consts::LN_2,
+        "expected favored score in nats, got {b1_score}"
+    );
     assert_eq!(
         b1.primary_edit.as_deref(),
         Some(format!("A20S ({b1_score:+.2})").as_str())

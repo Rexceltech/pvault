@@ -11,24 +11,25 @@ use super::types::{
 };
 use crate::epistasis::Pvvep08IndelPhysMode;
 
-/// Decomposed unit-homogeneous `PVVEP08` variant score bundle (`INV-VEP-CALIBRATION-UNITS-1`).
+/// Decomposed unit-homogeneous `PVVEP08` variant score bundle in calibrated physical nats
+/// (`T = 1.0`, base $e$, `INV-VEP-CALIBRATION-UNITS-1`, `INV-VEP-UNITS-HOMOGENEITY-6`).
 #[derive(Copy, Clone, Debug, Default, PartialEq)]
 pub struct Pvvep07DecomposedVariantScore {
-    /// Independent additive fused `ΔE` in calibrated wire bit units (`indep_nats * LOG2_E`).
-    pub delta_e_indep_bits: f64,
-    /// Epistatic pairwise `J_ij` + Hopfield cross-term `ΔE` in wire bit units
-    /// (`delta_e_epi_struct3d_bits + delta_e_epi_evo_bits`).
-    pub delta_e_epistatic_bits: f64,
-    /// 3D-contact-local `Struct3dTowerV4` pairwise `J_ij` epistatic contribution in wire bit units.
-    pub delta_e_epi_struct3d_bits: f64,
-    /// Global Hopfield + sequence-graph `EvoTowerV6` epistatic contribution in wire bit units.
-    pub delta_e_epi_evo_bits: f64,
-    /// Total fused `ΔE` in wire bit units (`delta_e_indep_bits + delta_e_epistatic_bits`).
-    pub delta_e_total_bits: f64,
-    /// Independent evolutionary pillar `ΔE` in wire bit units (`None` when `EvoTowerV6` absent).
-    pub evo_indep_bits: Option<f64>,
-    /// Total evolutionary pillar `ΔE` (indep + evo epistatic) in wire bit units.
-    pub evo_total_bits: Option<f64>,
+    /// Independent additive fused `ΔE` in calibrated physical nats (`T = 1.0`).
+    pub delta_e_indep_nats: f64,
+    /// Epistatic pairwise `J_ij` + Hopfield cross-term `ΔE` in calibrated physical nats
+    /// (`delta_e_epi_struct3d_nats + delta_e_epi_evo_nats`).
+    pub delta_e_epistatic_nats: f64,
+    /// 3D-contact-local `Struct3dTowerV4` pairwise `J_ij` epistatic contribution in calibrated nats.
+    pub delta_e_epi_struct3d_nats: f64,
+    /// Global Hopfield + sequence-graph `EvoTowerV6` epistatic contribution in calibrated nats.
+    pub delta_e_epi_evo_nats: f64,
+    /// Total fused `ΔE` in calibrated physical nats (`delta_e_indep_nats + delta_e_epistatic_nats`).
+    pub delta_e_total_nats: f64,
+    /// Independent evolutionary pillar `ΔE` in calibrated physical nats (`None` when `EvoTowerV6` absent).
+    pub evo_indep_nats: Option<f64>,
+    /// Total evolutionary pillar `ΔE` (indep + evo epistatic) in calibrated physical nats.
+    pub evo_total_nats: Option<f64>,
     /// Total 3D structural pillar `ΔE` in calibrated `T = 1.0` `Struct3dTowerV4` nat units (`None` when 3D absent).
     pub struct3d_total_nats: Option<f64>,
 }
@@ -781,9 +782,9 @@ impl Pvvep08FusedOutput {
         (ind_nats, ind_nats + epi_nats)
     }
 
-    /// Evaluates single- or multi-mutant substitutions with exact `T = 1.0` nat/bit decomposition:
-    /// - Fused fields (`delta_e_*_bits`) use Pass-2 `sqrt(w_i w_j)` Convex `LoP` weights (`alpha_3d`, `beta_evo`).
-    /// - Unattenuated single-tower fields (`struct3d_total_nats`, `evo_indep_bits`, `evo_total_bits`)
+    /// Evaluates single- or multi-mutant substitutions with exact `T = 1.0` calibrated nat decomposition:
+    /// - Fused fields (`delta_e_*_nats`) use Pass-2 `sqrt(w_i w_j)` Convex `LoP` weights (`alpha_3d`, `beta_evo`).
+    /// - Unattenuated single-tower fields (`struct3d_total_nats`, `evo_indep_nats`, `evo_total_nats`)
     ///   use Pass-1 unweighted `cond_raw` gated strictly on physical tower coverage (`c_3d > 0`, `m_evo > 0`)!
     #[must_use]
     pub fn score_substitutions_decomposed(
@@ -798,10 +799,11 @@ impl Pvvep08FusedOutput {
     /// active-site masks (`struct3d_active_mask` for `Struct3dTowerV4` and `msa_active_mask` for
     /// `EvoTowerV6`) so unmodeled 3D gaps and MSA-uncovered overhangs never leak tower or fused
     /// single-site logits or pairwise `J_ij`/Hopfield couplings (`INV-VEP-CALIBRATION-UNITS-1`,
-    /// `INV-SCI-EXTERNAL-ORACLE-1`, `INV-W1-POTTS-STATE-1`, `INV-V82-POE-FUSION-1`).
+    /// `INV-VEP-UNITS-HOMOGENEITY-6`, `INV-SCI-EXTERNAL-ORACLE-1`, `INV-W1-POTTS-STATE-1`,
+    /// `INV-V82-POE-FUSION-1`).
     ///
-    /// Pass-1 unattenuated single-tower scores (`struct3d_total_nats`, `evo_indep_bits`,
-    /// `evo_total_bits`) remain gated strictly on physical tower coverage (`c_3d > 0.0` /
+    /// Pass-1 unattenuated single-tower scores (`struct3d_total_nats`, `evo_indep_nats`,
+    /// `evo_total_nats`) remain gated strictly on physical tower coverage (`c_3d > 0.0` /
     /// `m_evo > 0.0`) intersected with the external mask so orphan low-pLDDT AF2 IDR sites
     /// (`pLDDT <= 40.0`, `c_3d == 0.0`, `alpha_3d > 0.0`) retain their damped fused ranking signal
     /// without emitting unattenuated `1.0x` `struct3d_total_nats`.
@@ -816,8 +818,8 @@ impl Pvvep08FusedOutput {
         let dedup = self.dedup_valid_substitutions(wt_aa_u8, mutations);
         if dedup.is_empty() {
             return Pvvep07DecomposedVariantScore {
-                evo_indep_bits: self.evo.as_ref().map(|_| 0.0),
-                evo_total_bits: self.evo.as_ref().map(|_| 0.0),
+                evo_indep_nats: self.evo.as_ref().map(|_| 0.0),
+                evo_total_nats: self.evo.as_ref().map(|_| 0.0),
                 struct3d_total_nats: self.struct3d.as_ref().map(|_| 0.0),
                 ..Pvvep07DecomposedVariantScore::default()
             };
@@ -829,7 +831,6 @@ impl Pvvep08FusedOutput {
         let (indep_nats, epi_s3d_nats, epi_evo_nats) =
             self.eval_fused_indep_and_epi_nats_with_masks(wt_aa_u8, &dedup, masks);
         let epi_nats = epi_s3d_nats + epi_evo_nats;
-        let log2_e = core::f64::consts::LOG2_E;
         let same_wt = self.cached_wt_aa.as_slice() == wt_aa_u8;
 
         let struct3d_total_nats = self.struct3d.as_ref().and_then(|s3d| {
@@ -852,7 +853,7 @@ impl Pvvep08FusedOutput {
             Some(total_nats)
         });
 
-        let (evo_indep_bits, evo_total_bits) = self.evo.as_ref().map_or((None, None), |evo| {
+        let (evo_indep_nats, evo_total_nats) = self.evo.as_ref().map_or((None, None), |evo| {
             let active: Vec<(usize, u8)> = dedup
                 .iter()
                 .copied()
@@ -869,17 +870,17 @@ impl Pvvep08FusedOutput {
                 wt_aa_u8,
                 &active,
             );
-            (Some(ind_nats * log2_e), Some(total_nats * log2_e))
+            (Some(ind_nats), Some(total_nats))
         });
 
         Pvvep07DecomposedVariantScore {
-            delta_e_indep_bits: indep_nats * log2_e,
-            delta_e_epistatic_bits: epi_nats * log2_e,
-            delta_e_epi_struct3d_bits: epi_s3d_nats * log2_e,
-            delta_e_epi_evo_bits: epi_evo_nats * log2_e,
-            delta_e_total_bits: (indep_nats + epi_nats) * log2_e,
-            evo_indep_bits,
-            evo_total_bits,
+            delta_e_indep_nats: indep_nats,
+            delta_e_epistatic_nats: epi_nats,
+            delta_e_epi_struct3d_nats: epi_s3d_nats,
+            delta_e_epi_evo_nats: epi_evo_nats,
+            delta_e_total_nats: indep_nats + epi_nats,
+            evo_indep_nats,
+            evo_total_nats,
             struct3d_total_nats,
         }
     }

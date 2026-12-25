@@ -1070,20 +1070,27 @@ fn format_deleterious_fitness_message(
             format!("Hopf et al., 2017; {vep_label}"),
         )
     };
-    let score_clause = if summary.delta_e_total.is_finite() && summary.delta_e_total < -1.0 {
-        format!("ΔE = {:+.2} < -1.00", summary.delta_e_total)
+    let score_clause = if summary.delta_e_total.is_finite()
+        && summary.delta_e_total
+            < pvault_core::epistasis::MutationalEffectClass::DELETERIOUS_COMPOSITE_NATS
+    {
+        format!(
+            "ΔE = {:+.2} nats < {:.2} nats",
+            summary.delta_e_total,
+            pvault_core::epistasis::MutationalEffectClass::DELETERIOUS_COMPOSITE_NATS
+        )
     } else if let Some(struct3d_de) = summary.struct3d_delta_e.filter(|m| {
         m.is_finite()
-            && *m < pvault_core::epistasis::MutationalEffectClass::DELETERIOUS_STRUCT3D_BITS
+            && *m < pvault_core::epistasis::MutationalEffectClass::DELETERIOUS_STRUCT3D_NATS
     }) {
         format!(
-            "ΔE = {:+.2}, 3D structural log-odds (ΔE_3D = {struct3d_de:+.2} bits) < {:.2}",
+            "ΔE = {:+.2} nats, 3D structural log-odds (ΔE_3D = {struct3d_de:+.2} nats) < {:.2}",
             summary.delta_e_total,
-            pvault_core::epistasis::MutationalEffectClass::DELETERIOUS_STRUCT3D_BITS
+            pvault_core::epistasis::MutationalEffectClass::DELETERIOUS_STRUCT3D_NATS
         )
     } else {
         format!(
-            "ΔE = {:+.2}, ultraconserved site/deletion defect",
+            "ΔE = {:+.2} nats, ultraconserved site/deletion defect",
             summary.delta_e_total
         )
     };
@@ -1102,7 +1109,8 @@ fn format_deleterious_fitness_message(
             | pvault_core::epistasis::MutationalEffectClass::DiscordantMsa3d
             | pvault_core::epistasis::MutationalEffectClass::Unmodeled3d
             | pvault_core::epistasis::MutationalEffectClass::NearlyNeutral
-            | pvault_core::epistasis::MutationalEffectClass::Beneficial,
+            | pvault_core::epistasis::MutationalEffectClass::MsaFavoredUnmodeled3d
+            | pvault_core::epistasis::MutationalEffectClass::FavoredConsensus3d,
         )
         | None => "is evolutionarily intolerant",
     };
@@ -1546,7 +1554,7 @@ mod unit_tests {
             .expect("STABILITY_FUNCTION_TRADEOFF observation");
         assert!(
             obs.message
-                .contains("3D structural log-odds ΔE_3D = +1.57 bits")
+                .contains("3D structural log-odds ΔE_3D = +1.57 nats")
                 && !obs.message.contains("3D ΔΔG"),
             "unexpected tradeoff message: {}",
             obs.message
@@ -1577,7 +1585,7 @@ mod unit_tests {
             .expect("destabilizing fitness observation");
         assert!(
             obs2.message
-                .contains("3D structural log-odds (ΔE_3D = -1.85 bits) < -1.44")
+                .contains("3D structural log-odds (ΔE_3D = -1.85 nats) < -1.00")
                 && !obs2.message.contains("3D ΔΔG"),
             "unexpected destabilizing message: {}",
             obs2.message

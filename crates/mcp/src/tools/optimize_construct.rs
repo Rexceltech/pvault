@@ -16,8 +16,8 @@ use pvault_audit::ParentInputKind;
 use pvault_audit::vep_landscape::{FunctionalSiteLockEntryDto, VepDriverContext, VepTargetInput};
 use pvault_audit::vep_optimize::{
     ConstructDevelopabilityDeltaDto, ConstructOptimizeResponseDto, DevelopabilityCheckMode,
-    FunctionalLockPolicy, OptimizeMutationDto, OptimizeStrategyKind, PvvepOptimizeRequest,
-    PvvepOptimizeService,
+    DevelopabilityConstraintPolicy, FunctionalLockPolicy, OptimizeMutationDto,
+    OptimizeStrategyKind, PvvepOptimizeRequest, PvvepOptimizeService,
 };
 use pvault_core::epistasis::trim_bom_and_whitespace;
 use pvault_core::types::{ClusterId, ConstructSpan1, SeqId};
@@ -404,6 +404,9 @@ impl<S: VaultStorage> McpServer<S> {
         req.min_pairwise_hamming = 1;
         req.seed = pvault_audit::vep_optimize::DEFAULT_OPTIMIZE_SEED;
         req.developability_mode = DevelopabilityCheckMode::Enabled;
+        req.developability_constraints = DevelopabilityConstraintPolicy::from_bool(
+            params.enforce_developability_constraints.unwrap_or(false),
+        );
         req.intent = intent;
         req.staged_resolver = self.staged_structure_resolver.as_deref();
 
@@ -541,6 +544,29 @@ mod tests {
             .expect("optimize by bare accession stem");
         assert_eq!(by_stem["seq_len"], json!(30));
         assert_eq!(by_stem["target_label"], json!("OPT_WT/1-30"));
+
+        // 4. Opt-in `enforce_developability_constraints: true` switches objective and filters free Cys.
+        let constrained = mcp
+            .call_tool(
+                "pvault_optimize_construct",
+                &json!({
+                    "target": "OPT_WT",
+                    "budget": "1",
+                    "top_k": 3,
+                    "enforce_developability_constraints": true
+                }),
+            )
+            .expect("optimize with hard developability constraints");
+        assert_eq!(
+            constrained["objective"],
+            json!(pvault_audit::vep_optimize::OPTIMIZE_OBJECTIVE_CONSTRAINED_PVVEP08_NATS)
+        );
+        for cand in constrained["candidates"].as_array().expect("candidates") {
+            assert_eq!(
+                cand["developability"]["introduced_free_cys_count"],
+                json!(0)
+            );
+        }
     }
 
     #[test]

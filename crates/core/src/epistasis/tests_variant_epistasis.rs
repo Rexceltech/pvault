@@ -378,14 +378,15 @@ fn gap_2_1_potts_pairwise_batch_coupling_and_0_ulp_streaming_parity() {
         .expect("DBL");
     assert_eq!(s1.delta_e_epistatic, Some(0.0));
     assert_eq!(s2.delta_e_epistatic, Some(0.0));
+    let expected_dj_nats = expected_dj * core::f32::consts::LN_2;
     assert!(
-        (dbl.delta_e_epistatic.expect("epi") - expected_dj).abs() <= 1e-5,
-        "Double-mutant delta_e_epistatic must equal shrunk_multi_mutant_delta_j_bits"
+        (dbl.delta_e_epistatic.expect("epi") - expected_dj_nats).abs() <= 1e-5,
+        "Double-mutant delta_e_epistatic must equal shrunk_multi_mutant_delta_j_bits * LN_2"
     );
     let additive_comp = s1.composite_score.expect("s1") + s2.composite_score.expect("s2");
     assert!(
-        ((dbl.composite_score.expect("dbl") - additive_comp) - expected_dj).abs() <= 1e-5,
-        "Double-mutant composite_score must add exact Potts Delta J"
+        ((dbl.composite_score.expect("dbl") - additive_comp) - expected_dj_nats).abs() <= 1e-5,
+        "Double-mutant composite_score must add exact Potts Delta J in nats"
     );
     let mut streamed = Vec::new();
     eval_on
@@ -446,7 +447,14 @@ fn gap_2_2_effect_class_7_state_order_and_discordance_guards() {
         (MutationalEffectClass::DiscordantMsa3d, "discordant_msa_3d"),
         (MutationalEffectClass::Unmodeled3d, "unmodeled_3d"),
         (MutationalEffectClass::NearlyNeutral, "nearly_neutral"),
-        (MutationalEffectClass::Beneficial, "beneficial"),
+        (
+            MutationalEffectClass::MsaFavoredUnmodeled3d,
+            "msa_favored_unmodeled_3d",
+        ),
+        (
+            MutationalEffectClass::FavoredConsensus3d,
+            "favored_consensus_3d",
+        ),
     ];
     for pair in ordered.windows(2) {
         assert!(pair[0].0 < pair[1].0);
@@ -467,7 +475,7 @@ fn gap_2_2_effect_class_7_state_order_and_discordance_guards() {
         MutationalEffectClass::classify(MutationalEffectClassInput {
             composite_score: -0.4,
             msa_total_delta_e: Some(0.2),
-            struct3d_delta_e: Some(-1.4 * core::f32::consts::LOG2_E),
+            struct3d_delta_e: Some(-1.4),
             fitness_source: FitnessSource::PvvepDual3dEvo,
             guards: empty,
         }),
@@ -601,9 +609,9 @@ proptest::proptest! {
             guards,
         });
 
-        // 0. Active-site or direct metal-ligand disruption with composite < -1.0 (and no disulfide
-        //    break) takes precedence over 3D destabilization (`INV-W11B-ACTIVE-SITE-CLASS-2`).
-        if composite_score < -1.0
+        // 0. Active-site or direct metal-ligand disruption with composite < DELETERIOUS_COMPOSITE_NATS
+        //    (and no disulfide break) takes precedence over 3D destabilization (`INV-W11B-ACTIVE-SITE-CLASS-2`).
+        if composite_score < MutationalEffectClass::DELETERIOUS_COMPOSITE_NATS
             && !guards.breaks_3d_disulfide()
             && (guards.hits_active_site() || guards.hits_metal_ligand())
         {
@@ -611,9 +619,9 @@ proptest::proptest! {
             proptest::prop_assert!(cls.is_deleterious());
         }
 
-        // 1. Unmodeled 3D gap + composite < -1.0 + no 3D score + no hard lock/PTM/active-site
+        // 1. Unmodeled 3D gap + composite < DELETERIOUS_COMPOSITE_NATS + no 3D score + no hard lock/PTM/active-site
         //    + non-3D-only must classify as MsaDisfavoredUnmodeled3d.
-        if composite_score < -1.0
+        if composite_score < MutationalEffectClass::DELETERIOUS_COMPOSITE_NATS
             && struct3d_delta_e.is_none()
             && fitness_source != FitnessSource::Pvvep3dOnly
             && guards.has_unmodeled_3d_gap()
@@ -626,12 +634,12 @@ proptest::proptest! {
             proptest::prop_assert!(!cls.is_deleterious());
         }
 
-        // 2. Strong stabilizing 3D (>= 1.0) + strongly intolerant MSA (< -1.0) in dual mode
-        //    without disulfide/PTM/metal/active-site locks -> DiscordantMsa3d even if composite < -1.0.
+        // 2. Strong stabilizing 3D (>= 1.0 nat) + strongly intolerant MSA (< DELETERIOUS_COMPOSITE_NATS)
+        //    in dual mode without disulfide/PTM/metal/active-site locks -> DiscordantMsa3d even if composite < DELETERIOUS_COMPOSITE_NATS.
         let strong_dir_b_discordant = fitness_source == FitnessSource::PvvepDual3dEvo
-            && msa_total_delta_e.is_some_and(|m| m < -1.0)
+            && msa_total_delta_e.is_some_and(|m| m < MutationalEffectClass::DELETERIOUS_COMPOSITE_NATS)
             && struct3d_delta_e
-                .is_some_and(|d| d >= MutationalEffectClass::DISCORDANT_DIR_B_STRONG_STRUCT3D_BITS)
+                .is_some_and(|d| d >= MutationalEffectClass::DISCORDANT_DIR_B_STRONG_STRUCT3D_NATS)
             && !guards.breaks_3d_disulfide()
             && !guards.hits_covalent_ptm_gap()
             && !guards.hits_metal_ligand()
@@ -640,10 +648,10 @@ proptest::proptest! {
             proptest::prop_assert_eq!(cls, MutationalEffectClass::DiscordantMsa3d);
         }
 
-        // 3. Modeled 3D (>= DELETERIOUS_STRUCT3D_BITS) + composite < -1.0 + no disulfide/PTM/active-site/metal lock
+        // 3. Modeled 3D (>= DELETERIOUS_STRUCT3D_NATS) + composite < DELETERIOUS_COMPOSITE_NATS + no disulfide/PTM/active-site/metal lock
         //    + non-3D-only + not strong Direction-B discordant -> EvolutionarilyIntolerant.
-        if composite_score < -1.0
-            && struct3d_delta_e.is_some_and(|d| d >= MutationalEffectClass::DELETERIOUS_STRUCT3D_BITS)
+        if composite_score < MutationalEffectClass::DELETERIOUS_COMPOSITE_NATS
+            && struct3d_delta_e.is_some_and(|d| d >= MutationalEffectClass::DELETERIOUS_STRUCT3D_NATS)
             && fitness_source != FitnessSource::Pvvep3dOnly
             && !guards.breaks_3d_disulfide()
             && !guards.hits_active_site()
@@ -655,17 +663,17 @@ proptest::proptest! {
             proptest::prop_assert!(cls.is_deleterious());
         }
 
-        // 4. Catalytic active-site / metal-ligand lock under dual-mode intolerant MSA (< -1.0)
-        //    with non-destabilizing 3D (>= -1.0) -> ActiveSiteDisruption when composite < -1.0,
-        //    or EvolutionarilyIntolerant when composite >= -1.0.
+        // 4. Catalytic active-site / metal-ligand lock under dual-mode intolerant MSA (< DELETERIOUS_COMPOSITE_NATS)
+        //    with non-destabilizing 3D (>= DELETERIOUS_STRUCT3D_NATS) -> ActiveSiteDisruption when composite < DELETERIOUS_COMPOSITE_NATS,
+        //    or EvolutionarilyIntolerant when composite >= DELETERIOUS_COMPOSITE_NATS.
         if fitness_source == FitnessSource::PvvepDual3dEvo
-            && msa_total_delta_e.is_some_and(|m| m < -1.0)
-            && struct3d_delta_e.is_some_and(|d| d >= -1.0)
+            && msa_total_delta_e.is_some_and(|m| m < MutationalEffectClass::DELETERIOUS_COMPOSITE_NATS)
+            && struct3d_delta_e.is_some_and(|d| d >= MutationalEffectClass::DELETERIOUS_STRUCT3D_NATS)
             && !guards.breaks_3d_disulfide()
             && !guards.hits_covalent_ptm_gap()
             && (guards.hits_metal_ligand() || guards.hits_active_site())
         {
-            let expected = if composite_score < -1.0 {
+            let expected = if composite_score < MutationalEffectClass::DELETERIOUS_COMPOSITE_NATS {
                 MutationalEffectClass::ActiveSiteDisruption
             } else {
                 MutationalEffectClass::EvolutionarilyIntolerant
@@ -674,11 +682,12 @@ proptest::proptest! {
             proptest::prop_assert!(cls.is_deleterious());
         }
 
-        // 5. Conservative/neutral substitutions (msa >= -1.0 && composite >= -1.0 && s3d >= -1.0)
+        // 5. Conservative/neutral substitutions (msa >= DELETERIOUS_COMPOSITE_NATS && composite >= DELETERIOUS_COMPOSITE_NATS && s3d >= DELETERIOUS_STRUCT3D_NATS)
         //    at active-site/metal sites must NEVER be forced to deleterious classes.
-        if composite_score >= -1.0
-            && msa_total_delta_e.is_none_or(|m| m >= -1.0)
-            && struct3d_delta_e.is_none_or(|d| d >= -1.0)
+        if composite_score >= MutationalEffectClass::DELETERIOUS_COMPOSITE_NATS
+            && msa_total_delta_e
+                .is_none_or(|m| m >= MutationalEffectClass::DELETERIOUS_COMPOSITE_NATS)
+            && struct3d_delta_e.is_none_or(|d| d >= MutationalEffectClass::DELETERIOUS_STRUCT3D_NATS)
             && !guards.breaks_3d_disulfide()
             && !guards.hits_covalent_ptm_gap()
         {
@@ -751,7 +760,7 @@ fn bug_1_6_explicit_edits_preserve_cargo_met1_del_and_precleaved_cargo_parity() 
         "pre-cleaved cargo WT control must not gain phantom Met1 credit"
     );
     let (exp_indep, exp_epi) = table.site_delta_e_parts(2, Residue::A);
-    let exp_evo = exp_indep + exp_epi;
+    let exp_evo = (exp_indep + exp_epi) * core::f32::consts::LN_2;
     assert!(
         (sub_b.evo_delta_e.expect("sub evo") - exp_evo).abs() < 1e-4,
         "pre-cleaved cargo substitution must match exact site_delta_e without phantom Met1 bias (got {:?}, expected {exp_evo})",
@@ -886,7 +895,7 @@ fn wave2_req2_disulfide_penalty_monotonicity_and_streaming_parity() {
         .find(|e| e.construct_label == "C7_SUB")
         .expect("C7_SUB");
     let c7_score = c7.composite_score.expect("score");
-    assert!(c7.breaks_3d_disulfide && c7_score <= types::DISULFIDE_BREAK_MAX_COMPOSITE_BITS);
+    assert!(c7.breaks_3d_disulfide && c7_score <= types::DISULFIDE_BREAK_MAX_COMPOSITE_NATS);
     assert_eq!(
         c7.effect_class,
         Some(MutationalEffectClass::Destabilizing3d)
@@ -1034,4 +1043,152 @@ fn wave2_req5_span0_from_inclusive_fail_closed() {
     let ok = types::span0_from_inclusive::<crate::types::CentroidCol>(2, 5).expect("valid span");
     assert_eq!(ok.start_usize(), 2);
     assert_eq!(ok.end_usize(), 6);
+}
+
+#[test]
+fn opt_eval_parity_10state_unmodeled_precedence_and_dual_tower_agreement() {
+    use super::FitnessSource;
+    use super::types::{
+        EffectClassStructuralGuards, MutationalEffectClass as C, MutationalEffectClassInput as I,
+    };
+
+    let empty = EffectClassStructuralGuards::EMPTY;
+    let unmodeled = empty.with_unmodeled_3d_gap();
+
+    let cases = [
+        // Unmodeled IDR positive site (Q52N / H296C) -> MsaFavoredUnmodeled3d (never FavoredConsensus3d).
+        (
+            1.2,
+            Some(1.2),
+            None,
+            FitnessSource::PvvepDual3dEvo,
+            unmodeled,
+            C::MsaFavoredUnmodeled3d,
+        ),
+        // Mixed partial unmodeled multi-mutant -> Unmodeled3d.
+        (
+            1.0,
+            Some(0.8),
+            Some(0.8),
+            FitnessSource::PvvepDual3dEvo,
+            unmodeled,
+            C::Unmodeled3d,
+        ),
+        // Pure EvoOnly / AnalyticalMsaFallback positive -> MsaFavoredUnmodeled3d.
+        (
+            0.85,
+            Some(0.85),
+            None,
+            FitnessSource::PvvepEvoOnly,
+            empty,
+            C::MsaFavoredUnmodeled3d,
+        ),
+        (
+            0.85,
+            Some(0.85),
+            None,
+            FitnessSource::AnalyticalMsaFallback,
+            empty,
+            C::MsaFavoredUnmodeled3d,
+        ),
+        // Dual-tower disagreement (Y236F: struct3d +3.51 vs evo -0.009) -> NearlyNeutral.
+        (
+            0.85,
+            Some(-0.009),
+            Some(3.51),
+            FitnessSource::PvvepDual3dEvo,
+            empty,
+            C::NearlyNeutral,
+        ),
+        (
+            0.75,
+            Some(1.5),
+            Some(-0.05),
+            FitnessSource::PvvepDual3dEvo,
+            empty,
+            C::NearlyNeutral,
+        ),
+        // Dual-tower agreement + composite > +0.50 nats -> FavoredConsensus3d.
+        (
+            0.501,
+            Some(0.40),
+            Some(0.60),
+            FitnessSource::PvvepDual3dEvo,
+            empty,
+            C::FavoredConsensus3d,
+        ),
+        // Exact +0.50 and -LN_2 deleterious boundary checks.
+        (
+            0.50,
+            Some(0.50),
+            Some(0.50),
+            FitnessSource::PvvepDual3dEvo,
+            empty,
+            C::NearlyNeutral,
+        ),
+        (
+            -0.693,
+            Some(-0.693),
+            Some(-0.2),
+            FitnessSource::PvvepDual3dEvo,
+            empty,
+            C::NearlyNeutral,
+        ),
+        (
+            -0.694,
+            Some(-0.694),
+            Some(-0.2),
+            FitnessSource::PvvepDual3dEvo,
+            empty,
+            C::EvolutionarilyIntolerant,
+        ),
+    ];
+    for (comp, evo, s3d, src, guards, expected) in cases {
+        assert_eq!(
+            C::classify(I {
+                composite_score: comp,
+                msa_total_delta_e: evo,
+                struct3d_delta_e: s3d,
+                fitness_source: src,
+                guards,
+            }),
+            expected
+        );
+    }
+}
+
+#[test]
+fn opt_eval_parity_epistemic_note_covers_msa_favored_unmodeled_3d() {
+    use super::FitnessSource;
+    use super::site_context::{BatchLeaderboardMeta, BatchVariantStatus};
+    use super::types::{ConstructBatchRankEntry, MutationalEffectClass};
+
+    let entry = ConstructBatchRankEntry {
+        rank: Some(1),
+        construct_idx: 0,
+        construct_label: "Q52N".to_owned(),
+        status: BatchVariantStatus::Scored,
+        mutated_sites: 1,
+        composite_score: Some(1.2),
+        evo_delta_e: Some(1.2),
+        delta_e_epistatic: Some(0.0),
+        delta_e_epi_struct3d: None,
+        delta_e_epi_evo: None,
+        struct3d_delta_e: None,
+        ultraconserved_violations: 0,
+        effect_class: Some(MutationalEffectClass::MsaFavoredUnmodeled3d),
+        unscored_positions: Vec::new(),
+        primary_edit: None,
+        site: None,
+        delta_mass_da: None,
+        breaks_3d_disulfide: false,
+        struct3d_status: None,
+        unmodeled_3d_sites: Vec::new(),
+    };
+    let note = BatchLeaderboardMeta::build_epistemic_note(FitnessSource::PvvepDual3dEvo, &[entry])
+        .expect("MsaFavoredUnmodeled3d must emit unmodeled-3D epistemic note");
+    assert!(
+        note.contains("Unmodeled/IDR") && note.contains("cross-species MSA"),
+        "epistemic note must disclose unmodeled-3D MSA-only scope: {note}"
+    );
 }
