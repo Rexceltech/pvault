@@ -8,7 +8,7 @@ license.workspace = true
 repository.workspace = true
 keywords.workspace = true
 categories.workspace = true
-description = "JSON-RPC 2.0 Model Context Protocol (MCP) server exposing 8 bounded (<16 KiB) scientific tools and discovery resources over pvault containers."
+description = "JSON-RPC 2.0 Model Context Protocol (MCP) server exposing 9 bounded (<16 KiB) scientific tools and discovery resources over pvault containers."
 publish.workspace = true
 
 [lints]

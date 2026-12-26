@@ -6,7 +6,7 @@ From a single deterministic pass on a wild-type protein, `pvault-VEP` emits:
 
 - **Zero-sum site fields** $h_i \in \mathbb{R}^{20}$ decomposed across orthogonal 3D structure and MSA evolutionary towers, calibrated on unsupervised held-out homolog likelihoods and fused via an analytical precision-weighted Additive Bayesian Product-of-Experts rule (6 fixed biophysical priors, zero experimental fitting).
 - **Reciprocal symmetric pairwise couplings** $J_{ij} \in \mathbb{R}^{20 \times 20}$ **and low-rank global Hopfield modes** $W_i \in \mathbb{R}^{20 \times r}$ for exact analytic multi-mutant epistasis ($\Delta E$) at arbitrary mutation depths.
-- **Unified substitution and indel scoring:** Jointly combines Potts wild-type margins, an affine Durbin Profile-HMM, bounded uniform-reference insertion emissions ($\le +\ln 20$), and exact Profile-HMM Forward `log_sum_exp` register-shift marginalization paired with a physics-based 3D structural indel potential (Zamyatnin residue volumes, Pace–Scholtz helix propensity, literature H-bond/buried-charge/sheet-Pro penalties, Eriksson cavity slope, and anisotropic network model closure spring at $1/RT$), placing substitutions, multi-mutants, deletions, insertions, and truncations on a single calibrated physical scale (`nats`, normalized per protein in `score-dms` or reported in bits in `pvault audit`).
+- **Unified substitution and indel scoring:** Jointly combines Potts wild-type margins, an affine Durbin Profile-HMM, bounded uniform-reference insertion emissions ($\le +\ln 20$), and exact Profile-HMM Forward `log_sum_exp` register-shift marginalization paired with a physics-based 3D structural indel potential (Zamyatnin residue volumes, Pace–Scholtz helix propensity, literature H-bond/buried-charge/sheet-Pro penalties, Eriksson cavity slope, and anisotropic network model closure spring at $1/RT$), placing substitutions, multi-mutants, deletions, insertions, and truncations on a single calibrated physical scale (`nats`, normalized per protein in `score-dms` or reported in calibrated nats in `pvault audit`).
 
 All inference runs in memory-safe pure Rust over zero-copy `mmap`-backed 64-byte-aligned panels (`< 1 ms` model load, AVX2/NEON/WASM — no GPU, PyTorch, or ONNX runtime required).
 
@@ -124,7 +124,7 @@ pvault score-dms \
 # Pure MSA-only mode (no 3D structures) — pass --msa-only
 ```
 
-For full training and binary export instructions, see [`scripts/vep_train/README.md`](../scripts/vep_train/README.md).
+For training and binary export scripts, see [`scripts/vep_train_v8/`](../scripts/vep_train_v8/).
 
 ## 7. Citation
 
