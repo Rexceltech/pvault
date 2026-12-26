@@ -4,7 +4,7 @@
 
 From a single deterministic pass on a wild-type protein, `pvault-VEP` emits:
 
-- **Zero-sum site fields** $h_i \in \mathbb{R}^{20}$ decomposed across orthogonal 3D structure and MSA evolutionary towers, calibrated on unsupervised held-out homolog likelihoods and fused via a zero-parameter Additive Bayesian Product-of-Experts rule.
+- **Zero-sum site fields** $h_i \in \mathbb{R}^{20}$ decomposed across orthogonal 3D structure and MSA evolutionary towers, calibrated on unsupervised held-out homolog likelihoods and fused via an analytical precision-weighted Additive Bayesian Product-of-Experts rule (6 fixed biophysical priors, zero experimental fitting).
 - **Reciprocal symmetric pairwise couplings** $J_{ij} \in \mathbb{R}^{20 \times 20}$ **and low-rank global Hopfield modes** $W_i \in \mathbb{R}^{20 \times r}$ for exact analytic multi-mutant epistasis ($\Delta E$) at arbitrary mutation depths.
 - **Unified substitution and indel scoring:** Jointly combines Potts wild-type margins, an affine Durbin Profile-HMM, bounded uniform-reference insertion emissions ($\le +\ln 20$), and exact Profile-HMM Forward `log_sum_exp` register-shift marginalization paired with a physics-based 3D structural indel potential (Zamyatnin residue volumes, Pace–Scholtz helix propensity, literature H-bond/buried-charge/sheet-Pro penalties, Eriksson cavity slope, and anisotropic network model closure spring at $1/RT$), placing substitutions, multi-mutants, deletions, insertions, and truncations on a single calibrated physical scale (`nats`, normalized per protein in `score-dms` or reported in bits in `pvault audit`).
 
@@ -46,8 +46,8 @@ All inference runs in memory-safe pure Rust over zero-copy `mmap`-backed 64-byte
 
 ## 3. Training Corpus, Transparency & Licensing
 
-- **Pretraining Corpus:** `109,107` natural protein clusters (`87,107` 3D clusters from commercial-permissive PDB `CC0-1.0` and AlphaFold DB / Swiss-Prot `CC-BY-4.0`, plus `22,000` MSA-only clusters), partitioned into balanced component-capped 5-fold splits (`val_fold = 1`, `train_folds = {0, 2, 3, 4}`).
-- **Evaluation Transparency:** Although zero experimental DMS, $\Delta\Delta G$, or ClinVar labels were used in training, temperature calibration, or fusion, ProteinGym v1.3 was used as a standardized evaluation benchmark during architecture iteration. Accordingly, the v1.3 results below should be interpreted transparently as developmental benchmarks alongside the frozen post-2024 and post-2025 blind holdout evaluations.
+- **Pretraining Corpus & Split Transparency:** `109,107` natural protein clusters (`87,107` 3D clusters from commercial-permissive PDB `CC0-1.0` and AlphaFold DB / Swiss-Prot `CC-BY-4.0`, plus `22,000` MSA-only clusters; `92,604` train-fold records under Option-A single-validation-fold partitioning with `val_fold = 1` drawn from isolated non-giant-component families for unsupervised temperature calibration). The unsupervised pretraining corpus does **not** exclude ProteinGym v1.3 or ClinVar proteins, and the 3D tower distills wild-type and deep MSA profiles during self-supervised training; accordingly, full-corpus ProteinGym v1.3 and ClinVar numbers should be interpreted as transductive / homolog-seen evaluations, paired below with strict `< 30%` BLOSUM62 affine-gap Smith–Waterman (`E <= 1e-3`) unseen-target strata.
+- **Evaluation Transparency:** Although zero experimental DMS, $\Delta\Delta G$, or ClinVar labels were used in neural weight training or unsupervised temperature calibration, ProteinGym v1.3 and an internal disjoint validation panel (`dev_v5_oof`) were used as developmental benchmarks during architecture iteration and export-toggle selection (Hopfield gating, Miyazawa–Jernigan prior, skip-connection scope, and 3D indel physics mode). Accordingly, the v1.3 results below should be interpreted transparently alongside the strict `< 30%` BLOSUM62-SW unseen strata and the frozen post-2024 and post-2025 blind holdout evaluations.
 - **AI-Assisted Development Disclosure:** Much of the architectural iteration, ablation analysis, implementation, code review, and evaluation scripting for `pvault` and `pvault-VEP` was carried out using AI-assisted and agentic engineering workflows under human direction. All training code, inference code, weights, and evaluation recipes are deterministic and open for inspection in this repository.
 - **Licensing:**
   - `pvault` source code (`crates/`, `scripts/`): **`AGPL-3.0-or-later`** ([`LICENSE`](../LICENSE)).
@@ -68,6 +68,20 @@ Evaluated on the official ProteinGym v1.3 bundled MSAs and AlphaFold2 PDBs (sing
 | **Clinical Substitutions** (`2,525` genes, `62.7k` variants) | `MSA-only` | **Mean Gene AUC `0.905`** | Pure neural MSA tower |
 | **Clinical Indels** (`1,555` genes, `2.88k` variants) | `MSA-only` / Vault `3D+MSA` | **Pooled AUC `0.872` / `0.888`** | Standalone MSA / live vault dual-tower |
 
+### Vault-Backed Full-Corpus Evaluation & Strict `< 30%` BLOSUM62-SW Unseen Stratification
+Evaluated end-to-end inside `pvault` (`uniref30_2601` / `sprot2503` / `pfam_a` + `structures.p3d`, `strict_blind`) and stratified against all `92,604` active training-fold sequences using **BLOSUM62 affine-gap (`-11/-1`) local Smith–Waterman gated by Karlin–Altschul `E <= 1e-3`** (matching `MMseqs2 -e 1e-3 --min-seq-id 0.30`):
+
+| Full Benchmark Track | All Evaluated | `seen >= 30%` SW-ID | **`strictly_unseen < 30%` SW-ID** | Baseline on `< 30%` Unseen |
+| :--- | :---: | :---: | :---: | :---: |
+| **ProteinGym v1.3 Substitutions** (`217` assays, `2.47M` vars) | Median ρ **`0.5175`** *(nested-macro `0.4893`)* | `190` assays: **`0.5195`** *(nested-macro `0.4946`)* | **`27` assays (`776.6k` vars): `0.5132`** *(nested-macro `0.4555`)* | BLOSUM62 `0.1921` |
+| **ProteinGym v1.3 Clinical / ClinVar** (`2,525` genes, `62.7k` vars) | Gene-macro AUC **`0.9079`** *(pooled `0.8998`; PR-AUC `0.8751` / `0.8969`)* | `2,101` genes: **`0.9085`** *(pooled `0.8999`)* | **`424` genes (`8,988` vars): `0.9047`** *(pooled `0.8989`, pooled PR-AUC `0.8842`)* | BLOSUM62 `0.6794` *(overall)* |
+| **ProteinGym v1.3 Indels** (`66` assays, `287k` vars) | Median ρ **`0.4977`** *(nested-macro `0.4427`)* | `56` assays: **`0.5000`** *(nested-macro `0.4489`)* | **`10` assays (`1,581` vars): `0.4494`** *(nested-macro `0.3855`)* | MSA col-occ `0.4904` *(known gap)* |
+
+- **Known Generalization & Calibration Caveats:**
+  - **Substitutions & Clinical Missense:** `PVVEP08` shows near-zero generalization drop on truly `< 30%` BLOSUM62-SW unseen targets (`-0.0063` median ρ across `27` DMS assays; `-0.0038` gene-macro AUC across `424` human ClinVar genes). In matched ClinVar component ablations (`2,351` genes with both modalities), joint `3D+MSA` reaches `0.9057` gene-macro AUC vs. `0.8878` `MSA-only` and `0.8002` `3D-only` (`0.6940` BLOSUM62).
+  - **Unseen Indel Gap:** On the `10` strictly `< 30%` unseen ProteinGym indel assays, median Spearman ρ drops to `0.4494` (`0.3855` nested-macro), trailing the simple MSA column-occupancy baseline (`0.4904`) — an active target for recalibrating neural vs. analytical 3D indel weights in the next release.
+  - **Option-A Calibration Support:** Unsupervised temperatures (`T*_3D`, `T*_evo`) were fit on isolated non-giant-component validation families (`val_fold = 1`), which under-represent large multi-domain superfamilies.
+
 ### Frozen Post-2024 & Post-2025 Blind Holdouts (`0` Overlaps $\ge 30\%$ Identity to ProteinGym v1.3)
 - **Post-2025 MaveDB Substitutions:** Mean Spearman **`0.5509`** (Post-2024 MaveDB: **`0.6029`**).
 - **Post-2025 ClinVar Substitutions:** All AUROC **`0.8593`**, strictly unseen `< 30%` identity **`0.8879`**, unseen superfamily/fold **`0.8464`**; Post-2024 ClinVar 34-gene Macro AUROC **`0.8919`**.
@@ -82,7 +96,7 @@ Evaluated on the official ProteinGym v1.3 bundled MSAs and AlphaFold2 PDBs (sing
 | **Early-fusion baseline** (`8.5 MiB`) | Single 4-layer MPNN (`d = 128`) combining 3D + MSA inputs | Validated Rust↔PyTorch numerical parity (`< 2e-5`); diagnosed early-fusion modal cancellation between 3D stability and deep MSAs. |
 | **Orthogonal dual-tower split** (`14.7–14.9 MiB`) | Separated sequence-free 3D tower + structure-free MSA tower (`GaussDCA`, reversible CTMC prior, GNM spectral mechanics) | Eliminated 3D/MSA cancellation and lifted both `3D-only` and `3D+MSA` performance. |
 | **Zero-aux balanced retrain** (`pvvep07_v72_fold1.pvvep`, `16.81 MiB`) | Strictly self-supervised retrain on balanced component-capped 5-fold splits with unmasked Profile-HMM indel calibration and unsupervised Potts temperature scaling | Removed all auxiliary functional supervision while calibrating substitution and indel likelihoods on a single physical scale. |
-| **Current `v0.1.0` release** (`pvvep08_v82_poe_c2_fold1.pvvep`, `21.28 MiB`) | Expanded towers (`d = 160`) with low-rank global Hopfield modes, zero-parameter Bayesian Product-of-Experts fusion (zero experimental fusion fitting, zero external tools), and 3D physics-based indel potential | Reached `0.498` DMS Subs, `0.462` `3D-only`, `0.447` DMS Indels (`0.775` NDCG), `0.905` Clinical Subs, `0.872`/`0.888` Clinical Indels, and `0.9241` Post-2025 ClinVar Indels. |
+| **Current `v0.1.0` release** (`pvvep08_v82_poe_c2_fold1.pvvep`, `21.28 MiB`) | Expanded towers (`d = 160`) with low-rank global Hopfield modes, analytical precision-weighted Bayesian Product-of-Experts fusion (6 fixed biophysical priors, zero experimental fitting, zero external tools), and 3D physics-based indel potential | Reached `0.498` standalone / `0.5175` vault DMS Subs (`0.5132` on `<30%` unseen), `0.462` `3D-only`, `0.447` standalone / `0.4977` vault DMS Indels (`0.4494` on `<30%` unseen), `0.905` / `0.9079` Clinical Subs (`0.9047` on `424` `<30%` unseen genes), and `0.9241` Post-2025 ClinVar Indels. |
 
 ---
 
