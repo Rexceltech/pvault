@@ -8,8 +8,10 @@ use super::{
 };
 use crate::biophysics::AaComposition;
 use crate::biophysics::exact_mass::{
-    DISULFIDE_BOND_H2_AVERAGE_DA, DISULFIDE_BOND_H2_MONO_DA, ElementalFormula,
-    residue_dehydrated_atoms, round_mass_da_4dp,
+    ATOMIC_AVG_C_DA, ATOMIC_AVG_H_DA, ATOMIC_AVG_N_DA, ATOMIC_AVG_O_DA, ATOMIC_AVG_P_DA,
+    ATOMIC_AVG_S_DA, ATOMIC_MONO_C_DA, ATOMIC_MONO_H_DA, ATOMIC_MONO_N_DA, ATOMIC_MONO_O_DA,
+    ATOMIC_MONO_P_DA, ATOMIC_MONO_S_DA, DISULFIDE_BOND_H2_AVERAGE_DA, DISULFIDE_BOND_H2_MONO_DA,
+    ElementalFormula, residue_dehydrated_atoms, round_mass_da_4dp,
 };
 use crate::types::{ConstructSpan1, Residue};
 use serde::{Deserialize, Serialize};
@@ -28,6 +30,10 @@ const MAX_NATIVE_ESI_PEAKS: usize = 16;
 const RAYLEIGH_Z_PREFACTOR: f64 = 0.0778;
 /// Canonical `delta_da` comparison tie-break epsilon (`1e-9 Da`).
 const DELTA_TIE_EPS_DA: f64 = 1e-9;
+/// Maximum sequence-bounded Met oxidation sites evaluated per proteoform state (`D6-H3`).
+const MAX_PTM_OX_SITES: u16 = 32;
+/// Maximum sequence-bounded Asn/Gln deamidation sites evaluated per unclipped state (`D6-H3`).
+const MAX_PTM_DEAM_SITES: u16 = 16;
 
 /// Single modification component entry inside a matched proteoform.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -192,6 +198,144 @@ fn h2_delta_for_basis(basis: MassBasis) -> f64 {
         MassBasis::Average => DISULFIDE_BOND_H2_AVERAGE_DA,
         MassBasis::Monoisotopic => DISULFIDE_BOND_H2_MONO_DA,
     }
+}
+
+#[inline]
+fn ox_delta_for_basis(basis: MassBasis) -> f64 {
+    match basis {
+        MassBasis::Average => ATOMIC_AVG_O_DA,
+        MassBasis::Monoisotopic => ATOMIC_MONO_O_DA,
+    }
+}
+
+#[inline]
+fn deam_delta_for_basis(basis: MassBasis) -> f64 {
+    match basis {
+        MassBasis::Average => ATOMIC_AVG_O_DA - ATOMIC_AVG_N_DA - ATOMIC_AVG_H_DA,
+        MassBasis::Monoisotopic => ATOMIC_MONO_O_DA - ATOMIC_MONO_N_DA - ATOMIC_MONO_H_DA,
+    }
+}
+
+#[inline]
+fn acetyl_delta_for_basis(basis: MassBasis) -> f64 {
+    match basis {
+        MassBasis::Average => 2.0 * ATOMIC_AVG_C_DA + 2.0 * ATOMIC_AVG_H_DA + ATOMIC_AVG_O_DA,
+        MassBasis::Monoisotopic => {
+            2.0 * ATOMIC_MONO_C_DA + 2.0 * ATOMIC_MONO_H_DA + ATOMIC_MONO_O_DA
+        }
+    }
+}
+
+#[inline]
+fn pgluc_delta_for_basis(basis: MassBasis) -> f64 {
+    match basis {
+        MassBasis::Average => {
+            6.0 * ATOMIC_AVG_C_DA + 11.0 * ATOMIC_AVG_H_DA + 9.0 * ATOMIC_AVG_O_DA + ATOMIC_AVG_P_DA
+        }
+        MassBasis::Monoisotopic => {
+            6.0 * ATOMIC_MONO_C_DA
+                + 11.0 * ATOMIC_MONO_H_DA
+                + 9.0 * ATOMIC_MONO_O_DA
+                + ATOMIC_MONO_P_DA
+        }
+    }
+}
+
+#[inline]
+fn pyro_max_loss_for_basis(basis: MassBasis) -> f64 {
+    match basis {
+        MassBasis::Average => 2.0 * ATOMIC_AVG_H_DA + ATOMIC_AVG_O_DA,
+        MassBasis::Monoisotopic => 2.0 * ATOMIC_MONO_H_DA + ATOMIC_MONO_O_DA,
+    }
+}
+
+#[inline]
+fn gluconoyl_delta_for_basis(basis: MassBasis) -> f64 {
+    match basis {
+        MassBasis::Average => {
+            6.0 * ATOMIC_AVG_C_DA + 10.0 * ATOMIC_AVG_H_DA + 6.0 * ATOMIC_AVG_O_DA
+        }
+        MassBasis::Monoisotopic => {
+            6.0 * ATOMIC_MONO_C_DA + 10.0 * ATOMIC_MONO_H_DA + 6.0 * ATOMIC_MONO_O_DA
+        }
+    }
+}
+
+#[inline]
+fn pyro_q_delta_for_basis(basis: MassBasis) -> f64 {
+    match basis {
+        MassBasis::Average => -(3.0 * ATOMIC_AVG_H_DA + ATOMIC_AVG_N_DA),
+        MassBasis::Monoisotopic => -(3.0 * ATOMIC_MONO_H_DA + ATOMIC_MONO_N_DA),
+    }
+}
+
+#[inline]
+fn n_term_mod_delta_for_basis(mode: NTermAmineMod, basis: MassBasis) -> f64 {
+    match mode {
+        NTermAmineMod::None => 0.0,
+        NTermAmineMod::Acetyl => acetyl_delta_for_basis(basis),
+        NTermAmineMod::Gluconoyl => gluconoyl_delta_for_basis(basis),
+        NTermAmineMod::Phosphogluconoyl => pgluc_delta_for_basis(basis),
+        NTermAmineMod::PyroGluQ => pyro_q_delta_for_basis(basis),
+        NTermAmineMod::PyroGluE => -pyro_max_loss_for_basis(basis),
+    }
+}
+
+#[inline]
+fn lys_residue_mass_for_basis(basis: MassBasis) -> f64 {
+    match basis {
+        MassBasis::Average => {
+            6.0 * ATOMIC_AVG_C_DA + 12.0 * ATOMIC_AVG_H_DA + 2.0 * ATOMIC_AVG_N_DA + ATOMIC_AVG_O_DA
+        }
+        MassBasis::Monoisotopic => {
+            6.0 * ATOMIC_MONO_C_DA
+                + 12.0 * ATOMIC_MONO_H_DA
+                + 2.0 * ATOMIC_MONO_N_DA
+                + ATOMIC_MONO_O_DA
+        }
+    }
+}
+
+#[inline]
+fn met_residue_mass_for_basis(basis: MassBasis) -> f64 {
+    match basis {
+        MassBasis::Average => {
+            5.0 * ATOMIC_AVG_C_DA
+                + 9.0 * ATOMIC_AVG_H_DA
+                + ATOMIC_AVG_N_DA
+                + ATOMIC_AVG_O_DA
+                + ATOMIC_AVG_S_DA
+        }
+        MassBasis::Monoisotopic => {
+            5.0 * ATOMIC_MONO_C_DA
+                + 9.0 * ATOMIC_MONO_H_DA
+                + ATOMIC_MONO_N_DA
+                + ATOMIC_MONO_O_DA
+                + ATOMIC_MONO_S_DA
+        }
+    }
+}
+
+/// Clamps continuous integer PTM bounds `[ceil(lo_f), floor(hi_f)]` into `[0, cap]`.
+#[inline]
+fn bounded_ptm_count_window(lo_f: f64, hi_f: f64, cap: u16) -> Option<(u16, u16)> {
+    let cap_f = f64::from(cap);
+    if !lo_f.is_finite() || !hi_f.is_finite() || hi_f < 0.0 || lo_f > cap_f {
+        return None;
+    }
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "lo_f.ceil() is explicitly clamped into [0.0, cap <= 32] before casting to u16"
+    )]
+    let lo = lo_f.ceil().clamp(0.0, cap_f) as u16;
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "hi_f.floor() is explicitly clamped into [0.0, cap <= 32] before casting to u16"
+    )]
+    let hi = hi_f.floor().clamp(0.0, cap_f) as u16;
+    (lo <= hi).then_some((lo, hi))
 }
 
 /// Evaluates up to `MAX_PROTEOFORM_MATCHES` closest disulfide counts `n_ss` in `0..=cap_ss`
@@ -434,11 +578,33 @@ fn sweep_ox_deam_disulfides(
     params: ProteoformMatchParams,
     buf: &mut TopKProteoformBuffer,
 ) {
-    for n_ox in 0..=ctx.max_ox {
+    let base_mass = f_nc.mass_da(params.mass_basis);
+    let d_ox = ox_delta_for_basis(params.mass_basis);
+    let d_deam = deam_delta_for_basis(params.mass_basis);
+    let max_ss_loss = f64::from(ctx.cap_ss) * h2_delta_for_basis(params.mass_basis);
+    let obs = params.observed_mass_da;
+    let tol = params.tolerance_da.min(buf.worst_abs_delta());
+    // Exact integer window for n_ox in [0, ctx.max_ox] accounting for n_deam in [0, max_deam]
+    // and n_ss in [0, cap_ss] (lossless completeness over the bounded <= 33 x 17 grid).
+    let ox_lo_f = (obs - tol - base_mass - f64::from(ctx.max_deam) * d_deam) / d_ox;
+    let ox_hi_f = (obs + tol - base_mass + max_ss_loss) / d_ox;
+    let Some((ox_lo, ox_hi)) = bounded_ptm_count_window(ox_lo_f, ox_hi_f, ctx.max_ox) else {
+        return;
+    };
+
+    for n_ox in ox_lo..=ox_hi {
         let Some(o_ox) = f_nc.o.checked_add(u32::from(n_ox)) else {
             continue;
         };
-        for n_deam in 0..=ctx.max_deam {
+        let mass_ox = base_mass + f64::from(n_ox) * d_ox;
+        let cur_tol = params.tolerance_da.min(buf.worst_abs_delta());
+        let deam_lo_f = (obs - cur_tol - mass_ox) / d_deam;
+        let deam_hi_f = (obs + cur_tol - mass_ox + max_ss_loss) / d_deam;
+        let Some((deam_lo, deam_hi)) = bounded_ptm_count_window(deam_lo_f, deam_hi_f, ctx.max_deam)
+        else {
+            continue;
+        };
+        for n_deam in deam_lo..=deam_hi {
             // Deamidation: -NH3 + H2O = -N - H + O per site
             let (Some(h_d), Some(n_d), Some(o_d)) = (
                 f_nc.h.checked_sub(u32::from(n_deam)),
@@ -493,31 +659,67 @@ fn search_named_ptm_states(
     let cap_ss = params
         .max_disulfides
         .min(comp.counts[Residue::C.as_usize()] / 2);
+    let full_mass = ProteoformFormula::from(full_formula).mass_da(params.mass_basis);
+    let met_mass = met_residue_mass_for_basis(params.mass_basis);
+    let lys_mass = lys_residue_mass_for_basis(params.mass_basis);
+    let d_ox = ox_delta_for_basis(params.mass_basis);
+    let d_deam = deam_delta_for_basis(params.mass_basis);
+    let max_ss_loss = f64::from(cap_ss) * h2_delta_for_basis(params.mass_basis);
+    let obs = params.observed_mass_da;
 
     let met1_options: &[bool] = if can_met1 { &[false, true] } else { &[false] };
     for &met1 in met1_options {
-        let base_after_met1 = if met1 {
-            let Some(f) = full_formula.with_met1_excised() else {
-                continue;
-            };
-            f
-        } else {
-            full_formula
-        };
         let rem_len = seq_len - usize::from(met1);
         let eff_n_term = residues[usize::from(met1)];
         let eff_met = met_total.saturating_sub(u16::from(met1));
+        let max_ox = eff_met.min(MAX_PTM_OX_SITES);
         let can_c_lys = rem_len > 1 && residues[seq_len - 1] == Residue::K;
         let (n_mods, n_mod_cnt) = collect_allowed_n_term_mods(eff_n_term, params.has_his_tag);
         let c_lys_options: &[bool] = if can_c_lys { &[false, true] } else { &[false] };
+        let mass_after_met1 = if met1 {
+            full_mass - met_mass
+        } else {
+            full_mass
+        };
+        let mut base_after_met1_cache: Option<ProteoformFormula> = None;
 
         for &n_mod in &n_mods[..n_mod_cnt] {
-            let Some(f_n) = apply_n_term_mod(ProteoformFormula::from(base_after_met1), n_mod)
-            else {
-                continue;
-            };
             let eff_nq = nq_total.saturating_sub(u16::from(n_mod == NTermAmineMod::PyroGluQ));
+            let max_deam = eff_nq.min(MAX_PTM_DEAM_SITES);
+            let mass_after_n =
+                mass_after_met1 + n_term_mod_delta_for_basis(n_mod, params.mass_basis);
             for &c_lys in c_lys_options {
+                let approx_base_mass = if c_lys {
+                    mass_after_n - lys_mass
+                } else {
+                    mass_after_n
+                };
+                // Lossless scalar pre-check (with 1e-6 Da FP associativity slack) before formula
+                // materialization so unreachable (met1, n_mod, c_lys) branches cost zero struct work.
+                let pre_tol = params.tolerance_da.min(buf.worst_abs_delta()) + 1e-6;
+                let ox_lo_f =
+                    (obs - pre_tol - approx_base_mass - f64::from(max_deam) * d_deam) / d_ox;
+                let ox_hi_f = (obs + pre_tol - approx_base_mass + max_ss_loss) / d_ox;
+                if bounded_ptm_count_window(ox_lo_f, ox_hi_f, max_ox).is_none() {
+                    continue;
+                }
+                let base_after_met1 = if let Some(f) = base_after_met1_cache {
+                    f
+                } else {
+                    let f = if met1 {
+                        let Some(exc) = full_formula.with_met1_excised() else {
+                            break;
+                        };
+                        ProteoformFormula::from(exc)
+                    } else {
+                        ProteoformFormula::from(full_formula)
+                    };
+                    base_after_met1_cache = Some(f);
+                    f
+                };
+                let Some(f_n) = apply_n_term_mod(base_after_met1, n_mod) else {
+                    continue;
+                };
                 let Some(f_nc) = (if c_lys {
                     apply_c_term_lys_clip(f_n)
                 } else {
@@ -530,8 +732,8 @@ fn search_named_ptm_states(
                     n_mod,
                     c_lys,
                     cap_ss,
-                    max_ox: eff_met.min(3),
-                    max_deam: eff_nq.min(3),
+                    max_ox,
+                    max_deam,
                 };
                 sweep_ox_deam_disulfides(f_nc, &ctx, params, buf);
             }
@@ -589,12 +791,176 @@ fn clip_step_spans(
     Some((clipped_span, retained_span, kind, k_u16))
 }
 
+fn build_clipped_ptm_mod_array(
+    clip_kind: ProteoformModKind,
+    clip_len: u16,
+    met1: bool,
+    n_mod: NTermAmineMod,
+    n_ss: u16,
+    n_ox: u16,
+) -> ([(ProteoformModKind, u16); 6], usize, u16) {
+    let mut mods = [(ProteoformModKind::Unmodified, 0u16); 6];
+    let mut len = 0usize;
+    let mut total = 1u16; // The proteolytic clip counts as 1 modification event
+    mods[len] = (clip_kind, clip_len);
+    len += 1;
+    if met1 {
+        mods[len] = (ProteoformModKind::Met1Excision, 1);
+        len += 1;
+        total = total.saturating_add(1);
+    }
+    let n_kind = match n_mod {
+        NTermAmineMod::None => None,
+        NTermAmineMod::Acetyl => Some(ProteoformModKind::NTermAcetylation),
+        NTermAmineMod::Gluconoyl => Some(ProteoformModKind::HisTagGluconoylation),
+        NTermAmineMod::Phosphogluconoyl => Some(ProteoformModKind::HisTagPhosphogluconoylation),
+        NTermAmineMod::PyroGluQ => Some(ProteoformModKind::NTermPyroGluFromQ),
+        NTermAmineMod::PyroGluE => Some(ProteoformModKind::NTermPyroGluFromE),
+    };
+    if let Some(k) = n_kind {
+        mods[len] = (k, 1);
+        len += 1;
+        total = total.saturating_add(1);
+    }
+    if n_ss > 0 {
+        mods[len] = (ProteoformModKind::DisulfideOxidation, n_ss);
+        len += 1;
+        total = total.saturating_add(n_ss);
+    }
+    if n_ox > 0 {
+        mods[len] = (ProteoformModKind::MetOxidation, n_ox);
+        len += 1;
+        total = total.saturating_add(n_ox);
+    }
+    (mods, len, total)
+}
+
+#[derive(Copy, Clone)]
+struct ClipStepEval {
+    clipped_span: ConstructSpan1,
+    retained_span: ConstructSpan1,
+    clip_kind: ProteoformModKind,
+    clip_len: u16,
+    from_n_term: bool,
+    rem_len: usize,
+    cap_ss: u16,
+    met_rem: u16,
+}
+
+fn evaluate_clipped_ptm_variants(
+    residues: &[Residue],
+    running: ProteoformFormula,
+    running_mass: f64,
+    step: ClipStepEval,
+    params: ProteoformMatchParams,
+    buf: &mut TopKProteoformBuffer,
+) {
+    let can_met1 = !step.from_n_term
+        && params.allow_met1_excision
+        && step.rem_len > 1
+        && residues[0] == Residue::M;
+    let met1_opts: &[bool] = if can_met1 { &[false, true] } else { &[false] };
+    let d_ox = ox_delta_for_basis(params.mass_basis);
+    let max_ss_loss = f64::from(step.cap_ss) * h2_delta_for_basis(params.mass_basis);
+    let met_mass = met_residue_mass_for_basis(params.mass_basis);
+    let obs = params.observed_mass_da;
+
+    for &met1 in met1_opts {
+        let base_m_mass = if met1 {
+            running_mass - met_mass
+        } else {
+            running_mass
+        };
+        let eff_met = step.met_rem.saturating_sub(u16::from(met1));
+        let max_ox = eff_met.min(MAX_PTM_OX_SITES);
+        let eff_n_term = if step.from_n_term {
+            residues[usize::from(step.clip_len)]
+        } else {
+            residues[usize::from(met1)]
+        };
+        let allow_his = !step.from_n_term && params.has_his_tag;
+        let (n_mods, n_mod_cnt) = collect_allowed_n_term_mods(eff_n_term, allow_his);
+        let mut base_m_cache: Option<ProteoformFormula> = None;
+
+        for &n_mod in &n_mods[..n_mod_cnt] {
+            let approx_base_mass =
+                base_m_mass + n_term_mod_delta_for_basis(n_mod, params.mass_basis);
+            let pre_tol = params.tolerance_da.min(buf.worst_abs_delta()) + 1e-6;
+            let pre_ox_lo_f = (obs - pre_tol - approx_base_mass) / d_ox;
+            let pre_ox_hi_f = (obs + pre_tol - approx_base_mass + max_ss_loss) / d_ox;
+            if bounded_ptm_count_window(pre_ox_lo_f, pre_ox_hi_f, max_ox).is_none() {
+                continue;
+            }
+            let base_m = if let Some(f) = base_m_cache {
+                f
+            } else {
+                let f = if met1 {
+                    let Some(sub) = subtract_residue_from_formula(running, Residue::M) else {
+                        break;
+                    };
+                    sub
+                } else {
+                    running
+                };
+                base_m_cache = Some(f);
+                f
+            };
+            let Some(f_n) = apply_n_term_mod(base_m, n_mod) else {
+                continue;
+            };
+            let base_mass = f_n.mass_da(params.mass_basis);
+            let cur_tol = params.tolerance_da.min(buf.worst_abs_delta());
+            let ox_lo_f = (obs - cur_tol - base_mass) / d_ox;
+            let ox_hi_f = (obs + cur_tol - base_mass + max_ss_loss) / d_ox;
+            let Some((ox_lo, ox_hi)) = bounded_ptm_count_window(ox_lo_f, ox_hi_f, max_ox) else {
+                continue;
+            };
+            for n_ox in ox_lo..=ox_hi {
+                let Some(o_ox) = f_n.o.checked_add(u32::from(n_ox)) else {
+                    continue;
+                };
+                let f_ox = ProteoformFormula { o: o_ox, ..f_n };
+                eval_bounded_disulfide_window(
+                    f_ox,
+                    step.cap_ss,
+                    params,
+                    buf,
+                    |n_ss, f_final, theo, delta| {
+                        let (mods, mod_len, total_mod_count) = build_clipped_ptm_mod_array(
+                            step.clip_kind,
+                            step.clip_len,
+                            met1,
+                            n_mod,
+                            n_ss,
+                            n_ox,
+                        );
+                        RawProteoformCandidate {
+                            abs_delta_da: delta.abs(),
+                            delta_da: delta,
+                            theoretical_mass_da: theo,
+                            total_mod_count,
+                            mods,
+                            mod_len,
+                            clipped_span: Some(step.clipped_span),
+                            retained_span: Some(step.retained_span),
+                            formula: f_final,
+                        }
+                    },
+                );
+            }
+        }
+    }
+}
+
 /// Runs a single $O(L)$ exact integer-decrement clipping sweep from either the N-terminus or
-/// C-terminus, early-exiting once remaining mass drops below `obs - tol` (`INV-MS-PROTEOFORM-2`).
+/// C-terminus, combining biologically compatible N-terminal PTMs (`-Met1` on C-clip, N-Ac,
+/// His-tag gluconoylation on C-clip, pyroGlu) and Met oxidation under strict widened mass-envelope
+/// bounds (`INV-MS-PROTEOFORM-2`, `D6-H3`).
 fn scan_terminal_clipping(
     residues: &[Residue],
     full_formula: ElementalFormula,
     cys_total: u16,
+    met_total: u16,
     from_n_term: bool,
     params: ProteoformMatchParams,
     buf: &mut TopKProteoformBuffer,
@@ -605,8 +971,16 @@ fn scan_terminal_clipping(
     }
     let mut running = ProteoformFormula::from(full_formula);
     let mut cys_rem = cys_total;
-    let min_mass_floor = params.observed_mass_da - params.tolerance_da;
+    let mut met_rem = met_total;
     let delta_h2 = h2_delta_for_basis(params.mass_basis);
+    let delta_ox = ox_delta_for_basis(params.mass_basis);
+    let max_n_pos_da = if !from_n_term && params.has_his_tag {
+        pgluc_delta_for_basis(params.mass_basis)
+    } else {
+        acetyl_delta_for_basis(params.mass_basis)
+    };
+    let pyro_loss_da = pyro_max_loss_for_basis(params.mass_basis);
+    let met_mass_da = met_residue_mass_for_basis(params.mass_basis);
 
     for k in 1..seq_len {
         let removed_idx = if from_n_term { k - 1 } else { seq_len - k };
@@ -617,6 +991,8 @@ fn scan_terminal_clipping(
         running = next_formula;
         if removed == Residue::C {
             cys_rem = cys_rem.saturating_sub(1);
+        } else if removed == Residue::M {
+            met_rem = met_rem.saturating_sub(1);
         }
 
         // Skip k == 1 when identical to named -Met1 or -LysC already evaluated.
@@ -627,51 +1003,64 @@ fn scan_terminal_clipping(
             continue;
         }
 
-        let max_mass_here = running.mass_da(params.mass_basis);
-        if max_mass_here < min_mass_floor {
+        let rem_len = seq_len - k;
+        let running_mass = running.mass_da(params.mass_basis);
+        let cur_tol = params.tolerance_da.min(buf.worst_abs_delta());
+        let max_pos_ptm_da = max_n_pos_da + f64::from(met_rem.min(MAX_PTM_OX_SITES)) * delta_ox;
+        if running_mass + max_pos_ptm_da < params.observed_mass_da - cur_tol {
             break;
         }
 
         let cap_ss = params.max_disulfides.min(cys_rem / 2);
-        let min_mass_here = max_mass_here - f64::from(cap_ss) * delta_h2;
-        if min_mass_here > params.observed_mass_da + params.tolerance_da {
+        let can_met1_here =
+            !from_n_term && params.allow_met1_excision && rem_len > 1 && residues[0] == Residue::M;
+        let can_pyro_here = if from_n_term {
+            matches!(residues[k], Residue::Q | Residue::E)
+        } else {
+            matches!(residues[0], Residue::Q | Residue::E)
+                || (can_met1_here && matches!(residues[1], Residue::Q | Residue::E))
+        };
+        let max_neg_ptm_da = if can_met1_here { met_mass_da } else { 0.0 }
+            + if can_pyro_here { pyro_loss_da } else { 0.0 }
+            + f64::from(cap_ss) * delta_h2;
+        if running_mass - max_neg_ptm_da > params.observed_mass_da + cur_tol {
             continue;
         }
 
-        let Some((clipped_span, retained_span, clip_kind, k_u16)) =
+        let Some((clipped_span, retained_span, clip_kind, clip_len)) =
             clip_step_spans(seq_len, k, from_n_term)
         else {
             continue;
         };
 
-        eval_bounded_disulfide_window(
-            running,
+        let step = ClipStepEval {
+            clipped_span,
+            retained_span,
+            clip_kind,
+            clip_len,
+            from_n_term,
+            rem_len,
             cap_ss,
-            params,
-            buf,
-            |n_ss, f_final, theo, delta| {
-                let mut mods = [(ProteoformModKind::Unmodified, 0u16); 6];
-                mods[0] = (clip_kind, k_u16);
-                let mut mod_len = 1usize;
-                let mut total_mod_count = 1u16;
-                if n_ss > 0 {
-                    mods[1] = (ProteoformModKind::DisulfideOxidation, n_ss);
-                    mod_len = 2;
-                    total_mod_count = total_mod_count.saturating_add(n_ss);
-                }
-                RawProteoformCandidate {
-                    abs_delta_da: delta.abs(),
-                    delta_da: delta,
-                    theoretical_mass_da: theo,
-                    total_mod_count,
-                    mods,
-                    mod_len,
-                    clipped_span: Some(clipped_span),
-                    retained_span: Some(retained_span),
-                    formula: f_final,
-                }
-            },
-        );
+            met_rem,
+        };
+        evaluate_clipped_ptm_variants(residues, running, running_mass, step, params, buf);
+    }
+}
+
+#[inline]
+fn push_u16_decimal(out: &mut String, mut val: u16) {
+    let mut digits = [0u8; 5];
+    let mut idx = digits.len();
+    loop {
+        idx -= 1;
+        digits[idx] = b'0' + u8::try_from(val % 10).unwrap_or(0);
+        val /= 10;
+        if val == 0 {
+            break;
+        }
+    }
+    for &b in &digits[idx..] {
+        out.push(char::from(b));
     }
 }
 
@@ -683,33 +1072,36 @@ fn format_variant_code(cand: &RawProteoformCandidate) -> String {
         }
         match kind {
             ProteoformModKind::NTermProteolyticClip | ProteoformModKind::CTermProteolyticClip => {
+                out.push_str(kind.short_code());
                 if let Some(span) = cand.clipped_span {
-                    let _ = write!(
-                        out,
-                        "{}({}..{})",
-                        kind.short_code(),
-                        span.start_1based(),
-                        span.end_1based()
-                    );
-                } else {
-                    out.push_str(kind.short_code());
+                    out.push('(');
+                    push_u16_decimal(&mut out, span.start_1based());
+                    out.push_str("..");
+                    push_u16_decimal(&mut out, span.end_1based());
+                    out.push(')');
                 }
             }
             ProteoformModKind::DisulfideOxidation => {
-                let _ = write!(out, "-{count}SS");
+                out.push('-');
+                push_u16_decimal(&mut out, count);
+                out.push_str("SS");
             }
             ProteoformModKind::MetOxidation => {
                 if count == 1 {
                     out.push_str("+Ox");
                 } else {
-                    let _ = write!(out, "+{count}Ox");
+                    out.push('+');
+                    push_u16_decimal(&mut out, count);
+                    out.push_str("Ox");
                 }
             }
             ProteoformModKind::AsnGlnDeamidation => {
                 if count == 1 {
                     out.push_str("+Deam");
                 } else {
-                    let _ = write!(out, "+{count}Deam");
+                    out.push('+');
+                    push_u16_decimal(&mut out, count);
+                    out.push_str("Deam");
                 }
             }
             _ => out.push_str(kind.short_code()),
@@ -734,11 +1126,28 @@ pub fn match_observed_intact_mass(
     let full_formula =
         ElementalFormula::from_composition(&comp).ok_or(MassSpecError::FormulaOverflow)?;
     let cys_total = comp.counts[Residue::C.as_usize()];
+    let met_total = comp.counts[Residue::M.as_usize()];
 
     let mut buf = TopKProteoformBuffer::new(MAX_PROTEOFORM_MATCHES);
     search_named_ptm_states(residues, &comp, full_formula, params, &mut buf);
-    scan_terminal_clipping(residues, full_formula, cys_total, true, params, &mut buf);
-    scan_terminal_clipping(residues, full_formula, cys_total, false, params, &mut buf);
+    scan_terminal_clipping(
+        residues,
+        full_formula,
+        cys_total,
+        met_total,
+        true,
+        params,
+        &mut buf,
+    );
+    scan_terminal_clipping(
+        residues,
+        full_formula,
+        cys_total,
+        met_total,
+        false,
+        params,
+        &mut buf,
+    );
 
     let out = buf
         .items

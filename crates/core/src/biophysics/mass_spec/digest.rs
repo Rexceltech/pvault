@@ -50,6 +50,14 @@ pub struct DigestPeptideDto {
     pub cys_count: u16,
     #[serde(default, skip_serializing_if = "is_false")]
     pub homoserine_lactone: bool,
+    /// Aqueous hydrolysis equilibrium doublet monoisotopic mass (`Hsl + H2O = +18.010565 Da`)
+    /// for CNBr-cleaved internal `Met` peptides (`homoserine_lactone == true`); `None` otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hse_monoisotopic_da: Option<f64>,
+    /// Aqueous hydrolysis equilibrium doublet average mass (`Hsl + H2O = +18.01528 Da`)
+    /// for CNBr-cleaved internal `Met` peptides (`homoserine_lactone == true`); `None` otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hse_average_da: Option<f64>,
     pub monoisotopic_mass_da: f64,
     pub average_mass_da: f64,
     pub mz_z1: f64,
@@ -278,6 +286,39 @@ impl PrefixAtomTable {
     }
 }
 
+/// Evaluates canonical `ExPASy` `PeptideCutter` / Keil (1992) (*Specificity of Proteolysis*,
+/// Springer-Verlag) Trypsin cleavage C-terminal to `residues[i]` (`i + 1 < residues.len()`):
+/// - Primary site: `P1 in {K, R}`.
+/// - Proline rule (`P1' == P`): blocked UNLESS `(P2, P1) == (W, K)` (`WK|P`) or `(M, R)` (`MR|P`).
+/// - Keil flanking blocking rules: blocked at `CK|D`, `DK|D`, `CK|H`, `CK|Y`, `CR|K`, `RR|H`, `RR|R`.
+#[inline]
+fn trypsin_cleaves_after(residues: &[Residue], i: usize) -> bool {
+    let p1 = residues[i];
+    if !matches!(p1, Residue::K | Residue::R) {
+        return false;
+    }
+    let p2 = (i > 0).then(|| residues[i - 1]);
+    let p1_prime = residues[i + 1];
+    if p1_prime == Residue::P {
+        return matches!(
+            (p2, p1),
+            (Some(Residue::W), Residue::K) | (Some(Residue::M), Residue::R)
+        );
+    }
+    let blocked = match p1 {
+        Residue::K => {
+            (matches!(p2, Some(Residue::C | Residue::D)) && p1_prime == Residue::D)
+                || (p2 == Some(Residue::C) && matches!(p1_prime, Residue::H | Residue::Y))
+        }
+        Residue::R => {
+            (p2 == Some(Residue::C) && p1_prime == Residue::K)
+                || (p2 == Some(Residue::R) && matches!(p1_prime, Residue::H | Residue::R))
+        }
+        _ => false,
+    };
+    !blocked
+}
+
 /// Collects sorted 0-based cleavage boundary indices (`[0, ..., L]`) for `protease` in a single
 /// $O(L)$ pass (`INV-MS-DIGEST-1`).
 pub(crate) fn collect_cleavage_boundaries(
@@ -293,7 +334,7 @@ pub(crate) fn collect_cleavage_boundaries(
     match protease {
         DigestProteaseKind::Trypsin => {
             for i in 0..len.saturating_sub(1) {
-                if matches!(residues[i], Residue::K | Residue::R) && residues[i + 1] != Residue::P {
+                if trypsin_cleaves_after(residues, i) {
                     cuts.push(i + 1);
                 }
             }
@@ -338,8 +379,11 @@ pub(crate) fn collect_cleavage_boundaries(
             }
         }
         DigestProteaseKind::CnBr => {
-            for (i, &r) in residues.iter().enumerate().take(len.saturating_sub(1)) {
-                if r == Residue::M {
+            // Kaiser & Metzka (1999), Anal. Biochem. 266:1-8: Met-Ser and Met-Thr undergo
+            // intramolecular O-acyl rearrangement rather than peptide bond cleavage.
+            for i in 0..len.saturating_sub(1) {
+                if residues[i] == Residue::M && !matches!(residues[i + 1], Residue::S | Residue::T)
+                {
                     cuts.push(i + 1);
                 }
             }
@@ -1315,6 +1359,18 @@ fn materialize_digest_peptides(
             let Some(span) = ConstructSpan1::from_raw_1based(s1, e1) else {
                 continue;
             };
+            let (hse_monoisotopic_da, hse_average_da) = if hsl {
+                (
+                    Some(round_mass_da_4dp(
+                        mono + ElementalFormula::WATER.monoisotopic_mass_da(),
+                    )),
+                    Some(round_mass_da_4dp(
+                        avg + ElementalFormula::WATER.average_mass_da(),
+                    )),
+                )
+            } else {
+                (None, None)
+            };
             peptides.push(DigestPeptideDto {
                 span,
                 missed_cleavages: mc_u8,
@@ -1322,6 +1378,8 @@ fn materialize_digest_peptides(
                 sequence_preview: format_peptide_preview(&residues[start..end]),
                 cys_count,
                 homoserine_lactone: hsl,
+                hse_monoisotopic_da,
+                hse_average_da,
                 monoisotopic_mass_da: round_mass_da_4dp(mono),
                 average_mass_da: round_mass_da_4dp(avg),
                 mz_z1: positive_ion_mz(mono, 1),

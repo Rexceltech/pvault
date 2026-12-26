@@ -1035,15 +1035,16 @@ fn test_wave_a1_linker_origin_strain_threshold_furin_and_cap_rebase() {
     assert!(!nat_linkers[0].is_geometrically_strained);
     assert!(nat_linkers[0].protease_liability.is_none());
 
-    // 2. Synthetic (GGGGS) linker (L = 5): 6 virtual Ca-Ca steps -> 3.80 * (5 + 1) = 22.80 Å.
-    //    22.7 Å (< 22.80) -> unstrained; 22.8 Å -> strained!
+    // 2. Synthetic (GGGGS) linker (L = 5): 6 virtual Ca-Ca steps -> L_c = 3.80 * (5 + 1) = 22.80 Å.
+    //    Zhou (2001) WLC fractional extension threshold 0.75 * L_c = 17.10 Å:
+    //    17.0 Å (< 17.10) -> unstrained; 17.10 Å (d/L_c = 0.75) -> strained!
     let syn_seq = parse_seq("ACDEFGHIKLMNGGGGSACDEFGHIKLMN");
     let syn_spans = [
         ConstructSpan1::from_raw_1based(1, 12).unwrap(),
         ConstructSpan1::from_raw_1based(18, 29).unwrap(),
     ];
     let mut ca_ok: Vec<Option<[f32; 3]>> = vec![Some([0.0, 0.0, 0.0]); syn_seq.len()];
-    ca_ok[17] = Some([22.7, 0.0, 0.0]);
+    ca_ok[17] = Some([17.0, 0.0, 0.0]);
     let l_ok = audit_inter_domain_linkers_with_optional_ca(
         &syn_seq,
         &syn_spans,
@@ -1053,7 +1054,7 @@ fn test_wave_a1_linker_origin_strain_threshold_furin_and_cap_rebase() {
     assert_eq!(l_ok[0].linker_class, LinkerClass::FlexibleGs);
     assert!(!l_ok[0].is_geometrically_strained);
 
-    ca_ok[17] = Some([22.8, 0.0, 0.0]);
+    ca_ok[17] = Some([17.1, 0.0, 0.0]);
     let l_strained = audit_inter_domain_linkers_with_optional_ca(
         &syn_seq,
         &syn_spans,
@@ -1752,26 +1753,47 @@ fn test_s3b_furin_junction_p1_prime_and_physical_l_plus_1_linker_contour() {
         linkers_pro[0]
     );
 
-    // 2. Physical (L + 1) * 3.80 A trans-peptide contour length (`Chakrabarti & Pal 2001`):
-    //    L = 10 linker residues -> 11 peptide bonds -> max contour = 41.80 A.
-    //    41.70 A is unstrained; 41.90 A is strained.
+    // 2. Zhou (2001) WLC fractional extension (d / L_c >= 0.75) over trans-peptide contour length:
+    //    L = 10 linker residues -> 11 peptide bonds -> L_c = 41.80 Å -> 0.75 * L_c = 31.35 Å.
+    //    0.50 * L_c = 20.90 Å (relaxed) and 31.30 Å (< 31.35 Å) -> unstrained;
+    //    0.75 * L_c = 31.35 Å (boundary) and 0.90 * L_c = 37.62 Å -> strained.
     let mut coords_ok = vec![[0.0f32, 0.0, 0.0]; 30];
+    let mut coords_relaxed = vec![[0.0f32, 0.0, 0.0]; 30];
+    let mut coords_boundary = vec![[0.0f32, 0.0, 0.0]; 30];
     let mut coords_strained = vec![[0.0f32, 0.0, 0.0]; 30];
+    for c in &mut coords_relaxed[20..] {
+        c[0] = 20.90;
+    }
     for c in &mut coords_ok[20..] {
-        c[0] = 41.70;
+        c[0] = 31.30;
+    }
+    for c in &mut coords_boundary[20..] {
+        c[0] = 31.35;
     }
     for c in &mut coords_strained[20..] {
-        c[0] = 41.90;
+        c[0] = 37.62;
     }
     let l10_seq = parse_seq("ACDEFGHIKLGGGGSGGGGSACDEFGHIKL");
     let l10_spans = [
         ConstructSpan1::from_raw_1based(1, 10).unwrap(),
         ConstructSpan1::from_raw_1based(21, 30).unwrap(),
     ];
+    let relaxed = audit_inter_domain_linkers(
+        &l10_seq,
+        &l10_spans,
+        Some(&coords_relaxed),
+        ConstructCompartmentIntent::Cytosolic,
+    );
     let unstrained = audit_inter_domain_linkers(
         &l10_seq,
         &l10_spans,
         Some(&coords_ok),
+        ConstructCompartmentIntent::Cytosolic,
+    );
+    let boundary = audit_inter_domain_linkers(
+        &l10_seq,
+        &l10_spans,
+        Some(&coords_boundary),
         ConstructCompartmentIntent::Cytosolic,
     );
     let strained = audit_inter_domain_linkers(
@@ -1781,13 +1803,35 @@ fn test_s3b_furin_junction_p1_prime_and_physical_l_plus_1_linker_contour() {
         ConstructCompartmentIntent::Cytosolic,
     );
     assert!(
+        !relaxed[0].is_geometrically_strained,
+        "L=10 linker at d/L_c = 0.50 (20.90 A) must NOT flag strain"
+    );
+    assert!(
         !unstrained[0].is_geometrically_strained,
-        "L=10 linker at 41.70 A <= (10+1)*3.80 = 41.80 A must NOT flag strain"
+        "L=10 linker at 31.30 A < 0.75 * 41.80 = 31.35 A must NOT flag strain"
+    );
+    assert!(
+        boundary[0].is_geometrically_strained,
+        "L=10 linker at d/L_c = 0.75 (31.35 A) MUST flag strain"
     );
     assert!(
         strained[0].is_geometrically_strained,
-        "L=10 linker at 41.90 A > (10+1)*3.80 = 41.80 A MUST flag strain"
+        "L=10 linker at d/L_c = 0.90 (37.62 A) MUST flag strain"
     );
+
+    // Natural inter-domain linker at d/L_c = 0.90 remains exempt from engineered strain warning
+    let nat_l10_seq = parse_seq("ACDEFGHIKLTVQNDPEKLAACDEFGHIKL");
+    let nat_l10 = audit_inter_domain_linkers(
+        &nat_l10_seq,
+        &l10_spans,
+        Some(&coords_strained),
+        ConstructCompartmentIntent::Cytosolic,
+    );
+    assert!(
+        !nat_l10[0].is_geometrically_strained,
+        "NaturalInterdomain linker must stay exempt even at d/L_c = 0.90"
+    );
+    assert_eq!(nat_l10[0].end_to_end_distance_a, Some(37.62));
 }
 
 #[test]

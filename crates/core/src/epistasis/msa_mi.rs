@@ -92,41 +92,49 @@ pub fn dirichlet_epistatic_probs(c_ab: u32, c_a: u32, c_b: u32, n_ij: u32) -> (f
     (p_a, p_b, p_ab)
 }
 
-/// Computes the exact normalized Dirichlet-mixture independence denominator
-/// `p_ind = w * (p_a * p_b) + p_00`, where `w = n_ij / (n_ij + LAMBDA)` and
-/// `p_00 = (LAMBDA / 400) / (n_ij + LAMBDA)` (`INV-W1-MSA-MI-1`).
+/// Computes the exact normalized Dirichlet-mixture independence denominator using the
+/// empirical single-site marginals `f_a = c_a / n_ij`, `f_b = c_b / n_ij`:
+/// `p_ind = w * (f_a * f_b) + p_00 = (c_a * c_b / n_ij + LAMBDA / 400) / (n_ij + LAMBDA)`,
+/// where `w = n_ij / (n_ij + LAMBDA)` and `p_00 = (LAMBDA / 400) / (n_ij + LAMBDA)`
+/// (`INV-W1-MSA-MI-1`).
 ///
-/// Guarantees exact normalization `sum_{a,b} p_ind(a, b) == 1.0` for all `n_ij >= 1`
-/// and exact `0.0` bits whenever empirical independence `c_ab / n_ij == p_a * p_b` holds.
+/// Using empirical marginals `(f_a, f_b)` rather than already-shrunk `(p_a, p_b)` avoids
+/// algebraic double shrinkage (`w^3`), guaranteeing exact normalization
+/// `sum_{a,b} p_ind(a, b) == 1.0`, marginal consistency `sum_b p_ind(a, b) == p_a`, and
+/// exact `0.0` bits whenever empirical independence `c_ab * n_ij == c_a * c_b` holds.
 #[inline]
 #[must_use]
-fn dirichlet_independent_pair_prob(p_a: f32, p_b: f32, n_ij: u32) -> f32 {
-    const LAMBDA: f32 = EPISTASIS_DIRICHLET_LAMBDA;
-    const PAIR_PRIOR: f32 = LAMBDA / 400.0;
-    let inv_denom = 1.0 / ((n_ij as f32) + LAMBDA);
-    let w = (n_ij as f32) * inv_denom;
-    let p_00 = PAIR_PRIOR * inv_denom;
-    w * (p_a * p_b) + p_00
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "Probability p_ind in (0, 1] computed in f64 to avoid u32 product overflow converts cleanly to f32"
+)]
+fn dirichlet_independent_pair_prob(c_a: u32, c_b: u32, n_ij: u32) -> f32 {
+    const LAMBDA: f64 = EPISTASIS_DIRICHLET_LAMBDA as f64;
+    const PAIR_PRIOR: f64 = LAMBDA / 400.0;
+    let n = f64::from(n_ij);
+    let emp_pair = (f64::from(c_a) * f64::from(c_b)) / n;
+    ((emp_pair + PAIR_PRIOR) / (n + LAMBDA)) as f32
 }
 
 /// Computes the pairwise log-odds epistatic enrichment `log2(p_ab / p_ind)` in bits under the
 /// symmetric Bayesian Dirichlet prior (`RM-52`, `EPI-2`, `INV-W1-MSA-MI-1`), using the exact
-/// normalized Dirichlet-mixture independence denominator
-/// `p_ind = w * (p_a * p_b) + p_00` (`w = n_ij / (n_ij + λ)`, `p_00 = (λ / 400) / (n_ij + λ)`).
+/// normalized empirical-marginal Dirichlet-mixture independence denominator
+/// `p_ind = w * (f_a * f_b) + p_00 = (c_a * c_b / n_ij + λ / 400) / (n_ij + λ)`.
 ///
 /// Guarantees:
 /// - Exact normalization `sum_{a,b} p_ind(a, b) == 1.0` for all `n_ij >= 1`.
-/// - Exact `0.0` bits whenever empirical independence `c_ab / n_ij == p_a * p_b` holds.
-/// - Strictly negative (`<= 0.0`) and strictly monotonic log-odds across `c_a = 0, 1, 2`
-///   whenever `c_ab == 0`.
+/// - Exact `0.0` bits (`|bits| < 1e-6`) whenever empirical independence `c_ab * n_ij == c_a * c_b`
+///   holds (including conserved sites `c_a = c_b = c_ab = n_ij`).
+/// - Non-positive (`<= 0.0`, exact `0.0` at `c_a = 0` and strictly negative for `c_a >= 1`) and
+///   strictly decreasing across `c_a = 0, 1, 2, ...` whenever `c_ab == 0` and `c_b > 0`.
 #[inline]
 #[must_use]
 pub fn pairwise_epistatic_log2_bits(c_ab: u32, c_a: u32, c_b: u32, n_ij: u32) -> f32 {
     if n_ij == 0 {
         return 0.0;
     }
-    let (p_a, p_b, p_ab) = dirichlet_epistatic_probs(c_ab, c_a, c_b, n_ij);
-    let p_ind = dirichlet_independent_pair_prob(p_a, p_b, n_ij);
+    let (_, _, p_ab) = dirichlet_epistatic_probs(c_ab, c_a, c_b, n_ij);
+    let p_ind = dirichlet_independent_pair_prob(c_a, c_b, n_ij);
     if p_ind <= 0.0 || p_ab <= 0.0 {
         0.0
     } else {
@@ -531,8 +539,7 @@ mod tests {
             let mut sum_p_ind = 0.0f64;
             for &c_a in ca_vec {
                 for &c_b in cb_vec {
-                    let (p_a, p_b, _) = dirichlet_epistatic_probs(0, c_a, c_b, n_ij);
-                    sum_p_ind += f64::from(dirichlet_independent_pair_prob(p_a, p_b, n_ij));
+                    sum_p_ind += f64::from(dirichlet_independent_pair_prob(c_a, c_b, n_ij));
                 }
             }
             assert!(
@@ -541,34 +548,33 @@ mod tests {
             );
         }
 
-        // (b) Exact 0.0 bits on uniform independent marginals at n = 10 (mixture identity)
-        // and on exact integer uniform independent counts (n = 400: c_a = 20, c_b = 20, c_ab = 1).
-        let n10 = 10u32;
-        let unif_p = 1.0f32 / 20.0;
-        let p_ind_unif_10 = dirichlet_independent_pair_prob(unif_p, unif_p, n10);
-        let w_10 = (n10 as f32) / ((n10 as f32) + EPISTASIS_DIRICHLET_LAMBDA);
-        let p_ab_unif_10 = w_10 * (1.0 / 400.0)
-            + (EPISTASIS_DIRICHLET_LAMBDA / 400.0) / ((n10 as f32) + EPISTASIS_DIRICHLET_LAMBDA);
-        let bits_unif_10 = (p_ab_unif_10 / p_ind_unif_10).log2();
-        assert!(
-            bits_unif_10.abs() < 1e-6,
-            "uniform independent marginals at n=10 must yield 0.0 bits, got {bits_unif_10}"
-        );
-        let bits_unif_400 = pairwise_epistatic_log2_bits(1, 20, 20, 400);
-        assert!(
-            bits_unif_400.abs() < 1e-6,
-            "exact integer uniform independent counts (1, 20, 20, 400) must yield 0.0 bits, got {bits_unif_400}"
-        );
-
-        // (c) RM-52 / EPI-2 unobserved pair contract: <= 0.0 bits at (0,0,0) and strictly
-        // decreasing across c_a = 0, 1, 2 for all n_ij >= 1.
-        for n_ij in [1u32, 10, 50, 250] {
-            let l0 = pairwise_epistatic_log2_bits(0, 0, 0, n_ij);
-            let l1 = pairwise_epistatic_log2_bits(0, 1, 0, n_ij);
-            let l2 = pairwise_epistatic_log2_bits(0, 2, 0, n_ij);
+        // (b) Exact 0.0 bits whenever empirical independence `c_ab * n_ij == c_a * c_b` holds,
+        // including completely conserved sites (c_a = c_b = c_ab = n = 10; D4-H3 zero double-shrinkage)
+        // and uniform independent counts (1, 20, 20, 400).
+        for (c_ab, c_a, c_b, n_ij) in [
+            (10u32, 10u32, 10u32, 10u32),
+            (1, 1, 1, 1),
+            (1, 20, 20, 400),
+            (6, 12, 15, 30),
+            (0, 0, 50, 100),
+            (0, 0, 0, 10),
+        ] {
+            let bits = pairwise_epistatic_log2_bits(c_ab, c_a, c_b, n_ij);
             assert!(
-                l0 < 0.0 && l1 < l0 && l2 < l1,
-                "RM-52/EPI-2 violated at n_ij={n_ij}: l0={l0}, l1={l1}, l2={l2}"
+                bits.abs() < 1e-6,
+                "empirical independence ({c_ab}, {c_a}, {c_b}, {n_ij}) must yield 0.0 bits, got {bits}"
+            );
+        }
+
+        // (c) RM-52 / EPI-2 unobserved pair contract: <= 0.0 bits at c_a = 0 and strictly
+        // negative & strictly decreasing across c_a = 0, 1, 2 whenever c_ab == 0 and c_b > 0.
+        for (c_b, n_ij) in [(1u32, 1u32), (5, 10), (25, 50), (100, 250)] {
+            let l0 = pairwise_epistatic_log2_bits(0, 0, c_b, n_ij);
+            let l1 = pairwise_epistatic_log2_bits(0, 1, c_b, n_ij);
+            let l2 = pairwise_epistatic_log2_bits(0, 2, c_b, n_ij);
+            assert!(
+                l0 <= 0.0 && l0.abs() < 1e-6 && l1 < l0 && l2 < l1,
+                "RM-52/EPI-2 violated at c_b={c_b}, n_ij={n_ij}: l0={l0}, l1={l1}, l2={l2}"
             );
         }
     }

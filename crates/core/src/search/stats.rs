@@ -1016,10 +1016,12 @@ impl Structural3DiRankKey {
 }
 
 /// Solves Altschul et al. (2001) self-consistent fixed-point edge adjustment
-/// $\ell^* = (\alpha / \lambda) \ln(K (m - \ell^*)(n - \ell^*)) + \beta$ (returning $\ell^* = 0$
-/// when $(\alpha / \lambda) \ln(K m n) + \beta \le 0$) and returns the provably strictly monotone
-/// effective pairwise search area $m_{\text{eff}} \cdot n_{\text{eff}} = (m - \ell^*)(n - \ell^*)$
-/// (`INV-3DI-KA-PAIRWISE-LEN-NORM-1`).
+/// $\ell^* = (\alpha / \lambda) \ln(K (m - \ell^*)(n - \ell^*)) + \beta$ with the exact
+/// Citardauq $L_{\max}$ floor enforcing $S_{\text{eff}} = (m - \ell^*)(n - \ell^*) \ge \max(m, n, 1.0)$
+/// (`m_eff >= 1.0`, `n_eff >= 1.0`, `INV-3DI-KA-PAIRWISE-LEN-NORM-1`).
+///
+/// Delegates directly to [`altschul_2001_effective_db_search_space`] with `n_seqs = 1.0` so
+/// pairwise and database-wide edge adjustments share a single cancellation-free solver.
 #[inline]
 #[must_use]
 fn altschul_2001_effective_pairwise_area(
@@ -1028,47 +1030,7 @@ fn altschul_2001_effective_pairwise_area(
     k_param: f64,
     edge: AltschulEdgeCorrection,
 ) -> f64 {
-    let kmn = k_param * q_len * t_len;
-    if !(kmn.is_finite() && kmn > 0.0 && edge.is_valid()) {
-        return (q_len * t_len).max(1.0);
-    }
-    let init = edge.alpha_over_lambda * kmn.ln() + edge.beta;
-    if !(init.is_finite() && init > 0.0) {
-        return (q_len * t_len).max(1.0);
-    }
-    let l_min = q_len.min(t_len);
-    let mut lo = 0.0f64;
-    let mut hi = l_min;
-    let mut edge_len = if init < l_min { init } else { 0.5 * l_min };
-    for _ in 0..24 {
-        let eff_q = q_len - edge_len;
-        let eff_t = t_len - edge_len;
-        let prod = k_param * eff_q * eff_t;
-        if !(prod.is_finite() && prod > 0.0) {
-            hi = edge_len;
-            edge_len = f64::midpoint(lo, hi);
-            continue;
-        }
-        let residual = edge_len - (edge.alpha_over_lambda * prod.ln() + edge.beta);
-        if residual < 0.0 {
-            lo = edge_len;
-        } else {
-            hi = edge_len;
-        }
-        let deriv = 1.0 + edge.alpha_over_lambda * (1.0 / eff_q + 1.0 / eff_t);
-        let newton = edge_len - residual / deriv;
-        let next = if newton > lo && newton < hi {
-            newton
-        } else {
-            f64::midpoint(lo, hi)
-        };
-        if (next - edge_len).abs() <= 1e-12 * l_min.max(1.0) {
-            edge_len = next;
-            break;
-        }
-        edge_len = next;
-    }
-    ((q_len - edge_len) * (t_len - edge_len)).max(1.0e-12)
+    altschul_2001_effective_db_search_space(q_len, t_len, 1.0, k_param, edge)
 }
 
 /// Computes target-length-normalized pairwise Karlin-Altschul `bit_score` and `e_value`
@@ -2655,5 +2617,64 @@ mod tests {
             mean_abs <= 1.0,
             "diverse 20-state sequence should receive near-zero 3Di bias, got mean_abs={mean_abs}"
         );
+    }
+
+    #[test]
+    fn d3_h2_pairwise_altschul_2001_citardauq_lmax_floor_and_monotonicity() {
+        let models = [
+            (
+                "BLOSUM62_GAPPED",
+                super::KarlinAltschulParams::BLOSUM62_GAPPED,
+            ),
+            (
+                "JOINT_3DI_1D_GAPPED",
+                super::KarlinAltschulParams::JOINT_3DI_1D_GAPPED,
+            ),
+            (
+                "PURE_3DI_GAPPED",
+                super::KarlinAltschulParams::PURE_3DI_GAPPED,
+            ),
+        ];
+
+        for (label, params) in models {
+            let edge = params.edge_correction();
+            // Short query against huge target (m = 15, n = 65_535): must never collapse below max(m, n)!
+            let area_short =
+                super::altschul_2001_effective_pairwise_area(15.0, 65_535.0, params.k, edge);
+            let db1_short =
+                super::altschul_2001_effective_db_search_space(15.0, 65_535.0, 1.0, params.k, edge);
+            assert!(
+                (65_535.0..=15.0 * 65_535.0).contains(&area_short),
+                "{label}: short query area {area_short} collapsed below max(m, n) = 65535"
+            );
+            assert_eq!(
+                area_short.to_bits(),
+                db1_short.to_bits(),
+                "{label}: pairwise area must match db_search_space(n_seqs=1) bit-for-bit"
+            );
+
+            // Monotonicity across target length n for short query m = 15 (and exact max(m, n) floor):
+            let mut prev = 0.0f64;
+            for n in [1.0f64, 5.0, 15.0, 30.0, 100.0, 500.0, 5_000.0, 65_535.0] {
+                let area = super::altschul_2001_effective_pairwise_area(15.0, n, params.k, edge);
+                let floor = 15.0f64.max(n);
+                assert!(
+                    area >= floor - 1e-9 && area <= (15.0 * n).max(1.0) + 1e-9,
+                    "{label}: m=15, n={n}: area={area} out of [{floor}, {}]",
+                    15.0 * n
+                );
+                assert!(
+                    area >= prev - 1e-12,
+                    "{label}: non-monotone in n at n={n}: {area} < {prev}"
+                );
+                if n > 15.0 {
+                    assert!(
+                        area > prev,
+                        "{label}: must be strictly increasing for n > m at n={n}: {area} <= {prev}"
+                    );
+                }
+                prev = area;
+            }
+        }
     }
 }

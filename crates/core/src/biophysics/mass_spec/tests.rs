@@ -475,3 +475,193 @@ proptest! {
         prop_assert_eq!(rep.seq_len, residues.len());
     }
 }
+
+#[test]
+fn d6_h3_keil_1992_trypsin_rules_cnbr_kaiser_metzka_hse_doublet_and_proteoform_combos() {
+    // 1. ExPASy PeptideCutter / Keil (1992) Trypsin:
+    //    - Proline overrides: WK|P and MR|P MUST cleave, whereas AK|P and AR|P stay blocked!
+    //    - Keil flanking blocks: DK|D, CK|D, CK|H, CK|Y, CR|K, RR|H, RR|R MUST NOT cleave!
+    let kp_override_seq = "AAWKPGGMRPAKPGGARPAA";
+    let try_over = analyze_mass_spec(&MassSpecAnalysisRequest {
+        sequence: kp_override_seq.to_owned(),
+        digest_protease: Some(DigestProteaseKind::Trypsin),
+        ..Default::default()
+    })
+    .expect("trypsin proline overrides")
+    .digest
+    .expect("digest");
+    let spans: Vec<(u16, u16)> = try_over
+        .peptides
+        .iter()
+        .map(|p| (p.span.start_1based(), p.span.end_1based()))
+        .collect();
+    // Cuts strictly after WK (pos 4) and MR (pos 9); AK|P (pos 12) and AR|P (pos 17) stay blocked!
+    assert_eq!(spans, vec![(1, 4), (5, 9), (10, 20)]);
+    // Non-CNBr peptides have hse_* == None (0 B wire overhead)
+    assert!(
+        try_over
+            .peptides
+            .iter()
+            .all(|p| p.hse_monoisotopic_da.is_none() && p.hse_average_da.is_none())
+    );
+
+    // Every canonical Keil (1992) blocking triplet stays uncut (single full-length peptide):
+    for blocked_motif in [
+        "AADKDAA", "AACKDAA", "AACKHAA", "AACKYAA", "AACRKAA", "AARRHAA", "AARRRAA",
+    ] {
+        let rep = analyze_mass_spec(&MassSpecAnalysisRequest {
+            sequence: blocked_motif.to_owned(),
+            digest_protease: Some(DigestProteaseKind::Trypsin),
+            ..Default::default()
+        })
+        .expect("keil block")
+        .digest
+        .expect("digest");
+        // Note: in AACRKAA, CR|K is blocked, and then RK|A cleaves after K (pos 5);
+        // in AARRRAA, first RR|R (pos 4) is blocked, second R|A (pos 5) cleaves!
+        let cuts_after_3 = rep.peptides.iter().any(|p| p.span.end_1based() == 4);
+        assert!(
+            !cuts_after_3,
+            "Keil (1992) blocking triplet '{blocked_motif}' must NOT cleave after position 4: {:?}",
+            rep.peptides
+        );
+    }
+
+    // 2. Kaiser & Metzka (1999) CNBr: Met-Ser and Met-Thr blocked; internal cleaved Met emits
+    //    both Hsl (-48.003371 Da) and aqueous hydrolysis Hse doublet (+18.010565 Da mono / +18.01528 Da avg).
+    let cnbr_km_seq = "AAAAMSGGGGMTVVVVMAAPPM";
+    let cnbr_km = analyze_mass_spec(&MassSpecAnalysisRequest {
+        sequence: cnbr_km_seq.to_owned(),
+        digest_protease: Some(DigestProteaseKind::CnBr),
+        carbamidomethyl_cys: false,
+        ..Default::default()
+    })
+    .expect("cnbr km")
+    .digest
+    .expect("digest");
+    // Only internal M17 (before A) cleaves! M5 (MS) and M11 (MT) are blocked; M22 is C-terminus.
+    assert_eq!(cnbr_km.peptides.len(), 2);
+    assert_eq!(
+        (
+            cnbr_km.peptides[0].span.start_1based(),
+            cnbr_km.peptides[0].span.end_1based()
+        ),
+        (1, 17)
+    );
+    assert!(cnbr_km.peptides[0].homoserine_lactone);
+    let hse_mono = cnbr_km.peptides[0]
+        .hse_monoisotopic_da
+        .expect("CNBr cleaved internal Met must expose Hse monoisotopic mass");
+    let hse_avg = cnbr_km.peptides[0]
+        .hse_average_da
+        .expect("CNBr cleaved internal Met must expose Hse average mass");
+    assert!(
+        ((hse_mono - cnbr_km.peptides[0].monoisotopic_mass_da) - 18.010_565).abs() < 2e-4,
+        "Hse - Hsl mono delta must be +18.010565 Da, got {}",
+        hse_mono - cnbr_km.peptides[0].monoisotopic_mass_da
+    );
+    assert!(
+        ((hse_avg - cnbr_km.peptides[0].average_mass_da) - 18.015_28).abs() < 2e-4,
+        "Hse - Hsl avg delta must be +18.01528 Da, got {}",
+        hse_avg - cnbr_km.peptides[0].average_mass_da
+    );
+    // Native C-terminal Met peptide does NOT undergo Hsl/Hse conversion:
+    assert!(!cnbr_km.peptides[1].homoserine_lactone);
+    assert!(cnbr_km.peptides[1].hse_monoisotopic_da.is_none());
+    assert!(cnbr_km.peptides[1].hse_average_da.is_none());
+}
+
+#[test]
+fn d6_h3_proteoform_combined_clipping_ptms_and_high_met_oxidation() {
+    // 3. Proteoform matching: combined clipping + -Met1 / N-Ac / Met-ox, AND > 3 Met-ox matching!
+    // (a) C-terminal clip (removing last 4 aa) + -Met1 + N-Ac + 2x Met-ox:
+    let combo_seq = "MAGAMKVLAMTLTGKTITLEVEPSDTIENVKAKIQDKE";
+    let combo_res = parse_seq(combo_seq);
+    let c_clipped = ElementalFormula::from_residues(&combo_res[1..(combo_res.len() - 4)])
+        .expect("retained after -Met1 and C-clip(4)");
+    let acetyl_mono = 2.0 * crate::biophysics::exact_mass::ATOMIC_MONO_C_DA
+        + 2.0 * crate::biophysics::exact_mass::ATOMIC_MONO_H_DA
+        + crate::biophysics::exact_mass::ATOMIC_MONO_O_DA;
+    let ox_mono = crate::biophysics::exact_mass::ATOMIC_MONO_O_DA;
+    let obs_c_combo = c_clipped.monoisotopic_mass_da() + acetyl_mono + 2.0 * ox_mono;
+    let rep_c_combo = analyze_mass_spec(&MassSpecAnalysisRequest {
+        sequence: combo_seq.to_owned(),
+        observed_mass_da: Some(obs_c_combo),
+        mass_basis: MassBasis::Monoisotopic,
+        tolerance_ppm: Some(5.0),
+        ..Default::default()
+    })
+    .expect("c-clip combo match");
+    assert!(
+        rep_c_combo.proteoform_matches.iter().any(|m| {
+            m.delta_da.abs() < 1e-3
+                && m.modifications
+                    .iter()
+                    .any(|e| e.kind == ProteoformModKind::CTermProteolyticClip && e.count == 4)
+                && m.modifications
+                    .iter()
+                    .any(|e| e.kind == ProteoformModKind::Met1Excision)
+                && m.modifications
+                    .iter()
+                    .any(|e| e.kind == ProteoformModKind::NTermAcetylation)
+                && m.modifications
+                    .iter()
+                    .any(|e| e.kind == ProteoformModKind::MetOxidation && e.count == 2)
+        }),
+        "must match C-clip(4) + -Met1 + N-Ac + 2x Met-ox, got: {:?}",
+        rep_c_combo.proteoform_matches
+    );
+
+    // (b) N-terminal clip (removing first 5 aa) + neo-N-Ac + 1x Met-ox (positive-mass PTM on clipped):
+    let n_clipped = ElementalFormula::from_residues(&combo_res[5..]).expect("n-clipped");
+    let obs_n_combo = n_clipped.monoisotopic_mass_da() + acetyl_mono + ox_mono;
+    let rep_n_combo = analyze_mass_spec(&MassSpecAnalysisRequest {
+        sequence: combo_seq.to_owned(),
+        observed_mass_da: Some(obs_n_combo),
+        mass_basis: MassBasis::Monoisotopic,
+        tolerance_ppm: Some(5.0),
+        ..Default::default()
+    })
+    .expect("n-clip combo match");
+    assert!(
+        rep_n_combo.proteoform_matches.iter().any(|m| {
+            m.delta_da.abs() < 1e-3
+                && m.modifications
+                    .iter()
+                    .any(|e| e.kind == ProteoformModKind::NTermProteolyticClip && e.count == 5)
+                && m.modifications
+                    .iter()
+                    .any(|e| e.kind == ProteoformModKind::NTermAcetylation)
+                && m.modifications
+                    .iter()
+                    .any(|e| e.kind == ProteoformModKind::MetOxidation && e.count == 1)
+        }),
+        "must match N-clip(5) + neo-N-Ac + 1x Met-ox, got: {:?}",
+        rep_n_combo.proteoform_matches
+    );
+
+    // (c) > 3 Met oxidations (e.g., 6x Met-ox and 18x Met-ox on a Met-rich protein, zero silent truncation):
+    let met_rich = format!("A{}", "MA".repeat(20)); // 20 Mets, 41 aa
+    let met_rich_res = parse_seq(&met_rich);
+    let mr_formula = ElementalFormula::from_residues(&met_rich_res).expect("met-rich");
+    for target_ox in [6u16, 18u16] {
+        let obs_ox = mr_formula.monoisotopic_mass_da() + f64::from(target_ox) * ox_mono;
+        let rep_ox = analyze_mass_spec(&MassSpecAnalysisRequest {
+            sequence: met_rich.clone(),
+            observed_mass_da: Some(obs_ox),
+            mass_basis: MassBasis::Monoisotopic,
+            tolerance_ppm: Some(5.0),
+            ..Default::default()
+        })
+        .expect("high met-ox");
+        assert_eq!(
+            rep_ox.proteoform_matches[0].modifications,
+            vec![ProteoformModEntryDto {
+                kind: ProteoformModKind::MetOxidation,
+                count: target_ox
+            }],
+            "expected exact +{target_ox}Ox match without <= 3 cap or silent truncation"
+        );
+        assert!(rep_ox.proteoform_matches[0].delta_da.abs() < 1e-3);
+    }
+}

@@ -240,8 +240,13 @@ pub fn detect_secreted_furin_liability(
 
 /// Physical trans-peptide virtual $C_\alpha\text{–}C_\alpha$ step length (`3.80 Å`, Engh & Huber
 /// 1991; Zhou 2001). An $L$-residue linker spanning flanking domain anchors `start_0 - 1` and
-/// `end_0_excl` crosses exactly `L + 1` peptide bonds (`max_extended_contour = 3.80 * (L + 1)`).
+/// `end_0_excl` crosses exactly `L + 1` peptide bonds (`L_c = 3.80 * (L + 1)`).
 pub const TRANS_PEPTIDE_CA_STEP_A: f32 = 3.80;
+
+/// Zhou (2001) Worm-Like Chain (WLC) fractional extension threshold (`d / L_c >= 0.75`) above
+/// which an engineered flexible inter-domain linker enters the nonlinear entropic stretching
+/// regime (Zhou, H.-X. 2001, *Biochemistry* 40(50):15069–15073).
+pub const ZHOU_WLC_FRACTIONAL_EXTENSION_THRESHOLD: f32 = 0.75;
 
 #[inline]
 fn resolve_anchor_pair_distance_a(anchor_ca_pair: Option<([f32; 3], [f32; 3])>) -> Option<f32> {
@@ -256,8 +261,9 @@ fn resolve_anchor_pair_distance_a(anchor_ca_pair: Option<([f32; 3], [f32; 3])>) 
 
 /// Builds an [`InterDomainLinkerAuditDto`] for an engineered synthetic inter-domain linker at
 /// `span` within `residues`, computing 2dp-rounded anchor $C_\alpha\text{–}C_\alpha$ distance,
-/// Engh–Huber/Zhou geometric tautness (`dist >= 3.80 * (L + 1)`), and secreted Furin liability
-/// (`R-x-[RK]-R-{P}`). Returns `None` if `span` exceeds `residues.len()`.
+/// Zhou (2001) Worm-Like Chain fractional-extension strain (`dist / L_c >= 0.75`, where
+/// `L_c = 3.80 * (L + 1)`), and secreted Furin liability (`R-x-[RK]-R-{P}`). Returns `None` if
+/// `span` exceeds `residues.len()`.
 #[must_use]
 pub fn build_engineered_linker_audit_dto(
     residues: &[Residue],
@@ -271,14 +277,15 @@ pub fn build_engineered_linker_audit_dto(
     let slice = residues.get(start_0..end_0_excl)?;
     let sequence: String = slice.iter().map(|r| r.to_char()).collect();
     let raw_dist_a = resolve_anchor_pair_distance_a(anchor_ca_pair);
-    let max_extended_contour = TRANS_PEPTIDE_CA_STEP_A * ((slice.len() + 1) as f32);
+    let contour_len_a = TRANS_PEPTIDE_CA_STEP_A * ((slice.len() + 1) as f32);
+    let wlc_strain_threshold_a = ZHOU_WLC_FRACTIONAL_EXTENSION_THRESHOLD * contour_len_a;
     Some(InterDomainLinkerAuditDto {
         span,
         sequence,
         linker_class,
         protease_liability: detect_secreted_furin_liability(residues, start_0, end_0_excl, intent),
         end_to_end_distance_a: raw_dist_a.map(round_2dp),
-        is_geometrically_strained: raw_dist_a.is_some_and(|dist| dist >= max_extended_contour),
+        is_geometrically_strained: raw_dist_a.is_some_and(|dist| dist >= wlc_strain_threshold_a),
     })
 }
 

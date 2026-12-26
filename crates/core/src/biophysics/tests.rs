@@ -3059,21 +3059,44 @@ fn detect_secreted_furin_liability_and_engineered_linker_builder() {
         "ACDEFGHIK"
     )));
 
-    // Engineered linker DTO builder: strained vs relaxed vs OOB vs non-finite coordinates
+    // Engineered linker DTO builder: Zhou (2001) WLC 0.50 (relaxed), 0.75 (boundary), 0.90 (strained),
+    // plus OOB and non-finite coordinates
     let seq_lnk = parse_seq("AAAAGGGGSRAKRAAAA");
     let span = ConstructSpan1::from_raw_1based(5, 13).expect("span");
-    let contour = TRANS_PEPTIDE_CA_STEP_A * 10.0; // L=9 => L+1 = 10 steps = 38.0 Å
+    let contour = TRANS_PEPTIDE_CA_STEP_A * 10.0; // L=9 => L+1 = 10 steps = 38.0 Å; 0.75 * L_c = 28.5 Å
+    let relaxed = build_engineered_linker_audit_dto(
+        &seq_lnk,
+        span,
+        LinkerClass::FlexibleGs,
+        ConstructCompartmentIntent::Secreted,
+        Some(([0.0, 0.0, 0.0], [0.50 * contour, 0.0, 0.0])),
+    )
+    .expect("relaxed linker");
+    assert!(!relaxed.is_geometrically_strained);
+    assert_eq!(relaxed.end_to_end_distance_a, Some(19.0));
+
+    let boundary = build_engineered_linker_audit_dto(
+        &seq_lnk,
+        span,
+        LinkerClass::FlexibleGs,
+        ConstructCompartmentIntent::Secreted,
+        Some(([0.0, 0.0, 0.0], [0.75 * contour, 0.0, 0.0])),
+    )
+    .expect("boundary linker");
+    assert!(boundary.is_geometrically_strained);
+    assert_eq!(boundary.end_to_end_distance_a, Some(28.5));
+
     let strained = build_engineered_linker_audit_dto(
         &seq_lnk,
         span,
         LinkerClass::FlexibleGs,
         ConstructCompartmentIntent::Secreted,
-        Some(([0.0, 0.0, 0.0], [contour + 1.0, 0.0, 0.0])),
+        Some(([0.0, 0.0, 0.0], [0.90 * contour, 0.0, 0.0])),
     )
     .expect("valid linker");
     assert!(strained.is_geometrically_strained);
     assert!(strained.protease_liability.is_some());
-    assert_eq!(strained.end_to_end_distance_a, Some(39.0));
+    assert_eq!(strained.end_to_end_distance_a, Some(34.2));
 
     let nan_dist = build_engineered_linker_audit_dto(
         &seq_lnk,

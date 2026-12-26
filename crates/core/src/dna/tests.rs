@@ -2081,3 +2081,80 @@ fn wave14a_default_avoid_enzymes_includes_sapi_and_clears_both_strands() {
     let none_screened = resolve_avoid_enzymes(Some(&[])).expect("empty avoid list");
     assert!(none_screened.is_empty());
 }
+
+#[test]
+fn d6_h4_santalucia_dg37_gc_vs_at_and_5prime_overhang_hairpin_avoidance() {
+    use super::primers::{min_3prime_duplex_dg37_kcal, min_3prime_hairpin_dg37_kcal};
+    use super::transl_tables::encode_base;
+
+    let enc = |s: &str| -> Vec<u8> {
+        s.bytes()
+            .map(|b| encode_base(b).expect("valid ACGT"))
+            .collect()
+    };
+
+    // 1. Thermodynamic separation: 4-bp GCGC vs 4-bp ATAT 3' self-dimer and 3' hairpin:
+    //    GCGC must have substantially more negative Delta G_37 (stable) than ATAT (unstable > 0)!
+    let gc_self = enc("TTTTACTTGCGC"); // 3' ends in GCGC (self-complementary 4-bp stem)
+    let at_self = enc("TTTTACTTATAT"); // 3' ends in ATAT (self-complementary 4-bp stem)
+    let (dg_gc_dimer, both_gc) = min_3prime_duplex_dg37_kcal(&gc_self, &gc_self);
+    let (dg_at_dimer, _) = min_3prime_duplex_dg37_kcal(&at_self, &at_self);
+    assert!(both_gc);
+    assert!(
+        dg_gc_dimer < -3.0 && dg_at_dimer > 0.0 && (dg_at_dimer - dg_gc_dimer) > 4.0,
+        "4-bp GCGC 3' self-dimer ({dg_gc_dimer:.2}) must be > 4 kcal/mol more stable than ATAT ({dg_at_dimer:.2})"
+    );
+
+    // Intramolecular 4-bp hairpin (4-nt TTTT loop): GCGC vs ATAT
+    let gc_hp = enc("AAGCGCGTTTTCGCGC"); // 5-bp stem GCGCG / CGCGC
+    let at_hp = enc("AAATATATTTTATATA"); // 5-bp stem ATATA / TATAT
+    let dg_gc_hp = min_3prime_hairpin_dg37_kcal(&gc_hp);
+    let dg_at_hp = min_3prime_hairpin_dg37_kcal(&at_hp);
+    assert!(
+        dg_gc_hp < -3.5 && dg_at_hp > 1.0 && (dg_at_hp - dg_gc_hp) > 5.0,
+        "5-bp GCGC hairpin ({dg_gc_hp:.2}) must be > 5 kcal/mol more stable than ATAT ({dg_at_hp:.2})"
+    );
+
+    // 2. 5' overhang complementary to the 3' end of the preferred annealing core MUST be
+    //    detected and avoided during design_cloning_primers:
+    //    First design with no overhang to find the baseline preferred forward annealing length.
+    let cds = concat!(
+        "ATGCAGATCTTCGTCGCGCAGCTGCAGATCTTCGTCC",
+        "CTGACCGGCAAGACCATCACCCTGGAAGTGGAGCCGAGCGATACCATCGAAAACGTGAAG",
+        "GCCAAGATCCAGGACAAAGAAGGCATCCCGCCTGACCAGCAGCGCCTGATCTTCGCCGGCTGA"
+    );
+    let (base_f, _) =
+        design_cloning_primers(cds, PrimerOverhangPreset::None, None, None).expect("base primers");
+    let base_f = base_f.expect("base fwd");
+    // Construct a 12-nt custom Gibson 5' overhang whose prefix is the exact reverse complement
+    // of the last 8 bases of `base_f.annealing_seq`, creating a severe 8-bp 3'-anchored hairpin
+    // specifically at `base_f.annealing_length_bp`!
+    let base_tail_8 = &base_f.annealing_seq.as_bytes()[base_f.annealing_seq.len() - 8..];
+    let rc_tail_8 = String::from_utf8(reverse_complement_bytes(base_tail_8)).expect("rc8");
+    let trap_overhang = format!("CC{rc_tail_8}AA");
+    let full_trap = format!("{trap_overhang}{}", base_f.annealing_seq);
+    let dg_trap = min_3prime_hairpin_dg37_kcal(&enc(&full_trap));
+    assert!(
+        dg_trap < -4.5,
+        "synthetic overhang+core trap must form a strong hairpin (< -4.5 kcal/mol), got {dg_trap:.2}"
+    );
+
+    let (oh_f, _) = design_cloning_primers(
+        cds,
+        PrimerOverhangPreset::GibsonCustom,
+        Some(&trap_overhang),
+        None,
+    )
+    .expect("gibson overhang primers");
+    let oh_f = oh_f.expect("gibson fwd");
+    assert_ne!(
+        oh_f.annealing_length_bp, base_f.annealing_length_bp,
+        "design_cloning_primers must steer away from annealing length {} when 5' overhang induces {:.2} kcal/mol 3' hairpin",
+        base_f.annealing_length_bp, dg_trap
+    );
+    let dg_chosen = min_3prime_hairpin_dg37_kcal(&enc(&oh_f.full_seq));
+    assert!(
+        dg_chosen > dg_trap + 2.0,
+        "chosen full primer hairpin dG ({dg_chosen:.2}) must be substantially weaker than trap ({dg_trap:.2})"
+    );
+}

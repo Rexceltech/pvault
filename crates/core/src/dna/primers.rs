@@ -29,10 +29,27 @@ pub const TARGET_PRIMER_TM_C: f64 = 60.0;
 pub const MAX_PRIMER_TM_DIFF_C: f64 = 2.5;
 /// Maximum candidate annealing lengths enumerated per primer end (`32 - 18 + 1 = 15`).
 const MAX_PRIMER_CANDIDATES: usize = MAX_PRIMER_LEN - MIN_PRIMER_LEN + 1;
-/// Minimum 3'-anchored contiguous complementary stem (`bp`) penalized for dimer/hairpin formation.
-const MIN_DIMER_PENALTY_STEM_BP: usize = 4;
+/// Maximum full synthesized oligo length (`MAX_CUSTOM_OVERHANG_LEN + MAX_PRIMER_LEN = 92 bp`).
+const MAX_FULL_PRIMER_LEN: usize = MAX_CUSTOM_OVERHANG_LEN + MAX_PRIMER_LEN;
+/// Minimum contiguous Watson-Crick stem length (`2 bp`) evaluated for thermodynamic secondary structure.
+const MIN_THERMO_STEM_BP: usize = 2;
 /// Minimum physically feasible ssDNA intramolecular hairpin loop length (`3 nt`).
 const MIN_HAIRPIN_LOOP_NT: usize = 3;
+/// Reference temperature `37.0 °C` (`310.15 K`) for `SantaLucia` (1998/2004) $\Delta G^\circ_{37}$ scoring.
+const THERMO_TEMP_37C_K: f64 = 310.15;
+/// Universal gas constant in `kcal / (mol * K)` (`GAS_CONSTANT_CAL * 1e-3`).
+const GAS_CONSTANT_KCAL: f64 = GAS_CONSTANT_CAL * 1e-3;
+/// `SantaLucia` & Hicks (2004) Table 4 DNA hairpin loop initiation $\Delta G^\circ_{37}$ (`kcal/mol`)
+/// for loop lengths `n = 3..=9` (`Annu. Rev. Biophys. Biomol. Struct.` 33:415–440).
+const HAIRPIN_LOOP_DG37_KCAL: [f64; 7] = [3.5, 3.5, 3.3, 4.0, 4.2, 4.3, 4.5];
+/// `SantaLucia` & Hicks (2004) Jacobson–Stockmayer DNA loop-entropy extrapolation factor (`2.44`).
+const JACOBSON_STOCKMAYER_COEF: f64 = 2.44;
+/// `SantaLucia` & Hicks (2004) A–T base-pair closing / terminal penalty (`+0.5 kcal/mol`).
+const HAIRPIN_AT_TERMINAL_PENALTY_KCAL: f64 = 0.5;
+/// Thermodynamic $\Delta G^\circ_{37}$ threshold (`kcal/mol`) below which 3' self-/cross-dimers incur penalty.
+const DIMER_DG37_PENALTY_THRESHOLD_KCAL: f64 = -2.0;
+/// Thermodynamic $\Delta G^\circ_{37}$ threshold (`kcal/mol`) below which 3' intramolecular hairpins incur penalty.
+const HAIRPIN_DG37_PENALTY_THRESHOLD_KCAL: f64 = -1.0;
 /// Standard PCR monovalent cation molarity (`50 mM = 0.050 M` K+/Na+).
 pub const DEFAULT_NA_MOLAR: f64 = 0.050;
 /// Standard PCR free divalent magnesium molarity (`1.5 mM = 0.0015 M` free Mg2+).
@@ -556,30 +573,33 @@ fn resolve_overhangs(
     }
 }
 
-/// Stack-allocated annealing-core candidate (`18..=32 bp`) with precomputed `Owczarzy` (2008) `Tm`,
-/// GC%, single-primer quality penalty, and 2-bit TCAG base codes for zero-allocation complementarity
-/// screening (`INV-W1A-PRIMER-JOINT-4`).
+/// Stack-allocated primer candidate (`18..=32 bp` annealing core + optional `<= 60 bp` 5'
+/// overhang, `<= 92 bp` total) with precomputed `Owczarzy` (2008) `Tm`, GC%, single-primer
+/// quality penalty, and 2-bit TCAG base codes for zero-allocation `SantaLucia` (1998/2004)
+/// thermodynamic secondary-structure screening (`INV-W1A-PRIMER-JOINT-4`, `D6-H4`).
 #[derive(Copy, Clone, Debug)]
 struct PrimerCandidate {
     len: usize,
+    overhang_len: usize,
     tm_c: f64,
     gc_pct: f32,
     single_penalty: f64,
-    codes: [u8; MAX_PRIMER_LEN],
+    full_codes: [u8; MAX_FULL_PRIMER_LEN],
 }
 
 impl PrimerCandidate {
     const EMPTY: Self = Self {
         len: 0,
+        overhang_len: 0,
         tm_c: 0.0,
         gc_pct: 0.0,
         single_penalty: 0.0,
-        codes: [0xFF; MAX_PRIMER_LEN],
+        full_codes: [0xFF; MAX_FULL_PRIMER_LEN],
     };
 
     #[inline]
-    fn code_slice(&self) -> &[u8] {
-        &self.codes[..self.len]
+    fn full_code_slice(&self) -> &[u8] {
+        &self.full_codes[..(self.overhang_len + self.len)]
     }
 }
 
@@ -621,74 +641,172 @@ struct JointPrimerSelection {
     rev_idx: usize,
 }
 
-/// Computes the longest contiguous Watson-Crick complementary stem anchored at the 3' end of
-/// `primer_a` aligned antiparallel against `primer_b`, along with whether a `>= 4 bp` stem also
-/// pairs `primer_b`'s 3'-terminal base (extendable 3'-to-3' primer-dimer).
-fn max_3prime_duplex_stem(primer_a: &[u8], primer_b: &[u8]) -> (usize, bool) {
-    let la = primer_a.len();
-    let lb = primer_b.len();
-    let mut best_stem = 0usize;
-    let mut best_both_3p = false;
-    for j in 0..lb {
-        let max_k = la.min(lb - j);
-        let mut k = 0usize;
-        while k < max_k && primer_a[la - 1 - k] == complement_base_code(primer_b[j + k]) {
-            k += 1;
-        }
-        let both_3p = k >= MIN_DIMER_PENALTY_STEM_BP && j + k == lb;
-        if k > best_stem || (k == best_stem && both_3p) {
-            best_stem = k;
-            best_both_3p = both_3p;
-        }
+/// `SantaLucia` (1998) Table 1 terminal initiation `(\Delta H [kcal/mol], \Delta S [cal/(mol*K)])`
+/// for a single base-pair duplex end (`G/C` when `code & 1 == 1`, `A/T` when `code & 1 == 0`).
+#[inline]
+const fn santalucia_1998_terminal_init(code: u8) -> (f64, f64) {
+    if (code & 1) == 1 {
+        (0.1, -2.8)
+    } else {
+        (2.3, 4.1)
     }
-    (best_stem, best_both_3p)
 }
 
-/// Computes the longest intramolecular 3'-anchored hairpin stem (`loop >= 3 nt`) within `primer`.
-fn max_3prime_hairpin_stem(primer: &[u8]) -> usize {
+/// `SantaLucia` & Hicks (2004) Table 4 DNA hairpin loop initiation free energy $\Delta G^\circ_{37}$
+/// (`kcal/mol`, $T = 310.15\text{ K}$) for loop length `n >= 3`, using the Jacobson–Stockmayer
+/// extrapolation `4.5 + 2.44 * R_kcal * T * ln(n / 9.0)` (`R_kcal = 1.987e-3 kcal/(mol*K)`) for
+/// `n > 9`.
+#[inline]
+#[must_use]
+fn hairpin_loop_dg37_kcal(loop_len: usize) -> f64 {
+    if loop_len < MIN_HAIRPIN_LOOP_NT {
+        return f64::INFINITY;
+    }
+    if loop_len <= 9 {
+        HAIRPIN_LOOP_DG37_KCAL[loop_len - 3]
+    } else {
+        HAIRPIN_LOOP_DG37_KCAL[6]
+            + JACOBSON_STOCKMAYER_COEF
+                * GAS_CONSTANT_KCAL
+                * THERMO_TEMP_37C_K
+                * ((loop_len as f64) / 9.0).ln()
+    }
+}
+
+/// Computes the minimum (most stable / most negative) `SantaLucia` (1998) Table 1 + Eq. 6
+/// (`50 mM` monovalent, `37 °C`) free energy $\Delta G^\circ_{37}$ (`kcal/mol`) across all
+/// contiguous Watson-Crick complementary stems (`len >= 2 bp`) anchored at the 3' end of
+/// `primer_a` aligned antiparallel against `primer_b`, along with whether the most stable stem
+/// also pairs `primer_b`'s 3'-terminal base (extendable 3'-to-3' dimer).
+#[must_use]
+pub(crate) fn min_3prime_duplex_dg37_kcal(primer_a: &[u8], primer_b: &[u8]) -> (f64, bool) {
+    let la = primer_a.len();
+    let lb = primer_b.len();
+    if la < MIN_THERMO_STEM_BP || lb < MIN_THERMO_STEM_BP {
+        return (f64::INFINITY, false);
+    }
+    let ln_na = DEFAULT_NA_MOLAR.ln();
+    let mut best_dg = f64::INFINITY;
+    let mut best_both_3p = false;
+
+    for j in 0..lb {
+        let max_k = la.min(lb - j);
+        if max_k < MIN_THERMO_STEM_BP {
+            continue;
+        }
+        let mut dh_nn = 0.0f64;
+        let mut ds_nn = 0.0f64;
+        let mut prev_b = 0u8;
+        let mut k = 0usize;
+        while k < max_k {
+            let b_cur = primer_b[j + k];
+            if b_cur >= 4 || primer_a[la - 1 - k] != complement_base_code(b_cur) {
+                break;
+            }
+            if k > 0 {
+                let step = ((prev_b as usize) << 2) | (b_cur as usize);
+                dh_nn += f64::from(SANTALUCIA_NN_DH_Q10[step]) * 0.1;
+                ds_nn += f64::from(SANTALUCIA_NN_DS_Q10[step]) * 0.1;
+                let (dh_i0, ds_i0) = santalucia_1998_terminal_init(primer_b[j]);
+                let (dh_i1, ds_i1) = santalucia_1998_terminal_init(b_cur);
+                let dh_tot = dh_nn + dh_i0 + dh_i1;
+                let ds_salt = ds_nn + ds_i0 + ds_i1 + 0.368 * (k as f64) * ln_na;
+                let dg37 = dh_tot - THERMO_TEMP_37C_K * (ds_salt * 1e-3);
+                let both_3p = j + k + 1 == lb;
+                if dg37 < best_dg - 1e-9 || ((dg37 - best_dg).abs() <= 1e-9 && both_3p) {
+                    best_dg = dg37;
+                    best_both_3p = both_3p;
+                }
+            }
+            prev_b = b_cur;
+            k += 1;
+        }
+    }
+    (best_dg, best_both_3p)
+}
+
+/// Computes the minimum (most stable / most negative) `SantaLucia` (1998) + `SantaLucia` & Hicks
+/// (2004) Table 4 (`50 mM` monovalent, `37 °C`) unimolecular free energy $\Delta G^\circ_{37}$
+/// (`kcal/mol`) across all 3'-anchored intramolecular hairpin stems (`len >= 2 bp`, `loop >= 3 nt`)
+/// within `primer`.
+#[must_use]
+pub(crate) fn min_3prime_hairpin_dg37_kcal(primer: &[u8]) -> f64 {
     let len = primer.len();
-    let mut best_stem = 0usize;
+    if len < 2 * MIN_THERMO_STEM_BP + MIN_HAIRPIN_LOOP_NT {
+        return f64::INFINITY;
+    }
+    let ln_na = DEFAULT_NA_MOLAR.ln();
+    let mut best_dg = f64::INFINITY;
+
     for i in 0..len {
+        let mut dh_nn = 0.0f64;
+        let mut ds_nn = 0.0f64;
+        let mut prev_l = 0u8;
         let mut k = 0usize;
         // Left base `i + k` and right base `len - 1 - k` must leave >= MIN_HAIRPIN_LOOP_NT bases
         // strictly between them: `(len - 1 - k) - (i + k) - 1 >= 3` <=> `i + 2*k + 4 < len`.
-        while i + 2 * k + MIN_HAIRPIN_LOOP_NT + 1 < len
-            && primer[len - 1 - k] == complement_base_code(primer[i + k])
-        {
+        while i + 2 * k + MIN_HAIRPIN_LOOP_NT + 1 < len {
+            let l_cur = primer[i + k];
+            if l_cur >= 4 || primer[len - 1 - k] != complement_base_code(l_cur) {
+                break;
+            }
+            if k > 0 {
+                let step = ((prev_l as usize) << 2) | (l_cur as usize);
+                dh_nn += f64::from(SANTALUCIA_NN_DH_Q10[step]) * 0.1;
+                ds_nn += f64::from(SANTALUCIA_NN_DS_Q10[step]) * 0.1;
+                let loop_len = (len - 1 - k) - (i + k) - 1;
+                let loop_dg = hairpin_loop_dg37_kcal(loop_len);
+                let ds_salt = ds_nn + 0.368 * (k as f64) * ln_na;
+                let mut dg37 = dh_nn - THERMO_TEMP_37C_K * (ds_salt * 1e-3) + loop_dg;
+                // Closing A-T pair penalty (SantaLucia & Hicks 2004) + outer 3' A-T terminal penalty:
+                if (l_cur & 1) == 0 {
+                    dg37 += HAIRPIN_AT_TERMINAL_PENALTY_KCAL;
+                }
+                if (primer[i] & 1) == 0 {
+                    dg37 += HAIRPIN_AT_TERMINAL_PENALTY_KCAL;
+                }
+                if dg37 < best_dg {
+                    best_dg = dg37;
+                }
+            }
+            prev_l = l_cur;
             k += 1;
         }
-        if k > best_stem {
-            best_stem = k;
-        }
     }
-    best_stem
+    best_dg
 }
 
 #[inline]
-fn stem_dimer_penalty(stem_bp: usize, both_3p_paired: bool) -> f64 {
-    if stem_bp < MIN_DIMER_PENALTY_STEM_BP {
+fn dimer_dg37_penalty(dg37_kcal: f64, both_3p_paired: bool) -> f64 {
+    if !dg37_kcal.is_finite() || dg37_kcal >= DIMER_DG37_PENALTY_THRESHOLD_KCAL {
         return 0.0;
     }
-    let excess = (stem_bp - MIN_DIMER_PENALTY_STEM_BP) as f64;
-    0.8 + 1.5 * excess + if both_3p_paired { 0.5 } else { 0.0 }
+    (DIMER_DG37_PENALTY_THRESHOLD_KCAL - dg37_kcal) * 1.2 + if both_3p_paired { 0.75 } else { 0.0 }
 }
 
 #[inline]
-fn hairpin_3prime_penalty(stem_bp: usize) -> f64 {
-    if stem_bp < MIN_DIMER_PENALTY_STEM_BP {
+fn hairpin_dg37_penalty(dg37_kcal: f64) -> f64 {
+    if !dg37_kcal.is_finite() || dg37_kcal >= HAIRPIN_DG37_PENALTY_THRESHOLD_KCAL {
         return 0.0;
     }
-    0.6 * ((stem_bp - (MIN_DIMER_PENALTY_STEM_BP - 1)) as f64)
+    HAIRPIN_DG37_PENALTY_THRESHOLD_KCAL - dg37_kcal
 }
 
-/// Symmetric 3'-anchored cross-dimer penalty between candidate forward and reverse annealing cores.
+/// Symmetric 3'-anchored cross-dimer thermodynamic penalty between full synthesized forward and
+/// reverse primers (`5' overhang + annealing core`, `D6-H4`).
 #[inline]
 fn cross_dimer_3prime_penalty(fwd: &PrimerCandidate, rev: &PrimerCandidate) -> f64 {
-    let (f_stem, f_both) = max_3prime_duplex_stem(fwd.code_slice(), rev.code_slice());
-    let (r_stem, r_both) = max_3prime_duplex_stem(rev.code_slice(), fwd.code_slice());
-    let max_stem = f_stem.max(r_stem);
-    let both_3p = (f_stem == max_stem && f_both) || (r_stem == max_stem && r_both);
-    stem_dimer_penalty(max_stem, both_3p)
+    let f_full = fwd.full_code_slice();
+    let r_full = rev.full_code_slice();
+    let (f_dg, f_both) = min_3prime_duplex_dg37_kcal(f_full, r_full);
+    let (r_dg, r_both) = min_3prime_duplex_dg37_kcal(r_full, f_full);
+    if f_dg < r_dg - 1e-9 {
+        dimer_dg37_penalty(f_dg, f_both)
+    } else if r_dg < f_dg - 1e-9 {
+        dimer_dg37_penalty(r_dg, r_both)
+    } else {
+        dimer_dg37_penalty(f_dg, f_both || r_both)
+    }
 }
 
 /// Normalizes either an encoded `0..4` DNA code or an ASCII DNA byte (`A`/`C`/`T`/`G`,
@@ -787,15 +905,19 @@ pub fn primer_has_low_complexity_or_tandem_repeat(seq_or_codes: &[u8]) -> bool {
     primer_codes_have_low_complexity_or_tandem_repeat(&normalized)
 }
 
-/// Computes single-primer quality adjustments (3' GC clamp, 40–60% GC band, 3' self-dimer,
-/// 3' intramolecular hairpin, and low-complexity / tandem-repeat slippage penalty) strictly on the
-/// annealing core (`INV-W7-14`).
-fn single_primer_quality_penalty(codes: &[u8], gc_pct: f32) -> f64 {
-    let len = codes.len();
+/// Computes single-primer quality adjustments: 3' GC clamp, 40–60% GC band, and low-complexity /
+/// tandem-repeat slippage penalty on `annealing_codes`, plus `SantaLucia` (1998/2004) thermodynamic
+/// $\Delta G^\circ_{37}$ 3' self-dimer and 3' intramolecular hairpin penalties across the full
+/// synthesized oligo `full_codes` (`5' overhang + annealing core`, `INV-W7-14`, `D6-H4`).
+fn single_primer_quality_penalty(annealing_codes: &[u8], full_codes: &[u8], gc_pct: f32) -> f64 {
+    let len = annealing_codes.len();
     let mut pen = 0.0f64;
     // G(3) and C(1) both have bit 0 set (`code & 1 == 1`).
-    let last_gc = (codes[len - 1] & 1) == 1;
-    let last4_gc = codes[len - 4..].iter().filter(|&&c| (c & 1) == 1).count();
+    let last_gc = (annealing_codes[len - 1] & 1) == 1;
+    let last4_gc = annealing_codes[len - 4..]
+        .iter()
+        .filter(|&&c| (c & 1) == 1)
+        .count();
     if last_gc && last4_gc <= 3 {
         pen -= 0.35;
     } else if last4_gc == 4 {
@@ -804,47 +926,54 @@ fn single_primer_quality_penalty(codes: &[u8], gc_pct: f32) -> f64 {
     if !(40.0..=60.0).contains(&gc_pct) {
         pen += 0.25;
     }
-    if primer_codes_have_low_complexity_or_tandem_repeat(codes) {
+    if primer_codes_have_low_complexity_or_tandem_repeat(annealing_codes) {
         pen += 1.25;
     }
     // Penalize tandem/homopolymer slippage specifically anchored at the 3' priming end (`>= 4 bp`
     // homopolymer, `>= 3x` dinucleotide, or `>= 3x` trinucleotide repeat) so extension steers
     // onto a unique 3' anchor without perturbing ordinary coding sequences (`INV-W7-14`).
     let tail_homopol4 = len >= 4
-        && codes[len - 4] == codes[len - 3]
-        && codes[len - 3] == codes[len - 2]
-        && codes[len - 2] == codes[len - 1];
+        && annealing_codes[len - 4] == annealing_codes[len - 3]
+        && annealing_codes[len - 3] == annealing_codes[len - 2]
+        && annealing_codes[len - 2] == annealing_codes[len - 1];
     let tail_dinuc3 = len >= 6 && {
-        let t = &codes[len - 6..];
+        let t = &annealing_codes[len - 6..];
         t[0] == t[2] && t[1] == t[3] && t[0] == t[4] && t[1] == t[5]
     };
     let tail_trinuc3 = len >= 9 && {
-        let t = &codes[len - 9..];
+        let t = &annealing_codes[len - 9..];
         t[0] == t[3] && t[1] == t[4] && t[2] == t[5] && t[0] == t[6] && t[1] == t[7] && t[2] == t[8]
     };
     if tail_homopol4 || tail_dinuc3 || tail_trinuc3 {
         pen += 6.0;
     }
-    let (self_stem, self_both_3p) = max_3prime_duplex_stem(codes, codes);
-    pen += stem_dimer_penalty(self_stem, self_both_3p);
-    let hairpin_stem = max_3prime_hairpin_stem(codes);
-    pen += hairpin_3prime_penalty(hairpin_stem);
+    let (self_dg, self_both_3p) = min_3prime_duplex_dg37_kcal(full_codes, full_codes);
+    pen += dimer_dg37_penalty(self_dg, self_both_3p);
+    let hairpin_dg = min_3prime_hairpin_dg37_kcal(full_codes);
+    pen += hairpin_dg37_penalty(hairpin_dg);
     pen
 }
 
-fn enumerate_primer_candidates(template_5_to_3: &[u8]) -> PrimerCandidateList {
+fn enumerate_primer_candidates(
+    template_5_to_3: &[u8],
+    overhang_5_to_3: &[u8],
+) -> PrimerCandidateList {
     let mut list = PrimerCandidateList::new();
     if template_5_to_3.len() < MIN_PRIMER_LEN {
         return list;
     }
+    let oh_len = overhang_5_to_3.len().min(MAX_CUSTOM_OVERHANG_LEN);
+    let mut full_codes = [0xFFu8; MAX_FULL_PRIMER_LEN];
+    for (idx, &b) in overhang_5_to_3[..oh_len].iter().enumerate() {
+        full_codes[idx] = encode_base(b).unwrap_or(0xFF);
+    }
     let max_len = template_5_to_3.len().min(MAX_PRIMER_LEN);
-    let mut codes = [0xFFu8; MAX_PRIMER_LEN];
     let mut gc_count = 0usize;
     for (idx, &b) in template_5_to_3[..max_len].iter().enumerate() {
         let Some(code) = encode_base(b) else {
             break;
         };
-        codes[idx] = code;
+        full_codes[oh_len + idx] = code;
         let len = idx + 1;
         gc_count += usize::from((code & 1) == 1);
         if len >= MIN_PRIMER_LEN {
@@ -854,13 +983,16 @@ fn enumerate_primer_candidates(template_5_to_3: &[u8]) -> PrimerCandidateList {
                 continue;
             };
             let gc_pct = (gc_count as f32) * 100.0 / (len as f32);
-            let single_penalty = single_primer_quality_penalty(&codes[..len], gc_pct);
+            let annealing_slice = &full_codes[oh_len..(oh_len + len)];
+            let full_slice = &full_codes[..(oh_len + len)];
+            let single_penalty = single_primer_quality_penalty(annealing_slice, full_slice, gc_pct);
             list.push(PrimerCandidate {
                 len,
+                overhang_len: oh_len,
                 tm_c,
                 gc_pct,
                 single_penalty,
-                codes,
+                full_codes,
             });
         }
     }
@@ -1016,8 +1148,8 @@ pub fn design_cloning_primers(
     }
     let tail_start = bytes.len().saturating_sub(MAX_PRIMER_LEN);
     let rev_template = reverse_complement_bytes(&bytes[tail_start..]);
-    let fwd_cands = enumerate_primer_candidates(bytes);
-    let rev_cands = enumerate_primer_candidates(&rev_template);
+    let fwd_cands = enumerate_primer_candidates(bytes, fwd_oh.as_bytes());
+    let rev_cands = enumerate_primer_candidates(&rev_template, rev_oh.as_bytes());
 
     if let Some((fwd_cand, rev_cand)) = select_joint_primer_pair(&fwd_cands, &rev_cands) {
         let fwd = build_primer_dto(bytes, fwd_cand, PrimerDirection::Forward, fwd_oh);

@@ -1403,6 +1403,147 @@ class TestV5Pvtopo05Loc10AndDistill(unittest.TestCase):
                 self.assertLess(float(np.max(np.abs(lo_pt.mem_assoc4_logits[0].numpy() - mem_np))), 1.0e-4)
                 self.assertLess(float(np.max(np.abs(lo_pt.attn_weights[0].numpy() - attn_np))), 1.0e-4)
 
+    def test_d5_h1_banded_sw_vertical_horizontal_gap_symmetry_and_holdout_fasta_hash_exclusion(self) -> None:
+        from topo_train.dataset import ProteinIndexRef
+        from topo_train.distill import (
+            _banded_sw_local_verify,
+            compute_seq_hash64_from_aa_u8,
+            compute_seq_hash64_from_ascii,
+            load_holdout_fasta_sequences_with_hashes,
+        )
+
+        # (a) Multi-residue vertical vs. horizontal gap symmetry in _banded_sw_local_verify:
+        # seq_short = left_block (12 aa) + right_block (12 aa);
+        # seq_long  = left_block (12 aa) + 5-aa insertion + right_block (12 aa).
+        # Exact identity across the 29-col alignment is 24 / 29 = 82.8% (>= 30%) and score >> 48.
+        # Also test a borderline 30%-ID pair with a 5-aa multi-residue gap where corrupting E's
+        # length/identity buffers previously broke align(A, B) == align(B, A)!
+        left = "ACDEFGHIKLMN"
+        right = "PQRSTVWYACDE"
+        ins = "GGGGK"
+        seq_short = _encode_seq(left + right)
+        seq_long = _encode_seq(left + ins + right)
+        self.assertTrue(
+            _banded_sw_local_verify(seq_long, seq_short, diag=0, anchor_q=6, min_aligned_aa=20, min_score=48.0)
+        )
+        self.assertTrue(
+            _banded_sw_local_verify(seq_short, seq_long, diag=0, anchor_q=6, min_aligned_aa=20, min_score=48.0)
+        )
+
+        # Borderline 30%-ID multi-residue gap symmetry check across swapped (Q, T):
+        # Force the local alignment to cross a 7-aa multi-residue gap (`min_aligned_aa=28`)
+        # where both sequences have length >= 28 (`nt = 28, nq = 35`) and neither flank reaches
+        # 28 aa on its own. Using `CCCCCCC` (`C vs E = -4`, `-28 < -17` gap cost) guarantees
+        # the affine-gap DP chooses a 7-aa gap over substitutions!
+        # Left flank: 14 D vs E (+28, 0 id). Gap: 7 C (-17, net +11 > 0).
+        # Right flank: 8 W exact (+88) + 6 D vs E (+12) => at most 8 identical residues anywhere,
+        # so ANY alignment of length >= 28 has identity <= 8/28 = 28.6% < 30% (False symmetrically!).
+        left_a = "D" * 14
+        left_b = "E" * 14
+        gap_ins = "C" * 7
+        right_fail_a = "W" * 8 + "DDDDDD"
+        right_fail_b = "W" * 8 + "EEEEEE"
+        q_border = _encode_seq(left_a + gap_ins + right_fail_a)
+        t_border = _encode_seq(left_b + right_fail_b)
+        res_qt = _banded_sw_local_verify(
+            q_border, t_border, diag=0, anchor_q=14, min_aligned_aa=28, min_score=48.0
+        )
+        res_tq = _banded_sw_local_verify(
+            t_border, q_border, diag=0, anchor_q=14, min_aligned_aa=28, min_score=48.0
+        )
+        self.assertEqual(
+            res_qt,
+            res_tq,
+            f"Vertical vs horizontal gap symmetry broken: align(Q,T)={res_qt} vs align(T,Q)={res_tq}",
+        )
+        self.assertFalse(res_qt, "8/28 = 28.6% < 30% must reject symmetrically in both orientations")
+
+        # Increase exact matches by 1 (9 W => local gapped alignment len=28 hits 9/28 = 32.1% >= 30%):
+        # BOTH orientations (vertical gap in (Q,T) and horizontal gap in (T,Q)) must accept!
+        right_pass_a = "W" * 9 + "DDDDD"
+        right_pass_b = "W" * 9 + "EEEEE"
+        q_pass = _encode_seq(left_a + gap_ins + right_pass_a)
+        t_pass = _encode_seq(left_b + right_pass_b)
+        self.assertTrue(
+            _banded_sw_local_verify(q_pass, t_pass, diag=0, anchor_q=14, min_aligned_aa=28, min_score=48.0)
+        )
+        self.assertTrue(
+            _banded_sw_local_verify(t_pass, q_pass, diag=0, anchor_q=14, min_aligned_aa=28, min_score=48.0)
+        )
+
+        # (b) --holdout-fasta exact SeqHash64 population (including short / low-complexity sequences
+        # that emit zero high-complexity 5-mer seeds and sequences with X/U):
+        with tempfile.TemporaryDirectory() as tmp:
+            fasta_path = Path(tmp) / "holdout.fa"
+            short_lc_seq = "MLLLLLLLLLL"  # 11 aa low-complexity: 0 seeds, must exclude by seq_hash64!
+            sec_seq = "MACDUXWY"
+            fasta_path.write_text(
+                f">short_lc\n{short_lc_seq}\n>sec_entry\n{sec_seq}\n",
+                encoding="utf-8",
+            )
+            h_seqs, h_hashes = load_holdout_fasta_sequences_with_hashes([fasta_path])
+            self.assertEqual(len(h_seqs), 2)
+            self.assertEqual(len(h_hashes), 2)
+            expected_short_hash = compute_seq_hash64_from_ascii(short_lc_seq)
+            expected_sec_hash = compute_seq_hash64_from_ascii(sec_seq)
+            assert expected_short_hash is not None
+            assert expected_sec_hash is not None
+            self.assertEqual(expected_short_hash, compute_seq_hash64_from_aa_u8(h_seqs[0]))
+
+            excl = FoldExclusionFilter.from_refs_and_sequences(
+                0,
+                [],
+                h_seqs,
+                extra_seq_hashes=h_hashes,
+            )
+            self.assertIn(expected_short_hash, excl.excluded_seq_hashes)
+            self.assertIn(expected_sec_hash, excl.excluded_seq_hashes)
+
+            # Even with aa_u8=None (or 0-seed short low-complexity sequence), ref.seq_hash64 is excluded!
+            ref_short = ProteinIndexRef(
+                shard_idx=0,
+                rec_idx=0,
+                seq_len=len(short_lc_seq),
+                primary_class=0,
+                label_tier=0,
+                coarse_tax=1,
+                cv_fold=1,
+                presence_flags=0,
+                cleavage_pos=0,
+                seq_hash64=expected_short_hash,
+                cluster_key=(0, 1),
+                u30_cid=None,
+                sprot_cid=None,
+                slab_orientation_score=0.0,
+                n_eff=0.0,
+                lineage_tax6=1,
+            )
+            is_ex, reason = excl.is_excluded(ref_short, aa_u8=None)
+            self.assertTrue(is_ex)
+            self.assertEqual(reason, "seq_hash64")
+
+            ref_sec = ProteinIndexRef(
+                shard_idx=0,
+                rec_idx=1,
+                seq_len=len(sec_seq),
+                primary_class=0,
+                label_tier=0,
+                coarse_tax=1,
+                cv_fold=1,
+                presence_flags=0,
+                cleavage_pos=0,
+                seq_hash64=expected_sec_hash,
+                cluster_key=(0, 2),
+                u30_cid=None,
+                sprot_cid=None,
+                slab_orientation_score=0.0,
+                n_eff=0.0,
+                lineage_tax6=1,
+            )
+            is_ex_sec, reason_sec = excl.is_excluded(ref_sec, aa_u8=None)
+            self.assertTrue(is_ex_sec)
+            self.assertEqual(reason_sec, "seq_hash64")
+
 
 if __name__ == "__main__":
     unittest.main()

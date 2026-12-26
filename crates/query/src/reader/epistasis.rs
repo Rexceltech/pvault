@@ -1408,10 +1408,13 @@ mod tests {
         for n_ij in [1u32, 10, 50, 250] {
             let (_p_a, _p_b, p_ab) = dirichlet_epistatic_probs(0, 0, 0, n_ij);
             assert!(p_ab > 0.0);
-            let l0 = pairwise_epistatic_log2_bits(0, 0, 0, n_ij);
-            let l1 = pairwise_epistatic_log2_bits(0, 1, 0, n_ij);
-            let l2 = pairwise_epistatic_log2_bits(0, 2, 0, n_ij);
-            assert!(l0 < 0.0 && l1 < l0 && l2 < l1);
+            assert!(pairwise_epistatic_log2_bits(0, 0, 0, n_ij).abs() < 1e-6);
+            assert!(pairwise_epistatic_log2_bits(n_ij, n_ij, n_ij, n_ij).abs() < 1e-6);
+            let c_b = (n_ij / 2).max(1);
+            let l0 = pairwise_epistatic_log2_bits(0, 0, c_b, n_ij);
+            let l1 = pairwise_epistatic_log2_bits(0, 1, c_b, n_ij);
+            let l2 = pairwise_epistatic_log2_bits(0, 2, c_b, n_ij);
+            assert!(l0 <= 0.0 && l0.abs() < 1e-6 && l1 < l0 && l2 < l1);
         }
 
         let (p_a_obs, p_b_obs, p_ab_zero) = dirichlet_epistatic_probs(0, 25, 25, 250);

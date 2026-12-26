@@ -50,6 +50,28 @@ pub enum ConstellationChirality {
 const _: () = assert!(core::mem::size_of::<ConstellationChirality>() == 1);
 const _: () = assert!(core::mem::size_of::<Option<ConstellationChirality>>() == 1);
 
+/// Resolves the canonical 3D anchor coordinate for a constellation residue (`D1-H2`).
+///
+/// For [`ResidueAtomAnchor::Ca`], returns `atom.ca`. For [`ResidueAtomAnchor::Cb`], evaluates
+/// Glycine (`Residue::G`, which lacks a heavy $C_\beta$ sidechain) consistently at `atom.ca`
+/// (matching [`AnchoredTorsionFrame::reconstruct_sparse_ca_cb_into`]) and all non-Glycine
+/// residues at `atom.cb`.
+#[inline]
+#[must_use]
+pub const fn constellation_anchor_coord(
+    residue: Residue,
+    atom: &BackboneResidueAtoms,
+    anchor: ResidueAtomAnchor,
+) -> [f32; 3] {
+    match anchor {
+        ResidueAtomAnchor::Ca => atom.ca,
+        ResidueAtomAnchor::Cb => match residue {
+            Residue::G => atom.ca,
+            _ => atom.cb,
+        },
+    }
+}
+
 /// Stack-allocated 4-node proper $SO(3)$ handedness constraint (`INV-LANE1-CONSTELLATION-SO3-6`).
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct ChiralTetradConstraint {
@@ -807,7 +829,7 @@ impl ConstellationSpec {
             return false;
         }
         let mut coords = CandidateCoordBuf::default();
-        coords.populate_from_atoms(cands.slice(), atoms);
+        coords.populate_from_atoms(self.nodes(), &cands, atoms);
         self.solve_with_coords(&cands, coords.slice()).is_some()
     }
 
@@ -915,7 +937,7 @@ impl ConstellationSpec {
             return None;
         }
         let mut coords = CandidateCoordBuf::default();
-        coords.populate_from_atoms(cands.slice(), atoms);
+        coords.populate_from_atoms(self.nodes(), &cands, atoms);
         let (assigned_pos, assigned_cand_idx) = self.solve_with_coords(&cands, coords.slice())?;
         Some(self.build_match_dtos_in_frame(
             &assigned_pos,
@@ -949,7 +971,7 @@ impl ConstellationSpec {
             return Ok(None);
         }
         let mut coords = CandidateCoordBuf::default();
-        coords.populate_from_atoms(cands.slice(), atoms);
+        coords.populate_from_atoms(self.nodes(), &cands, atoms);
         let Some((assigned_pos, _)) = self.solve_with_coords(&cands, coords.slice()) else {
             return Ok(None);
         };
@@ -966,13 +988,10 @@ impl ConstellationSpec {
         let mut node_coords = [[0.0f32; 3]; MAX_CONSTELLATION_NODES];
         for i in 0..n {
             let atom_idx = usize::from(assigned_pos[i]);
-            let Some(atom) = atoms.get(atom_idx) else {
+            let (Some(&res), Some(atom)) = (residues.get(atom_idx), atoms.get(atom_idx)) else {
                 return Ok(None);
             };
-            node_coords[i] = match anchor {
-                ResidueAtomAnchor::Ca => atom.ca,
-                ResidueAtomAnchor::Cb => crate::state3di::resolve_residue_cb(atom),
-            };
+            node_coords[i] = constellation_anchor_coord(res, atom, anchor);
         }
         self.clone()
             .with_reference_chirality_from_coords(&node_coords[..n], anchor)
@@ -1094,7 +1113,7 @@ impl ConstellationSpec {
             cands.sort_nodes_by_entropy(self.nodes().len(), ent);
         }
         let mut coords = CandidateCoordBuf::default();
-        coords.populate_from_atoms(cands.slice(), atoms);
+        coords.populate_from_atoms(self.nodes(), &cands, atoms);
         let ranked = self.solve_ranked_with_coords(&cands, coords.slice(), col_entropies, top_k);
         ranked
             .as_slice()
@@ -1778,11 +1797,50 @@ impl CandidateCoordBuf {
     }
 
     #[inline]
-    fn populate_from_atoms(&mut self, cand_flat: &[u16], atoms: &[BackboneResidueAtoms]) {
+    fn populate_from_atoms(
+        &mut self,
+        nodes: &[ConstellationNodeSpec],
+        cands: &CandidateTable,
+        atoms: &[BackboneResidueAtoms],
+    ) {
+        let cand_flat = cands.slice();
         let out = self.alloc_slice(cand_flat.len());
+        if nodes.iter().any(|n| n.residue == Residue::G) {
+            Self::populate_from_atoms_with_glycine(nodes, cands, atoms, out);
+            return;
+        }
         for (slot, &pos) in out.iter_mut().zip(cand_flat) {
             let a = &atoms[usize::from(pos)];
             *slot = [a.ca, a.cb];
+        }
+    }
+
+    #[cold]
+    fn populate_from_atoms_with_glycine(
+        nodes: &[ConstellationNodeSpec],
+        cands: &CandidateTable,
+        atoms: &[BackboneResidueAtoms],
+        out: &mut [[[f32; 3]; 2]],
+    ) {
+        let cand_flat = cands.slice();
+        // Candidate slices in `cands` are partitioned by node `v` and filtered to
+        // `residues[pos] == nodes[v].residue` in `collect_candidates_in_frame`, so hoisting the
+        // Glycine check outside the inner candidate loop preserves exact `constellation_anchor_coord`
+        // semantics with zero per-candidate `residues[]` reads or branches.
+        for (v, node) in nodes.iter().enumerate() {
+            let start = cands.offsets[v];
+            let end = cands.offsets[v + 1];
+            if node.residue == Residue::G {
+                for (slot, &pos) in out[start..end].iter_mut().zip(&cand_flat[start..end]) {
+                    let a = &atoms[usize::from(pos)];
+                    *slot = [a.ca, a.ca];
+                }
+            } else {
+                for (slot, &pos) in out[start..end].iter_mut().zip(&cand_flat[start..end]) {
+                    let a = &atoms[usize::from(pos)];
+                    *slot = [a.ca, a.cb];
+                }
+            }
         }
     }
 
@@ -2733,5 +2791,106 @@ mod tests {
         assert!(ConstellationSpec::parse(&format!("{base_str}, CHIRAL(S,H,D,K)=RH")).is_err());
         assert!(ConstellationSpec::parse(&format!("{base_str}, CHIRAL(S,H,D,E)=XX")).is_err());
         assert!(ConstellationSpec::parse("CHIRAL(S,H,D,E)=RH").is_err());
+    }
+
+    #[test]
+    fn d1_h2_glycine_cb_chiral_constellation_self_matches_and_rejects_enantiomer() {
+        // Construct a real Glycine-bearing 4-point @CB constellation whose Glycine backbone
+        // (N, CA, C) has a virtual tetrahedral C_beta pointing across the (S, H, D) plane
+        // in the opposite z-direction from Glycine's actual CA coordinate (z = +0.6 vs virtual
+        // CB z = -0.9). Previously derive_chiral_from_atoms_in_frame used resolve_residue_cb
+        // while runtime evaluation used atom.ca, inverting handedness and rejecting self!
+        let seq = [Residue::S, Residue::H, Residue::D, Residue::G];
+        let base_str = "S-H:4.0..6.0, H-D:4.0..6.0, S-G:2.0..6.0, H-G:2.0..6.0";
+        let base = ConstellationSpec::parse(base_str).expect("glycine 4-node spec");
+
+        let gly_ca_rh = [2.5f32, 1.5, 0.7];
+        let gly_ca_lh = [2.5f32, 1.5, -0.7];
+        // Build L-amino acid residues (S, H, D) whose NeRF-reconstructed C_beta lies near z = 0,
+        // and Glycine whose CA lies at z = +0.7 while its virtual tetrahedral C_beta points across
+        // z = 0 to z < 0. Reflecting Glycine to z = -0.7 preserves all 4 pairwise distances and
+        // valid L-amino acid backbone geometry while inverting the 4-point constellation chirality!
+        let make_l_res = |ca: [f32; 3]| -> BackboneResidueAtoms {
+            let base = BackboneResidueAtoms {
+                n: [ca[0] - 1.45, ca[1], ca[2]],
+                ca,
+                c: [ca[0] + 0.50, ca[1] + 1.40, ca[2]],
+                o: [ca[0] + 0.50, ca[1] + 2.60, ca[2]],
+                cb: ca,
+            };
+            let vcb = crate::state3di::resolve_residue_cb(&base);
+            BackboneResidueAtoms { cb: vcb, ..base }
+        };
+        let s_atom = make_l_res([0.0, 0.0, 1.2]);
+        let h_atom = make_l_res([5.0, 0.0, 1.2]);
+        let d_atom = make_l_res([2.5, 4.3, 1.2]);
+        let cb_plane_z = s_atom.cb[2];
+        let gly_atom_rh = BackboneResidueAtoms {
+            n: [gly_ca_rh[0] - 1.45, gly_ca_rh[1], gly_ca_rh[2]],
+            ca: gly_ca_rh,
+            c: [gly_ca_rh[0] + 0.50, gly_ca_rh[1] + 1.40, gly_ca_rh[2]],
+            o: [gly_ca_rh[0] + 0.50, gly_ca_rh[1] + 2.60, gly_ca_rh[2]],
+            cb: gly_ca_rh,
+        };
+        let virtual_cb = crate::state3di::resolve_residue_cb(&gly_atom_rh);
+        assert!(
+            virtual_cb[2] < cb_plane_z && gly_ca_rh[2] > cb_plane_z,
+            "test fixture must place virtual CB ({virtual_cb:?}) and CA ({gly_ca_rh:?}) on opposite sides of S/H/D CB plane z={cb_plane_z}"
+        );
+        let gly_atom_lh = BackboneResidueAtoms {
+            n: [gly_ca_lh[0] - 1.45, gly_ca_lh[1], gly_ca_lh[2]],
+            ca: gly_ca_lh,
+            c: [gly_ca_lh[0] + 0.50, gly_ca_lh[1] + 1.40, gly_ca_lh[2]],
+            o: [gly_ca_lh[0] + 0.50, gly_ca_lh[1] + 2.60, gly_ca_lh[2]],
+            cb: gly_ca_lh,
+        };
+
+        let atoms_rh = [s_atom, h_atom, d_atom, gly_atom_rh];
+        let atoms_lh = [s_atom, h_atom, d_atom, gly_atom_lh];
+
+        let derived = base
+            .derive_chiral_from_atoms_in_frame(
+                &seq,
+                &atoms_rh,
+                ConstellationEvalFrame::Linear { origin_0based: 0 },
+                &[],
+            )
+            .expect("derive ok")
+            .expect("reference Glycine site matches");
+        let chiral = derived
+            .chiral_tetrad()
+            .expect("non-coplanar Glycine tetrad must derive chirality");
+        assert_eq!(chiral.atom_anchor, ResidueAtomAnchor::Cb);
+        assert_eq!(chiral.chirality, ConstellationChirality::RightHanded);
+
+        // Must self-match on its own coordinates and reject its mirror-image enantiomer:
+        assert!(
+            derived.evaluate_stage2_match(&seq, &atoms_rh, 0).is_some(),
+            "Glycine-bearing chiral constellation MUST self-match on reference coordinates"
+        );
+        assert!(
+            derived.evaluate_stage2_match(&seq, &atoms_lh, 0).is_none(),
+            "Glycine-bearing chiral constellation MUST reject its mirror-image enantiomer"
+        );
+
+        // Parity with AnchoredTorsionFrame sparse NeRF reconstruction:
+        let frame_rh =
+            AnchoredTorsionFrame::from_cartesian(&seq, &atoms_rh, None).expect("frame rh");
+        let frame_lh =
+            AnchoredTorsionFrame::from_cartesian(&seq, &atoms_lh, None).expect("frame lh");
+        assert!(
+            derived
+                .evaluate_stage2_frame(&seq, &frame_rh, 0, 0)
+                .expect("frame rh")
+                .is_some(),
+            "Glycine chiral constellation must self-match on AnchoredTorsionFrame"
+        );
+        assert!(
+            derived
+                .evaluate_stage2_frame(&seq, &frame_lh, 0, 0)
+                .expect("frame lh")
+                .is_none(),
+            "Glycine chiral constellation must reject mirrored AnchoredTorsionFrame"
+        );
     }
 }

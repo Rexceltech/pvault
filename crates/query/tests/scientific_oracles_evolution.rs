@@ -72,19 +72,20 @@ fn test_epi2_dirichlet_marginal_consistency_and_monotonic_unobserved_penalty() {
     );
 
     // Monotonicity across c_a = 0, 1, 2, 10 when c_ab = 0 and c_b = 50:
-    // Completely unobserved states (c_a = 0, c_ab = 0) MUST have a strictly negative log-odds penalty
-    // and higher single-site counts (c_a = 1, 2, 10) with c_ab = 0 must be monotonically more negative.
+    // Empirical independence (c_a = 0, c_ab = 0 => c_ab * n_ij == c_a * c_b) yields exact 0.0 bits
+    // (single-site rarity belongs in Delta E_i, not pairwise PMI), and higher single-site counts
+    // (c_a = 1, 2, 10) with c_ab = 0 must be strictly negative and monotonically more negative.
     let e_0 = pairwise_epistatic_log2_bits(0, 0, 50, n_ij);
     let e_1 = pairwise_epistatic_log2_bits(0, 1, 50, n_ij);
     let e_2 = pairwise_epistatic_log2_bits(0, 2, 50, n_ij);
     let e_10 = pairwise_epistatic_log2_bits(0, 10, 50, n_ij);
 
     assert!(
-        e_0 < 0.0,
-        "unobserved residue c_a = 0, c_ab = 0 must have negative epistatic log-odds, got {e_0}"
+        e_0 <= 0.0 && e_0.abs() < 1e-6,
+        "empirical independence c_a = 0, c_ab = 0 must have 0.0 pairwise epistatic log-odds, got {e_0}"
     );
     assert!(
-        e_0 > e_1 && e_1 > e_2 && e_2 > e_10,
+        e_1 < 0.0 && e_0 > e_1 && e_1 > e_2 && e_2 > e_10,
         "non-monotonic epistatic penalty for c_ab = 0 across c_a = 0,1,2,10: {e_0}, {e_1}, {e_2}, {e_10}"
     );
 }

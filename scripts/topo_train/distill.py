@@ -83,6 +83,20 @@ from .train import (
 
 _AA_ORDER = "ACDEFGHIKLMNPQRSTVWY"
 _AA_CHAR_TO_U8: dict[str, int] = {ch: idx for idx, ch in enumerate(_AA_ORDER)}
+# Exact Rust `pvault_core::types::Residue::from_ascii` byte mapping (0..=25) for bit-for-bit
+# `SeqHash64::compute` parity (`D5-H1`, `pvault/crates/core/src/types/alphabet.rs`).
+_RUST_RESIDUE_CHAR_TO_U8: dict[str, int] = {
+    **_AA_CHAR_TO_U8,
+    "B": 20,
+    "Z": 21,
+    "J": 22,
+    "U": 23,
+    "O": 24,
+    "X": 25,
+}
+_FNV1A_64_OFFSET_BASIS = 0xCBF2_9CE4_8422_2325
+_FNV1A_64_PRIME = 0x0000_0100_0000_01B3
+_U64_MASK = 0xFFFF_FFFF_FFFF_FFFF
 _HYDROPHOBIC_RUN_AA = frozenset({AA_L, AA_I, AA_V, AA_A, AA_F, AA_M})
 _NTERM_HOMOLOGY_WINDOW_AA = 70
 _KMER_LEN = 5
@@ -133,9 +147,54 @@ _BLOSUM62_EXT: npt.NDArray[np.int16] = np.full((21, 21), -1, dtype=np.int16)
 _BLOSUM62_EXT[:20, :20] = _BLOSUM62
 
 
-def load_holdout_fasta_sequences(fasta_paths: Sequence[Path]) -> list[npt.NDArray[np.uint8]]:
-    """Loads frozen blind-holdout / canary FASTA sequences for INV-TOPO-V5-DISTILL-1D-6 exclusion."""
+def _fnv1a_splitmix64_seq_hash(residue_codes: Sequence[int]) -> int:
+    """Computes canonical 64-bit `SeqHash64` matching `pvault_core::types::SeqHash64::compute` bit-for-bit."""
+    h = (_FNV1A_64_OFFSET_BASIS ^ len(residue_codes)) & _U64_MASK
+    for code in residue_codes:
+        h = ((h ^ (code & 0xFF)) * _FNV1A_64_PRIME) & _U64_MASK
+    h = (h ^ (h >> 30)) & _U64_MASK
+    h = (h * 0xBF58_476D_1CE4_E5B9) & _U64_MASK
+    h = (h ^ (h >> 27)) & _U64_MASK
+    h = (h * 0x94D0_49BB_1331_11EB) & _U64_MASK
+    h = (h ^ (h >> 31)) & _U64_MASK
+    return 1 if h == 0 else h
+
+
+def compute_seq_hash64_from_aa_u8(aa_u8: npt.NDArray[np.uint8]) -> int:
+    """Computes canonical Rust `SeqHash64` from an encoded uint8 sequence (`UNKNOWN_AA_U8=20 -> X=25`)."""
+    codes = [int(v) if int(v) < 20 else 25 for v in aa_u8.tolist()]
+    return _fnv1a_splitmix64_seq_hash(codes)
+
+
+def compute_seq_hash64_from_ascii(seq: str) -> int | None:
+    """Computes canonical Rust `SeqHash64` from an ASCII amino acid string (`None` if empty)."""
+    codes = [_RUST_RESIDUE_CHAR_TO_U8[ch] for ch in seq.upper() if ch in _RUST_RESIDUE_CHAR_TO_U8]
+    if not codes:
+        return None
+    return _fnv1a_splitmix64_seq_hash(codes)
+
+
+def load_holdout_fasta_sequences_with_hashes(
+    fasta_paths: Sequence[Path],
+) -> tuple[list[npt.NDArray[np.uint8]], list[int]]:
+    """Loads frozen blind-holdout / canary FASTA sequences and exact Rust `SeqHash64` values."""
     seqs: list[npt.NDArray[np.uint8]] = []
+    hashes: list[int] = []
+
+    def _flush(cur_parts: list[str]) -> None:
+        if not cur_parts:
+            return
+        raw_seq = "".join(cur_parts).upper()
+        seqs.append(
+            np.asarray(
+                [_AA_CHAR_TO_U8.get(ch, UNKNOWN_AA_U8) for ch in raw_seq],
+                dtype=np.uint8,
+            )
+        )
+        h = compute_seq_hash64_from_ascii(raw_seq)
+        if h is not None:
+            hashes.append(h)
+
     for raw_path in fasta_paths:
         path = Path(raw_path)
         if not path.is_file():
@@ -147,25 +206,17 @@ def load_holdout_fasta_sequences(fasta_paths: Sequence[Path]) -> list[npt.NDArra
                 if not s:
                     continue
                 if s.startswith(">"):
-                    if cur:
-                        raw_seq = "".join(cur).upper()
-                        seqs.append(
-                            np.asarray(
-                                [_AA_CHAR_TO_U8.get(ch, UNKNOWN_AA_U8) for ch in raw_seq],
-                                dtype=np.uint8,
-                            )
-                        )
-                        cur = []
+                    _flush(cur)
+                    cur = []
                 else:
                     cur.append(s)
-        if cur:
-            raw_seq = "".join(cur).upper()
-            seqs.append(
-                np.asarray(
-                    [_AA_CHAR_TO_U8.get(ch, UNKNOWN_AA_U8) for ch in raw_seq],
-                    dtype=np.uint8,
-                )
-            )
+        _flush(cur)
+    return seqs, hashes
+
+
+def load_holdout_fasta_sequences(fasta_paths: Sequence[Path]) -> list[npt.NDArray[np.uint8]]:
+    """Loads frozen blind-holdout / canary FASTA sequences for INV-TOPO-V5-DISTILL-1D-6 exclusion."""
+    seqs, _ = load_holdout_fasta_sequences_with_hashes(fasta_paths)
     return seqs
 
 
@@ -315,6 +366,8 @@ def _banded_sw_local_verify(
 
     h_prev = [0] * (nt + 1)
     e_prev = [neg] * (nt + 1)
+    e_len_prev = [0] * (nt + 1)
+    e_id_prev = [0] * (nt + 1)
     len_prev = [0] * (nt + 1)
     id_prev = [0] * (nt + 1)
 
@@ -325,12 +378,16 @@ def _banded_sw_local_verify(
         if j_lo > j_hi:
             h_prev = [0] * (nt + 1)
             e_prev = [neg] * (nt + 1)
+            e_len_prev = [0] * (nt + 1)
+            e_id_prev = [0] * (nt + 1)
             len_prev = [0] * (nt + 1)
             id_prev = [0] * (nt + 1)
             continue
 
         h_cur = [0] * (nt + 1)
         e_cur = [neg] * (nt + 1)
+        e_len_cur = [0] * (nt + 1)
+        e_id_cur = [0] * (nt + 1)
         len_cur = [0] * (nt + 1)
         id_cur = [0] * (nt + 1)
         f_val = neg
@@ -340,7 +397,7 @@ def _banded_sw_local_verify(
         row_eq = eq_mat[i - 1].tolist()
 
         for j in range(j_lo, j_hi + 1):
-            # Vertical gap (insertion in query)
+            # Vertical gap (insertion in query): reads E's own (e_len_prev, e_id_prev) on extension
             e_open = h_prev[j] - gap_open
             e_ext = e_prev[j] - gap_ext
             if e_open >= e_ext:
@@ -349,9 +406,11 @@ def _banded_sw_local_verify(
                 e_id = id_prev[j]
             else:
                 e_val = e_ext
-                e_len = len_prev[j] + 1
-                e_id = id_prev[j]
+                e_len = e_len_prev[j] + 1
+                e_id = e_id_prev[j]
             e_cur[j] = e_val
+            e_len_cur[j] = e_len
+            e_id_cur[j] = e_id
 
             # Horizontal gap (deletion in query)
             f_open = h_cur[j - 1] - gap_open
@@ -390,6 +449,8 @@ def _banded_sw_local_verify(
 
         h_prev = h_cur
         e_prev = e_cur
+        e_len_prev = e_len_cur
+        e_id_prev = e_id_cur
         len_prev = len_cur
         id_prev = id_cur
     return False
@@ -475,12 +536,15 @@ class FoldExclusionFilter:
         extra_u30_cids: Sequence[int] = (),
         extra_sprot_cids: Sequence[int] = (),
     ) -> FoldExclusionFilter:
-        seq_hashes = {r.seq_hash64 for r in excluded_refs} | set(extra_seq_hashes)
+        stored_seqs = tuple(np.ascontiguousarray(s, dtype=np.uint8) for s in excluded_sequences)
+        seq_hashes = (
+            {r.seq_hash64 for r in excluded_refs}
+            | set(extra_seq_hashes)
+            | {compute_seq_hash64_from_aa_u8(s) for s in stored_seqs if s.size > 0}
+        )
         cluster_keys = {r.cluster_key for r in excluded_refs} | set(extra_cluster_keys)
         u30_cids = {r.u30_cid for r in excluded_refs if r.u30_cid is not None} | set(extra_u30_cids)
         sp_cids = {r.sprot_cid for r in excluded_refs if r.sprot_cid is not None} | set(extra_sprot_cids)
-
-        stored_seqs = tuple(np.ascontiguousarray(s, dtype=np.uint8) for s in excluded_sequences)
         nterm_inv: dict[int, list[int]] = {}
         full_inv: dict[int, list[int]] = {}
         for sid, seq in enumerate(stored_seqs):
@@ -1390,8 +1454,11 @@ def main(argv: list[str] | None = None) -> None:
         holdout_sources: list[str] = []
         holdout_refs: list[ProteinIndexRef] = []
         holdout_seqs: list[npt.NDArray[np.uint8]] = []
+        holdout_extra_hashes: list[int] = []
         if args.holdout_fasta:
-            holdout_seqs.extend(load_holdout_fasta_sequences(args.holdout_fasta))
+            fasta_seqs, fasta_hashes = load_holdout_fasta_sequences_with_hashes(args.holdout_fasta)
+            holdout_seqs.extend(fasta_seqs)
+            holdout_extra_hashes.extend(fasta_hashes)
             holdout_sources.extend(str(p) for p in args.holdout_fasta)
         for h_dir in args.holdout_shards_dir:
             holdout_sources.append(str(h_dir))
@@ -1408,6 +1475,7 @@ def main(argv: list[str] | None = None) -> None:
                 args.fold,
                 [*val_refs_f, *holdout_refs],
                 [*val_seqs_f, *holdout_seqs],
+                extra_seq_hashes=holdout_extra_hashes,
             )
         _, receipt = generate_fold_oof_teacher_targets(
             teacher_ckpt_path=args.teacher_ckpt,

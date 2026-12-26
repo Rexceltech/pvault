@@ -33,7 +33,7 @@ pub use crate::constellation::{
     ConstellationEvalFrame, ConstellationNodeSpec, ConstellationRankMode, ConstellationSpec,
     DEFAULT_CHIRAL_MIN_ABS_SIN_ELEVATION, DistanceConstraintSpec, MAX_3D_CONSTELLATION_CANDIDATES,
     MAX_CONSTELLATION_CONSTRAINTS, MAX_CONSTELLATION_DIST_ANGSTROM, MAX_CONSTELLATION_NODES,
-    MAX_RANKED_CONSTELLATION_TOP_K, ResidueAtomAnchor,
+    MAX_RANKED_CONSTELLATION_TOP_K, ResidueAtomAnchor, constellation_anchor_coord,
 };
 
 pub use crate::domak::{
