@@ -1606,9 +1606,12 @@ pub fn verify_staged_shards_sequential(
     }
 
     let report = leakage_verifier.finish();
+    // BalancedKFold extraction (`assign_unseen_fold_cv`) intentionally splits `>2%` hub-capped
+    // superfamilies across folds while recording their exact split counts in
+    // `hub_excluded_cross_fold_*`; zero-hub runs automatically satisfy strict `is_zero_leakage()`.
     ensure!(
-        report.is_zero_leakage(),
-        "Post-build cross-fold leakage detected across staged PVVSHD shards: {report:?}"
+        report.is_zero_non_hub_leakage(),
+        "Post-build non-hub cross-fold leakage detected across staged PVVSHD shards: {report:?}"
     );
     Ok(report)
 }

@@ -295,6 +295,15 @@ fn load_corpus_records(shards_dir: &Path) -> Result<LoadedCorpus> {
     })
 }
 
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum LeakageGateMode {
+    StrictZeroLeakage = 1,
+    ZeroNonHubLeakage = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<LeakageGateMode>>() == 1);
+
 struct FoldVerificationSummary {
     leakage: CrossFoldLeakageReport,
     fold_counts: Vec<usize>,
@@ -306,6 +315,7 @@ fn verify_fold_counts_and_leakage(
     fold_ids: &[u8],
     hub_cap: &HubCapSummary,
     num_folds: usize,
+    gate_mode: LeakageGateMode,
 ) -> Result<FoldVerificationSummary> {
     let mut verifier = CrossFoldLeakageVerifier::new(hub_cap);
     let mut fold_counts = vec![0usize; num_folds];
@@ -337,9 +347,13 @@ fn verify_fold_counts_and_leakage(
     }
 
     let leakage = verifier.finish();
+    let passed = match gate_mode {
+        LeakageGateMode::StrictZeroLeakage => leakage.is_zero_leakage(),
+        LeakageGateMode::ZeroNonHubLeakage => leakage.is_zero_non_hub_leakage(),
+    };
     ensure!(
-        leakage.is_zero_leakage(),
-        "Cross-fold leakage verification FAILED: {leakage:?}"
+        passed,
+        "Cross-fold leakage verification ({gate_mode:?}) FAILED: {leakage:?}"
     );
     Ok(FoldVerificationSummary {
         leakage,
@@ -359,6 +373,7 @@ fn verify_and_summarize_folds(
         &outcome.fold_ids,
         &outcome.hub_cap,
         policy.num_folds,
+        LeakageGateMode::ZeroNonHubLeakage,
     )?;
     ensure!(
         outcome.hub_cap.oversized_tier1_components > 0
@@ -551,8 +566,13 @@ fn generate_folds(
                 })
                 .collect();
             let outcome = assign_option_a_val_fold(&opt_items, *cfg)?;
-            let verified =
-                verify_fold_counts_and_leakage(corpus, &outcome.fold_ids, &outcome.hub_cap, 2)?;
+            let verified = verify_fold_counts_and_leakage(
+                corpus,
+                &outcome.fold_ids,
+                &outcome.hub_cap,
+                2,
+                LeakageGateMode::StrictZeroLeakage,
+            )?;
             ensure!(
                 verified.fold_counts[0] > 0 && verified.fold_counts[1] > 0,
                 "Option-A split must produce non-empty train and val folds, got {:?}",
