@@ -13,7 +13,7 @@ Welcome to the `pvault` user and developer documentation. This directory provide
    - Sub-millisecond sequence, UniProt stem, `SeqHash64`, and 1D domain-architecture lookups (`lookup`).
    - SQL-style 4-tier metadata, biophysical, and 3D structural quality querying (`query`).
    - Sequence homology, PROSITE/ELM motif, and `State3Di-v2` 3D structural searches (`search`).
-   - MSA materialization (`msa`), Ancestral Sequence Reconstruction (`asr`), 3D geometry & constellation scanning (`measure-3d`), PDB reconstruction (`export-pdb`), ColabFold multimer synthesis (`colabfold`), zero-shot DMS scoring (`score-dms`), and MCP serving (`serve-mcp`).
+   - MSA materialization (`msa`), Ancestral Sequence Reconstruction (`asr`), 3D geometry & constellation scanning (`measure-3d`), PDB reconstruction (`export-pdb`), ColabFold multimer synthesis (`colabfold`), zero-shot DMS & variant scoring (`score-dms`, `score-variants`), multi-mutant optimization (`optimize-construct`), mass-spec proteoform matching (`ms`), standalone 4-in-1 topology/localization prediction (`topo`), and MCP serving (`serve-mcp`).
 3. [**MCP Server & Agent Integration (`mcp-server.md`)**](mcp-server.md)
    - Connecting AI agents (Claude Desktop, Cursor, Gemini CLI, custom MCP clients) to `pvault serve-mcp`.
    - Multi-vault routing, `RoaringBitmap` handle chaining, and the `< 16,384 B` bounded response guarantee across all 9 consolidated MCP tools and 4 curated prompts.
