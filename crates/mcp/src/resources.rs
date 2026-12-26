@@ -1848,7 +1848,7 @@ fn read_scientific_accuracy_guide() -> Value {
     json!({
         "exactness_tiers": {
             "tier1_exact": "Reduced seq physics (MW incl. U=150.04 Da, Pace A280, GRAVY, Bjellqvist pI/charge; SS deferred RM-190), DSSP Q3=99.3%, BioLiP2 0.07% artifact.",
-            "tier2_3d_template": "WT .p3d (disulfides F1=0.898 Cb-Cb; metal F1=0.809, M-CSA top1=69.8%, AFDB disorder F1=0.821/AUC=0.939). AlreadySolved: PDB 100% ID, >=80% cov; template_caveats[] apo/NMR/>3.5A; no refolding.",
+            "tier2_3d_template": "WT .p3d (~0.03A backbone, ~0.21A Engh-Huber sidechains from 16-bit chi; fetch raw wwPDB for rigid docking/MD; disulfides F1=0.898 Cb-Cb; metal F1=0.809, M-CSA top1=69.8%, AFDB disorder F1=0.821/AUC=0.939). AlreadySolved: PDB 100% ID, >=80% cov; template_caveats[] apo/NMR/>3.5A; no refolding.",
             "tier3_cpu_prescreen": "ms CPU pre-screens. lookup_accession: curated Swiss-Prot SPs on sprot2503, predicted 1D Sec/SPI HMM SPs on uncurated vaults (pfam_a N-term-gated; audit runs PVTOPO05).",
             "epistemic_ledger": "audit_scope + audit_checks (8 core + quaternary_and_assembly: no_modeled_flags|observation|conflict|partial|not_evaluated). Conflict>skipped>observation."
         },
