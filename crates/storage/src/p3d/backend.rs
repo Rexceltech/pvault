@@ -43,9 +43,10 @@ impl LocalP3dMmapStorage {
         biophys_policy: BiophysSchemaPolicy,
     ) -> anyhow::Result<Self> {
         let file = File::open(file_path)?;
-        #[expect(unsafe_code, reason = "Mmap::map over immutable .p3d snapshot")]
-        // SAFETY: `.p3d` files are immutable analytical snapshots written atomically via rename.
-        let mmap = Arc::new(unsafe { Mmap::map(&file)? });
+        let mmap = Arc::new(crate::os_io::map_immutable_file(
+            &file,
+            crate::os_io::MmapTier::HotIndex,
+        )?);
 
         if mmap.len() < 64 {
             anyhow::bail!("P3D file too small (< 64B footer)");
@@ -90,12 +91,10 @@ impl LocalP3dMmapStorage {
                 file_path.display()
             )
         })?;
-        #[expect(
-            unsafe_code,
-            reason = "Mmap::map over immutable companion .p3d.pack snapshot"
-        )]
-        // SAFETY: `.p3d.pack` companion files are immutable analytical snapshots written atomically via rename.
-        let pack_mmap = Arc::new(unsafe { Mmap::map(&pack_file)? });
+        let pack_mmap = Arc::new(crate::os_io::map_immutable_file(
+            &pack_file,
+            crate::os_io::MmapTier::ColdPack,
+        )?);
         let expected_payload_crc = header.descriptor(P3dSectionKind::ConformationArena).crc32c;
         let expected_bio_digest = view
             .provenance_view()
@@ -110,7 +109,6 @@ impl LocalP3dMmapStorage {
             expected_bio_digest,
             biophys_policy,
         )?;
-        MmapSliceOwner::advise_random_span(&pack_mmap, 0, pack_mmap.len());
 
         Ok(Self {
             index_path: file_path.to_path_buf(),
@@ -245,7 +243,23 @@ impl VaultStorage for LocalP3dMmapStorage {
     }
 
     #[inline]
+    fn advise_willneed_extents(&self, extents: &[ByteExtent]) {
+        MmapSliceOwner::advise_willneed_extents_coalesced(
+            core::slice::from_ref(&self.pack_mmap),
+            extents,
+        );
+    }
+
+    #[inline]
     fn demote_cold_payload_pages(&self) {
-        MmapSliceOwner::advise_cold_span(&self.pack_mmap, 0, self.pack_mmap.len());
+        MmapSliceOwner::advise_cold_whole_shard_if_eligible(&self.pack_mmap);
+    }
+
+    #[inline]
+    fn demote_cold_extents(&self, extents: &[ByteExtent]) {
+        MmapSliceOwner::advise_cold_extents_coalesced(
+            core::slice::from_ref(&self.pack_mmap),
+            extents,
+        );
     }
 }

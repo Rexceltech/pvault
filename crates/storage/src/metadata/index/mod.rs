@@ -335,12 +335,18 @@ impl ColdPayloadSource {
     }
 
     #[inline]
-    pub(crate) fn advise_willneed_range(&self, offset: usize, len: usize) {
-        if let Self::MappedPvpackMmap { mmap, .. } = self
-            && len > 0
-            && offset.saturating_add(len) <= mmap.len()
-        {
-            let _ = mmap.advise_range(memmap2::Advice::WillNeed, offset, len);
+    pub(crate) fn advise_willneed_ranges(
+        &self,
+        ranges: &[(usize, usize)],
+        policy: crate::os_io::CoalescePolicy,
+    ) {
+        if let Self::MappedPvpackMmap { mmap, .. } = self {
+            crate::os_io::advise_mmap_ranges(
+                mmap,
+                ranges,
+                crate::os_io::ExtentAdvice::WillNeed,
+                policy,
+            );
         }
     }
 
@@ -1396,6 +1402,112 @@ impl MetadataIndex {
             };
             self.expand_seq_description(seq_id, &acc_cow, raw_desc)
         })
+    }
+
+    /// Appends unique external `.pvpack` `HeaderPage` [`ByteExtent`]s covering `seq_ids` into
+    /// `out` (deduplicated by `page_idx = raw_id >> 7`). No-op for inline header arenas or empty
+    /// `pages.dir` (`INV-HEADER-BATCH-DEFER-4`, `INV-COLD-DEMOTE-SCOPED-3`).
+    pub fn collect_header_page_extents(&self, seq_ids: &[SeqId], out: &mut Vec<ByteExtent>) {
+        if seq_ids.is_empty()
+            || !self.data.pages.arena_span.is_empty()
+            || self.data.pages.dir.is_empty()
+        {
+            return;
+        }
+        let num_seqs = self.data.header.num_seqs as usize;
+        let mut page_indices: Vec<usize> = seq_ids
+            .iter()
+            .filter_map(|sid| {
+                let idx = sid.get() as usize;
+                (idx < num_seqs).then_some(idx / Self::SEQS_PER_HEADER_PAGE)
+            })
+            .collect();
+        if page_indices.is_empty() {
+            return;
+        }
+        page_indices.sort_unstable();
+        page_indices.dedup();
+        out.reserve(page_indices.len());
+        for page_idx in page_indices {
+            if let Some((pack_off, comp_len)) = self.page_external_pack_span(page_idx)
+                && comp_len > 0
+                && let Ok(len_u32) = u32::try_from(comp_len)
+            {
+                out.push(ByteExtent::new(
+                    ShardId::MONOLITHIC,
+                    pack_off as u64,
+                    len_u32,
+                ));
+            }
+        }
+    }
+
+    /// Deduplicates external `.pvpack` `HeaderPage`s for `seq_ids` and issues one coalesced
+    /// batched `MADV_WILLNEED` burst (`INV-HEADER-BATCH-DEFER-4`).
+    pub fn prefetch_header_pages(&self, seq_ids: &[SeqId]) {
+        if seq_ids.is_empty()
+            || !self.data.pages.arena_span.is_empty()
+            || self.data.pages.dir.is_empty()
+            || !self.data.cold_payload_source.has_mmap()
+        {
+            return;
+        }
+        let num_seqs = self.data.header.num_seqs as usize;
+        let mut page_indices: Vec<usize> = seq_ids
+            .iter()
+            .filter_map(|sid| {
+                let idx = sid.get() as usize;
+                (idx < num_seqs).then_some(idx / Self::SEQS_PER_HEADER_PAGE)
+            })
+            .collect();
+        if page_indices.is_empty() {
+            return;
+        }
+        page_indices.sort_unstable();
+        page_indices.dedup();
+        let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(page_indices.len());
+        for page_idx in page_indices {
+            if let Some((pack_off, comp_len)) = self.page_external_pack_span(page_idx)
+                && comp_len > 0
+            {
+                ranges.push((pack_off, comp_len));
+            }
+        }
+        self.data
+            .cold_payload_source
+            .advise_willneed_ranges(&ranges, crate::os_io::CoalescePolicy::GapBridgeEbs256K);
+    }
+
+    /// Resolves `(accession, description)` for every `SeqId` in `seq_ids` while issuing a single
+    /// deduplicated coalesced `MADV_WILLNEED` burst over external `.pvpack` `HeaderPage`s and
+    /// decoding in ascending `(page_idx, seq_id)` order to maximize 1-slot
+    /// `TLS_DECOMPRESSED_HEADER_PAGE` cursor reuse, returning results in exact caller order
+    /// (`INV-HEADER-BATCH-DEFER-4`).
+    #[must_use]
+    pub fn get_headers_batch(&self, seq_ids: &[SeqId]) -> Vec<anyhow::Result<(String, String)>> {
+        let n = seq_ids.len();
+        if n == 0 {
+            return Vec::new();
+        }
+        if n == 1 {
+            return vec![self.get_header(seq_ids[0])];
+        }
+        if self.data.pages.dir.is_empty() {
+            return seq_ids
+                .iter()
+                .map(|&sid| self.get_accession(sid).map(|acc| (acc, String::new())))
+                .collect();
+        }
+        self.prefetch_header_pages(seq_ids);
+        let mut order: Vec<usize> = (0..n).collect();
+        order.sort_unstable_by_key(|&i| seq_ids[i].get());
+        let mut out: Vec<Option<anyhow::Result<(String, String)>>> = (0..n).map(|_| None).collect();
+        for idx in order {
+            out[idx] = Some(self.get_header(seq_ids[idx]));
+        }
+        out.into_iter()
+            .map(|slot| slot.unwrap_or_else(|| Err(anyhow::anyhow!("Missing batch header slot"))))
+            .collect()
     }
 
     /// Returns `(accession, description)` for `seq_id` (`INV-P2-PROSE-DESC`).

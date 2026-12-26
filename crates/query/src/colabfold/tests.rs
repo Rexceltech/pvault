@@ -434,9 +434,12 @@ fn test_dedup_identical_seq_projections_collapses_identical_rescues_and_keeps_di
             .push_row_slices(Some(sid), b">m7", a3m_ascii)
             .expect("push_row_slices");
         let span = *chunk.rows.last().expect("pushed");
+        let row_len = u16::try_from(a3m_ascii.len()).unwrap_or(u16::MAX);
         ScoredProjectedRowSpan {
             cluster_idx: 0,
             span,
+            seq_len: row_len,
+            row_span: pvault_core::types::EmittedRowSpan::full_length(row_len),
             qcov,
             qid: 90,
             domain_cov,
@@ -1805,4 +1808,204 @@ fn test_e59_clone_prune_ceiling_monotonicity() {
         counts[4].1 > counts[1].1,
         "max_id=100 must preserve close orthologs pruned at max_id=90: {counts:?}"
     );
+}
+
+fn build_deferred_header_and_pair_test_vault(
+    dir: &std::path::Path,
+    seq_a_str: &str,
+    seq_b_str: &str,
+) -> anyhow::Result<std::path::PathBuf> {
+    use pvault_core::types::TopologyMode;
+    use pvault_storage::writer::VaultWriter;
+    use pvault_test_utils::parse_stockholm_stream;
+    use std::fmt::Write as _;
+    use std::io::Cursor;
+
+    let alphabet = b"ACDEFGHIKLMNPQRSTVWY";
+    let mut sto = String::new();
+    // Cluster 0 (145 sequences -> spans 2 external `.pvpack` HeaderPages with rich prose descriptions)
+    writeln!(sto, "# STOCKHOLM 1.0\n#=GF ID FAM_A\n#=GF AC PF92001.1")?;
+    writeln!(
+        sto,
+        "#=GS CENT_A DE Chain A centroid OS=Homo sapiens OX=9606 GN=GNA0"
+    )?;
+    writeln!(sto, "CENT_A {seq_a_str}")?;
+    for m in 0..144usize {
+        let mut s = seq_a_str.as_bytes().to_vec();
+        let n_mut = (m % 12) + 1;
+        for k in 0..n_mut {
+            let pos = (k * 5 + (m % 4)) % s.len();
+            s[pos] = alphabet[(pos + k + 1 + (m % 7)) % alphabet.len()];
+        }
+        let tax = 1000 + m;
+        writeln!(
+            sto,
+            "#=GS UNI_A_{m:03} DE Chain A ortholog {m} OS=Organism {m} OX={tax} TaxID={tax} GN=GNA{m}"
+        )?;
+        writeln!(sto, "UNI_A_{m:03} {}", std::str::from_utf8(&s)?)?;
+    }
+    writeln!(sto, "//")?;
+
+    // Cluster 1 (paired partner sharing TaxIDs 1000..1015 with rich prose descriptions)
+    writeln!(sto, "# STOCKHOLM 1.0\n#=GF ID FAM_B\n#=GF AC PF92002.1")?;
+    writeln!(
+        sto,
+        "#=GS CENT_B DE Chain B centroid OS=Homo sapiens OX=9606 GN=GNB0"
+    )?;
+    writeln!(sto, "CENT_B {seq_b_str}")?;
+    for m in 0..16usize {
+        let mut s = seq_b_str.as_bytes().to_vec();
+        let pos = (m * 3 + 2) % s.len();
+        s[pos] = alphabet[(pos + 1 + (m % 5)) % alphabet.len()];
+        let tax = 1000 + m;
+        writeln!(
+            sto,
+            "#=GS UNI_B_{m:03} DE Chain B ortholog {m} OS=Organism {m} OX={tax} TaxID={tax} GN=GNB{m}"
+        )?;
+        writeln!(sto, "UNI_B_{m:03} {}", std::str::from_utf8(&s)?)?;
+    }
+    writeln!(sto, "//")?;
+
+    let vault_path = dir.join("defer_hdr_pair.pvault");
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))?;
+    writer.finish(&vault_path)?;
+    Ok(vault_path)
+}
+
+#[test]
+fn test_deferred_header_resolution_bit_identity() -> anyhow::Result<()> {
+    use super::{
+        ClonePruneCeiling, ColabFoldFilterMode, MsaHeaderFormat, MultiClusterMsaQuery,
+        VaultColabFoldExt,
+    };
+    use pvault_core::types::{Percentage, Residue};
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::reader::VaultReader;
+    use std::num::NonZeroU16;
+
+    let seq_a_str = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVK";
+    let seq_b_str = "MDGSGTGSRSGVESLPITFLLPHEKAAKPLDLKLPNLKLRIVAIKILNRRKIKNMEMEEK";
+    let seq_a: Vec<Residue> = seq_a_str.bytes().filter_map(Residue::from_ascii).collect();
+
+    let dir = tempfile::tempdir()?;
+    let vault_path = build_deferred_header_and_pair_test_vault(dir.path(), seq_a_str, seq_b_str)?;
+    let reader = VaultReader::open(LocalMmapStorage::open(&vault_path)?)?;
+    let meta = reader.metadata();
+
+    for (filter_mode, prune) in [
+        (
+            ColabFoldFilterMode::Filtered,
+            ClonePruneCeiling::Default90Within95Bucket,
+        ),
+        (ColabFoldFilterMode::NoFilter, ClonePruneCeiling::Disabled),
+    ] {
+        let mut query = MultiClusterMsaQuery::new("101", &seq_a);
+        query.min_centroid_pct_id = Percentage::new(30).expect("30");
+        query.max_clusters = NonZeroU16::new(8).expect("8");
+        query.max_seqs_per_cluster = NonZeroU32::new(128).expect("128");
+        query.max_total_seqs = NonZeroU32::new(64).expect("64");
+        query.header_format = MsaHeaderFormat::Accession;
+        query.filter_mode = filter_mode;
+        query.clone_prune_ceiling = prune;
+
+        let bundle = reader.synthesize_query_msa(&query)?;
+        assert!(
+            !bundle.member_slab.is_empty(),
+            "Expected non-empty synthesized MSA for {filter_mode:?}"
+        );
+        for (idx, (span, emitted_hdr, _seq)) in bundle.member_slab.iter_rows().enumerate() {
+            let sid = span.seq_id.expect("synthesized row must carry SeqId");
+            let (acc, desc) = meta.get_header(sid)?;
+            let expected = if desc.is_empty() {
+                acc
+            } else {
+                format!("{acc} {desc}")
+            };
+            assert_eq!(
+                emitted_hdr, expected,
+                "Deferred header mismatch at row {idx} ({filter_mode:?})"
+            );
+            assert!(
+                emitted_hdr.contains("OS="),
+                "MsaHeaderFormat::Accession must preserve prose description: {emitted_hdr}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn test_pair_a3m_accession_only_bit_identity() -> anyhow::Result<()> {
+    use super::{
+        ChainQuery, ColabFoldA3mWireFormat, MsaHeaderFormat, PairedMsaQuery,
+        PairedMsaSynthesisOptions, ParalogPairingStrategy, VaultColabFoldExt,
+    };
+    use pvault_core::search::HomologSearchPassMode;
+    use pvault_core::types::{Percentage, Residue};
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::reader::VaultReader;
+    use std::num::NonZeroU16;
+
+    let seq_a_str = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVK";
+    let seq_b_str = "MDGSGTGSRSGVESLPITFLLPHEKAAKPLDLKLPNLKLRIVAIKILNRRKIKNMEMEEK";
+    let seq_a: Vec<Residue> = seq_a_str.bytes().filter_map(Residue::from_ascii).collect();
+    let seq_b: Vec<Residue> = seq_b_str.bytes().filter_map(Residue::from_ascii).collect();
+
+    let dir = tempfile::tempdir()?;
+    let vault_path = build_deferred_header_and_pair_test_vault(dir.path(), seq_a_str, seq_b_str)?;
+    let reader = VaultReader::open(LocalMmapStorage::open(&vault_path)?)?;
+
+    let pair_chains = [
+        ChainQuery {
+            chain_id: 1,
+            header: "101",
+            residues: &seq_a,
+        },
+        ChainQuery {
+            chain_id: 2,
+            header: "102",
+            residues: &seq_b,
+        },
+    ];
+    let paired_acc = reader.synthesize_paired_msa_with_options(
+        &PairedMsaQuery {
+            chains: &pair_chains,
+            min_centroid_pct_id: Percentage::new(30).expect("30"),
+            max_clusters_per_chain: NonZeroU16::new(8).expect("8"),
+            max_paired_rows: NonZeroU32::new(64).expect("64"),
+            strategy: ParalogPairingStrategy::BestIdentity,
+            header_format: MsaHeaderFormat::Accession,
+            pass_mode: HomologSearchPassMode::TwoPassForced,
+        },
+        PairedMsaSynthesisOptions::default(),
+    )?;
+    let paired_acc_only = reader.synthesize_paired_msa_with_options(
+        &PairedMsaQuery {
+            chains: &pair_chains,
+            min_centroid_pct_id: Percentage::new(30).expect("30"),
+            max_clusters_per_chain: NonZeroU16::new(8).expect("8"),
+            max_paired_rows: NonZeroU32::new(64).expect("64"),
+            strategy: ParalogPairingStrategy::BestIdentity,
+            header_format: MsaHeaderFormat::AccessionOnly,
+            pass_mode: HomologSearchPassMode::TwoPassForced,
+        },
+        PairedMsaSynthesisOptions::default(),
+    )?;
+    assert!(
+        paired_acc.slab.len() >= 10,
+        "Expected >= 10 paired species rows, got {}",
+        paired_acc.slab.len()
+    );
+    assert_eq!(
+        paired_acc.to_wire_bytes(ColabFoldA3mWireFormat::StandaloneCardinalityA3m),
+        paired_acc_only.to_wire_bytes(ColabFoldA3mWireFormat::StandaloneCardinalityA3m),
+        "pair.a3m must be 100% byte-identical between Accession and AccessionOnly"
+    );
+    assert_eq!(
+        paired_acc.to_wire_bytes(ColabFoldA3mWireFormat::ColabFoldTarNulSections),
+        paired_acc_only.to_wire_bytes(ColabFoldA3mWireFormat::ColabFoldTarNulSections),
+        "pair.a3m NUL-section wire bytes must be 100% byte-identical"
+    );
+    Ok(())
 }

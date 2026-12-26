@@ -19,9 +19,9 @@ use pvault_core::search::{
 };
 use pvault_core::simd::prefetch_read_l1;
 use pvault_core::types::{
-    ByteExtent, ClusterId, ExperimentalResolution, P3dChainId, RawConformationEntry,
-    RawP3dChainEntry, Residue, STATE3DI_CHECKPOINT_STRIDE, SeqHash64, SeqId, SoaStructure3dView,
-    State3Di, StructureSource, TaxId, decode_modality_scalar_quality,
+    ClusterId, ExperimentalResolution, P3dChainId, RawConformationEntry, RawP3dChainEntry, Residue,
+    STATE3DI_CHECKPOINT_STRIDE, SeqHash64, SeqId, SoaStructure3dView, State3Di, StructureSource,
+    TaxId, decode_modality_scalar_quality,
 };
 use pvault_storage::backend::VaultStorage;
 use pvault_storage::format::PinnedIndexView;
@@ -1509,17 +1509,12 @@ impl<S: VaultStorage> StructureVaultSearchInternal for StructureVaultReader<S> {
             .map(Query3dAtomsView::Dense)
             .or_else(|| projected_atoms.map(Query3dAtomsView::Compacted));
         if query_atoms_view.is_some() && !stage2_hits.is_empty() {
-            let mut prefetch_extents: Vec<ByteExtent> = stage2_hits
+            let prefetch_cids: Vec<P3dChainId> = stage2_hits
                 .iter()
                 .filter(|(_, aln)| aln.aligned_pairs.len() >= 3)
-                .filter_map(|&(c_idx, _)| {
-                    confs
-                        .get(chains[c_idx].first_conf_id as usize)
-                        .and_then(RawConformationEntry::frame_extent)
-                })
+                .filter_map(|&(c_idx, _)| u32::try_from(c_idx).ok().and_then(P3dChainId::new))
                 .collect();
-            prefetch_extents.sort_unstable_by_key(|ext| ext.offset);
-            let _ = self.storage().fetch_extents(&prefetch_extents);
+            self.prefetch_state0_frames(&prefetch_cids);
         }
 
         let query_len_u16 = u16::try_from(prep.query_3di.len()).unwrap_or(u16::MAX);
@@ -2477,18 +2472,12 @@ fn prefetch_and_superpose_direct_candidates<S: VaultStorage>(
     let chains = view.chains();
     let confs = view.confs();
     if query_atoms_view.is_some() {
-        let mut prefetch_extents: Vec<ByteExtent> = surviving
+        let prefetch_cids: Vec<P3dChainId> = surviving
             .iter()
             .filter(|(_, aln, _)| aln.aligned_pairs.len() >= 3)
-            .filter_map(|(cid, _, _)| {
-                chains
-                    .get(cid.get() as usize)
-                    .and_then(|e| confs.get(e.first_conf_id as usize))
-                    .and_then(RawConformationEntry::frame_extent)
-            })
+            .map(|&(cid, _, _)| cid)
             .collect();
-        prefetch_extents.sort_unstable_by_key(|ext| ext.offset);
-        let _ = p3d.storage().fetch_extents(&prefetch_extents);
+        p3d.prefetch_state0_frames(&prefetch_cids);
     }
 
     surviving

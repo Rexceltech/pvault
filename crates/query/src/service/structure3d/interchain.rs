@@ -488,7 +488,7 @@ where
         let Some(partner_cid) = P3dChainId::new(raw_cid) else {
             continue;
         };
-        let Ok(raw_loaded) = p3d.load_chain(partner_cid) else {
+        let Ok(raw_loaded) = p3d.load_chain_state0(partner_cid) else {
             continue;
         };
         let canon_loaded = canonicalize(raw_loaded);
@@ -599,7 +599,7 @@ where
         resolve_specific_partner_p3d_chain_id(p3d, self_cid, self_p3d_acc, partner_req)?;
     let is_homomer = partner_cid == self_cid;
     let base_label = chain_suffix_label(&partner_acc).to_owned();
-    let canon_loaded = canonicalize(p3d.load_chain(partner_cid)?);
+    let canon_loaded = canonicalize(p3d.load_chain_state0(partner_cid)?);
     let local_atoms = canon_loaded
         .ensemble
         .state0

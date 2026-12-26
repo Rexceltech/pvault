@@ -849,11 +849,15 @@ impl MetadataIndex {
         {
             return;
         }
+        let mut spans: Vec<(usize, usize)> = Vec::new();
         self.for_each_consecutive_pvpack_prefetch_span(pages, |off, len| {
+            spans.push((off, len));
+        });
+        if !spans.is_empty() {
             self.data
                 .cold_payload_source
-                .advise_willneed_range(off, len);
-        });
+                .advise_willneed_ranges(&spans, crate::os_io::CoalescePolicy::ExactContiguousOnly);
+        }
     }
 
     fn scan_header_page_slice(

@@ -317,13 +317,11 @@ impl MappedPvTopoModel {
                 path.display()
             );
         }
-        #[expect(
-            unsafe_code,
-            reason = "Mmap::map over immutable read-only PVTOPO weight file staged atomically via rename"
-        )]
-        // SAFETY: `.pvtopo` weight files are read-only immutable binary snapshots staged
-        // atomically before serving and never modified or truncated in-place while mapped.
-        let mmap = unsafe { Mmap::map(&file) }.map_err(|err| {
+        let mmap = pvault_storage::os_io::map_immutable_file(
+            &file,
+            pvault_storage::os_io::MmapTier::HotModel,
+        )
+        .map_err(|err| {
             anyhow::anyhow!("Failed to mmap PVTOPO model '{}': {err}", path.display())
         })?;
         let proof = validate_pvtopo_bytes(&mmap)
@@ -1372,7 +1370,7 @@ pub fn extract_pvtopo_afdb_3d_features<S: VaultStorage>(
             .then_with(|| a.2.cmp(&b.2))
     });
     for &(_, _, _, cid) in afdb_cands.iter().take(4) {
-        let Ok(chain) = p3d.load_chain(cid) else {
+        let Ok(chain) = p3d.load_chain_state0(cid) else {
             continue;
         };
         if !is_pvtopo_eligible_afdb_source(chain.source) || chain.span.start().as_usize() > 0 {

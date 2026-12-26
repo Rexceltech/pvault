@@ -199,16 +199,22 @@ fn resolve_leaf_headers_and_taxa(
 ) -> (Vec<(String, Option<String>)>, Vec<String>) {
     let n_reps = reps.len();
 
-    // Resolve headers in ascending `raw_seq_id` order so each 128-sequence LZ4 header page in
-    // `MetadataIndex` (`TLS_DECOMPRESSED_HEADER_PAGE`) is decompressed at most once.
-    let mut seq_order: Vec<usize> = (0..n_reps).collect();
-    seq_order.sort_unstable_by_key(|&i| reps[i].raw_seq_id);
-    let mut resolved_headers: Vec<(String, Option<String>)> = vec![(String::new(), None); n_reps];
-    for &i in &seq_order {
-        let raw_seq_id = reps[i].raw_seq_id;
-        let sid = SeqId::new(raw_seq_id);
-        resolved_headers[i] = sid.and_then(|s| meta_idx.get_header(s).ok()).map_or_else(
-            || (format!("seq_{raw_seq_id}"), None),
+    // Resolve headers via centralized page-deduplicated prefetch + ascending `page_idx` batch
+    // decoding (`INV-HEADER-BATCH-DEFER-4`) so each 128-sequence header page decodes at most once.
+    let valid_indices: Vec<(usize, SeqId)> = reps
+        .iter()
+        .enumerate()
+        .filter_map(|(i, rep)| SeqId::new(rep.raw_seq_id).map(|sid| (i, sid)))
+        .collect();
+    let valid_sids: Vec<SeqId> = valid_indices.iter().map(|&(_, sid)| sid).collect();
+    let batch_headers = meta_idx.get_headers_batch(&valid_sids);
+    let mut resolved_headers: Vec<(String, Option<String>)> = reps
+        .iter()
+        .map(|rep| (format!("seq_{}", rep.raw_seq_id), None))
+        .collect();
+    for ((i, sid), header_res) in valid_indices.into_iter().zip(batch_headers) {
+        resolved_headers[i] = header_res.map_or_else(
+            |_| (format!("seq_{}", sid.get()), None),
             |(acc, desc)| (acc, (!desc.is_empty()).then_some(desc)),
         );
     }

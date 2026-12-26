@@ -28,7 +28,8 @@ use pvault_core::search::{
     compute_projected_a3m_metrics, compute_projected_indel_profile, with_tls_aligner_scratch,
 };
 use pvault_core::types::{
-    ClusterId, ConstructSpan1, EmittedRowSpan, RawClusterMeta, Residue, SeqId, SequenceDelta,
+    ByteExtent, ClusterId, ConstructSpan1, EmittedRowSpan, RawClusterMeta, Residue, SeqId,
+    SequenceDelta,
 };
 use pvault_storage::backend::VaultStorage;
 use rayon::prelude::*;
@@ -38,7 +39,6 @@ use roaring::RoaringBitmap;
 pub(super) struct ClusterDecodeContext<'a> {
     pub(super) q_res: &'a [Residue],
     pub(super) query_pssm: Option<&'a QueryPssmProfile>,
-    pub(super) header_format: MsaHeaderFormat,
     pub(super) clone_prune_ceiling: ClonePruneCeiling,
 }
 
@@ -271,6 +271,8 @@ struct PreparedClusterPlan<'a> {
 pub(super) struct ScoredProjectedRowSpan {
     pub(super) cluster_idx: u32,
     pub(super) span: crate::reader::ExportedA3mRowSpan,
+    pub(super) seq_len: u16,
+    pub(super) row_span: EmittedRowSpan,
     pub(super) qcov: u8,
     pub(super) qid: u8,
     pub(super) domain_cov: u8,
@@ -282,6 +284,7 @@ pub(super) struct ScoredProjectedRowSpan {
 }
 
 impl ScoredProjectedRowSpan {
+    #[cfg(test)]
     #[inline]
     fn header<'a>(&self, bufs: &'a [Vec<u8>]) -> &'a str {
         let buf = &bufs[self.cluster_idx as usize];
@@ -461,6 +464,7 @@ pub(super) struct DecodedStratifiedMembers {
     pub(super) cluster_bufs: Vec<Vec<u8>>,
     pub(super) total_candidate_seqs: u32,
     pub(super) within_cluster_prune: WithinClusterPruneStats,
+    pub(super) touched_extents: Vec<ByteExtent>,
 }
 
 /// Canonical `MMseqs2` / `ColabFold` final-MSA per-column `--diff` target depth
@@ -575,6 +579,31 @@ fn compute_column_balanced_cluster_quotas(
     quotas
 }
 
+fn collect_and_prefetch_plan_member_extents<S: VaultStorage>(
+    reader: &VaultReader<S>,
+    plans: &[PreparedClusterPlan<'_>],
+    total_selected: usize,
+) -> Vec<pvault_core::types::ByteExtent> {
+    let mut selected_sids: Vec<SeqId> = Vec::with_capacity(total_selected);
+    for plan in plans {
+        if plan.meta.member_count > 1 {
+            for &raw_id in &plan.selected_raw_ids {
+                if raw_id != plan.meta.first_seq_id
+                    && let Some(sid) = SeqId::new(raw_id)
+                {
+                    selected_sids.push(sid);
+                }
+            }
+        }
+    }
+    let mut touched_extents = Vec::with_capacity(selected_sids.len());
+    reader.collect_member_delta_extents(&selected_sids, &mut touched_extents);
+    if !touched_extents.is_empty() {
+        reader.storage().advise_willneed_extents(&touched_extents);
+    }
+    touched_extents
+}
+
 pub(super) fn select_and_decode_stratified_members<S: VaultStorage>(
     reader: &VaultReader<S>,
     dctx: &ClusterDecodeContext<'_>,
@@ -638,6 +667,10 @@ pub(super) fn select_and_decode_stratified_members<S: VaultStorage>(
         });
     }
 
+    // Exact per-member Zone-1 `.pvpack` prefetch across all selected plans before parallel decode
+    // (`INV-EXACT-MEMBER-PREFETCH-5`), reusing the collected extents for post-synthesis demotion.
+    let touched_extents = collect_and_prefetch_plan_member_extents(reader, &plans, total_selected);
+
     let within_cluster_cfg = if total_selected >= ALL_BUCKET_CLONE_PRUNE_MIN_ROWS {
         within_cluster_prune_threshold(dctx.clone_prune_ceiling)
     } else {
@@ -676,6 +709,7 @@ pub(super) fn select_and_decode_stratified_members<S: VaultStorage>(
         cluster_bufs: bufs,
         total_candidate_seqs,
         within_cluster_prune,
+        touched_extents,
     })
 }
 
@@ -809,9 +843,12 @@ pub(crate) fn filter_and_stratify_projected_rows(
             continue;
         }
         if let Some(&span) = chunk.rows.last() {
+            let row_len = u16::try_from(row.a3m_ascii.len()).unwrap_or(u16::MAX);
             scored_spans.push(ScoredProjectedRowSpan {
                 cluster_idx: 0,
                 span,
+                seq_len: row_len,
+                row_span: EmittedRowSpan::full_length(row_len),
                 qcov: m.qcov,
                 qid: m.qid,
                 domain_cov: 0,
@@ -887,6 +924,10 @@ pub(crate) fn filter_and_stratify_projected_rows_with_ceiling(
         slab.rows.push(ScoredProjectedRowSpan {
             cluster_idx: 0,
             span,
+            seq_len: u16::try_from(row.a3m_ascii.len()).unwrap_or(u16::MAX),
+            row_span: EmittedRowSpan::full_length(
+                u16::try_from(row.a3m_ascii.len()).unwrap_or(u16::MAX),
+            ),
             qcov: m.qcov,
             qid: m.qid,
             domain_cov: 0,
@@ -1882,42 +1923,106 @@ fn select_overcap_pruned_stratified_indices(
     selected
 }
 
-fn pack_scored_projected_indices_into_slab(
+pub(super) struct ProjectedSlabPackSpec<'a, S: VaultStorage> {
+    pub(super) reader: &'a VaultReader<S>,
+    pub(super) header_format: MsaHeaderFormat,
+    pub(super) max_total: usize,
+    pub(super) within_cluster_prune: WithinClusterPruneStats,
+    pub(super) clone_prune_ceiling: ClonePruneCeiling,
+}
+
+fn pack_scored_projected_indices_into_slab<S: VaultStorage>(
+    reader: &VaultReader<S>,
+    header_format: MsaHeaderFormat,
     scored_rows: &[ScoredProjectedRowSpan],
     bufs: &[Vec<u8>],
     ordered_indices: &[usize],
+    touched_extents: &mut Vec<ByteExtent>,
 ) -> ExportedA3mSlab {
     if ordered_indices.is_empty() {
         return ExportedA3mSlab::default();
     }
-    let total_bytes: usize = ordered_indices
+    let surviving_headers = if header_format == MsaHeaderFormat::Accession {
+        let mut sids = Vec::with_capacity(ordered_indices.len());
+        for &idx in ordered_indices {
+            if let Some(sid) = scored_rows.get(idx).and_then(|r| r.span.seq_id) {
+                sids.push(sid);
+            }
+        }
+        let meta = reader.metadata();
+        meta.collect_header_page_extents(&sids, touched_extents);
+        Some(meta.get_headers_batch(&sids))
+    } else {
+        None
+    };
+
+    let seq_bytes_total: usize = ordered_indices
         .iter()
         .filter_map(|&idx| scored_rows.get(idx))
-        .map(|r| usize::from(r.span.header_len) + (r.span.seq_len as usize))
+        .map(|r| (r.span.seq_len as usize).saturating_add(64))
         .sum();
     let mut chunks = Vec::new();
     let mut cur = crate::reader::A3mChunkSlab {
         rows: Vec::with_capacity(ordered_indices.len()),
-        buf: Vec::with_capacity(total_bytes.min((u32::MAX as usize) / 2)),
+        buf: Vec::with_capacity(seq_bytes_total.min((u32::MAX as usize) / 2)),
     };
+    let mut hdr_scratch = Vec::with_capacity(128);
+    let mut batch_cursor = 0usize;
     let mut total_rows = 0usize;
+
     for &idx in ordered_indices {
         let Some(row) = scored_rows.get(idx) else {
             continue;
         };
-        let hdr = row.header(bufs).as_bytes();
+        hdr_scratch.clear();
+        if let Some(seq_id) = row.span.seq_id {
+            if let Some(ref batch) = surviving_headers {
+                match batch.get(batch_cursor) {
+                    Some(Ok((acc, desc))) => {
+                        let acc_tok = crate::reader::export::format_accession_with_emitted_span(
+                            acc,
+                            row.seq_len,
+                            row.row_span,
+                        );
+                        hdr_scratch.extend_from_slice(acc_tok.as_bytes());
+                        if !desc.is_empty() {
+                            hdr_scratch.push(b' ');
+                            hdr_scratch.extend_from_slice(desc.as_bytes());
+                        }
+                    }
+                    _ => crate::reader::export::write_ordinal_seq_header_into(
+                        seq_id.get(),
+                        None,
+                        &mut hdr_scratch,
+                    ),
+                }
+                batch_cursor += 1;
+            } else {
+                crate::reader::export::write_member_a3m_header_with_span_into(
+                    reader,
+                    seq_id,
+                    row.seq_len,
+                    row.row_span,
+                    header_format,
+                    &mut hdr_scratch,
+                );
+            }
+        }
         let seq = row.seq(bufs);
         if !cur.rows.is_empty()
             && cur
                 .buf
                 .len()
-                .saturating_add(hdr.len())
+                .saturating_add(hdr_scratch.len())
                 .saturating_add(seq.len())
                 > (u32::MAX as usize) / 2
         {
             chunks.push(std::mem::take(&mut cur));
         }
-        if cur.push_row_slices(row.span.seq_id, hdr, seq).is_ok() {
+        if cur
+            .push_row_slices(row.span.seq_id, &hdr_scratch, seq)
+            .is_ok()
+        {
             total_rows += 1;
         }
     }
@@ -1928,40 +2033,52 @@ fn pack_scored_projected_indices_into_slab(
 }
 
 #[must_use]
-pub(super) fn filter_and_stratify_scored_projected_slab(
+pub(super) fn filter_and_stratify_scored_projected_slab<S: VaultStorage>(
     query_len: usize,
-    mut scored_rows: Vec<ScoredProjectedRowSpan>,
-    bufs: &[Vec<u8>],
-    max_total: usize,
-    within_cluster_prune: WithinClusterPruneStats,
-    clone_prune_ceiling: ClonePruneCeiling,
+    decoded: &mut DecodedStratifiedMembers,
+    spec: &ProjectedSlabPackSpec<'_, S>,
 ) -> ExportedA3mSlab {
     let ordered_indices = select_stratified_and_front_loaded_indices(
         query_len,
-        &mut scored_rows,
-        bufs,
-        max_total,
-        within_cluster_prune,
-        clone_prune_ceiling,
+        &mut decoded.scored_spans,
+        &decoded.cluster_bufs,
+        spec.max_total,
+        spec.within_cluster_prune,
+        spec.clone_prune_ceiling,
     );
-    pack_scored_projected_indices_into_slab(&scored_rows, bufs, &ordered_indices)
+    pack_scored_projected_indices_into_slab(
+        spec.reader,
+        spec.header_format,
+        &decoded.scored_spans,
+        &decoded.cluster_bufs,
+        &ordered_indices,
+        &mut decoded.touched_extents,
+    )
 }
 
 /// Materializes decoded projected rows directly in cluster-rank order up to `max_total` without
 /// coverage/identity filtering, duplicate pruning, or diversity front-loading (`ColabFoldFilterMode::NoFilter`,
 /// `INV-CF-NOFILTER-BOUNDED-7`).
 #[must_use]
-pub(super) fn materialize_unfiltered_scored_projected_slab(
-    scored_rows: &[ScoredProjectedRowSpan],
-    bufs: &[Vec<u8>],
+pub(super) fn materialize_unfiltered_scored_projected_slab<S: VaultStorage>(
+    decoded: &mut DecodedStratifiedMembers,
+    reader: &VaultReader<S>,
+    header_format: MsaHeaderFormat,
     max_total: usize,
 ) -> ExportedA3mSlab {
-    let count = scored_rows.len().min(max_total);
+    let count = decoded.scored_spans.len().min(max_total);
     if count == 0 {
         return ExportedA3mSlab::default();
     }
     let ordered_indices: Vec<usize> = (0..count).collect();
-    pack_scored_projected_indices_into_slab(scored_rows, bufs, &ordered_indices)
+    pack_scored_projected_indices_into_slab(
+        reader,
+        header_format,
+        &decoded.scored_spans,
+        &decoded.cluster_bufs,
+        &ordered_indices,
+        &mut decoded.touched_extents,
+    )
 }
 
 /// Maximum number of `< 80%` mutually non-redundant Tier-1 lineages tracked during
@@ -2388,23 +2505,12 @@ fn decode_single_projected_member_into_slab<S: VaultStorage>(
 
     let m = compute_projected_a3m_metrics(env.dctx.q_res, &slab.buf[seq_start..], env.domain_span);
     let seq_len_written = slab.buf.len() - seq_start;
-    let header_start = slab.buf.len();
-    crate::reader::export::write_member_a3m_header_with_span_into(
-        env.reader,
-        seq_id,
-        seq_len,
-        row_span,
-        env.dctx.header_format,
-        &mut slab.buf,
-    );
-    let header_len = slab.buf.len() - header_start;
+    // Defer cold Zone-2 `.pvpack` HeaderPage resolution until final post-filter packing
+    // (`INV-HEADER-BATCH-DEFER-4`), avoiding disk reads on pruned/filtered candidate rows.
     let span = crate::reader::ExportedA3mRowSpan {
         seq_id: Some(seq_id),
-        header_start: u32::try_from(header_start)
-            .map_err(|_| anyhow::anyhow!("Projected cluster slab header_start exceeds u32::MAX"))?,
-        header_len: u16::try_from(header_len).map_err(|_| {
-            anyhow::anyhow!("Projected A3M header length {header_len} exceeds u16::MAX")
-        })?,
+        header_start: 0,
+        header_len: 0,
         seq_start: u32::try_from(seq_start)
             .map_err(|_| anyhow::anyhow!("Projected cluster slab seq_start exceeds u32::MAX"))?,
         seq_len: u32::try_from(seq_len_written).map_err(|_| {
@@ -2414,6 +2520,8 @@ fn decode_single_projected_member_into_slab<S: VaultStorage>(
     slab.rows.push(ScoredProjectedRowSpan {
         cluster_idx: 0,
         span,
+        seq_len,
+        row_span,
         qcov: m.qcov,
         qid: m.qid,
         domain_cov: m.domain_cov,

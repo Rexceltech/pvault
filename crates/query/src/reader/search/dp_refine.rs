@@ -253,6 +253,93 @@ struct ClusterEnrichDecodeParams<'a> {
     scope: PssmEnrichmentScope<'a>,
     quota: usize,
     min_req_cols: usize,
+    pre_sampled: Option<(usize, &'a [u32])>,
+}
+
+/// Flat 1D CSR of pre-sampled member IDs for `dp_refine.rs` multi-cluster `.pvpack` prefetch
+/// (`INV-EXACT-MEMBER-PREFETCH-5`). Each cluster slot is tagged with `pre_quota`; decoders MUST
+/// reuse the CSR slice strictly when `runtime_quota == pre_quota` and fall back to live
+/// `select_diverse_cluster_member_ids` on any tail cluster where `runtime_quota != pre_quota`
+/// so non-prefix-nested strided `%id` stratification remains 100% bit-identical.
+struct DpRefineSampledCsr {
+    pre_quota: usize,
+    /// `slot_idx` per `local_clusters` index (`u32::MAX` if skipped / singleton / filtered out).
+    cluster_to_slot: Vec<u32>,
+    slot_offsets: Vec<u32>,
+    sampled_ids: Vec<u32>,
+}
+
+impl DpRefineSampledCsr {
+    fn build_and_prefetch<S: VaultStorage>(
+        reader: &VaultReader<S>,
+        local_clusters: &[LocalSeedClusterMeta<'_>],
+        scope: PssmEnrichmentScope<'_>,
+        max_expanded_clusters: usize,
+        pre_quota: usize,
+    ) -> Self {
+        let view = reader.index_view();
+        let mut cluster_to_slot = vec![u32::MAX; local_clusters.len()];
+        let mut slot_offsets = Vec::with_capacity(max_expanded_clusters + 1);
+        slot_offsets.push(0);
+        let mut sampled_ids =
+            Vec::with_capacity(max_expanded_clusters.saturating_mul(pre_quota + 1));
+        let mut prefetch_sids = Vec::with_capacity(max_expanded_clusters.saturating_mul(pre_quota));
+        let mut expanded = 0usize;
+
+        for (idx, &lc) in local_clusters.iter().enumerate() {
+            if expanded >= max_expanded_clusters {
+                break;
+            }
+            if lc.member_count <= 1 {
+                continue;
+            }
+            expanded += 1;
+            let resolved_filter = resolve_enrichment_cluster_filter(reader, lc.cluster_id, scope);
+            if matches!(resolved_filter, ResolvedClusterFilter::SkipCluster) {
+                continue;
+            }
+            let Some(meta) = view.cluster_meta(lc.cluster_id) else {
+                continue;
+            };
+            let ids = select_diverse_cluster_member_ids(
+                &view,
+                lc.cluster_id,
+                &meta,
+                resolved_filter.as_option(),
+                pre_quota.saturating_add(1),
+            );
+            for &raw_id in &ids {
+                if raw_id != meta.first_seq_id
+                    && let Some(sid) = SeqId::new(raw_id)
+                {
+                    prefetch_sids.push(sid);
+                }
+            }
+            let slot = u32::try_from(slot_offsets.len().saturating_sub(1)).unwrap_or(u32::MAX);
+            cluster_to_slot[idx] = slot;
+            sampled_ids.extend_from_slice(&ids);
+            slot_offsets.push(u32::try_from(sampled_ids.len()).unwrap_or(u32::MAX));
+        }
+        reader.prefetch_member_deltas(&prefetch_sids);
+        Self {
+            pre_quota,
+            cluster_to_slot,
+            slot_offsets,
+            sampled_ids,
+        }
+    }
+
+    #[inline]
+    fn pre_sampled_for(&self, cluster_idx: usize) -> Option<(usize, &[u32])> {
+        let slot = *self.cluster_to_slot.get(cluster_idx)?;
+        if slot == u32::MAX {
+            return None;
+        }
+        let s = slot as usize;
+        let start = self.slot_offsets[s] as usize;
+        let end = self.slot_offsets[s + 1] as usize;
+        Some((self.pre_quota, &self.sampled_ids[start..end]))
+    }
 }
 
 fn load_enrichment_cluster_payload<S: VaultStorage>(
@@ -297,24 +384,31 @@ fn decode_cluster_members_into_slab<S: VaultStorage>(
         .max()
         .unwrap_or(0);
 
-    let resolved_filter = resolve_enrichment_cluster_filter(reader, lc.cluster_id, params.scope);
-    if matches!(resolved_filter, ResolvedClusterFilter::SkipCluster) {
-        return;
-    }
-
     let view = reader.index_view();
     let Some(meta) = view.cluster_meta(lc.cluster_id) else {
         return;
     };
-    let sampled_ids = select_diverse_cluster_member_ids(
-        &view,
-        lc.cluster_id,
-        &meta,
-        resolved_filter.as_option(),
-        params.quota.saturating_add(1),
-    );
+    let live_ids: Vec<u32>;
+    let sampled_ids: &[u32] = match params.pre_sampled {
+        Some((pre_q, ids)) if pre_q == params.quota => ids,
+        _ => {
+            let resolved_filter =
+                resolve_enrichment_cluster_filter(reader, lc.cluster_id, params.scope);
+            if matches!(resolved_filter, ResolvedClusterFilter::SkipCluster) {
+                return;
+            }
+            live_ids = select_diverse_cluster_member_ids(
+                &view,
+                lc.cluster_id,
+                &meta,
+                resolved_filter.as_option(),
+                params.quota.saturating_add(1),
+            );
+            &live_ids
+        }
+    };
     let Some((block_bytes, profile)) =
-        load_enrichment_cluster_payload(reader, &meta, lc.cluster_id, &sampled_ids)
+        load_enrichment_cluster_payload(reader, &meta, lc.cluster_id, sampled_ids)
     else {
         return;
     };
@@ -340,7 +434,7 @@ fn decode_cluster_members_into_slab<S: VaultStorage>(
         quota: params.quota,
         min_req_cols: params.min_req_cols,
     };
-    append_decoded_cluster_members(&member_ctx, &sampled_ids, accum);
+    append_decoded_cluster_members(&member_ctx, sampled_ids, accum);
 }
 
 struct ClusterMemberProjectCtx<'a> {
@@ -433,6 +527,7 @@ struct NativeMemberSeedDecodeParams<'a> {
     max_total_seeds: usize,
     min_seq_len: usize,
     native_max_centroid_len: u16,
+    pre_sampled: Option<(usize, &'a [u32])>,
 }
 
 #[derive(Copy, Clone)]
@@ -491,23 +586,31 @@ fn decode_cluster_native_member_seeds<S: VaultStorage>(
     out: &mut ExtraNativeMemberSeeds,
 ) {
     let lc = params.lc;
-    let resolved_filter = resolve_enrichment_cluster_filter(reader, lc.cluster_id, params.scope);
-    if matches!(resolved_filter, ResolvedClusterFilter::SkipCluster) {
-        return;
-    }
     let view = reader.index_view();
     let Some(meta) = view.cluster_meta(lc.cluster_id) else {
         return;
     };
-    let sampled_ids = select_diverse_cluster_member_ids(
-        &view,
-        lc.cluster_id,
-        &meta,
-        resolved_filter.as_option(),
-        params.quota.saturating_add(1),
-    );
+    let live_ids: Vec<u32>;
+    let sampled_ids: &[u32] = match params.pre_sampled {
+        Some((pre_q, ids)) if pre_q == params.quota => ids,
+        _ => {
+            let resolved_filter =
+                resolve_enrichment_cluster_filter(reader, lc.cluster_id, params.scope);
+            if matches!(resolved_filter, ResolvedClusterFilter::SkipCluster) {
+                return;
+            }
+            live_ids = select_diverse_cluster_member_ids(
+                &view,
+                lc.cluster_id,
+                &meta,
+                resolved_filter.as_option(),
+                params.quota.saturating_add(1),
+            );
+            &live_ids
+        }
+    };
     let Some((block_bytes, profile)) =
-        load_enrichment_cluster_payload(reader, &meta, lc.cluster_id, &sampled_ids)
+        load_enrichment_cluster_payload(reader, &meta, lc.cluster_id, sampled_ids)
     else {
         return;
     };
@@ -528,7 +631,7 @@ fn decode_cluster_native_member_seeds<S: VaultStorage>(
     let luts = reader.decode_luts();
     let mut added = 0usize;
 
-    for raw_id in sampled_ids {
+    for &raw_id in sampled_ids {
         if added >= params.quota || out.count() >= params.max_total_seeds {
             break;
         }
@@ -589,11 +692,18 @@ pub(super) fn collect_sparse_pass2_native_member_seeds<S: VaultStorage>(
         .count()
         .min(ULTRA_SHALLOW_PASS2_STAGE0_CLUSTER_GATE);
     let per_cluster_cap = max_extra_seeds.div_ceil(multi_count.max(1)).clamp(2, 6);
+    let pre_csr = DpRefineSampledCsr::build_and_prefetch(
+        reader,
+        local_clusters,
+        scope,
+        ULTRA_SHALLOW_PASS2_STAGE0_CLUSTER_GATE,
+        per_cluster_cap,
+    );
     let mut col_scratch = Vec::new();
     let mut seq_scratch = Vec::new();
     let mut expanded_clusters = 0usize;
 
-    for &lc in local_clusters {
+    for (cluster_idx, &lc) in local_clusters.iter().enumerate() {
         if expanded_clusters >= ULTRA_SHALLOW_PASS2_STAGE0_CLUSTER_GATE
             || out.count() >= max_extra_seeds
         {
@@ -613,6 +723,7 @@ pub(super) fn collect_sparse_pass2_native_member_seeds<S: VaultStorage>(
                 max_total_seeds: max_extra_seeds,
                 min_seq_len,
                 native_max_centroid_len,
+                pre_sampled: pre_csr.pre_sampled_for(cluster_idx),
             },
             &mut col_scratch,
             &mut seq_scratch,
@@ -662,8 +773,15 @@ pub(crate) fn build_member_enriched_query_pssm<S: VaultStorage>(
         row_scratch: vec![PSSM_PROJECTED_GAP_BYTE; q_len],
     };
 
+    let pre_csr = DpRefineSampledCsr::build_and_prefetch(
+        reader,
+        local_clusters,
+        scope,
+        config.max_expanded_clusters,
+        config.max_members_per_cluster,
+    );
     let mut expanded_clusters = 0usize;
-    for &lc in local_clusters {
+    for (cluster_idx, &lc) in local_clusters.iter().enumerate() {
         if expanded_clusters >= config.max_expanded_clusters
             || accum.row_meta.len() >= effective_max_members
         {
@@ -682,6 +800,7 @@ pub(crate) fn build_member_enriched_query_pssm<S: VaultStorage>(
                 scope,
                 quota,
                 min_req_cols,
+                pre_sampled: pre_csr.pre_sampled_for(cluster_idx),
             },
             &mut accum,
         );
@@ -3301,5 +3420,219 @@ mod partition_leader_tests {
         partition_domain_leaders_first_by(&mut items, |x| x.1);
         let ids: Vec<u8> = items.into_iter().map(|(id, _)| id).collect();
         assert_eq!(ids, vec![1, 3, 5, 2, 4]);
+    }
+
+    fn build_dp_refine_tail_quota_vault(
+        dir: &std::path::Path,
+        q_str: &str,
+    ) -> anyhow::Result<std::path::PathBuf> {
+        use pvault_core::types::TopologyMode;
+        use pvault_storage::writer::VaultWriter;
+        use pvault_test_utils::parse_stockholm_stream;
+        use std::fmt::Write as _;
+        use std::io::Cursor;
+
+        let q_len = q_str.len();
+        let alphabet = b"ACDEFGHIKLMNPQRSTVWY";
+        let mut sto = String::new();
+        for c in 0..3usize {
+            let mut centroid = q_str.as_bytes().to_vec();
+            centroid[c] = alphabet[(c + 5) % alphabet.len()];
+            writeln!(sto, "# STOCKHOLM 1.0\n#=GF ID FAM_{c}\n#=GF AC PF9300{c}.1")?;
+            writeln!(sto, "C{c}_CENT {}", std::str::from_utf8(&centroid)?)?;
+            for m in 0..10usize {
+                let mut s = centroid.clone();
+                for k in 0..=m {
+                    let pos = (4 + k * 4 + c) % q_len;
+                    s[pos] = alphabet[(pos + c + k + 2) % alphabet.len()];
+                }
+                writeln!(sto, "C{c}_M{m:02} {}", std::str::from_utf8(&s)?)?;
+            }
+            writeln!(sto, "//")?;
+        }
+        let vault_path = dir.join("dp_refine_tail_quota.pvault");
+        let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+        parse_stockholm_stream(Cursor::new(sto.as_bytes()), |cl| writer.add_cluster(cl))?;
+        writer.finish(&vault_path)?;
+        Ok(vault_path)
+    }
+
+    fn load_tail_quota_fixture<'a>(
+        reader: &pvault_storage::reader::VaultReader<pvault_storage::backend::LocalMmapStorage>,
+        identity_delta: &'a pvault_core::types::SequenceDelta,
+    ) -> anyhow::Result<(
+        Vec<Vec<pvault_core::types::Residue>>,
+        Vec<super::LocalSeedClusterMeta<'a>>,
+    )> {
+        use pvault_core::types::ClusterId;
+        let view = reader.index_view();
+        let mut centroid_vecs = Vec::with_capacity(3);
+        let mut local_clusters = Vec::with_capacity(3);
+        for c in 0..3u32 {
+            let cid = ClusterId::new(c).expect("cid");
+            let meta = view.cluster_meta(cid).expect("meta");
+            centroid_vecs.push(reader.unpack_centroid_profile(cid)?.residues);
+            local_clusters.push(super::LocalSeedClusterMeta {
+                cluster_id: cid,
+                member_count: meta.member_count,
+                centroid_len: meta.centroid_len,
+                seed_idx: c as usize,
+                query_to_centroid: identity_delta,
+            });
+        }
+        Ok((centroid_vecs, local_clusters))
+    }
+
+    #[test]
+    fn dp_refine_tail_cluster_native_seeds_bit_identity() -> anyhow::Result<()> {
+        use super::{
+            ExtraNativeMemberSeeds, NativeMemberSeedDecodeParams, PssmEnrichmentScope,
+            collect_sparse_pass2_native_member_seeds, decode_cluster_native_member_seeds,
+        };
+        use pvault_core::types::{DeltaOp, SequenceDelta};
+        use pvault_storage::backend::LocalMmapStorage;
+        use pvault_storage::reader::VaultReader;
+        use std::num::NonZeroU16;
+
+        let q_str = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSG";
+        let dir = tempfile::tempdir()?;
+        let vault_path = build_dp_refine_tail_quota_vault(dir.path(), q_str)?;
+        let reader = VaultReader::open(LocalMmapStorage::open(&vault_path)?)?;
+        let identity_delta = SequenceDelta {
+            start_pos: 0,
+            ops: vec![DeltaOp::Match {
+                len: NonZeroU16::new(u16::try_from(q_str.len())?).expect("nonzero"),
+            }],
+        };
+        let (_centroids, local_clusters) = load_tail_quota_fixture(&reader, &identity_delta)?;
+        let scope = PssmEnrichmentScope::BitmapFilter(None);
+
+        // max_extra_seeds = 8 across 3 clusters -> per_cluster_cap = 3; tail cluster 2 has
+        // runtime_quota = 2 != pre_quota = 3 and must match live pre_sampled = None bit-identically.
+        let got_seeds =
+            collect_sparse_pass2_native_member_seeds(&reader, &local_clusters, scope, 8, 10, 256);
+        let mut expected_seeds = ExtraNativeMemberSeeds::default();
+        let mut col_scratch = Vec::new();
+        let mut seq_scratch = Vec::new();
+        for &lc in &local_clusters {
+            let remaining = 8usize.saturating_sub(expected_seeds.count());
+            if remaining == 0 {
+                break;
+            }
+            decode_cluster_native_member_seeds(
+                &reader,
+                NativeMemberSeedDecodeParams {
+                    lc,
+                    scope,
+                    quota: 3usize.min(remaining),
+                    max_total_seeds: 8,
+                    min_seq_len: 10,
+                    native_max_centroid_len: 256,
+                    pre_sampled: None,
+                },
+                &mut col_scratch,
+                &mut seq_scratch,
+                &mut expected_seeds,
+            );
+        }
+        assert_eq!(got_seeds.count(), 8);
+        assert_eq!(got_seeds.offsets, expected_seeds.offsets);
+        assert_eq!(got_seeds.residues, expected_seeds.residues);
+        Ok(())
+    }
+
+    #[test]
+    fn dp_refine_tail_cluster_pssm_bit_identity() -> anyhow::Result<()> {
+        use super::{
+            ClusterEnrichDecodeParams, MemberSlabAccum, PSSM_PROJECTED_GAP_BYTE,
+            PssmEnrichmentScope, PssmMemberEnrichConfig, build_member_enriched_query_pssm,
+            decode_cluster_members_into_slab,
+        };
+        use pvault_core::search::{PssmProjectedMemberSlab, PssmSeedCentroid, QueryPssmProfile};
+        use pvault_core::types::{DeltaOp, Residue, SequenceDelta};
+        use pvault_storage::backend::LocalMmapStorage;
+        use pvault_storage::reader::VaultReader;
+        use std::num::NonZeroU16;
+
+        let q_str = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSG";
+        let q_res: Vec<Residue> = q_str.bytes().filter_map(Residue::from_ascii).collect();
+        let q_len = q_res.len();
+        let dir = tempfile::tempdir()?;
+        let vault_path = build_dp_refine_tail_quota_vault(dir.path(), q_str)?;
+        let reader = VaultReader::open(LocalMmapStorage::open(&vault_path)?)?;
+        let identity_delta = SequenceDelta {
+            start_pos: 0,
+            ops: vec![DeltaOp::Match {
+                len: NonZeroU16::new(u16::try_from(q_len)?).expect("nonzero"),
+            }],
+        };
+        let (centroid_vecs, local_clusters) = load_tail_quota_fixture(&reader, &identity_delta)?;
+        let seed_refs: Vec<PssmSeedCentroid<'_>> = centroid_vecs
+            .iter()
+            .zip(&local_clusters)
+            .map(|(res, lc)| PssmSeedCentroid {
+                residues: res.as_slice(),
+                query_to_centroid: lc.query_to_centroid,
+                pct_id_aligned: 96,
+                member_count: lc.member_count,
+            })
+            .collect();
+        let scope = PssmEnrichmentScope::BitmapFilter(None);
+        let cfg = PssmMemberEnrichConfig {
+            max_total_seed_rows: 11, // 3 centroids + 8 members -> effective_max_members = 8
+            max_expanded_clusters: 3,
+            max_members_per_cluster: 3,
+            ..PssmMemberEnrichConfig::DEFAULT
+        };
+        let got_pssm = build_member_enriched_query_pssm(
+            &reader,
+            &q_res,
+            &seed_refs,
+            &local_clusters,
+            scope,
+            cfg,
+        );
+        let mut ref_accum = MemberSlabAccum {
+            aligned_aa: Vec::new(),
+            row_meta: Vec::new(),
+            col_buf: Vec::new(),
+            row_scratch: vec![PSSM_PROJECTED_GAP_BYTE; q_len],
+        };
+        let min_req_cols = cfg.min_member_aligned_cols.min(q_len).max(1);
+        for &lc in &local_clusters {
+            let remaining = 8usize.saturating_sub(ref_accum.row_meta.len());
+            if remaining == 0 {
+                break;
+            }
+            decode_cluster_members_into_slab(
+                &reader,
+                &q_res,
+                ClusterEnrichDecodeParams {
+                    lc,
+                    scope,
+                    quota: cfg.max_members_per_cluster.min(remaining),
+                    min_req_cols,
+                    pre_sampled: None,
+                },
+                &mut ref_accum,
+            );
+        }
+        assert_eq!(ref_accum.row_meta.len(), 8);
+        let expected_pssm = QueryPssmProfile::from_seeds_and_projected_members(
+            &q_res,
+            &seed_refs,
+            PssmProjectedMemberSlab {
+                aligned_aa: &ref_accum.aligned_aa,
+                row_meta: &ref_accum.row_meta,
+            },
+        );
+        for col in 0..q_len {
+            assert_eq!(
+                got_pssm.row(col),
+                expected_pssm.row(col),
+                "Tail-cluster PSSM row mismatch at col {col}"
+            );
+        }
+        Ok(())
     }
 }

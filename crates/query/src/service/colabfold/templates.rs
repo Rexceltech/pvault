@@ -28,9 +28,8 @@ use pvault_3d::export::{ExportTempFactorTrack, MmcifChainSliceSpec};
 use pvault_3d::metrics::{FoldSimilarityClass, compute_kabsch_tm_score_normalized};
 use pvault_3d::nerf::{AnchoredTorsionFrame, BackboneResidueAtoms};
 use pvault_core::types::{
-    ByteExtent, ConstructSpan1, ExperimentalResolution, ModelAtomSpan1, P3dChainId,
-    RawConformationEntry, Residue, SeqHash64, StructureReleaseDate, StructureSource,
-    decode_modality_scalar_quality,
+    ConstructSpan1, ExperimentalResolution, ModelAtomSpan1, P3dChainId, Residue, SeqHash64,
+    StructureReleaseDate, StructureSource, decode_modality_scalar_quality,
 };
 use pvault_storage::backend::VaultStorage;
 use pvault_storage::p3d::{
@@ -2884,20 +2883,8 @@ fn run_parallel_kabsch_tm_backfill(
     seeds: &[Option<CompactedProjectedAtoms>],
     work: Vec<KabschBackfillItem>,
 ) -> Vec<(usize, usize, KabschTmOutcome)> {
-    let view = p3d.index_view();
-    let chains = view.chains();
-    let confs = view.confs();
-    let mut prefetch_extents: Vec<ByteExtent> = work
-        .iter()
-        .filter_map(|item| {
-            chains
-                .get(item.cid.get() as usize)
-                .and_then(|e| confs.get(e.first_conf_id as usize))
-                .and_then(RawConformationEntry::frame_extent)
-        })
-        .collect();
-    prefetch_extents.sort_unstable_by_key(|ext| ext.offset);
-    let _ = p3d.storage().fetch_extents(&prefetch_extents);
+    let prefetch_cids: Vec<P3dChainId> = work.iter().map(|item| item.cid).collect();
+    p3d.prefetch_state0_frames(&prefetch_cids);
 
     work.into_par_iter()
         .map_init(

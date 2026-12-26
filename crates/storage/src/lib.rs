@@ -5,6 +5,7 @@ pub mod backend;
 pub mod config;
 pub mod format;
 pub mod metadata;
+pub mod os_io;
 pub mod pdom;
 pub use metadata::MonotonicRunBitmap;
 pub mod p3d;

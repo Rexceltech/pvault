@@ -2610,13 +2610,9 @@ pub fn try_load_p3djoin_sidecar(
     if !(64..=MAX_SIDECAR_FILE_BYTES).contains(&file_len) {
         return None;
     }
-    #[expect(
-        unsafe_code,
-        reason = "Mmap::map over immutable .p3djoin sidecar written atomically via .tmp.<pid>.<nonce> rename"
-    )]
-    // SAFETY: `.p3djoin` sidecars are immutable snapshots persisted atomically via `.tmp.<pid>.<nonce>`
-    // + `std::fs::rename` (`try_save_p3djoin_sidecar`), never modified or truncated in-place.
-    let buf = unsafe { Mmap::map(&file).ok()? };
+    let buf =
+        pvault_storage::os_io::map_immutable_file(&file, pvault_storage::os_io::MmapTier::HotIndex)
+            .ok()?;
     if buf.len() < 64 {
         return None;
     }
@@ -2641,10 +2637,6 @@ pub fn try_load_p3djoin_sidecar(
     {
         return None;
     }
-
-    // Tier 1 hot sidecar (`INV-MADVISE-2TIER-WHOLE-FILE-THP-1`): advise the entire `.p3djoin`
-    // mapping as a single `MADV_NORMAL` + `MADV_HUGEPAGE` VMA strictly before CRC/bitmap reads.
-    pvault_storage::backend::advise_hugepage_mmap_span(&buf, 0, buf.len());
 
     match hdr.version {
         P3D_JOIN_LEGACY_V8_VERSION => try_load_p3djoin_v8(buf, &hdr, stamp),

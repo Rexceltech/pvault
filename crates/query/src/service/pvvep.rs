@@ -271,13 +271,11 @@ impl MappedPvvepModel {
                 path.display()
             );
         }
-        #[expect(
-            unsafe_code,
-            reason = "Mmap::map over immutable read-only PVVEP08 weight file staged atomically via rename"
-        )]
-        // SAFETY: `.pvvep` weight files are read-only immutable binary snapshots staged
-        // atomically before serving and never modified or truncated in-place while mapped.
-        let mmap = unsafe { Mmap::map(&file) }.map_err(|err| {
+        let mmap = pvault_storage::os_io::map_immutable_file(
+            &file,
+            pvault_storage::os_io::MmapTier::HotModel,
+        )
+        .map_err(|err| {
             anyhow::anyhow!("Failed to mmap PVVEP08 model '{}': {err}", path.display())
         })?;
         let proof = validate_pvvep08_bytes(&mmap)

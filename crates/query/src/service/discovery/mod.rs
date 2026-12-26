@@ -1280,14 +1280,16 @@ impl<S: VaultStorage> VaultService<S> {
             hits_bm,
             FilterPageRequest::new(0, scan_window_limit, filter.page.sort()),
         )?;
+        let selected_sids: Vec<SeqId> = ordered_raw_ids
+            .iter()
+            .take(cap)
+            .filter_map(|&raw_id| SeqId::new(raw_id))
+            .collect();
+        self.reader.prefetch_member_deltas(&selected_sids);
+        let batch_headers = meta_index.get_headers_batch(&selected_sids);
 
-        for raw_id in ordered_raw_ids {
-            if sample_hits.len() >= cap {
-                break;
-            }
-            let Some(seq_id) = SeqId::new(raw_id) else {
-                continue;
-            };
+        for (hit_idx, seq_id) in selected_sids.into_iter().enumerate() {
+            let raw_id = seq_id.get();
             let termini = soa_opt
                 .as_ref()
                 .map_or(pvault_core::types::SequenceTermini::NONE, |soa| {
@@ -1314,9 +1316,10 @@ impl<S: VaultStorage> VaultService<S> {
             let cluster_id = view
                 .cluster_id_for_seq(seq_id)
                 .map(pvault_core::types::ClusterId::get);
-            let (accession, description) = meta_index
-                .get_header(seq_id)
-                .unwrap_or_else(|_| (format!("seq_{raw_id}"), String::new()));
+            let (accession, description) = match batch_headers.get(hit_idx) {
+                Some(Ok((acc, desc))) => (acc.clone(), desc.clone()),
+                _ => (format!("seq_{raw_id}"), String::new()),
+            };
             let tid_opt = meta_index.seq_tax_id(seq_id);
             let tax_id = tid_opt.map(TaxId::get);
             let taxon_label = tid_opt.map(|tid| meta_index.taxon_display_label(tid));
@@ -1538,13 +1541,19 @@ impl<S: VaultStorage> VaultService<S> {
         let best_members =
             self.resolve_best_members_for_top_hits(&hits, &residues, exact_match, active_mask);
 
+        let centroid_sids: Vec<SeqId> = hits.iter().map(|h| h.centroid_seq_id).collect();
+        let centroid_headers = self.reader.metadata().get_headers_batch(&centroid_sids);
         let clusters: Vec<HomologClusterHitDto> = hits
             .into_iter()
             .zip(best_members)
-            .map(|(h, best_member)| {
+            .zip(centroid_headers)
+            .map(|((h, best_member), header_res)| {
                 let exact_sid =
                     exact_match.and_then(|em| (em.cluster_id == h.cluster_id).then_some(em.seq_id));
-                self.map_homolog_cluster_hit(h, exact_sid, best_member)
+                let centroid_header = header_res.unwrap_or_else(|_| {
+                    (format!("seq_{}", h.centroid_seq_id.get()), String::new())
+                });
+                self.map_homolog_cluster_hit(h, exact_sid, best_member, centroid_header)
             })
             .collect();
 
@@ -2207,15 +2216,13 @@ impl<S: VaultStorage> VaultService<S> {
         h: crate::reader::TransitiveClusterHit,
         exact_member_sid: Option<SeqId>,
         best_member: Option<BestClusterMember>,
+        (centroid_accession, centroid_description): (String, String),
     ) -> HomologClusterHitDto {
         let meta_index = self.reader.metadata();
         let family_name = self
             .reader
             .family_for_cluster(h.cluster_id)
             .map(|(_, name)| name.into_owned());
-        let (centroid_accession, centroid_description) = meta_index
-            .get_header(h.centroid_seq_id)
-            .unwrap_or_else(|_| (format!("seq_{}", h.centroid_seq_id.get()), String::new()));
         let tid_opt = meta_index.seq_tax_id(h.centroid_seq_id);
         let centroid_tax_id = tid_opt.map(TaxId::get);
         let centroid_taxon_label = tid_opt.map(|tid| meta_index.taxon_display_label(tid));

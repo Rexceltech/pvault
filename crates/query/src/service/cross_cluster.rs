@@ -1179,13 +1179,18 @@ fn build_cross_cluster_leaf_nodes_and_matrix<S: VaultStorage>(
     let mut nodes = Vec::with_capacity(max_nodes);
     let mut aligned_matrix = vec![CENTROID_GAP_BYTE; total_leaves * q_len];
     let meta_idx = svc.reader().metadata();
+    let leaf_sids: Vec<SeqId> = rep_indices
+        .iter()
+        .map(|&row_idx| pool.rows[row_idx].seq_id)
+        .collect();
+    let leaf_headers = meta_idx.get_headers_batch(&leaf_sids);
 
-    for (leaf_idx, &row_idx) in rep_indices.iter().enumerate() {
+    for ((leaf_idx, &row_idx), header_res) in rep_indices.iter().enumerate().zip(leaf_headers) {
         let row = &pool.rows[row_idx];
         let src = &pool.flat_matrix[row.row_offset * q_len..(row.row_offset + 1) * q_len];
         aligned_matrix[leaf_idx * q_len..(leaf_idx + 1) * q_len].copy_from_slice(src);
 
-        let (accession, description) = meta_idx.get_header(row.seq_id).map_or_else(
+        let (accession, description) = header_res.map_or_else(
             |_| (format!("seq_{}", row.seq_id.get()), None),
             |(acc, desc)| (acc, (!desc.is_empty()).then_some(desc)),
         );

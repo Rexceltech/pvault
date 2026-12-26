@@ -1293,10 +1293,9 @@ pub(crate) fn synthesize_query_msa_from_clusters_with_pssm<S: VaultStorage>(
     let dctx = projection::ClusterDecodeContext {
         q_res,
         query_pssm: query_pssm.as_deref(),
-        header_format: query.header_format,
         clone_prune_ceiling: effective_clone_prune,
     };
-    let decoded = projection::select_and_decode_stratified_members(
+    let mut decoded = projection::select_and_decode_stratified_members(
         reader,
         &dctx,
         &matched_clusters,
@@ -1307,22 +1306,32 @@ pub(crate) fn synthesize_query_msa_from_clusters_with_pssm<S: VaultStorage>(
     let total_candidate_seqs = decoded.total_candidate_seqs;
     let member_slab = match query.filter_mode {
         ColabFoldFilterMode::Filtered => {
+            let pack_spec = projection::ProjectedSlabPackSpec {
+                reader,
+                header_format: query.header_format,
+                max_total,
+                within_cluster_prune: decoded.within_cluster_prune,
+                clone_prune_ceiling: effective_clone_prune,
+            };
             let stratified = projection::filter_and_stratify_scored_projected_slab(
                 query_ascii.len(),
-                decoded.scored_spans,
-                &decoded.cluster_bufs,
-                max_total,
-                decoded.within_cluster_prune,
-                effective_clone_prune,
+                &mut decoded,
+                &pack_spec,
             );
             crate::reader::subsample_exported_a3m_slab(stratified, query.subsampling)
         }
         ColabFoldFilterMode::NoFilter => projection::materialize_unfiltered_scored_projected_slab(
-            &decoded.scored_spans,
-            &decoded.cluster_bufs,
+            &mut decoded,
+            reader,
+            query.header_format,
             max_total,
         ),
     };
+    if !decoded.touched_extents.is_empty() {
+        reader
+            .storage()
+            .demote_cold_extents(&decoded.touched_extents);
+    }
 
     Ok(SynthesizedMsaBundle {
         cardinality_header,

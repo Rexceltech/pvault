@@ -20,7 +20,8 @@ use pvault_core::search::{
     QueryPssmProfile, align_query_to_centroid, compute_projected_a3m_metrics,
 };
 use pvault_core::types::{
-    ClusterId, EmittedRowSpan, Percentage, RawClusterMeta, Residue, SeqId, SequenceDelta, TaxId,
+    ByteExtent, ClusterId, EmittedRowSpan, Percentage, RawClusterMeta, Residue, SeqId,
+    SequenceDelta, TaxId,
 };
 use pvault_storage::backend::VaultStorage;
 use rayon::prelude::*;
@@ -36,6 +37,26 @@ const MAX_PMI_RERANK_PER_CHAIN: usize = 3;
 /// Keyed by `(unique_seq_idx, ClusterId)` so identical homomer chains reuse cached cluster profiles
 /// and alignments without redundant work (`INV-CF-CHAIN-PLAN-DEDUP-4`).
 type CachedClusterMap = HashMap<(usize, ClusterId), (CentroidProfile, SequenceDelta, Bytes)>;
+
+fn collect_paired_candidate_seq_ids(
+    winning: &WinningParalogSet,
+    ambiguous: &AmbiguousSpeciesCsr,
+) -> Vec<SeqId> {
+    let mut seq_ids = Vec::with_capacity(winning.species.len().saturating_mul(2));
+    for sp in &winning.species {
+        for cand in winning.tuple_slice(sp.tuple_idx).iter().flatten() {
+            seq_ids.push(cand.seq_id);
+        }
+    }
+    for sp in &ambiguous.species {
+        for t_idx in ambiguous.tuple_range(sp.species_idx) {
+            for cand in ambiguous.tuple_slice(t_idx).iter().flatten() {
+                seq_ids.push(cand.seq_id);
+            }
+        }
+    }
+    seq_ids
+}
 
 fn build_paired_cluster_cache<S: VaultStorage>(
     reader: &VaultReader<S>,
@@ -406,12 +427,19 @@ fn write_paired_row_header_into<S: VaultStorage>(
             .seq_entry(cand.seq_id)
             .map_or(0, |e| e.seq_len);
         let tok_start = out_buf.len();
+        // Paired headers immediately truncate at the first ASCII whitespace, so normalize
+        // `Accession` to hot `AccessionOnly` to avoid wasted cold `.pvpack` HeaderPage reads
+        // (`INV-HEADER-BATCH-DEFER-4`).
+        let effective_format = match proj_ctx.header_format {
+            MsaHeaderFormat::Accession => MsaHeaderFormat::AccessionOnly,
+            other => other,
+        };
         crate::reader::export::write_member_a3m_header_with_span_into(
             proj_ctx.reader,
             cand.seq_id,
             seq_len_aa,
             row_spans[idx],
-            proj_ctx.header_format,
+            effective_format,
             out_buf,
         );
         if let Some(ws_pos) = out_buf[tok_start..]
@@ -458,6 +486,13 @@ pub(super) fn decode_winning_paired_rows<S: VaultStorage>(
     if winning.is_empty() && ambiguous.is_empty() {
         return Ok(PairedMsaSlab::with_num_chains(num_chains));
     }
+    let paired_sids = collect_paired_candidate_seq_ids(winning, ambiguous);
+    let mut touched_extents: Vec<ByteExtent> = Vec::with_capacity(paired_sids.len());
+    reader.collect_member_delta_extents(&paired_sids, &mut touched_extents);
+    if !touched_extents.is_empty() {
+        reader.storage().advise_willneed_extents(&touched_extents);
+    }
+
     let view = reader.index_view();
     let cluster_cache = build_paired_cluster_cache(reader, spec)?;
     let proj_ctx = RowProjectionContext {
@@ -504,6 +539,9 @@ pub(super) fn decode_winning_paired_rows<S: VaultStorage>(
     }
 
     finalize_paired_slab_order_and_cap(&mut slab, total_q_len, spec.filter_mode, spec.cap);
+    if !touched_extents.is_empty() {
+        reader.storage().demote_cold_extents(&touched_extents);
+    }
     Ok(slab)
 }
 

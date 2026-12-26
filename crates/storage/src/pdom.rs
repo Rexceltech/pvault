@@ -11,7 +11,6 @@ use crate::metadata::{MetadataIndex, UniProtReferenceTable};
 use crate::spool::{StagingTargetGuard, staging_path, sync_parent_dir};
 use core::hash::Hasher;
 use core::ops::Range;
-use memmap2::Mmap;
 use pvault_core::types::{
     CanonicalSpan1, DomainLocusId, FamilyId, PDOM_FLAG_PROTEIN_CSR, PVDOM_SIDECAR_MAGIC, PfamTier,
     RawCanonicalDomainLocus, RawDomSidecarDirectory, SectionKind, SeqId, SidecarHeader,
@@ -1588,12 +1587,7 @@ pub fn upgrade_pdom_sidecar_atomic(
         );
     }
     let dom_file = File::open(&source_pdom)?;
-    #[expect(
-        unsafe_code,
-        reason = "Mmap::map over immutable existing companion .pdom sidecar before atomic rename replacement"
-    )]
-    // SAFETY: `source_pdom` is opened read-only and replaced via `fs::rename` from a distinct `.tmp.<pid>.<nonce>` inode.
-    let dom_mmap = unsafe { Mmap::map(&dom_file)? };
+    let dom_mmap = crate::os_io::map_immutable_file(&dom_file, crate::os_io::MmapTier::HotIndex)?;
     let existing = extract_pdom_base_columns_for_upgrade(&dom_mmap, parent_header)?;
 
     let num_seqs_usize = existing.tier_masks.len();

@@ -1625,7 +1625,7 @@ pub(super) fn resolve_p3d_vep_backbone(
         return None;
     }
     let try_cid = |cid: P3dChainId, require_cov: bool| -> Option<ResolvedVepBackbone> {
-        let chain = p3d.load_chain(cid).ok()?;
+        let chain = p3d.load_chain_state0(cid).ok()?;
         if chain.residues.len() > max_residues {
             return None;
         }
@@ -2556,7 +2556,7 @@ fn resolve_p3d_giant_vep_3d(
 
     let mut fragments = Vec::new();
     for cid in candidate_cids {
-        let Ok(chain) = p3d.load_chain(cid) else {
+        let Ok(chain) = p3d.load_chain_state0(cid) else {
             continue;
         };
         let Some(resolved) = resolved_vep_backbone_from_p3d_chain(p3d, cid, chain) else {

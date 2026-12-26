@@ -797,11 +797,27 @@ impl<S: VaultStorage> StructureVaultReader<S> {
         view: &P3dPinnedIndexView<'_>,
         chain_id: P3dChainId,
     ) -> anyhow::Result<f32> {
+        Ok(self
+            .chain_hinge_metrics_with_view(view, chain_id)?
+            .hinge_backbone_rmsd)
+    }
+
+    /// Computes both active hinge residue count (`State 1` active mask `POPCNT`) and `State 0..=1`
+    /// anchored backbone RMSD from a single coalesced `.p3d.pack` fetch (`INV-P3D-STATE0-HINGE-6`).
+    /// Returns zeros immediately if `conf_count < 2`.
+    pub fn chain_hinge_metrics_with_view(
+        &self,
+        view: &P3dPinnedIndexView<'_>,
+        chain_id: P3dChainId,
+    ) -> anyhow::Result<P3dHingeMetrics> {
         let entry = view
             .chain_entry(chain_id)
             .ok_or_else(|| anyhow::anyhow!("Invalid P3dChainId {}", chain_id.get()))?;
         if view.soa_3d().conf_count(chain_id.get() as usize) < 2 {
-            return Ok(0.0);
+            return Ok(P3dHingeMetrics {
+                active_hinge_residues: 0,
+                hinge_backbone_rmsd: 0.0,
+            });
         }
         let conf_start = entry.first_conf_id as usize;
         let conf_pair = view
@@ -842,6 +858,8 @@ impl<S: VaultStorage> StructureVaultReader<S> {
         let state1_slice = arena_bytes
             .get(rel1_start..rel1_end)
             .ok_or_else(|| anyhow::anyhow!("State 1 conformation slice out of bounds"))?;
+        let active_hinge_residues =
+            ConformationDelta::active_residue_count_from_bytes(state1_slice)?;
         let delta1 = ConformationDelta::decode_rans_with_lut(
             &view.header().global_rans_cdfs,
             self.decode_luts(),
@@ -853,8 +871,19 @@ impl<S: VaultStorage> StructureVaultReader<S> {
         let residues = self.unpack_chain_residues(chain_id)?;
         let coords0 = state0.reconstruct_full(&residues)?;
         let coords1 = frame1.reconstruct_full(&residues)?;
-        Ok(compute_backbone_rmsd(&coords0, &coords1))
+        Ok(P3dHingeMetrics {
+            active_hinge_residues,
+            hinge_backbone_rmsd: compute_backbone_rmsd(&coords0, &coords1),
+        })
     }
+}
+
+/// Combined `State 0..=1` hinge residue count and anchored backbone RMSD computed from a single
+/// coalesced `.p3d.pack` fetch (`INV-P3D-STATE0-HINGE-6`).
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct P3dHingeMetrics {
+    pub active_hinge_residues: u32,
+    pub hinge_backbone_rmsd: f32,
 }
 
 #[cfg(test)]

@@ -16,10 +16,7 @@ use pvault_core::search::{
 };
 use pvault_core::simd::prefetch_read_l1;
 use pvault_core::sort::TopKU64Selector;
-use pvault_core::types::{
-    ByteExtent, Construct, ModelAtom, P3dChainId, RawConformationEntry, Residue,
-    STATE3DI_CHECKPOINT_STRIDE,
-};
+use pvault_core::types::{Construct, ModelAtom, P3dChainId, Residue, STATE3DI_CHECKPOINT_STRIDE};
 use pvault_storage::backend::VaultStorage;
 use pvault_storage::p3d::format::{
     ChainPriorityRankKey, P3dPinnedIndexView, P3dSourceFilter, P3dStructuralSearchHitDto,
@@ -656,23 +653,15 @@ pub(super) fn materialize_pssm_template_hits_impl<S: VaultStorage>(
         return Vec::new();
     }
     let view = p3d.index_view();
-    let chains = view.chains();
-    let confs = view.confs();
     let query_atoms_view = projected_atoms.map(Query3dAtomsView::Compacted);
 
     if query_atoms_view.is_some() {
-        let mut prefetch_extents: Vec<ByteExtent> = candidates
+        let prefetch_cids: Vec<P3dChainId> = candidates
             .iter()
             .filter(|c| c.aligned_pairs.len() >= 3)
-            .filter_map(|c| {
-                chains
-                    .get(c.chain_id.get() as usize)
-                    .and_then(|e| confs.get(e.first_conf_id as usize))
-                    .and_then(RawConformationEntry::frame_extent)
-            })
+            .map(|c| c.chain_id)
             .collect();
-        prefetch_extents.sort_unstable_by_key(|ext| ext.offset);
-        let _ = p3d.storage().fetch_extents(&prefetch_extents);
+        p3d.prefetch_state0_frames(&prefetch_cids);
     }
 
     candidates

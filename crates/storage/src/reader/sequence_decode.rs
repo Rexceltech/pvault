@@ -126,6 +126,58 @@ impl<S: VaultStorage> VaultReader<S> {
         ))
     }
 
+    /// Appends exact per-member `.pvpack` [`ByteExtent`]s for non-centroid `seq_ids` into `out`
+    /// (`INV-EXACT-MEMBER-PREFETCH-5`), skipping centroids and out-of-bounds IDs so sparse cluster
+    /// samplers never over-prefetch unused sibling members from giant clusters.
+    pub fn collect_member_delta_extents(&self, seq_ids: &[SeqId], out: &mut Vec<ByteExtent>) {
+        if seq_ids.is_empty() {
+            return;
+        }
+        let view = self.index_view();
+        out.reserve(seq_ids.len());
+        let mut cached_cluster: Option<(ClusterId, RawClusterMeta)> = None;
+        for &seq_id in seq_ids {
+            let Some(cluster_id) = view.cluster_id_for_seq(seq_id) else {
+                continue;
+            };
+            let meta = match cached_cluster {
+                Some((cid, meta)) if cid == cluster_id => meta,
+                _ => {
+                    let Some(m) = view.cluster_meta(cluster_id) else {
+                        continue;
+                    };
+                    cached_cluster = Some((cluster_id, m));
+                    m
+                }
+            };
+            let Some((_, ClusterMemberRole::DeltaRecord { offset, byte_len })) =
+                view.resolve_cluster_member(cluster_id, &meta, seq_id)
+            else {
+                continue;
+            };
+            if let Some(shard) = meta.delta_shard_id() {
+                out.push(ByteExtent::new(
+                    shard,
+                    meta.delta_block_offset + offset.as_u64(),
+                    byte_len,
+                ));
+            }
+        }
+    }
+
+    /// Prefetches exact per-member `.pvpack` delta extents for `seq_ids` via coalesced batched
+    /// `MADV_WILLNEED` (`INV-EXACT-MEMBER-PREFETCH-5`).
+    pub fn prefetch_member_deltas(&self, seq_ids: &[SeqId]) {
+        if seq_ids.is_empty() {
+            return;
+        }
+        let mut extents = Vec::with_capacity(seq_ids.len());
+        self.collect_member_delta_extents(seq_ids, &mut extents);
+        if !extents.is_empty() {
+            self.storage.advise_willneed_extents(&extents);
+        }
+    }
+
     /// Decodes a single sequence `SeqId` using the 3-stage `Plan -> Fetch -> Decode` pipeline.
     pub fn decode_sequence(&self, seq_id: SeqId) -> anyhow::Result<Vec<Residue>> {
         self.decode_sequence_and_aligned_span(seq_id)

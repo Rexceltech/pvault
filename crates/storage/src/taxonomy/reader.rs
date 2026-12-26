@@ -149,9 +149,6 @@ impl TaxPvtaxView {
         );
 
         let (sci_names, name_order_range) = Self::parse_sec4_names(bytes, &sec4_range, num_nodes)?;
-        if let PvtaxBacking::Mmap(ref mmap) = *backing {
-            crate::backend::MmapSliceOwner::advise_hugepage_span(mmap, 0, mmap.len());
-        }
 
         Ok(Self {
             backing,

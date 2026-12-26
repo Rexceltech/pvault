@@ -13,12 +13,7 @@ use pvault_core::types::provenance::PROVENANCE_BLOCK_BYTES;
 
 #[inline]
 pub(super) fn map_readonly_file(file: &File) -> Result<Mmap> {
-    #[expect(
-        unsafe_code,
-        reason = "Mmap::map over read-only taxonomy input or immutable .pvtax sidecar snapshot"
-    )]
-    // SAFETY: `.pvtax` sidecars and MMseqs2 taxonomy files are read-only analytical snapshots.
-    let mmap = unsafe { Mmap::map(file)? };
+    let mmap = crate::os_io::map_immutable_file(file, crate::os_io::MmapTier::HotIndex)?;
     Ok(mmap)
 }
 

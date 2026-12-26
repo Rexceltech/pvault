@@ -40,6 +40,20 @@ use std::num::NonZeroU16;
 use std::path::Path;
 use std::sync::Arc;
 
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum ChainDescriptionPolicy {
+    IncludeProse = 1,
+    SkipProseWhenBiophysPresent = 2,
+}
+
+struct DecodedChainConfs<'a> {
+    state0_conf: &'a RawConformationEntry,
+    state_roles: Vec<ConformationStateRole>,
+    ensemble: StoredEnsemble3D,
+    desc_policy: ChainDescriptionPolicy,
+}
+
 /// Maximum `.p3d` chain entries scanned linearly during substring search (`16,384`).
 pub const MAX_P3D_SEARCH_SCAN: usize = 16_384;
 
@@ -816,14 +830,100 @@ impl<S: VaultStorage> StructureVaultReader<S> {
         )
     }
 
-    /// Decodes the complete [`ResolvedP3dChain`] (`State 0` `AnchoredTorsionFrame`, `States 1..M`
-    /// `ConformationDelta`s, `State3Di` tokens, `Residue` sequence, and `ConformationStateRole`s) for `chain_id`.
-    pub fn load_chain(&self, chain_id: P3dChainId) -> anyhow::Result<ResolvedP3dChain> {
+    /// Prefetches `State 0` conformation frame extents in `.p3d.pack` for `chain_ids` via
+    /// coalesced batched `MADV_WILLNEED` without allocating throwaway `Vec<Bytes>`
+    /// (`INV-P3D-STATE0-HINGE-6`).
+    pub fn prefetch_state0_frames(&self, chain_ids: &[P3dChainId]) {
+        if chain_ids.is_empty() {
+            return;
+        }
         let view = self.index_view();
+        let chains = view.chains();
+        let confs = view.confs();
+        let mut extents: Vec<ByteExtent> = Vec::with_capacity(chain_ids.len());
+        for &cid in chain_ids {
+            if let Some(ext) = chains
+                .get(cid.get() as usize)
+                .and_then(|e| confs.get(e.first_conf_id as usize))
+                .and_then(RawConformationEntry::frame_extent)
+            {
+                extents.push(ext);
+            }
+        }
+        if !extents.is_empty() {
+            self.storage.advise_willneed_extents(&extents);
+        }
+    }
+
+    fn decode_chain_state0_only<'a>(
+        &self,
+        view: &'a P3dPinnedIndexView<'a>,
+        entry: &RawP3dChainEntry,
+        chain_id: P3dChainId,
+    ) -> anyhow::Result<DecodedChainConfs<'a>> {
+        let state0_conf = view
+            .confs()
+            .get(entry.first_conf_id as usize)
+            .ok_or_else(|| anyhow::anyhow!("P3D State 0 conformation out of bounds"))?;
+        if !state0_conf.is_reference_state() {
+            anyhow::bail!(
+                "First conformation of P3dChainId {} is not ReferenceState0",
+                chain_id.get()
+            );
+        }
+        let extent = state0_conf
+            .frame_extent()
+            .ok_or_else(|| anyhow::anyhow!("Invalid ShardId on State 0 RawConformationEntry"))?;
+        let bytes = self.storage.fetch_extent(extent)?;
+        let state0 = AnchoredTorsionFrame::from_bytes(&bytes)?;
+        let residue_len = NonZeroU16::new(u16::try_from(state0.len())?)
+            .ok_or_else(|| anyhow::anyhow!("State 0 AnchoredTorsionFrame has 0 residues"))?;
+        Ok(DecodedChainConfs {
+            state0_conf,
+            state_roles: vec![ConformationStateRole::ReferenceState0 { residue_len }],
+            ensemble: StoredEnsemble3D {
+                state0,
+                variant_deltas: Vec::new(),
+            },
+            desc_policy: ChainDescriptionPolicy::SkipProseWhenBiophysPresent,
+        })
+    }
+
+    fn resolve_chain_header_for_policy(
+        &self,
+        chain_id: P3dChainId,
+        raw_seq_id: SeqId,
+        desc_policy: ChainDescriptionPolicy,
+    ) -> (String, String) {
+        let need_desc = matches!(desc_policy, ChainDescriptionPolicy::IncludeProse)
+            || self.companion_p1d.index_view().soa_biophys().is_none();
+        if need_desc {
+            self.metadata()
+                .get_header(raw_seq_id)
+                .unwrap_or_else(|_| (format!("chain_{}", chain_id.get()), String::new()))
+        } else {
+            let acc = self
+                .metadata()
+                .get_accession(raw_seq_id)
+                .unwrap_or_else(|_| format!("chain_{}", chain_id.get()));
+            (acc, String::new())
+        }
+    }
+
+    fn assemble_resolved_chain(
+        &self,
+        view: &P3dPinnedIndexView<'_>,
+        chain_id: P3dChainId,
+        entry: &RawP3dChainEntry,
+        decoded: DecodedChainConfs<'_>,
+    ) -> anyhow::Result<ResolvedP3dChain> {
+        let DecodedChainConfs {
+            state0_conf,
+            state_roles,
+            ensemble,
+            desc_policy,
+        } = decoded;
         let c_idx = chain_id.get() as usize;
-        let entry = view
-            .chain_entry(chain_id)
-            .ok_or_else(|| anyhow::anyhow!("Invalid P3dChainId {}", chain_id.get()))?;
         let seq_hash = entry
             .seq_hash()
             .ok_or_else(|| anyhow::anyhow!("Invalid SeqHash64 in RawP3dChainEntry"))?;
@@ -833,17 +933,13 @@ impl<S: VaultStorage> StructureVaultReader<S> {
         let soa = view.soa_3d();
         let resolution = soa.resolution(c_idx);
         let release_date = soa.release_date(c_idx);
-        let (state0_conf, state_roles, ensemble) =
-            self.decode_chain_conformations(&view, entry, c_idx, chain_id)?;
 
         let states_3di = self.unpack_chain_3di(chain_id)?;
         let residues = self.unpack_chain_residues(chain_id)?;
         let raw_seq_id = SeqId::new(chain_id.get())
             .ok_or_else(|| anyhow::anyhow!("Invalid SeqId for P3dChainId"))?;
-        let (accession, description) = self
-            .metadata()
-            .get_header(raw_seq_id)
-            .unwrap_or_else(|_| (format!("chain_{}", chain_id.get()), String::new()));
+        let (accession, description) =
+            self.resolve_chain_header_for_policy(chain_id, raw_seq_id, desc_policy);
         let secondary_accession = self.secondary_accession(chain_id).map(str::to_owned);
         let tax_id = self.metadata().seq_tax_id(raw_seq_id);
         let source = soa
@@ -919,6 +1015,41 @@ impl<S: VaultStorage> StructureVaultReader<S> {
             ligand_contacts,
             ref_segments: soa.chain_ref_segments(c_idx).to_vec(),
         })
+    }
+
+    /// Decodes the complete [`ResolvedP3dChain`] (`State 0` `AnchoredTorsionFrame`, `States 1..M`
+    /// `ConformationDelta`s, `State3Di` tokens, `Residue` sequence, and `ConformationStateRole`s) for `chain_id`.
+    pub fn load_chain(&self, chain_id: P3dChainId) -> anyhow::Result<ResolvedP3dChain> {
+        let view = self.index_view();
+        let c_idx = chain_id.get() as usize;
+        let entry = view
+            .chain_entry(chain_id)
+            .ok_or_else(|| anyhow::anyhow!("Invalid P3dChainId {}", chain_id.get()))?;
+        let (state0_conf, state_roles, ensemble) =
+            self.decode_chain_conformations(&view, entry, c_idx, chain_id)?;
+        self.assemble_resolved_chain(
+            &view,
+            chain_id,
+            entry,
+            DecodedChainConfs {
+                state0_conf,
+                state_roles,
+                ensemble,
+                desc_policy: ChainDescriptionPolicy::IncludeProse,
+            },
+        )
+    }
+
+    /// Loads a `State 0`-only [`ResolvedP3dChain`] for geometry-only callers without fetching or
+    /// rANS-decoding variant conformations `1..M`, and skips cold `.p1d.pvpack` `HeaderPage`
+    /// decompression whenever `companion_p1d` has `soa_biophys()` (`INV-P3D-STATE0-HINGE-6`).
+    pub fn load_chain_state0(&self, chain_id: P3dChainId) -> anyhow::Result<ResolvedP3dChain> {
+        let view = self.index_view();
+        let entry = view
+            .chain_entry(chain_id)
+            .ok_or_else(|| anyhow::anyhow!("Invalid P3dChainId {}", chain_id.get()))?;
+        let decoded = self.decode_chain_state0_only(&view, entry, chain_id)?;
+        self.assemble_resolved_chain(&view, chain_id, entry, decoded)
     }
 
     /// Loads only the `State 0` reference `AnchoredTorsionFrame`, modality-tagged `mean_quality_q`,

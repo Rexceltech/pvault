@@ -253,7 +253,7 @@ fn try_resolve_by_seq_hash<S: VaultStorage>(
     let mut hash_cids = p3d.resolve_join(CrossTableJoinKey::BySeqHash(seq_hash));
     hash_cids.sort_by_key(|&cid| p3d.chain_priority_key(cid, target_len));
     for cid in hash_cids.into_iter().take(4) {
-        let Ok(chain) = p3d.load_chain(cid) else {
+        let Ok(chain) = p3d.load_chain_state0(cid) else {
             continue;
         };
         if chain.residues.as_slice() != anchor_residues || chain.residues.len() > max_residues {
@@ -306,7 +306,7 @@ fn try_resolve_p1d_hits<S: VaultStorage>(
         let Some(cid) = P3dChainId::new(hit.cluster_id.get()) else {
             continue;
         };
-        let Ok(chain) = p3d.load_chain(cid) else {
+        let Ok(chain) = p3d.load_chain_state0(cid) else {
             continue;
         };
         // Unconditional `.p1d`-to-`.p3d` coordinate-frame length parity guard against stale sidecars.

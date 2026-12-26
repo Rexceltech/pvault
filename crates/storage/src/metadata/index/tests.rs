@@ -601,3 +601,106 @@ fn test_multi_key_ec_and_gene_prefix_bitmap_union_retains_overlapping_seq() -> a
     assert!(idx.bitmap_for_accession_prefix("P00533 ", None).is_empty());
     Ok(())
 }
+
+#[test]
+fn test_get_headers_batch_and_prefetch_parity_inline_and_external_pvpack() -> anyhow::Result<()> {
+    use crate::backend::LocalMmapStorage;
+    use crate::metadata::{CsrStringSpool, HeaderPageCodec, StreamingMetadataBuilder};
+    use crate::reader::VaultReader;
+    use crate::writer::{IngestCluster, IngestMember, VaultWriter};
+    use pvault_core::types::{EntropyBin, Residue, SequenceTermini, TopologyMode};
+
+    // 1. Inline MetadataIndex spanning 2 HeaderPages (160 sequences).
+    let mut builder = StreamingMetadataBuilder::new(HeaderPageCodec::Zstd);
+    for i in 0..160u32 {
+        builder.push_sequence(
+            &format!("ACC_{i:04}"),
+            &format!("Enzyme {i} OS=Homo sapiens OX=9606 GN=GENE{i}"),
+            TaxId::new(9606),
+            None,
+            40,
+        )?;
+    }
+    let raw = builder.finish(CsrStringSpool::new())?;
+    let inline_idx = MetadataIndex::from_owned_bytes(Bytes::from(raw))?;
+
+    let probe_ids: Vec<SeqId> = [159u32, 3, 128, 3, 0, 127, 159, 9999]
+        .into_iter()
+        .filter_map(SeqId::new)
+        .collect();
+    assert!(inline_idx.get_headers_batch(&[]).is_empty());
+    let single = inline_idx.get_headers_batch(&[probe_ids[0]]);
+    assert_eq!(single.len(), 1);
+    assert_eq!(
+        single[0].as_ref().ok(),
+        inline_idx.get_header(probe_ids[0]).as_ref().ok()
+    );
+    let batch_inline = inline_idx.get_headers_batch(&probe_ids);
+    assert_eq!(batch_inline.len(), probe_ids.len());
+    for (&sid, res) in probe_ids.iter().zip(batch_inline.iter()) {
+        let expected = inline_idx.get_header(sid);
+        assert_eq!(res.is_ok(), expected.is_ok());
+        if let (Ok(got), Ok(exp)) = (res, expected) {
+            assert_eq!(got, &exp);
+        }
+    }
+
+    // 2. External `.pvpack` Zone-2 HeaderPages spanning 2 pages (150 sequences).
+    let dir = tempfile::tempdir()?;
+    let vault_path = dir.path().join("batch_headers.pvault");
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    let seq: Vec<Residue> = b"MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRV"
+        .iter()
+        .filter_map(|&b| Residue::from_ascii(b))
+        .collect();
+    let seq_len = u16::try_from(seq.len())?;
+    for i in 0..150u32 {
+        writer.add_cluster(IngestCluster {
+            family_accession: format!("PF{i:05}"),
+            family_id_name: format!("FAM_{i}"),
+            centroid: seq.clone(),
+            col_entropy_bins: vec![EntropyBin::Conserved; seq.len()],
+            members: vec![IngestMember {
+                accession: format!("EXT_{i:04}"),
+                description: format!("External protein {i} OS=Escherichia coli OX=562"),
+                tax_id: TaxId::new(562),
+                seq_len,
+                pct_id_to_centroid: 100,
+                cov_to_centroid: 100,
+                termini: SequenceTermini::BOTH_INTACT,
+                n_prefix: Vec::new(),
+                c_suffix: Vec::new(),
+                delta_from_centroid: None,
+                pre_meta: None,
+                pre_biophys: None,
+                pre_biophys_overflow: None,
+            }],
+        })?;
+    }
+    writer.finish(&vault_path)?;
+
+    let reader = VaultReader::open(LocalMmapStorage::open(&vault_path)?)?;
+    let meta = reader.metadata();
+    let ext_ids: Vec<SeqId> = [149u32, 128, 0, 127, 128, 10, 500]
+        .into_iter()
+        .filter_map(SeqId::new)
+        .collect();
+    let mut extents = Vec::new();
+    meta.collect_header_page_extents(&ext_ids, &mut extents);
+    assert_eq!(
+        extents.len(),
+        2,
+        "150 seqs across pages 0 & 1 must yield 2 unique HeaderPage extents"
+    );
+    meta.prefetch_header_pages(&ext_ids);
+    let batch_ext = meta.get_headers_batch(&ext_ids);
+    assert_eq!(batch_ext.len(), ext_ids.len());
+    for (&sid, res) in ext_ids.iter().zip(batch_ext.iter()) {
+        let expected = meta.get_header(sid);
+        assert_eq!(res.is_ok(), expected.is_ok());
+        if let (Ok(got), Ok(exp)) = (res, expected) {
+            assert_eq!(got, &exp);
+        }
+    }
+    Ok(())
+}

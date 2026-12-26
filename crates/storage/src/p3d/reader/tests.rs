@@ -1115,3 +1115,130 @@ fn test_pv3dcof2_legacy_v1_fail_closed_actionable_error() {
         "Expected actionable PV3DCOF2 / pvault ingest-3d error, got: {msg}"
     );
 }
+
+fn build_state0_hinge_test_p3d(dir: &std::path::Path) -> std::path::PathBuf {
+    let p3d_path = dir.join("state0_hinge_parity.p3d");
+    let mut writer = StructureVaultWriter::new().with_spool_dir(dir);
+    let seq: Vec<Residue> = (0..32usize)
+        .map(|i| Residue::ALL[(i * 5 + 1) % 20])
+        .collect();
+    let angles_s0 = vec![(-1.05f32, -0.75f32, core::f32::consts::PI); seq.len()];
+    let mut angles_s1 = angles_s0.clone();
+    for angle in &mut angles_s1[12..20] {
+        angle.0 = -2.2;
+        angle.1 = 2.1;
+    }
+    let atoms_s0 = synthesize_ideal_backbone(&seq, &angles_s0);
+    let atoms_s1 = synthesize_ideal_backbone(&seq, &angles_s1);
+    let states_3di = extract_3di_sequence(&atoms_s0);
+    let state0_frame = AnchoredTorsionFrame::from_cartesian(&seq, &atoms_s0, None).expect("state0");
+    let state1_frame = AnchoredTorsionFrame::from_cartesian(&seq, &atoms_s1, None).expect("state1");
+    let delta1 = pvault_3d::conf_delta::ConformationDelta::extract(&state0_frame, &state1_frame, 0)
+        .expect("extract delta1");
+    writer
+        .add_chain(P3dChainInput {
+            accession: "1HNG_A".to_owned(),
+            secondary_accession: Some("HINGE_HUMAN".to_owned()),
+            description: "Multi-conformation hinge test chain".to_owned(),
+            tax_id: TaxId::new(9606),
+            span: CanonicalSpan0::from_raw(0, 32).expect("span"),
+            resolution: ExperimentalResolution::from_angstroms(1.9),
+            source: StructureSource::WwPdb,
+            col0_quality_q: 30,
+            col1_worst_quality_q: 40,
+            residues: seq.clone(),
+            states_3di,
+            state0_frame,
+            variants: vec![crate::p3d::format::P3dVariantInput {
+                delta: delta1,
+                condition_dict_id: 0,
+                source: StructureSource::WwPdb,
+                mean_quality_q: 30,
+            }],
+            bound_cofactors: Vec::new(),
+            cofactor_contact_positions: Vec::new(),
+        })
+        .expect("add multi-conf");
+    writer
+        .add_chain(make_ideal_test_chain("1SGL_A", None, 0, seq, 2.0))
+        .expect("add single-conf");
+    writer.finish(&p3d_path).expect("finish");
+    p3d_path
+}
+
+#[test]
+fn test_p3d_load_chain_state0_hinge_metrics_and_prefetch_parity() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let p3d_path = build_state0_hinge_test_p3d(dir.path());
+    let reader = StructureVaultReader::open_path(&p3d_path).expect("open");
+    let cid_multi = reader
+        .resolve_primary_chain_id_for_selector("1HNG_A")
+        .expect("1HNG_A");
+    let cid_single = reader
+        .resolve_primary_chain_id_for_selector("1SGL_A")
+        .expect("1SGL_A");
+
+    // 1. Batched State-0 prefetch and < 16 GiB demote_cold_extents no-op must succeed cleanly.
+    reader.prefetch_state0_frames(&[cid_multi, cid_single]);
+    reader
+        .storage()
+        .demote_cold_extents(&[pvault_core::types::ByteExtent::new(
+            pvault_core::types::ShardId::MONOLITHIC,
+            0,
+            64,
+        )]);
+
+    // 2. load_chain_state0 vs load_chain exact State-0 parity.
+    let full = reader.load_chain(cid_multi).expect("load_chain");
+    let s0 = reader
+        .load_chain_state0(cid_multi)
+        .expect("load_chain_state0");
+    assert_eq!(full.ensemble.variant_deltas.len(), 1);
+    assert!(s0.ensemble.variant_deltas.is_empty());
+    assert_eq!(s0.state_roles.len(), 1);
+    assert_eq!(s0.accession, full.accession);
+    assert_eq!(s0.secondary_accession, full.secondary_accession);
+    assert_eq!(s0.residues, full.residues);
+    assert_eq!(s0.states_3di, full.states_3di);
+    assert_eq!(s0.termini, full.termini);
+    assert_eq!(s0.bound_cofactors, full.bound_cofactors);
+    assert_eq!(s0.ref_segments, full.ref_segments);
+    assert_eq!(
+        s0.ensemble.state0.to_bytes(),
+        full.ensemble.state0.to_bytes()
+    );
+    if reader.companion_p1d().index_view().soa_biophys().is_some() {
+        assert!(
+            s0.description.is_empty(),
+            "load_chain_state0 must skip .p1d.pvpack description when soa_biophys is present"
+        );
+    }
+
+    // 3. chain_hinge_metrics_with_view exact parity vs separate active count & RMSD calls.
+    let view = reader.index_view();
+    let multi_metrics = reader
+        .chain_hinge_metrics_with_view(&view, cid_multi)
+        .expect("multi hinge metrics");
+    let multi_count = reader
+        .chain_active_hinge_residues_with_view(&view, cid_multi)
+        .expect("multi count");
+    let multi_rmsd = reader
+        .chain_hinge_backbone_rmsd_with_view(&view, cid_multi)
+        .expect("multi rmsd");
+    assert!(multi_metrics.active_hinge_residues > 0);
+    assert!(multi_metrics.hinge_backbone_rmsd > 0.0);
+    assert_eq!(multi_metrics.active_hinge_residues, multi_count);
+    assert_eq!(
+        multi_metrics.hinge_backbone_rmsd.to_bits(),
+        multi_rmsd.to_bits()
+    );
+
+    let single_metrics = reader
+        .chain_hinge_metrics_with_view(&view, cid_single)
+        .expect("single hinge metrics");
+    assert_eq!(single_metrics.active_hinge_residues, 0);
+    assert_eq!(
+        single_metrics.hinge_backbone_rmsd.to_bits(),
+        0.0f32.to_bits()
+    );
+}

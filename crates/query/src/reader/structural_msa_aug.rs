@@ -25,8 +25,7 @@ use pvault_3d::state3di::extract_3di_sequence_with_gaps;
 use pvault_core::epistasis::FLAT_MSA_GAP_BYTE;
 use pvault_core::search::Joint3DiAlignment;
 use pvault_core::types::{
-    ByteExtent, Construct, FrameProjection, ModelAtom, P3dChainId, RawConformationEntry, Residue,
-    State3Di, decode_predicted_plddt_q,
+    Construct, FrameProjection, ModelAtom, P3dChainId, Residue, State3Di, decode_predicted_plddt_q,
 };
 use pvault_storage::backend::VaultStorage;
 use pvault_storage::p3d::reader::StructureVaultReader;
@@ -388,7 +387,6 @@ pub fn resolve_p3d_query_3d_evidence<S: VaultStorage>(
 }
 
 struct PreFilteredStructuralCandidate {
-    c_idx: usize,
     chain_id: u32,
     cid: P3dChainId,
     aln: Joint3DiAlignment,
@@ -503,7 +501,6 @@ fn prefilter_stage3_candidates_by_sequence_and_redundancy<S: VaultStorage>(
         }
 
         survivors.push(PreFilteredStructuralCandidate {
-            c_idx,
             chain_id: chain_ord,
             cid,
             aln,
@@ -609,20 +606,9 @@ fn prefetch_and_verify_stage3_candidates<S: VaultStorage>(
     if survivors.is_empty() {
         return Vec::new();
     }
-    // Offset-sorted batched Section 5 prefetch strictly for Phase 3a non-redundant survivors.
-    let view = p3d.index_view();
-    let chains = view.chains();
-    let confs = view.confs();
-    let mut prefetch_extents: Vec<ByteExtent> = survivors
-        .iter()
-        .filter_map(|cand| {
-            confs
-                .get(chains.get(cand.c_idx)?.first_conf_id as usize)
-                .and_then(RawConformationEntry::frame_extent)
-        })
-        .collect();
-    prefetch_extents.sort_unstable_by_key(|ext| ext.offset);
-    let _ = p3d.storage().fetch_extents(&prefetch_extents);
+    // Coalesced batched Section 5 prefetch strictly for Phase 3a non-redundant survivors.
+    let prefetch_cids: Vec<P3dChainId> = survivors.iter().map(|cand| cand.cid).collect();
+    p3d.prefetch_state0_frames(&prefetch_cids);
 
     let mut verified: Vec<VerifiedStructuralCandidate> = survivors
         .into_par_iter()

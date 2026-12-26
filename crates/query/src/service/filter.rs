@@ -600,32 +600,38 @@ impl<S: VaultStorage> VaultService<S> {
     ) -> Vec<FilteredClusterRecordDto> {
         let meta_idx = self.reader.metadata();
         let include_desc = matches!(description, FilterDescriptionPolicy::IncludeDescription);
-        let mut out = Vec::with_capacity(winner_pairs.len());
-        for &MatchedClusterCount {
-            cluster_id: cid,
-            matched_member_count,
-        } in winner_pairs
-        {
-            let Some(meta) = self.reader.cluster_meta(cid) else {
+        let mut resolved_metas = Vec::with_capacity(winner_pairs.len());
+        let mut centroid_sids = Vec::with_capacity(winner_pairs.len());
+        for &pair in winner_pairs {
+            let Some(meta) = self.reader.cluster_meta(pair.cluster_id) else {
                 continue;
-            };
-            let (family_id, family_name) = match self.reader.family_for_cluster(cid) {
-                Some((fid, fname)) => (Some(fid), Some(fname.into_owned())),
-                None => (None, None),
             };
             let Some(centroid_seq_id) = SeqId::new(meta.first_seq_id) else {
                 continue;
             };
-            let (centroid_accession, centroid_description) = if include_desc {
-                meta_idx
-                    .get_header(centroid_seq_id)
-                    .unwrap_or_else(|_| (format!("seq_{}", centroid_seq_id.get()), String::new()))
-            } else {
-                let acc = meta_idx
-                    .get_accession(centroid_seq_id)
-                    .unwrap_or_else(|_| format!("seq_{}", centroid_seq_id.get()));
-                (acc, String::new())
+            resolved_metas.push((pair, meta, centroid_seq_id));
+            centroid_sids.push(centroid_seq_id);
+        }
+        let batch_headers = include_desc.then(|| meta_idx.get_headers_batch(&centroid_sids));
+        let mut out = Vec::with_capacity(resolved_metas.len());
+        for (idx, (pair, meta, centroid_seq_id)) in resolved_metas.into_iter().enumerate() {
+            let cid = pair.cluster_id;
+            let (family_id, family_name) = match self.reader.family_for_cluster(cid) {
+                Some((fid, fname)) => (Some(fid), Some(fname.into_owned())),
+                None => (None, None),
             };
+            let (centroid_accession, centroid_description) =
+                if let Some(ref headers) = batch_headers {
+                    match headers.get(idx) {
+                        Some(Ok((acc, desc))) => (acc.clone(), desc.clone()),
+                        _ => (format!("seq_{}", centroid_seq_id.get()), String::new()),
+                    }
+                } else {
+                    let acc = meta_idx
+                        .get_accession(centroid_seq_id)
+                        .unwrap_or_else(|_| format!("seq_{}", centroid_seq_id.get()));
+                    (acc, String::new())
+                };
             let has_3d = self.cluster_has_3d(cid);
             out.push(FilteredClusterRecordDto {
                 vault: None,
@@ -637,7 +643,7 @@ impl<S: VaultStorage> VaultService<S> {
                 centroid_description,
                 centroid_len: meta.centroid_len,
                 member_count: meta.member_count,
-                matched_member_count,
+                matched_member_count: pair.matched_member_count,
                 has_3d,
             });
         }
@@ -1726,12 +1732,26 @@ pub fn materialize_structure_chain_dto_with_hydration(
         .map(|c| c.as_str().to_owned())
         .collect();
     let conf_count = soa.conf_count(c_idx);
-    let hinge_residues = (hydration.include_hinge_residues && conf_count >= 2)
-        .then(|| p3d.chain_active_hinge_residues_with_view(&view, cid).ok())
-        .flatten();
-    let hinge_rmsd = (hydration.include_hinge_rmsd && conf_count >= 2)
-        .then(|| p3d.chain_hinge_backbone_rmsd_with_view(&view, cid).ok())
-        .flatten();
+    let (hinge_residues, hinge_rmsd) = if conf_count < 2 {
+        (None, None)
+    } else if hydration.include_hinge_residues && hydration.include_hinge_rmsd {
+        match p3d.chain_hinge_metrics_with_view(&view, cid) {
+            Ok(m) => (Some(m.active_hinge_residues), Some(m.hinge_backbone_rmsd)),
+            Err(_) => (None, None),
+        }
+    } else if hydration.include_hinge_residues {
+        (
+            p3d.chain_active_hinge_residues_with_view(&view, cid).ok(),
+            None,
+        )
+    } else if hydration.include_hinge_rmsd {
+        (
+            None,
+            p3d.chain_hinge_backbone_rmsd_with_view(&view, cid).ok(),
+        )
+    } else {
+        (None, None)
+    };
     let biophysics = if hydration.include_biophysics {
         materialize_p1d_chain_biophysics(
             p1d,

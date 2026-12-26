@@ -499,10 +499,15 @@ impl TaxPvtaxBuilder {
         );
         let nodes_len = std::fs::metadata(&nodes_path)?.len();
         let artifact = OwnedInputArtifact::new("nodes.dmp", nodes_len, None);
-        let nodes_reader = BufReader::new(File::open(&nodes_path)?);
-        let names_reader = BufReader::new(File::open(&names_path)?);
+        let nodes_reader =
+            BufReader::with_capacity(crate::spool::STREAM_BUF_CAPACITY, File::open(&nodes_path)?);
+        let names_reader =
+            BufReader::with_capacity(crate::spool::STREAM_BUF_CAPACITY, File::open(&names_path)?);
         let merged_reader = if merged_path.is_file() {
-            Some(BufReader::new(File::open(&merged_path)?))
+            Some(BufReader::with_capacity(
+                crate::spool::STREAM_BUF_CAPACITY,
+                File::open(&merged_path)?,
+            ))
         } else {
             None
         };
@@ -516,7 +521,10 @@ impl TaxPvtaxBuilder {
         let file = File::open(tar_gz_path)
             .with_context(|| format!("Failed to open {}", tar_gz_path.display()))?;
         let file_len = file.metadata()?.len();
-        let mut gz = flate2::read::GzDecoder::new(BufReader::new(file));
+        let mut gz = flate2::read::GzDecoder::new(BufReader::with_capacity(
+            crate::spool::STREAM_BUF_CAPACITY,
+            file,
+        ));
         let mut nodes_bytes = Vec::<u8>::new();
         let mut names_bytes = Vec::<u8>::new();
         let mut merged_bytes = Vec::<u8>::new();

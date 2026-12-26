@@ -24,8 +24,8 @@ pub use self::format::{
     resolve_companion_p3d_path,
 };
 pub use self::geometry::{
-    GeometryReportEvalInput, SignalPeptideExcisionInput, build_n_terminal_sp_excised_mask,
-    evaluate_3d_geometry_report_rebased,
+    GeometryReportEvalInput, P3dHingeMetrics, SignalPeptideExcisionInput,
+    build_n_terminal_sp_excised_mask, evaluate_3d_geometry_report_rebased,
 };
 pub use self::reader::{
     P3dChainMetadataSearchSpec, P3dPackedResidueTable, P3dResidueSlice, ResolvedP3dParent,

@@ -57,7 +57,7 @@ flate2 = { version = "1.1", default-features = false, features = ["zlib-rs", "ru
 crc32c = "0.6"
 getrandom = "0.4"
 tempfile = "3.27"
-rustix = { version = "1.1", default-features = false, features = ["fs", "mm", "process"] }
+rustix = { version = "1.1", default-features = false, features = ["fs", "mm", "param", "process"] }
 proptest = "1.5"
 criterion = { version = "0.8", features = ["html_reports"] }
 anyhow = "1.0"

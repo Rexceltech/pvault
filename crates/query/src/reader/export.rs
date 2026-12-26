@@ -717,7 +717,11 @@ fn write_u32_ascii_digits(mut val: u32, buf: &mut [u8], mut pos: usize) -> usize
 }
 
 #[inline]
-fn write_ordinal_seq_header_into(raw_id: u32, centroid_len: Option<u16>, out: &mut Vec<u8>) {
+pub(crate) fn write_ordinal_seq_header_into(
+    raw_id: u32,
+    centroid_len: Option<u16>,
+    out: &mut Vec<u8>,
+) {
     let mut buf = [0u8; 32];
     buf[0..4].copy_from_slice(b"seq_");
     let mut pos = write_u32_ascii_digits(raw_id, &mut buf, 4);

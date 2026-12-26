@@ -1919,16 +1919,13 @@ impl FlatMsaBuilder {
         true
     }
 
-    fn append_cluster_rows<S: VaultStorage>(
+    fn append_cluster_rows_with_sampled<S: VaultStorage>(
         &mut self,
         reader: &VaultReader<S>,
         plan: &PooledClusterPlan,
-        filtered_seqs: Option<&RoaringBitmap>,
-        quota: usize,
+        sampled_ids: &[u32],
     ) -> usize {
-        let remaining_budget = self.max_total_rows.saturating_sub(self.n_rows);
-        let quota = quota.min(remaining_budget);
-        if quota == 0 {
+        if sampled_ids.is_empty() || self.n_rows >= self.max_total_rows {
             return 0;
         }
         let view = reader.index_view();
@@ -1945,17 +1942,6 @@ impl FlatMsaBuilder {
         let cluster_pin = self
             .pinned_primary_member
             .and_then(|(cid, sid)| (cid == plan.cluster_id).then_some(sid));
-        let sampled_ids = select_diverse_cluster_member_ids_with_pin(
-            &view,
-            plan.cluster_id,
-            &meta,
-            filtered_seqs,
-            cluster_pin,
-            quota,
-        );
-        if sampled_ids.is_empty() {
-            return 0;
-        }
         let block_bytes = if meta.member_count > 1 {
             let Some(extent) = meta.delta_extent() else {
                 return 0;
@@ -1985,7 +1971,7 @@ impl FlatMsaBuilder {
         };
         let mut scratch = PoolMemberScratch::new(c_len, self.l_cols);
         let mut added = 0usize;
-        for raw_id in sampled_ids {
+        for &raw_id in sampled_ids {
             if self.n_rows >= self.max_total_rows {
                 break;
             }
@@ -2003,6 +1989,70 @@ impl FlatMsaBuilder {
             }
         }
         added
+    }
+}
+
+/// Flat 1D CSR pre-sampling plan for pooled epistasis clusters (`INV-EXACT-MEMBER-PREFETCH-5`),
+/// computing exact sampled member IDs once and prefetching their `.pvpack` extents in one batch.
+struct PooledSampledCsr {
+    plan_offsets: Vec<u32>,
+    sampled_ids: Vec<u32>,
+}
+
+impl PooledSampledCsr {
+    fn build_and_prefetch<S: VaultStorage>(
+        reader: &VaultReader<S>,
+        plans: &[PooledClusterPlan],
+        quotas: &[usize],
+        filtered_seqs: Option<&RoaringBitmap>,
+        pinned_primary_member: Option<(ClusterId, SeqId)>,
+    ) -> Self {
+        let view = reader.index_view();
+        let mut plan_offsets = Vec::with_capacity(plans.len() + 1);
+        plan_offsets.push(0);
+        let total_hint: usize = quotas.iter().copied().sum();
+        let mut sampled_ids = Vec::with_capacity(total_hint);
+        let mut prefetch_sids = Vec::with_capacity(total_hint);
+
+        for (plan, &quota) in plans.iter().zip(quotas.iter()) {
+            if quota > 0
+                && let Some(meta) = view.cluster_meta(plan.cluster_id)
+            {
+                let cluster_pin = pinned_primary_member
+                    .and_then(|(cid, sid)| (cid == plan.cluster_id).then_some(sid));
+                let ids = select_diverse_cluster_member_ids_with_pin(
+                    &view,
+                    plan.cluster_id,
+                    &meta,
+                    filtered_seqs,
+                    cluster_pin,
+                    quota,
+                );
+                if meta.member_count > 1 {
+                    for &raw_id in &ids {
+                        if raw_id != meta.first_seq_id
+                            && let Some(sid) = SeqId::new(raw_id)
+                        {
+                            prefetch_sids.push(sid);
+                        }
+                    }
+                }
+                sampled_ids.extend_from_slice(&ids);
+            }
+            plan_offsets.push(u32::try_from(sampled_ids.len()).unwrap_or(u32::MAX));
+        }
+        reader.prefetch_member_deltas(&prefetch_sids);
+        Self {
+            plan_offsets,
+            sampled_ids,
+        }
+    }
+
+    #[inline]
+    fn slice_for_plan(&self, plan_idx: usize) -> &[u32] {
+        let start = self.plan_offsets[plan_idx] as usize;
+        let end = self.plan_offsets[plan_idx + 1] as usize;
+        &self.sampled_ids[start..end]
     }
 }
 
@@ -2411,12 +2461,26 @@ fn materialize_pooled_msa_with_builder<S: VaultStorage>(
         budget,
         builder.quota_policy,
     );
+    // Water-fill guarantees sum(quotas) <= budget, so every cluster's runtime quota equals its
+    // pre-sampled quota unconditionally (`INV-EXACT-MEMBER-PREFETCH-5`).
+    let sampled_csr = PooledSampledCsr::build_and_prefetch(
+        reader,
+        plans,
+        &quotas,
+        filtered_seqs,
+        builder.pinned_primary_member,
+    );
     let mut pooled_cluster_count = 0usize;
-    for (plan, quota) in plans.iter().zip(quotas) {
+    for (plan_idx, plan) in plans.iter().enumerate() {
         if builder.n_rows >= builder.max_total_rows {
             break;
         }
-        if builder.append_cluster_rows(reader, plan, filtered_seqs, quota) > 0 {
+        if builder.append_cluster_rows_with_sampled(
+            reader,
+            plan,
+            sampled_csr.slice_for_plan(plan_idx),
+        ) > 0
+        {
             pooled_cluster_count += 1;
         }
     }
@@ -2516,13 +2580,19 @@ fn append_env_plans_into_builder<S: VaultStorage>(
         budget,
         target.quota_policy,
     );
+    let sampled_csr =
+        PooledSampledCsr::build_and_prefetch(env_reader, env_plans, &quotas, None, None);
     let mut added_clusters = 0usize;
     let mut added_rows = 0usize;
-    for (plan, quota) in env_plans.iter().zip(quotas) {
+    for (plan_idx, plan) in env_plans.iter().enumerate() {
         if target.n_rows >= target.max_total_rows {
             break;
         }
-        let n_added = target.append_cluster_rows(env_reader, plan, None, quota);
+        let n_added = target.append_cluster_rows_with_sampled(
+            env_reader,
+            plan,
+            sampled_csr.slice_for_plan(plan_idx),
+        );
         if n_added > 0 {
             added_clusters += 1;
             added_rows += n_added;

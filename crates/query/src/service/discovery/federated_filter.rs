@@ -1198,20 +1198,20 @@ fn encode_fasta_selections<S: VaultStorage>(
         };
         let reader = svc.reader();
         let meta = reader.metadata();
+        let batch_sids: Vec<SeqId> = raw_ids.iter().filter_map(|&id| SeqId::new(id)).collect();
+        reader.prefetch_member_deltas(&batch_sids);
+        let batch_headers = meta.get_headers_batch(&batch_sids);
         let mut cluster_cache: Option<(ClusterId, CentroidProfile, Bytes)> = None;
-        for raw_id in raw_ids {
-            let Some(seq_id) = SeqId::new(raw_id) else {
-                continue;
-            };
+        for (seq_id, header_res) in batch_sids.into_iter().zip(batch_headers) {
+            let raw_id = seq_id.get();
             if reader
                 .decode_sequence_with_cluster_cache(seq_id, &mut cluster_cache, &mut seq_scratch)
                 .is_err()
             {
                 continue;
             }
-            let (acc, desc) = meta
-                .get_header(seq_id)
-                .unwrap_or_else(|_| (format!("seq_{raw_id}"), String::new()));
+            let (acc, desc) =
+                header_res.unwrap_or_else(|_| (format!("seq_{raw_id}"), String::new()));
             fasta_out.push(b'>');
             fasta_out.extend_from_slice(acc.as_bytes());
             if !desc.is_empty() {

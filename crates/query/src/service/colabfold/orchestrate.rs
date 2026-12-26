@@ -343,8 +343,6 @@ impl<S: VaultStorage> VaultService<S> {
             &primary.template_cifs,
         )?;
 
-        self.demote_all_cold_payload_pages();
-
         let (pair_a3m, paired_msa) = match paired_artifacts {
             Some(p) => (Some(p.standalone_pair_a3m), Some(p.paired_msa)),
             None => (None, None),
@@ -478,16 +476,6 @@ impl<S: VaultStorage> VaultService<S> {
         EnvChainArtifacts {
             standalone_env_a3m,
             tar_env_a3m,
-        }
-    }
-
-    pub(super) fn demote_all_cold_payload_pages(&self) {
-        self.reader.storage().demote_cold_payload_pages();
-        for env_reader in &self.env_vaults {
-            env_reader.storage().demote_cold_payload_pages();
-        }
-        if let Some(ref p3d) = self.structure_vault {
-            p3d.storage().demote_cold_payload_pages();
         }
     }
 
@@ -909,7 +897,7 @@ impl<S: VaultStorage> VaultService<S> {
             max_clusters_per_chain: DEFAULT_MAX_CLUSTERS,
             max_paired_rows: input.capped_max_seqs,
             strategy: input.opts.pairing_strategy,
-            header_format: MsaHeaderFormat::Accession,
+            header_format: MsaHeaderFormat::AccessionOnly,
             pass_mode: input.opts.pass_mode,
         };
         let n_primary = input.primary_clusters.num_chains();

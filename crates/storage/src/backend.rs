@@ -91,7 +91,12 @@ pub trait VaultStorage: Send + Sync {
 
     /// Demotes cold payload pages in Section 5 (`DeltaArena` / `ConformationArena`) via `MADV_COLD`
     /// after bulk multi-cluster/archive exports so one-shot payload reads do not evict hot index pages.
+    /// Shards smaller than [`crate::os_io::COLD_DEMOTE_MIN_SHARD_BYTES`] (`16 GiB`) are skipped.
     fn demote_cold_payload_pages(&self) {}
+
+    /// Demotes only the specific touched cold payload `extents` via batched `MADV_COLD`, gated
+    /// strictly to cold shards `>= 16 GiB` (`INV-COLD-DEMOTE-SCOPED-3`).
+    fn demote_cold_extents(&self, _extents: &[ByteExtent]) {}
 }
 
 /// 64-byte CPU cache-line block used to back `AlignedIndexBytes` so heap-buffered pinned index slices
@@ -209,98 +214,29 @@ impl MmapSliceOwner {
         Ok(Self::slice_bytes(mmap, offset, len))
     }
 
+    /// Coalesces overlapping or nearby extents per shard and issues batched `MADV_WILLNEED`
+    /// syscalls via [`crate::os_io::advise_extents_coalesced`] (`INV-PROCESS-MADVISE-COALESCE-2`).
     #[inline]
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "64-bit .pvault/.p3d extent offsets map directly into 64-bit virtual address space"
-    )]
-    pub(crate) fn advise_willneed_extent(mmap: &Arc<Mmap>, extent: ByteExtent) {
-        if extent.len > 0 {
-            let off = extent.offset as usize;
-            let len = extent.len as usize;
-            if off.saturating_add(len) <= mmap.len() {
-                let _ = mmap.advise_range(Advice::WillNeed, off, len);
-            }
-        }
-    }
-
-    /// Maximum gap (`16 KiB` = 4 pages) across which adjacent `ByteExtent`s are merged into a
-    /// single `madvise(MADV_WILLNEED)` syscall to amortize `mm->mmap_lock` contention.
-    const WILLNEED_COALESCE_GAP_BYTES: u64 = 16 * 1024;
-
-    /// Coalesces overlapping or nearby (`<= 16 KiB` gap) extents per shard and issues merged
-    /// `MADV_WILLNEED` syscalls.
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "64-bit .pvault/.p3d extent offsets map directly into 64-bit virtual address space"
-    )]
     pub(crate) fn advise_willneed_extents_coalesced(shards: &[Arc<Mmap>], extents: &[ByteExtent]) {
-        if extents.is_empty() {
-            return;
-        }
-        if extents.len() == 1 {
-            let ext = extents[0];
-            if let Some(mmap) = shards.get(ext.shard.get() as usize) {
-                Self::advise_willneed_extent(mmap, ext);
-            }
-            return;
-        }
-
-        let is_sorted = extents
-            .windows(2)
-            .all(|w| (w[0].shard.get(), w[0].offset) <= (w[1].shard.get(), w[1].offset));
-        let sorted_owned: Vec<ByteExtent>;
-        let ordered: &[ByteExtent] = if is_sorted {
-            extents
-        } else {
-            let mut v = extents.to_vec();
-            v.sort_unstable_by_key(|e| (e.shard.get(), e.offset));
-            sorted_owned = v;
-            &sorted_owned
-        };
-
-        let mut i = 0usize;
-        while i < ordered.len() {
-            let first = ordered[i];
-            if first.len == 0 {
-                i += 1;
-                continue;
-            }
-            let shard_id = first.shard;
-            let span_start = first.offset;
-            let mut span_end = span_start.saturating_add(u64::from(first.len));
-            i += 1;
-            while i < ordered.len() {
-                let next = ordered[i];
-                if next.shard != shard_id {
-                    break;
-                }
-                if next.len == 0 {
-                    i += 1;
-                    continue;
-                }
-                if next.offset <= span_end.saturating_add(Self::WILLNEED_COALESCE_GAP_BYTES) {
-                    let next_end = next.offset.saturating_add(u64::from(next.len));
-                    if next_end > span_end {
-                        span_end = next_end;
-                    }
-                    i += 1;
-                } else {
-                    break;
-                }
-            }
-            if let Some(mmap) = shards.get(shard_id.get() as usize) {
-                let off = span_start as usize;
-                let len = (span_end - span_start) as usize;
-                if len > 0 && off.saturating_add(len) <= mmap.len() {
-                    let _ = mmap.advise_range(Advice::WillNeed, off, len);
-                }
-            }
-        }
+        crate::os_io::advise_extents_coalesced(
+            shards,
+            extents,
+            crate::os_io::ExtentAdvice::WillNeed,
+            crate::os_io::CoalescePolicy::GapBridgeEbs256K,
+        );
     }
 
-    /// Minimum byte span (`2 MiB`) eligible for `MADV_HUGEPAGE` 2 MiB PMD promotion.
-    pub(crate) const MIN_HUGEPAGE_SPAN_BYTES: usize = 2 * 1024 * 1024;
+    /// Coalesces touched cold extents per shard and issues batched `MADV_COLD` syscalls strictly
+    /// on cold shards `>= 16 GiB` (`INV-COLD-DEMOTE-SCOPED-3`).
+    #[inline]
+    pub(crate) fn advise_cold_extents_coalesced(shards: &[Arc<Mmap>], extents: &[ByteExtent]) {
+        crate::os_io::advise_extents_coalesced(
+            shards,
+            extents,
+            crate::os_io::ExtentAdvice::Cold,
+            crate::os_io::CoalescePolicy::GapBridgeEbs256K,
+        );
+    }
 
     /// OS virtual memory base page size (`4096 B`) used for page-safe interior `MADV_DONTNEED`
     /// eviction on cold-pack streaming (`INV-P3D-SEQUENTIAL-PACK-IO`).
@@ -325,15 +261,6 @@ impl MmapSliceOwner {
             Some((page_start, page_end - page_start))
         } else {
             None
-        }
-    }
-
-    /// Advises the kernel that `[offset..offset + len)` is accessed randomly (`MADV_RANDOM`),
-    /// disabling the speculative readahead window on cold pack files (`.pvpack`, `.p3d.pack`).
-    #[inline]
-    pub(crate) fn advise_random_span(mmap: &Mmap, offset: usize, len: usize) {
-        if len > 0 && offset.saturating_add(len) <= mmap.len() {
-            let _ = mmap.advise_range(Advice::Random, offset, len);
         }
     }
 
@@ -377,37 +304,14 @@ impl MmapSliceOwner {
     /// (`INV-MADVISE-2TIER-WHOLE-FILE-THP-1`).
     #[inline]
     pub(crate) fn advise_hugepage_span(mmap: &Mmap, offset: usize, len: usize) {
-        #[cfg(target_os = "linux")]
-        if len >= Self::MIN_HUGEPAGE_SPAN_BYTES && offset.saturating_add(len) <= mmap.len() {
-            let _ = mmap.advise_range(Advice::HugePage, offset, len);
-        }
-        #[cfg(not(target_os = "linux"))]
-        let _ = (mmap, offset, len);
+        crate::os_io::advise_hugepage_span(mmap, offset, len);
     }
 
-    /// Advises the Linux kernel to demote `[offset..offset + len)` to the inactive LRU list
-    /// via `MADV_COLD` without evicting pages unless memory pressure arises.
+    /// Advises the Linux kernel to demote whole-file cold shard `mmap` strictly when
+    /// `mmap.len() >= COLD_DEMOTE_MIN_SHARD_BYTES` (`INV-COLD-DEMOTE-SCOPED-3`).
     #[inline]
-    pub(crate) fn advise_cold_span(mmap: &Mmap, offset: usize, len: usize) {
-        #[cfg(target_os = "linux")]
-        if len > 0 && offset.saturating_add(len) <= mmap.len() {
-            const PAGE_BYTES: usize = 4096;
-            let base_addr = mmap.as_ptr() as usize + offset;
-            let misalign = base_addr & (PAGE_BYTES - 1);
-            let aligned_ptr = (base_addr - misalign) as *mut core::ffi::c_void;
-            let aligned_len = len.saturating_add(misalign);
-            #[expect(
-                unsafe_code,
-                reason = "MADV_COLD is a non-destructive page-cache LRU demotion hint over validated Mmap bounds"
-            )]
-            // SAFETY: `aligned_ptr..aligned_ptr + aligned_len` lies within the page-aligned `Mmap` allocation,
-            // and `LinuxCold` (`MADV_COLD`) is a non-destructive kernel LRU aging hint.
-            let _ = unsafe {
-                rustix::mm::madvise(aligned_ptr, aligned_len, rustix::mm::Advice::LinuxCold)
-            };
-        }
-        #[cfg(not(target_os = "linux"))]
-        let _ = (mmap, offset, len);
+    pub(crate) fn advise_cold_whole_shard_if_eligible(mmap: &Mmap) {
+        crate::os_io::advise_cold_whole_shard_if_eligible(mmap);
     }
 
     /// Evicts page-aligned interior pages within `[abs_start..abs_end)` of a read-only `Mmap`
@@ -583,12 +487,7 @@ impl LocalMmapStorage {
         attach_dom_sidecar: bool,
     ) -> anyhow::Result<Self> {
         let file = File::open(file_path)?;
-        #[expect(
-            unsafe_code,
-            reason = "Mmap::map over immutable monolithic .pvault snapshot"
-        )]
-        // SAFETY: `.pvault` files are immutable analytical snapshots written atomically via rename.
-        let mmap = unsafe { Mmap::map(&file)? };
+        let mmap = crate::os_io::map_immutable_file(&file, crate::os_io::MmapTier::HotIndex)?;
 
         if mmap.len() < 64 {
             anyhow::bail!("Monolithic .pvault file too small (< 64B footer)");
@@ -634,12 +533,10 @@ impl LocalMmapStorage {
                 file_path.display()
             )
         })?;
-        #[expect(
-            unsafe_code,
-            reason = "Mmap::map over immutable companion .pvpack cold payload"
-        )]
-        // SAFETY: `.pvpack` companion files are immutable analytical snapshots written atomically via rename.
-        let pack_mmap = Arc::new(unsafe { Mmap::map(&pack_file)? });
+        let pack_mmap = Arc::new(crate::os_io::map_immutable_file(
+            &pack_file,
+            crate::os_io::MmapTier::ColdPack,
+        )?);
         let expected_payload_crc = view.header().descriptor(SectionKind::DeltaArena).crc32c;
         let expected_bio_digest = view
             .provenance_view()
@@ -654,23 +551,19 @@ impl LocalMmapStorage {
             expected_bio_digest,
             biophys_policy,
         )?;
-        MmapSliceOwner::advise_random_span(&pack_mmap, 0, pack_mmap.len());
 
         let dom_path = dom_sidecar_companion_path(file_path);
         let dom_sidecar_mmap = if attach_dom_sidecar && dom_path.is_file() {
             let dom_file = File::open(&dom_path)?;
-            #[expect(
-                unsafe_code,
-                reason = "Mmap::map over immutable companion .pdom sidecar"
-            )]
-            // SAFETY: `.pdom` companion sidecars are immutable analytical snapshots written atomically via rename.
-            let m = Arc::new(unsafe { Mmap::map(&dom_file)? });
+            let m = Arc::new(crate::os_io::map_immutable_file(
+                &dom_file,
+                crate::os_io::MmapTier::HotIndex,
+            )?);
             let _ = crate::format::DomainSidecarView::parse_and_validate(
                 &m,
                 view.header(),
                 IntegrityPolicy::HeaderOnlyFastOpen,
             )?;
-            MmapSliceOwner::advise_hugepage_span(&m, 0, m.len());
             Some(m)
         } else {
             None
@@ -789,8 +682,13 @@ impl VaultStorage for LocalMmapStorage {
     #[inline]
     fn demote_cold_payload_pages(&self) {
         for shard in &self.delta_shards {
-            MmapSliceOwner::advise_cold_span(shard, 0, shard.len());
+            MmapSliceOwner::advise_cold_whole_shard_if_eligible(shard);
         }
+    }
+
+    #[inline]
+    fn demote_cold_extents(&self, extents: &[ByteExtent]) {
+        MmapSliceOwner::advise_cold_extents_coalesced(&self.delta_shards, extents);
     }
 }
 
