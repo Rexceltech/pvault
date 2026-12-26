@@ -15,6 +15,9 @@ use super::indel_scoring::{
     UnifiedMdiPhys3dCtx, ascii_to_aa_u8, log_softmax_20_f64, score_unified_mdi_dispatch,
 };
 use super::kernel_v2::Pvvep07TowerOutput;
+use super::multiedit_gotoh::{
+    SequenceEditDecomposition, decompose_sequence_edits, score_decomposed_sequence_edit_dispatch,
+};
 use super::pvvep08_fusion::{Pvvep08FusedOutput, sanitize_potts_temp};
 use super::types::{
     IndelRegisterPolicy, MAX_VEP_SEQ_LEN, NUM_AA_CHANNELS, PVVEP_ALIGN, PVVEP_MAX_K_NEIGHBORS,
@@ -1775,6 +1778,28 @@ impl<'a> PvvlLandscapeView<'a> {
         None
     }
 
+    /// Returns the smallest edge index whose `pos_i >= target_i` in $O(\log E)$ time over the
+    /// sorted `coupling_edges` slab (`INV-V83-EXACT-POTTS-MULTIEDIT-3`).
+    #[must_use]
+    fn lower_bound_coupling_row(&self, target_i: u16) -> usize {
+        let Some(edges) = self.coupling_edges else {
+            return 0;
+        };
+        let n = self.num_couplings();
+        let mut lo = 0usize;
+        let mut hi = n;
+        while lo < hi {
+            let mid = usize::midpoint(lo, hi);
+            let e = read_edge_le(edges, mid);
+            if e.pos_i < target_i {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    }
+
     #[inline]
     fn j_eff_entry(&self, edge_idx: usize, aa_i: usize, aa_j: usize) -> f64 {
         let Some(mats) = self.coupling_matrices else {
@@ -2022,6 +2047,83 @@ impl<'a> PvvlLandscapeView<'a> {
         let window = RegisterShiftWindow::from_policy_physical_nats(policy);
         Ok(score_unified_mdi_dispatch(
             &backend, self.wt_aa, span, ins_ascii, window,
+        ))
+    }
+
+    /// Evaluates an arbitrary WT-to-mutant sequence edit (single or multi-edit substitutions,
+    /// deletions, and insertions) from this decoded `PVVL01` frame in calibrated `T = 1.0`
+    /// physical nats (neural-only, `phys3d = None`). Fails closed with
+    /// [`PvvlError::MissingIndelParams`] whenever the decomposition contains `>= 1` indel and
+    /// `HAS_INDEL_PARAMS == 0`.
+    pub fn score_sequence_edit_nats(&self, mut_ascii: &[u8]) -> Result<f64, PvvlError> {
+        self.score_sequence_edit_nats_with_3d(mut_ascii, None)
+    }
+
+    /// Evaluates an arbitrary WT-to-mutant sequence edit with optional 3D structural indel
+    /// physics (`Indel3dBundle`), matching `score_pvvep08_sequence_edit_unified_mdi_nats_with_3d`
+    /// within `f32` wire precision (`INV-PVVL-EXACT-PARITY-2`, `INV-V83-MULTIEDIT-GOTOH-1`).
+    pub fn score_sequence_edit_nats_with_3d<'b>(
+        &self,
+        mut_ascii: &[u8],
+        phys3d: Option<(&'b [Residue], &'b Indel3dBundle<'b>)>,
+    ) -> Result<f64, PvvlError> {
+        let l = self.seq_len();
+        if l == 0 {
+            return Ok(0.0);
+        }
+        let decomp = decompose_sequence_edits(self.wt_aa, mut_ascii);
+        match &decomp {
+            SequenceEditDecomposition::Identity => return Ok(0.0),
+            SequenceEditDecomposition::SubstitutionsOnly { subs } => {
+                return Ok(self.score_multi_mutant_decomposed_nats(subs).total_nats);
+            }
+            SequenceEditDecomposition::PureSingleIndel { span, ins_range } => {
+                return self.score_indel_edit_span_nats_with_3d(
+                    (span.start(), span.end()),
+                    &mut_ascii[ins_range.0..ins_range.1],
+                    phys3d,
+                );
+            }
+            SequenceEditDecomposition::SingleIndelWithSubs { .. }
+            | SequenceEditDecomposition::MultiEdit { .. }
+            | SequenceEditDecomposition::BudgetFallback { .. } => {}
+        }
+        if !self.flags.has_indel_params() {
+            return Err(PvvlError::MissingIndelParams);
+        }
+
+        let c_3d_vec: Vec<f32> = if phys3d.is_some() {
+            (0..l).map(|i| self.c_3d_at(i)).collect()
+        } else {
+            Vec::new()
+        };
+        let phys3d_ctx = phys3d.and_then(|(wt_residues, bundle)| {
+            let alpha = f64::from(self.header.fusion_indel_phys3d_alpha);
+            (alpha > 0.0 && alpha.is_finite() && wt_residues.len() == l).then_some(
+                UnifiedMdiPhys3dCtx {
+                    wt_residues,
+                    bundle,
+                    alpha_3d: &c_3d_vec,
+                    alpha_phys3d: alpha,
+                    mode: self.indel_phys_mode,
+                },
+            )
+        });
+        let backend = PvvlUnifiedMdiBackend {
+            view: self,
+            phys3d: phys3d_ctx,
+        };
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "validated indel_reg_half_win <= PVVEP07_MAX_INDEL_REG_HALF_WIN (16) fits in u8"
+        )]
+        let policy = IndelRegisterPolicy::BoltzmannMarginalized {
+            half_window: self.header.indel_reg_half_win as u8,
+            beta: 1.0,
+        };
+        let window = RegisterShiftWindow::from_policy_physical_nats(policy);
+        Ok(score_decomposed_sequence_edit_dispatch(
+            &backend, self.wt_aa, mut_ascii, &decomp, window,
         ))
     }
 
@@ -2274,6 +2376,83 @@ impl PvvlUnifiedMdiBackend<'_, '_> {
         }
         md_j + md_hop
     }
+
+    /// Exact cross-deletion `D_a × D_b` (`a < b`) coupling restoration in $O(|D_{\text{eff}}|(\log E + K))$
+    /// sparse time + $O(|D_{\text{eff}}| \cdot R)$ Hopfield time (`INV-V83-EXACT-POTTS-MULTIEDIT-3`).
+    fn eval_cross_dd_nats(&self, del_spans: &[IndelSpan]) -> f64 {
+        if del_spans.len() < 2 {
+            return 0.0;
+        }
+        let l = self.view.seq_len();
+        let mut cross_j = 0.0_f64;
+        if let Some(edges) = self.view.coupling_edges {
+            let n_edges = self.view.num_couplings();
+            for (a, &span_a) in del_spans.iter().enumerate().take(del_spans.len() - 1) {
+                let ds_a = span_a.start().min(l);
+                let de_a = span_a.end().min(l);
+                for i in ds_a..de_a {
+                    let wt_i = usize::from(self.view.wt_aa[i]);
+                    if wt_i >= NUM_AA_CHANNELS {
+                        continue;
+                    }
+                    let Ok(i16) = u16::try_from(i) else {
+                        continue;
+                    };
+                    let mut edge_idx = self.view.lower_bound_coupling_row(i16);
+                    let mut b = a + 1;
+                    while edge_idx < n_edges {
+                        let e = read_edge_le(edges, edge_idx);
+                        if e.pos_i != i16 {
+                            break;
+                        }
+                        let j = usize::from(e.pos_j);
+                        while b < del_spans.len() && del_spans[b].end() <= j {
+                            b += 1;
+                        }
+                        if b >= del_spans.len() {
+                            break;
+                        }
+                        if j >= del_spans[b].start() && j < l {
+                            let wt_j = usize::from(self.view.wt_aa[j]);
+                            if wt_j < NUM_AA_CHANNELS {
+                                cross_j += self.view.j_eff_entry(edge_idx, wt_i, wt_j);
+                            }
+                        }
+                        edge_idx += 1;
+                    }
+                }
+            }
+        }
+
+        let mut cross_hop = 0.0_f64;
+        if let (Some(g_bytes), Some(w_bytes)) = (self.view.hopfield_gamma, self.view.hopfield_w) {
+            let r = self.view.hopfield_rank();
+            for m in 0..r {
+                let mut total_s = 0.0_f64;
+                let mut sum_sq_s = 0.0_f64;
+                for &span in del_spans {
+                    let ds = span.start().min(l);
+                    let de = span.end().min(l);
+                    let mut span_s = 0.0_f64;
+                    for (i, &wt_u8) in self.view.wt_aa.iter().enumerate().take(de).skip(ds) {
+                        let wt_i = usize::from(wt_u8);
+                        if wt_i < NUM_AA_CHANNELS {
+                            span_s += f64::from(read_f32_le(
+                                w_bytes,
+                                (i * NUM_AA_CHANNELS + wt_i) * r + m,
+                            ));
+                        }
+                    }
+                    total_s += span_s;
+                    sum_sq_s = span_s.mul_add(span_s, sum_sq_s);
+                }
+                let gamma = f64::from(read_f32_le(g_bytes, m));
+                cross_hop += 0.5_f64 * gamma * (total_s * total_s - sum_sq_s);
+            }
+        }
+
+        cross_j + cross_hop
+    }
 }
 
 impl UnifiedMdiEvalBackend for PvvlUnifiedMdiBackend<'_, '_> {
@@ -2293,6 +2472,26 @@ impl UnifiedMdiEvalBackend for PvvlUnifiedMdiBackend<'_, '_> {
     fn has_any_sub_neural_evidence(&self, subs: &[(usize, u8)]) -> bool {
         subs.iter()
             .any(|&(pos, _)| self.has_neural_evidence(pos, pos + 1))
+    }
+
+    #[inline]
+    fn eval_subs_nats(&self, subs: &[(usize, u8)]) -> f64 {
+        if subs.is_empty() {
+            return 0.0;
+        }
+        self.view
+            .score_multi_mutant_decomposed_nats(subs)
+            .total_nats
+    }
+
+    #[inline]
+    fn eval_md_coupling_nats(&self, span: IndelSpan, subs: &[(usize, u8)]) -> f64 {
+        Self::eval_md_coupling_nats(self, span, subs)
+    }
+
+    #[inline]
+    fn eval_cross_dd_nats(&self, del_spans: &[IndelSpan]) -> f64 {
+        Self::eval_cross_dd_nats(self, del_spans)
     }
 
     fn eval_del_and_subs_nats(&self, span: IndelSpan, subs: &[(usize, u8)]) -> f64 {
@@ -2676,6 +2875,126 @@ mod tests {
         assert!(matches!(
             PvvlLandscapeView::validate_and_view(&pruned.as_bytes()[..64]),
             Err(PvvlError::BufferTooShort { .. })
+        ));
+    }
+
+    #[test]
+    fn pvvl01_multiedit_gotoh_parity_with_and_without_3d() {
+        use super::super::score_pvvep08_sequence_edit_unified_mdi_nats_with_3d;
+
+        let l = 48usize;
+        let (fused, wt_res) = make_synthetic_dual_fused(l);
+        let wt_aa = fused.cached_wt_aa.clone();
+        let wt_ascii: Vec<u8> = wt_aa
+            .iter()
+            .map(|&a| b"ACDEFGHIKLMNPQRSTVWY"[usize::from(a)])
+            .collect();
+        let frame = encode_pvvl01(
+            &PvvlEncodeSpec {
+                fused: &fused,
+                window_start_1: 1,
+                full_seq_len: u32::try_from(l).expect("u32"),
+                functional_lock_mask: None,
+                gnm_dynamics: None,
+            },
+            PvvlEncodeOptions::default(),
+        )
+        .expect("encode pvvl01");
+        let pvvl = PvvlLandscapeView::validate_and_view(frame.as_bytes()).expect("decode pvvl01");
+
+        let sites: Vec<Indel3dAtomSite> = (0..l)
+            .map(|i| Indel3dAtomSite {
+                ca_xyz: [(i as f32) * 3.8, 0.0, 0.0],
+                chain_seg_id: 0,
+                reliability: SiteFusionReliability::NEUTRAL,
+                ss_class: IndelSsClass::HelixInterior,
+                struct3d_info_unit: OptionalUnitQ8::NONE,
+            })
+            .collect();
+        let wt_to_atom: Vec<Option<usize>> = (0..l).map(Some).collect();
+        let bundle = Indel3dBundle {
+            sites: &sites,
+            wt_to_atom: &wt_to_atom,
+        };
+
+        let alt = |ch: u8| if ch == b'W' { b'A' } else { b'W' };
+        let mut tsubo = wt_ascii[1..22].to_vec();
+        tsubo.push(b'G');
+        tsubo.extend_from_slice(&wt_ascii[22..]);
+
+        let mut two_del_sub = wt_ascii[..4].to_vec();
+        two_del_sub.push(alt(wt_ascii[4]));
+        two_del_sub.extend_from_slice(&wt_ascii[5..10]);
+        two_del_sub.extend_from_slice(&wt_ascii[12..28]);
+        two_del_sub.extend_from_slice(&wt_ascii[31..]);
+
+        let mut capsd = wt_ascii[..6].to_vec();
+        capsd.push(alt(wt_ascii[6]));
+        capsd.extend_from_slice(&wt_ascii[7..12]);
+        capsd.push(alt(wt_ascii[12]));
+        capsd.extend_from_slice(&wt_ascii[13..18]);
+        capsd.extend_from_slice(&wt_ascii[20..30]);
+        capsd.extend_from_slice(b"KW");
+        capsd.extend_from_slice(&wt_ascii[30..]);
+
+        for mseq in [&tsubo, &two_del_sub, &capsd] {
+            let live_0 =
+                score_pvvep08_sequence_edit_unified_mdi_nats_with_3d(&fused, &wt_aa, mseq, None);
+            let wire_0 = pvvl.score_sequence_edit_nats(mseq).expect("wire 0");
+            assert!(
+                (live_0 - wire_0).abs() < 1e-4,
+                "live={live_0} wire={wire_0}"
+            );
+            let live_3d = score_pvvep08_sequence_edit_unified_mdi_nats_with_3d(
+                &fused,
+                &wt_aa,
+                mseq,
+                Some((&wt_res, &bundle)),
+            );
+            let wire_3d = pvvl
+                .score_sequence_edit_nats_with_3d(mseq, Some((&wt_res, &bundle)))
+                .expect("wire 3d");
+            assert!(
+                (live_3d - wire_3d).abs() < 1e-4,
+                "live_3d={live_3d} wire_3d={wire_3d}"
+            );
+        }
+    }
+
+    #[test]
+    fn pvvl01_multiedit_gotoh_fail_closed_when_missing_indel_params() {
+        let l = 48usize;
+        let (fused, _) = make_synthetic_dual_fused(l);
+        let wt_ascii: Vec<u8> = fused
+            .cached_wt_aa
+            .iter()
+            .map(|&a| b"ACDEFGHIKLMNPQRSTVWY"[usize::from(a)])
+            .collect();
+        let no_indel = encode_pvvl01(
+            &PvvlEncodeSpec {
+                fused: &fused,
+                window_start_1: 1,
+                full_seq_len: u32::try_from(l).expect("u32"),
+                functional_lock_mask: None,
+                gnm_dynamics: None,
+            },
+            PvvlEncodeOptions {
+                include_indel_params: false,
+                ..PvvlEncodeOptions::default()
+            },
+        )
+        .expect("encode no indel");
+        let pvvl = PvvlLandscapeView::validate_and_view(no_indel.as_bytes()).expect("view");
+        assert_eq!(pvvl.score_sequence_edit_nats(&wt_ascii).expect("id"), 0.0);
+        let mut one_sub = wt_ascii.clone();
+        one_sub[10] = if wt_ascii[10] == b'W' { b'A' } else { b'W' };
+        assert!(pvvl.score_sequence_edit_nats(&one_sub).is_ok());
+        let mut tsubo = wt_ascii[1..22].to_vec();
+        tsubo.push(b'G');
+        tsubo.extend_from_slice(&wt_ascii[22..]);
+        assert!(matches!(
+            pvvl.score_sequence_edit_nats(&tsubo),
+            Err(PvvlError::MissingIndelParams)
         ));
     }
 }

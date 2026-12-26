@@ -16,6 +16,7 @@ from .fusion import (
     compute_n_eff_div_numpy,
     compute_tower_cond_and_single_de_numpy,
     compute_tower_cond_w_numpy,
+    eval_sqrtw_cross_dd_raw_nats_numpy,
     eval_sqrtw_md_coupling_raw_nats_numpy,
     eval_sqrtw_mm_epistasis_raw_nats_numpy,
     eval_sqrtw_subs_and_mm_raw_nats_numpy,
@@ -35,10 +36,16 @@ from .indel_hmm import (
     score_tower_deletion_span_sqrtw_nats_numpy,
     score_tower_insertion_span_unified_mdi_nats_numpy,
 )
+from .multiedit_gotoh import (
+    GotohEditDecomposition,
+    decompose_sequence_edits_gotoh_numpy,
+    score_fused_sequence_edit_unified_mdi_nats_numpy,
+)
 
 __all__: Final[tuple[str, ...]] = (
     "EvoInferOutput",
     "FusedTowerOutput",
+    "GotohEditDecomposition",
     "Indel3dSiteTrack",
     "Struct3dInferOutput",
     "build_indel_3d_site_track_numpy",
@@ -47,8 +54,10 @@ __all__: Final[tuple[str, ...]] = (
     "compute_nonlocal_ca10_counts_numpy",
     "compute_tower_cond_and_single_de_numpy",
     "compute_tower_cond_w_numpy",
+    "decompose_sequence_edits_gotoh_numpy",
     "diff_wt_to_edit_span",
     "durbin_forward_log_sum_exp_numpy",
+    "eval_sqrtw_cross_dd_raw_nats_numpy",
     "eval_sqrtw_md_coupling_raw_nats_numpy",
     "eval_sqrtw_mm_epistasis_raw_nats_numpy",
     "eval_sqrtw_subs_and_mm_raw_nats_numpy",
@@ -56,6 +65,7 @@ __all__: Final[tuple[str, ...]] = (
     "indel_transition_simplex_numpy",
     "sanitize_potts_temp",
     "score_fused_indel_edit_unified_mdi_nats_numpy",
+    "score_fused_sequence_edit_unified_mdi_nats_numpy",
     "score_pure_3d_indel_phys_nats_numpy",
     "score_tower_deletion_span_sqrtw_nats_numpy",
     "score_tower_insertion_span_unified_mdi_nats_numpy",

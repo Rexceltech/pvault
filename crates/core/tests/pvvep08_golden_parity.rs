@@ -7,11 +7,14 @@
 #![expect(clippy::expect_used, reason = "Integration test assertions")]
 
 use pvault_core::biophysics::pvvep::{
-    AlignedPvvepBuf, NUM_PHYLO_SHELLS_V4, Pvvep07EvoMsaInput, Pvvep07GaussDcaCsr,
-    Pvvep07PartnerInput, Pvvep07ProteinInput, Pvvep07Scratch, Pvvep07Struct3dExtra,
-    Pvvep07TowerOutput, Pvvep08WeightsView, PvvepApcMiCsr, PvvepStruct3dInput,
-    PvvepStructureModality, infer_pvvep08, run_pvvep08_evo_forward, run_pvvep08_struct3d_forward,
-    score_pvvep08_indel_edit_span_unified_mdi_nats, validate_pvvep08_bytes,
+    AlignedPvvepBuf, HopfieldGlobalMode, IndelRegisterPolicy, NUM_PHYLO_SHELLS_V4,
+    Pvvep07EvoMsaInput, Pvvep07GaussDcaCsr, Pvvep07PartnerInput, Pvvep07ProteinInput,
+    Pvvep07Scratch, Pvvep07Struct3dExtra, Pvvep07TowerOutput, Pvvep08FusionMode,
+    Pvvep08IndelPhysMode, Pvvep08WeightsView, PvvepApcMiCsr, PvvepStruct3dInput,
+    PvvepStructureModality, PvvlEncodeOptions, PvvlEncodeSpec, PvvlLandscapeView, encode_pvvl01,
+    fuse_pvvep08_towers, infer_pvvep08, run_pvvep08_evo_forward, run_pvvep08_struct3d_forward,
+    score_pvvep08_indel_edit_span_unified_mdi_nats,
+    score_pvvep08_sequence_edit_unified_mdi_nats_with_3d, validate_pvvep08_bytes,
 };
 use pvault_core::epistasis::{GaussDcaPairRecord, POTTS_BLOCK_LEN};
 use serde_json::Value;
@@ -645,4 +648,564 @@ fn pvvep08_real_shard_smoke_binary_load_and_score() {
         cfg.fusion.fusion_mode,
         cfg.fusion.indel_phys_mode,
     );
+}
+
+fn build_multiedit_golden_graph(
+    seq_len: usize,
+    k: usize,
+) -> pvault_core::biophysics::pvvep::DualGraphTensors {
+    let mut nbr_idx = vec![0u32; seq_len * k];
+    let mut edge_mask = vec![false; seq_len * k];
+    let mut rev_edge_slot = vec![-1i16; seq_len * k];
+    for i in 0..seq_len {
+        let base = i * k;
+        if i > 0 {
+            nbr_idx[base] = u32::try_from(i - 1).expect("u32");
+            edge_mask[base] = true;
+            rev_edge_slot[base] = 1;
+        }
+        if i + 1 < seq_len {
+            nbr_idx[base + 1] = u32::try_from(i + 1).expect("u32");
+            edge_mask[base + 1] = true;
+            rev_edge_slot[base + 1] = 0;
+        }
+        if i < 30 {
+            nbr_idx[base + 2] = u32::try_from(i + 30).expect("u32");
+            edge_mask[base + 2] = true;
+            rev_edge_slot[base + 2] = 2;
+        } else if i < 60 {
+            nbr_idx[base + 2] = u32::try_from(i - 30).expect("u32");
+            edge_mask[base + 2] = true;
+            rev_edge_slot[base + 2] = 2;
+        }
+        if i < 15 || (30..45).contains(&i) {
+            nbr_idx[base + 3] = u32::try_from(i + 15).expect("u32");
+            edge_mask[base + 3] = true;
+            rev_edge_slot[base + 3] = 3;
+        } else if i < 60 {
+            nbr_idx[base + 3] = u32::try_from(i - 15).expect("u32");
+            edge_mask[base + 3] = true;
+            rev_edge_slot[base + 3] = 3;
+        }
+    }
+    pvault_core::biophysics::pvvep::DualGraphTensors {
+        seq_len,
+        k_neighbors: k,
+        nbr_idx,
+        edge_mask,
+        has_3d_edge: vec![false; seq_len * k],
+        rev_edge_slot,
+        apc_mi_val: vec![0.0_f32; seq_len * k],
+    }
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "Synthetic golden test indices <= 72 and modulo residues < 23 fit exact in f32"
+)]
+fn build_multiedit_golden_towers(
+    seq_len: usize,
+    wt_aa: &[u8],
+) -> (Pvvep07TowerOutput, Pvvep07TowerOutput) {
+    let (k, rank) = (4usize, 2usize);
+    let graph = build_multiedit_golden_graph(seq_len, k);
+
+    let (mut h3, mut he) = (vec![[0.0_f32; 20]; seq_len], vec![[0.0_f32; 20]; seq_len]);
+    let (mut hmm3, mut hmme) = (vec![[0.0_f32; 4]; seq_len], vec![[0.0_f32; 4]; seq_len]);
+    let (mut ins3, mut inse) = (vec![[0.0_f32; 20]; seq_len], vec![[0.0_f32; 20]; seq_len]);
+    for i in 0..seq_len {
+        for a in 0..20 {
+            h3[i][a] = ((i * 17 + a * 31) % 23) as f32 * 0.05 - 0.55;
+            he[i][a] = ((i * 13 + a * 29 + 7) % 19) as f32 * 0.06 - 0.54;
+            ins3[i][a] = ((i * 11 + a * 7) % 17) as f32 * 0.04 - 0.32;
+            inse[i][a] = ((i * 5 + a * 13 + 3) % 17) as f32 * 0.04 - 0.30;
+        }
+        h3[i][usize::from(wt_aa[i])] += 1.4_f32;
+        he[i][usize::from(wt_aa[i])] += 1.6_f32;
+        hmm3[i] = [
+            -3.2 + 0.01 * (i % 7) as f32,
+            -0.6,
+            -3.5 + 0.01 * (i % 5) as f32,
+            -0.8,
+        ];
+        hmme[i] = [
+            -3.0 + 0.01 * (i % 5) as f32,
+            -0.5,
+            -3.3 + 0.01 * (i % 7) as f32,
+            -0.7,
+        ];
+    }
+
+    let (mut j3, mut je) = (
+        vec![0.0_f32; seq_len * k * 400],
+        vec![0.0_f32; seq_len * k * 400],
+    );
+    for i in 0..seq_len {
+        for s in 0..k {
+            let e = i * k + s;
+            if !graph.edge_mask[e] {
+                continue;
+            }
+            let j = graph.nbr_idx[e] as usize;
+            for a in 0..20 {
+                for b in 0..20 {
+                    let (p1, a1, p2, a2) = if i < j { (i, a, j, b) } else { (j, b, i, a) };
+                    j3[e * 400 + a * 20 + b] =
+                        (((p1 * 13 + p2 * 7 + a1 * 5 + a2 * 3) % 19) as f32 - 9.0) * 0.025;
+                    je[e * 400 + a * 20 + b] =
+                        (((p1 * 11 + p2 * 17 + a1 * 3 + a2 * 7 + 5) % 19) as f32 - 9.0) * 0.03;
+                }
+            }
+        }
+    }
+
+    let mut hop_w = vec![0.0_f32; seq_len * 20 * rank];
+    for i in 0..seq_len {
+        for a in 0..20 {
+            let base = (i * 20 + a) * rank;
+            hop_w[base] = (((i * 7 + a * 11) % 13) as f32 - 6.0) * 0.04;
+            hop_w[base + 1] = (((i * 5 + a * 17 + 3) % 11) as f32 - 5.0) * 0.04;
+        }
+    }
+    let s3d = Pvvep07TowerOutput {
+        seq_len,
+        k_neighbors: k,
+        graph: graph.clone(),
+        h_i: h3,
+        j_ij: j3,
+        hopfield: None,
+        indel_hmm_logits: hmm3,
+        ins_aa_logits: ins3,
+    };
+    let evo = Pvvep07TowerOutput {
+        seq_len,
+        k_neighbors: k,
+        graph,
+        h_i: he,
+        j_ij: je,
+        hopfield: Some(HopfieldGlobalMode {
+            seq_len,
+            rank,
+            w: hop_w,
+            gamma_eff: vec![0.25_f32, -0.15_f32],
+        }),
+        indel_hmm_logits: hmme,
+        ins_aa_logits: inse,
+    };
+    (s3d, evo)
+}
+
+fn build_multiedit_golden_cases(wt_str: &str) -> [(&'static str, String, f64, f64); 6] {
+    let alt_ch = |ch: u8| if ch == b'W' { 'A' } else { 'W' };
+    let wb = wt_str.as_bytes();
+    [
+        (
+            "a",
+            format!("{}G{}", &wt_str[1..21], &wt_str[21..]),
+            -7.463_572_830_601,
+            -6.155_172_909_134,
+        ),
+        (
+            "a22",
+            format!("{}G{}", &wt_str[1..22], &wt_str[22..]),
+            -7.527_169_080_436,
+            -6.752_893_392_781,
+        ),
+        (
+            "b",
+            format!(
+                "{}{}{}{}",
+                &wt_str[..5],
+                alt_ch(wb[5]),
+                &wt_str[6..35],
+                &wt_str[38..]
+            ),
+            -9.888_136_340_254,
+            -9.351_411_194_285,
+        ),
+        (
+            "c",
+            format!(
+                "{}{}{}AG{}",
+                &wt_str[..5],
+                alt_ch(wb[5]),
+                &wt_str[6..35],
+                &wt_str[35..]
+            ),
+            -6.091_596_160_447,
+            -5.169_360_995_654,
+        ),
+        (
+            "d",
+            format!(
+                "{}{}{}{}{}",
+                &wt_str[..5],
+                alt_ch(wb[5]),
+                &wt_str[6..10],
+                &wt_str[13..40],
+                &wt_str[43..]
+            ),
+            -18.535_517_627_598,
+            -17.187_860_235_368,
+        ),
+        (
+            "e",
+            format!(
+                "{}{}{}{}{}{}KW{}",
+                &wt_str[..12],
+                alt_ch(wb[12]),
+                &wt_str[13..18],
+                alt_ch(wb[18]),
+                &wt_str[19..24],
+                &wt_str[26..36],
+                &wt_str[36..]
+            ),
+            -14.071_101_530_814,
+            -12.776_692_351_090,
+        ),
+    ]
+}
+
+fn make_multiedit_golden_input<'a>(
+    seq_len: usize,
+    coords: &'a [f32],
+    all_t: &'a [bool],
+    ts: &'a [f32],
+) -> Pvvep07ProteinInput<'a> {
+    Pvvep07ProteinInput {
+        seq_len,
+        crop_start: 0,
+        orig_len: seq_len,
+        struct_3d: Some(PvvepStruct3dInput {
+            coord_n_ca_c_o: coords,
+            coord_mask: all_t,
+            dssp_3di_u8: None,
+            hse_up_down: None,
+            plddt: None,
+            modality: PvvepStructureModality::Experimental,
+            resolution_hundredths: 0,
+        }),
+        struct_3d_extra: None,
+        evo_msa: Some(Pvvep07EvoMsaInput {
+            shell_profiles_u8: [None; NUM_PHYLO_SHELLS_V4],
+            shell_log1p_neff: [2.0, 2.5, 3.0, 3.5, 4.0],
+            tier_neff: 200.0,
+            tier_scalars: Some(ts),
+            has_msa_col: all_t,
+            tkf91_indel_f16: None,
+            evo_clade_jump_u8: None,
+            evo_clade_depth_u8: None,
+            boltz_loo_b4_f16: None,
+            boltz_loo_b16_f16: None,
+            e_ind_wtfree_f16: None,
+            apc_mi: None,
+            gauss_dca: None,
+            gauss_dca_j_pairs: None,
+            has_gauss_dca: false,
+            prod_gemme_delta_e: None,
+        }),
+        regime_override: None,
+    }
+}
+
+#[test]
+fn pvvep08_multiedit_gotoh_rust_python_golden_parity() {
+    let seq_len = 72usize;
+    let wt_aa: Vec<u8> = (0..seq_len)
+        .map(|i| u8::try_from((i * 7 + (i / 5) * 3 + 13) % 20).expect("mod 20"))
+        .collect();
+    let wt_str: String = wt_aa
+        .iter()
+        .map(|&a| AA_ASCII[usize::from(a)] as char)
+        .collect();
+    assert_eq!(wt_str.as_bytes()[0], b'Q');
+
+    let (s3d, evo) = build_multiedit_golden_towers(seq_len, &wt_aa);
+    let coords = vec![0.0_f32; seq_len * 12];
+    let all_t = vec![true; seq_len];
+    let ts: Vec<f32> = (0..seq_len)
+        .flat_map(|_| [0.8_f32, 0.2, 0.05, 0.0])
+        .collect();
+    let input = make_multiedit_golden_input(seq_len, &coords, &all_t, &ts);
+    let cases = build_multiedit_golden_cases(&wt_str);
+
+    for (hw, use_r8) in [(0u8, false), (8u8, true)] {
+        let fusion_cfg = pvault_core::biophysics::pvvep::Pvvep08FusionConfig {
+            fusion_mode: Pvvep08FusionMode::AdditiveBayesianPoeV82,
+            indel_phys_mode: Pvvep08IndelPhysMode::C1V721,
+            indel_reg_policy: IndelRegisterPolicy::BoltzmannMarginalized {
+                half_window: hw,
+                beta: 1.0,
+            },
+            rms_eps: 1e-5,
+            rms_min_scale: 0.25,
+            fusion_indel_phys3d_alpha: 0.0,
+            s3d_potts_temp: 1.25,
+            evo_potts_temp: 0.90,
+            ..pvault_core::biophysics::pvvep::Pvvep08FusionConfig::default()
+        };
+        let fused = fuse_pvvep08_towers(
+            Some(s3d.clone()),
+            Some(evo.clone()),
+            &wt_aa,
+            &input,
+            fusion_cfg,
+        )
+        .expect("fuse");
+        let pvvl_buf = encode_pvvl01(
+            &PvvlEncodeSpec {
+                fused: &fused,
+                window_start_1: 1,
+                full_seq_len: u32::try_from(seq_len).expect("u32"),
+                functional_lock_mask: None,
+                gnm_dynamics: None,
+            },
+            PvvlEncodeOptions::default(),
+        )
+        .expect("encode pvvl01");
+        let pvvl = PvvlLandscapeView::validate_and_view(pvvl_buf.as_bytes()).expect("view pvvl01");
+
+        for &(label, ref mseq, exp_r0, exp_r8) in &cases {
+            let exp = if use_r8 { exp_r8 } else { exp_r0 };
+            let got = score_pvvep08_sequence_edit_unified_mdi_nats_with_3d(
+                &fused,
+                &wt_aa,
+                mseq.as_bytes(),
+                None,
+            );
+            assert!(
+                (got - exp).abs() < 1e-6,
+                "Rust<->Python golden mismatch on {label} (R={hw}): got={got:.12}, exp={exp:.12}"
+            );
+            let got_pvvl = pvvl
+                .score_sequence_edit_nats(mseq.as_bytes())
+                .expect("pvvl");
+            assert!(
+                (got_pvvl - got).abs() < 1e-5,
+                "PVVL01<->live mismatch on {label} (R={hw}): pvvl={got_pvvl:.8}, live={got:.8}"
+            );
+        }
+
+        if !use_r8 {
+            let sub5_aa = if wt_aa[5] == 18 { 0u8 } else { 18u8 };
+            let got_d = score_pvvep08_sequence_edit_unified_mdi_nats_with_3d(
+                &fused,
+                &wt_aa,
+                cases[4].1.as_bytes(),
+                None,
+            );
+            let brute_d = brute_force_multidel_sub_nats(
+                &fused,
+                &wt_aa,
+                &[(5, sub5_aa)],
+                &[(10, 13), (40, 43)],
+            );
+            assert!(
+                (got_d - brute_d).abs() < 1e-11,
+                "R=0 Potts algebra mismatch: got={got_d:.12}, brute={brute_d:.12}"
+            );
+        }
+    }
+}
+
+fn brute_force_tower_hopfield_delta(
+    hop: &HopfieldGlobalMode,
+    sw: &[f64],
+    wt_aa: &[u8],
+    mut_aa: &[u8],
+    is_del: &[bool],
+) -> f64 {
+    let l = sw.len();
+    let r = hop.rank;
+    let mut delta_hop = 0.0_f64;
+    for m in 0..r {
+        let g = f64::from(hop.gamma_eff[m]);
+        let (mut s_wt, mut q_wt, mut s_surv, mut q_surv) = (0.0, 0.0, 0.0, 0.0);
+        for i in 0..l {
+            if sw[i] == 0.0 {
+                continue;
+            }
+            let wv = f64::from(hop.w[(i * 20 + usize::from(wt_aa[i])) * r + m]);
+            s_wt += sw[i] * wv;
+            q_wt += sw[i] * sw[i] * wv * wv;
+            if !is_del[i] {
+                let av = f64::from(hop.w[(i * 20 + usize::from(mut_aa[i])) * r + m]);
+                s_surv += sw[i] * av;
+                q_surv += sw[i] * sw[i] * av * av;
+            }
+        }
+        let mut del_mean_corr = 0.0_f64;
+        for i in 0..l {
+            if !is_del[i] || sw[i] == 0.0 {
+                continue;
+            }
+            let wv = f64::from(hop.w[(i * 20 + usize::from(wt_aa[i])) * r + m]);
+            let mean_w: f64 = (0..20)
+                .map(|a| f64::from(hop.w[(i * 20 + a) * r + m]))
+                .sum::<f64>()
+                / 20.0;
+            del_mean_corr += g * sw[i] * mean_w * (s_wt - sw[i] * wv);
+        }
+        delta_hop +=
+            0.5_f64 * g * ((s_surv * s_surv - q_surv) - (s_wt * s_wt - q_wt)) + del_mean_corr;
+    }
+    delta_hop
+}
+
+fn brute_force_tower_multidel_sub_nats(
+    tower: &Pvvep07TowerOutput,
+    weights: &[f32],
+    temp: f32,
+    wt_aa: &[u8],
+    mut_aa: &[u8],
+    is_del: &[bool],
+    dels: &[(usize, usize)],
+) -> f64 {
+    use pvault_core::biophysics::pvvep::{IndelTransitionSimplex, sanitize_potts_temp};
+
+    let l = tower.seq_len;
+    let inv_t = 1.0_f64 / sanitize_potts_temp(temp);
+    let k = tower.k_neighbors;
+    let sw: Vec<f64> = weights
+        .iter()
+        .map(|&w| {
+            let wf = f64::from(w);
+            if wf.is_finite() && wf > 0.0 {
+                wf.sqrt()
+            } else {
+                0.0
+            }
+        })
+        .collect();
+
+    let mut trans = 0.0_f64;
+    for &(ds, de) in dels {
+        for i in ds..de {
+            let w_i = f64::from(weights[i]);
+            if w_i.is_finite() && w_i > 0.0 {
+                let s = IndelTransitionSimplex::from_raw_logits(tower.indel_hmm_logits[i]);
+                trans += w_i
+                    * if i == ds {
+                        s.del_open_log_odds()
+                    } else {
+                        s.del_extend_log_odds()
+                    };
+            }
+        }
+        if de < l {
+            let w_e = f64::from(weights[de]);
+            if w_e.is_finite() && w_e > 0.0 {
+                let s = IndelTransitionSimplex::from_raw_logits(tower.indel_hmm_logits[de]);
+                trans += w_e * s.del_close_log_odds();
+            }
+        }
+    }
+
+    let mut delta_h = 0.0_f64;
+    for i in 0..l {
+        let w_i = f64::from(weights[i]);
+        if !w_i.is_finite() || w_i <= 0.0 {
+            continue;
+        }
+        let wi = usize::from(wt_aa[i]);
+        if is_del[i] {
+            let mean_h: f64 = (0..20)
+                .map(|a| w_i * f64::from(tower.h_i[i][a]))
+                .sum::<f64>()
+                / 20.0;
+            delta_h -= w_i * f64::from(tower.h_i[i][wi]) - mean_h;
+        } else {
+            let ai = usize::from(mut_aa[i]);
+            if ai != wi {
+                delta_h += w_i * (f64::from(tower.h_i[i][ai]) - f64::from(tower.h_i[i][wi]));
+            }
+        }
+    }
+
+    let mut delta_j = 0.0_f64;
+    for i in 0..l {
+        if sw[i] == 0.0 {
+            continue;
+        }
+        let (wi, ai) = (usize::from(wt_aa[i]), usize::from(mut_aa[i]));
+        let row_e = i * k;
+        for s in 0..k {
+            if !tower.graph.edge_mask[row_e + s] {
+                continue;
+            }
+            let j = tower.graph.nbr_idx[row_e + s] as usize;
+            if j == i || sw[j] == 0.0 {
+                continue;
+            }
+            let (wj, aj) = (usize::from(wt_aa[j]), usize::from(mut_aa[j]));
+            let w_ij = sw[i] * sw[j];
+            let base = (row_e + s) * 400;
+            if is_del[i] {
+                let mean_j: f64 = (0..20)
+                    .map(|a| f64::from(tower.j_ij[base + a * 20 + wj]))
+                    .sum::<f64>()
+                    / 20.0;
+                delta_j -= w_ij * (f64::from(tower.j_ij[base + wi * 20 + wj]) - mean_j);
+                if is_del[j] {
+                    delta_j += 0.5_f64 * w_ij * f64::from(tower.j_ij[base + wi * 20 + wj]);
+                }
+            } else if !is_del[j] {
+                delta_j += 0.5_f64
+                    * w_ij
+                    * (f64::from(tower.j_ij[base + ai * 20 + aj])
+                        - f64::from(tower.j_ij[base + wi * 20 + wj]));
+            }
+        }
+    }
+
+    let delta_hop = tower.hopfield.as_ref().map_or(0.0_f64, |hop| {
+        brute_force_tower_hopfield_delta(hop, &sw, wt_aa, mut_aa, is_del)
+    });
+    trans + (delta_h + delta_j + delta_hop) * inv_t
+}
+
+/// Independent brute-force `R = 0` Potts Hamiltonian evaluator for arbitrary surviving `subs` +
+/// disjoint `dels` to verify zero double-counting in `M×M - M×D + D×D`.
+fn brute_force_multidel_sub_nats(
+    fused: &pvault_core::biophysics::pvvep::Pvvep08FusedOutput,
+    wt_aa: &[u8],
+    subs: &[(usize, u8)],
+    dels: &[(usize, usize)],
+) -> f64 {
+    let l = fused.seq_len;
+    let mut is_del = vec![false; l];
+    for &(ds, de) in dels {
+        for flag in &mut is_del[ds..de] {
+            *flag = true;
+        }
+    }
+    let mut mut_aa = wt_aa.to_vec();
+    for &(pos, alt) in subs {
+        mut_aa[pos] = alt;
+    }
+
+    let mut total = 0.0_f64;
+    if let Some(s3d) = &fused.struct3d {
+        total += brute_force_tower_multidel_sub_nats(
+            s3d,
+            &fused.alpha_3d,
+            fused.s3d_potts_temp,
+            wt_aa,
+            &mut_aa,
+            &is_del,
+            dels,
+        );
+    }
+    if let Some(evo) = &fused.evo {
+        total += brute_force_tower_multidel_sub_nats(
+            evo,
+            &fused.beta_evo,
+            fused.evo_potts_temp,
+            wt_aa,
+            &mut_aa,
+            &is_del,
+            dels,
+        );
+    }
+    total
 }

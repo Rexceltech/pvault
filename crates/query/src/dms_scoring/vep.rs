@@ -35,7 +35,7 @@ use crate::service::MappedPvvepModel;
 use pvault_core::biophysics::pvvep::{
     MAX_VEP_SEQ_LEN, Pvvep07ProteinInput, Pvvep07Scratch, Pvvep08FusedOutput, Pvvep08WeightsView,
     fuse_pvvep08_towers, run_pvvep08_evo_forward, run_pvvep08_struct3d_forward,
-    score_pvvep08_indel_edit_span_unified_mdi_nats_with_3d,
+    score_pvvep08_sequence_edit_unified_mdi_nats_with_3d,
 };
 use pvault_core::epistasis::Indel3dBundle;
 use pvault_core::types::Residue;
@@ -823,25 +823,11 @@ fn score_single_indel_in_potts(eval: &VepIndelEvalCtx<'_>, mut_seq: &str) -> Opt
     {
         return None;
     }
-    let wb = eval.wt_str.as_bytes();
-    let mb = mut_seq.as_bytes();
-    let (del_start, del_end) = find_indel_edit_span(eval.wt_str, mut_seq);
-    let del_len = del_end - del_start;
-    let suffix = wb.len() - del_end;
-    let ins_end = mb.len().saturating_sub(suffix).max(del_start);
-    let ins_len = ins_end - del_start;
-
-    // Identity invariant: `mut_seq == wt_seq => 0.0`.
-    if del_len == 0 && ins_len == 0 {
-        return Some(0.0);
-    }
-
     let phys3d = eval.analytical_3d.map(|bundle| (eval.wt_residues, bundle));
-    let score_nats = score_pvvep08_indel_edit_span_unified_mdi_nats_with_3d(
+    let score_nats = score_pvvep08_sequence_edit_unified_mdi_nats_with_3d(
         eval.output,
         eval.wt_aa,
-        (del_start, del_end),
-        &mb[del_start..ins_end],
+        mut_seq.as_bytes(),
         phys3d,
     );
     let score = score_nats / eval.output.sigma_fused_nats();
@@ -1491,6 +1477,20 @@ mod tests {
             "PVVEP08 indel dispatch must match UnifiedMdi / sigma_fused_nats exactly"
         );
         assert!((s_ins_z - s_ins_nats / fused_with_boltz.sigma_fused_nats()).abs() <= 1e-12);
+
+        // Multi-edit (del 0..1 + ins G at pos 12, equal length to WT) routes through Gotoh multi-edit
+        let multi_str = format!("{}G{}", &wt_str[1..12], &wt_str[12..]);
+        let s_multi_z = score_single_indel_in_potts(&ctx, &multi_str).expect("finite multi z");
+        let s_multi_nats = score_pvvep08_sequence_edit_unified_mdi_nats_with_3d(
+            &fused_with_boltz,
+            &wt_aa,
+            multi_str.as_bytes(),
+            None,
+        );
+        assert!(
+            (s_multi_z - s_multi_nats / fused_with_boltz.sigma_fused_nats()).abs() <= 1e-12,
+            "DMS indel scorer must route multi-edit sequences through Gotoh UnifiedMdi"
+        );
     }
 
     #[test]

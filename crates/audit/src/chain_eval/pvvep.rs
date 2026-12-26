@@ -20,6 +20,7 @@ use pvault_core::biophysics::pvvep::{
     Pvvep07ProteinInput, Pvvep07Scratch, Pvvep08FusedOutput, Pvvep08WeightsProof,
     Pvvep08WeightsView, fuse_pvvep08_towers, run_pvvep08_evo_forward, run_pvvep08_struct3d_forward,
     score_pvvep08_indel_edit_span_unified_mdi_nats_with_audit_policy,
+    score_pvvep08_sequence_edit_unified_mdi_nats_with_audit_policy,
 };
 use pvault_core::epistasis::{
     BatchLeaderboardMeta, BatchOutlierKind, BatchRankingMode, BatchVariantStatus,
@@ -1098,9 +1099,44 @@ impl PvvepProteinLandscape {
         Some(Self::f64_to_clean_f32(score_nats))
     }
 
+    /// Evaluates an arbitrary sequence edit (single or multi-edit substitutions, deletions, and
+    /// insertions) with an opt-in Layer-2 [`AuditIndelPolicy`] in canonical wire bits
+    /// (`INV-V83-MULTIEDIT-GOTOH-1`, `INV-AUDIT-OVERHANG-MATH-3`).
+    #[must_use]
+    pub(crate) fn score_sequence_edit_bits_with_policy(
+        &self,
+        query_residues: &[Residue],
+        audit_policy: AuditIndelPolicy<'_>,
+    ) -> Option<f32> {
+        if query_residues.is_empty() {
+            return None;
+        }
+        if query_residues == self.ref_residues.as_slice() {
+            return Some(0.0);
+        }
+        let mut_ascii: Vec<u8> = query_residues.iter().map(|r| r.to_char() as u8).collect();
+        let bundle = self
+            .analytical_3d
+            .as_ref()
+            .map(OwnedAnalyticalIndel3d::as_bundle);
+        let score_nats = score_pvvep08_sequence_edit_unified_mdi_nats_with_audit_policy(
+            &self.fused,
+            &self.wt_aa,
+            &mut_ascii,
+            bundle.as_ref().map(|b| (self.ref_residues.as_slice(), b)),
+            audit_policy,
+        );
+        if !score_nats.is_finite() {
+            return None;
+        }
+        Some(Self::f64_to_clean_f32(score_nats))
+    }
+
     /// Evaluates an indel edit with an optional explicit 0-based `(del_start, del_end, ins_end)`
     /// span in cargo coordinates, preserving exact flank-homologous deletion spans without
     /// prefix/suffix byte re-alignment (`Bug 1.6`, `INV-MUTATION-SPEC-SSOT-3`).
+    /// When `explicit_span` is `None`, routes through the canonical multi-edit Gotoh sequence
+    /// scorer (`INV-V83-MULTIEDIT-GOTOH-1`).
     #[cfg(test)]
     #[must_use]
     pub(crate) fn score_indel_bits_with_span(
@@ -1111,26 +1147,15 @@ impl PvvepProteinLandscape {
         if query_residues.is_empty() {
             return None;
         }
-        if explicit_span.is_none() && query_residues == self.ref_residues.as_slice() {
-            return Some(0.0);
-        }
-        let mut_ascii: Vec<u8> = query_residues.iter().map(|r| r.to_char() as u8).collect();
-        let (del_start, del_end, ins_end) = explicit_span.map_or_else(
-            || find_indel_edit_span_bytes(&self.wt_ascii, &mut_ascii),
-            |(ds, de, ie)| {
-                let ds0 = ds.min(self.wt_ascii.len());
-                let de0 = de.max(ds0).min(self.wt_ascii.len());
-                let ie0 = ie.max(ds0).min(mut_ascii.len());
-                (ds0, de0, ie0)
-            },
-        );
-        let ins_slice = &query_residues[del_start..ins_end.min(query_residues.len())];
-        self.score_indel_span_bits_with_policy(
-            del_start,
-            del_end,
-            ins_slice,
-            AuditIndelPolicy::NONE,
-        )
+        let Some((ds, de, ie)) = explicit_span else {
+            return self
+                .score_sequence_edit_bits_with_policy(query_residues, AuditIndelPolicy::NONE);
+        };
+        let ds0 = ds.min(self.wt_ascii.len());
+        let de0 = de.max(ds0).min(self.wt_ascii.len());
+        let ie0 = ie.max(ds0).min(query_residues.len());
+        let ins_slice = &query_residues[ds0..ie0];
+        self.score_indel_span_bits_with_policy(ds0, de0, ins_slice, AuditIndelPolicy::NONE)
     }
 }
 
@@ -2473,10 +2498,8 @@ fn score_indel_single_result(
                 exempt_n_prefix_end: remainder_del_start,
             },
         )?,
-        LeaderExcisionOutcome::NotApplicable => landscape.score_indel_span_bits_with_policy(
-            ds0,
-            de0,
-            ins_slice,
+        LeaderExcisionOutcome::NotApplicable => landscape.score_sequence_edit_bits_with_policy(
+            query_residues,
             AuditIndelPolicy {
                 overhang_mask,
                 exempt_n_prefix_end: 0,

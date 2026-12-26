@@ -348,6 +348,81 @@ def eval_sqrtw_md_coupling_raw_nats_numpy(
     return float(md)
 
 
+def eval_sqrtw_cross_dd_raw_nats_numpy(
+    j_ij: npt.NDArray[np.float32],
+    nbr_idx: npt.NDArray[np.int32],
+    edge_mask: npt.NDArray[np.bool_],
+    site_weights: npt.NDArray[np.float32] | npt.NDArray[np.float64],
+    wt_aa: npt.NDArray[np.int64],
+    del_spans: Sequence[tuple[int, int]],
+    *,
+    hopfield_w: npt.NDArray[np.float32] | None = None,
+    hopfield_gamma_eff: npt.NDArray[np.float32] | None = None,
+) -> float:
+    """Cross-deletion `D_a × D_b` (`a < b`) coupling restoration in raw Potts nats (fp64)."""
+    if len(del_spans) < 2:
+        return 0.0
+    seq_len = int(j_ij.shape[0])
+    w, sw = sanitize_sqrt_site_weights_f64(site_weights, seq_len)
+    wt = np.asarray(wt_aa, dtype=np.int64)
+    em = np.asarray(edge_mask, dtype=np.bool_)
+    nbr = np.asarray(nbr_idx, dtype=np.int64)
+    j64 = np.asarray(j_ij, dtype=np.float64)
+
+    span_of = np.full((seq_len,), -1, dtype=np.int64)
+    for idx, (ds, de) in enumerate(del_spans):
+        ds_c = max(min(int(ds), seq_len), 0)
+        de_c = max(min(int(de), seq_len), ds_c)
+        if ds_c < de_c:
+            span_of[ds_c:de_c] = idx
+
+    cross_j_dir = 0.0
+    for span_idx, (ds, de) in enumerate(del_spans):
+        ds_c = max(min(int(ds), seq_len), 0)
+        de_c = max(min(int(de), seq_len), ds_c)
+        for i in range(ds_c, de_c):
+            swi = float(sw[i])
+            wi = int(wt[i])
+            if swi == 0.0 or wi < 0 or wi >= NUM_AA_CHANNELS:
+                continue
+            for s in range(nbr.shape[1]):
+                if not em[i, s]:
+                    continue
+                j = int(nbr[i, s])
+                if j < 0 or j >= seq_len or j == i:
+                    continue
+                tgt = int(span_of[j])
+                if tgt < 0 or tgt == span_idx:
+                    continue
+                swj = float(sw[j])
+                wj = int(wt[j])
+                if swj != 0.0 and 0 <= wj < NUM_AA_CHANNELS:
+                    cross_j_dir += (swi * swj) * float(j64[i, s, wi, wj])
+
+    cross_hop = 0.0
+    if hopfield_w is not None and hopfield_gamma_eff is not None:
+        w64 = np.asarray(hopfield_w, dtype=np.float64)
+        g64 = np.asarray(hopfield_gamma_eff, dtype=np.float64)
+        r = int(g64.shape[0])
+        total_s = np.zeros((r,), dtype=np.float64)
+        sum_sq_s = np.zeros((r,), dtype=np.float64)
+        for ds, de in del_spans:
+            ds_c = max(min(int(ds), seq_len), 0)
+            de_c = max(min(int(de), seq_len), ds_c)
+            if ds_c >= de_c:
+                continue
+            wt_d = wt[ds_c:de_c]
+            valid_d = (wt_d >= 0) & (wt_d < NUM_AA_CHANNELS) & (w[ds_c:de_c] > 0.0)
+            safe_d = np.where(valid_d, wt_d, 0)
+            d_slice = w64[np.arange(ds_c, de_c), safe_d, :] * np.where(valid_d, sw[ds_c:de_c], 0.0)[:, None]
+            span_s = d_slice.sum(axis=0)
+            total_s += span_s
+            sum_sq_s += span_s * span_s
+        cross_hop = 0.5 * float(np.sum(g64 * (total_s * total_s - sum_sq_s)))
+
+    return float(0.5 * cross_j_dir + cross_hop)
+
+
 def compute_n_eff_div_numpy(shell_log1p_neff: npt.NDArray[np.float32] | Sequence[float]) -> float:
     """Divergence-weighted `N_eff_div = sum_s d_s * expm1(clamp(shell_log1p_neff[s], 0, 12))`."""
     n_eff_div = 0.0

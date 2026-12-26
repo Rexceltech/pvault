@@ -15,6 +15,7 @@ pub mod format_v2;
 pub mod indel_scoring;
 pub mod kernel_v2;
 pub mod landscape_wire;
+mod multiedit_gotoh;
 pub mod optimize;
 pub mod pvvep08_format;
 pub mod pvvep08_fusion;
@@ -40,6 +41,8 @@ pub use indel_scoring::{
     score_pvvep08_indel_edit_nats, score_pvvep08_indel_edit_span_unified_mdi_nats,
     score_pvvep08_indel_edit_span_unified_mdi_nats_with_3d,
     score_pvvep08_indel_edit_span_unified_mdi_nats_with_audit_policy,
+    score_pvvep08_sequence_edit_unified_mdi_nats_with_3d,
+    score_pvvep08_sequence_edit_unified_mdi_nats_with_audit_policy,
 };
 pub use kernel_v2::{
     HopfieldGlobalMode, MatchedGaussDcaPair, Pvvep07Scratch, Pvvep07TowerOutput,

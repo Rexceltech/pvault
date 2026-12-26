@@ -2989,3 +2989,41 @@ fn rca2_glocal_vep_pre_bounds_crop_invariance_and_cytosolic_secreted_parity() {
         assert!(pre_p80.glocal_crop.has_severe_non_leader_crop());
     }
 }
+
+#[test]
+fn multiedit_gotoh_audit_sequence_scorer_decomposes_del_q1_plus_ins_g_and_preserves_explicit_span()
+{
+    let mut parent = make_diverse_protein_ascii(72, 0x9988_7766);
+    parent.replace_range(0..1, "Q");
+    let parent_res = residues_from_ascii(&parent);
+    let mut land = synthetic_v5_landscape(&parent, true, true);
+    configure_uniform_wt_margins(&mut land, 1.5, 1.5);
+
+    // Tsuboyama-style L=72 del Q1 + ins G22
+    let mut tsubo_res = parent_res[1..22].to_vec();
+    tsubo_res.push(Residue::G);
+    tsubo_res.extend_from_slice(&parent_res[22..]);
+    assert_eq!(tsubo_res.len(), 72);
+
+    let sc_multi = land
+        .score_indel_bits_with_span(&tsubo_res, None)
+        .expect("multi-edit score");
+    let sc_del = land.score_indel_span_bits(0, 1, &[]).expect("del Q1 score");
+    let sc_ins = land
+        .score_indel_span_bits(22, 22, &[Residue::G])
+        .expect("ins G22 score");
+    assert!(
+        (sc_multi - (sc_del + sc_ins)).abs() < 1e-4,
+        "audit sequence scorer must decompose del Q1 + ins G22 into del + ins: got {sc_multi}, exp {}",
+        sc_del + sc_ins
+    );
+
+    // Explicit span (Bug 1.6) must remain strictly untouched when Some(...) is supplied.
+    let sc_explicit = land
+        .score_indel_bits_with_span(&tsubo_res, Some((0, 22, 22)))
+        .expect("explicit span");
+    let sc_span_direct = land
+        .score_indel_span_bits(0, 22, &tsubo_res[0..22])
+        .expect("direct span");
+    assert_eq!(sc_explicit.to_bits(), sc_span_direct.to_bits());
+}

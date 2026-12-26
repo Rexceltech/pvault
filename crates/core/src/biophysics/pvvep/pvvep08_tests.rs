@@ -2967,3 +2967,341 @@ fn rm187_overhang_met1_preserving_and_repeat_boundary_invariance() {
     );
     assert!((del_penult - del_last).abs() < 1e-6);
 }
+
+fn make_multiedit_72aa_fixture() -> (Vec<u8>, Vec<u8>, Pvvep08FusedOutput) {
+    let seq_len = 72usize;
+    let wt_aa: Vec<u8> = (0..seq_len)
+        .map(|i| u8::try_from((i * 7 + (i / 5) * 3 + 13) % 20).unwrap_or(0))
+        .collect();
+    let wt_ascii: Vec<u8> = wt_aa
+        .iter()
+        .map(|&a| b"ACDEFGHIKLMNPQRSTVWY"[usize::from(a)])
+        .collect();
+    let mut h_evo = vec![[0.0_f32; 20]; seq_len];
+    let mut h_s3d = vec![[0.0_f32; 20]; seq_len];
+    for i in 0..seq_len {
+        h_evo[i][usize::from(wt_aa[i])] = 1.6;
+        h_s3d[i][usize::from(wt_aa[i])] = 1.4;
+    }
+    let fused = make_rm187_dual_fused_fixture(
+        seq_len,
+        &wt_aa,
+        h_s3d,
+        h_evo,
+        vec![0.5_f32; seq_len],
+        vec![0.5_f32; seq_len],
+        0.0_f32,
+    );
+    (wt_aa, wt_ascii, fused)
+}
+
+#[test]
+fn multiedit_gotoh_fastpath_zero_ulp_and_substitution_block_invariance() {
+    use super::indel_scoring::{
+        score_pvvep08_indel_edit_span_unified_mdi_nats_with_3d,
+        score_pvvep08_sequence_edit_unified_mdi_nats_with_3d,
+    };
+    use super::multiedit_gotoh::{SequenceEditDecomposition, decompose_sequence_edits};
+
+    let (wt_aa, wt_ascii, fused) = make_multiedit_72aa_fixture();
+    assert_eq!(
+        score_pvvep08_sequence_edit_unified_mdi_nats_with_3d(&fused, &wt_aa, &wt_ascii, None)
+            .to_bits(),
+        0.0_f64.to_bits()
+    );
+    let mut pure_del = wt_ascii[..10].to_vec();
+    pure_del.extend_from_slice(&wt_ascii[13..]);
+    assert_eq!(
+        score_pvvep08_sequence_edit_unified_mdi_nats_with_3d(&fused, &wt_aa, &pure_del, None)
+            .to_bits(),
+        score_pvvep08_indel_edit_span_unified_mdi_nats_with_3d(&fused, &wt_aa, (10, 13), b"", None)
+            .to_bits()
+    );
+    let mut pure_ins = wt_ascii[..20].to_vec();
+    pure_ins.extend_from_slice(b"AG");
+    pure_ins.extend_from_slice(&wt_ascii[20..]);
+    assert_eq!(
+        score_pvvep08_sequence_edit_unified_mdi_nats_with_3d(&fused, &wt_aa, &pure_ins, None)
+            .to_bits(),
+        score_pvvep08_indel_edit_span_unified_mdi_nats_with_3d(
+            &fused,
+            &wt_aa,
+            (20, 20),
+            b"AG",
+            None
+        )
+        .to_bits()
+    );
+    let mut term_ins = b"HHHH".to_vec();
+    term_ins.extend_from_slice(&wt_ascii);
+    assert_eq!(
+        score_pvvep08_sequence_edit_unified_mdi_nats_with_3d(&fused, &wt_aa, &term_ins, None)
+            .to_bits(),
+        0.0_f64.to_bits()
+    );
+    let mut sub16 = wt_ascii.clone();
+    for b in &mut sub16[10..26] {
+        *b = if *b == b'A' { b'W' } else { b'A' };
+    }
+    assert!(matches!(
+        decompose_sequence_edits(&wt_aa, &sub16),
+        SequenceEditDecomposition::SubstitutionsOnly { ref subs } if subs.len() == 16
+    ));
+}
+
+#[test]
+fn multiedit_gotoh_tsuboyama_terminal_ins_case_and_truncation() {
+    use super::indel_scoring::{
+        score_pvvep08_indel_edit_nats, score_pvvep08_indel_edit_span_unified_mdi_nats_with_3d,
+        score_pvvep08_sequence_edit_unified_mdi_nats_with_3d,
+    };
+
+    let (wt_aa, wt_ascii, fused) = make_multiedit_72aa_fixture();
+    let mut tsubo = wt_ascii[1..22].to_vec();
+    tsubo.push(b'G');
+    tsubo.extend_from_slice(&wt_ascii[22..]);
+    assert_eq!(tsubo.len(), 72);
+    let sc_tsubo =
+        score_pvvep08_sequence_edit_unified_mdi_nats_with_3d(&fused, &wt_aa, &tsubo, None);
+    let sc_del =
+        score_pvvep08_indel_edit_span_unified_mdi_nats_with_3d(&fused, &wt_aa, (0, 1), b"", None);
+    let sc_ins = score_pvvep08_indel_edit_span_unified_mdi_nats_with_3d(
+        &fused,
+        &wt_aa,
+        (22, 22),
+        b"G",
+        None,
+    );
+    assert!((sc_tsubo - (sc_del + sc_ins)).abs() < 1e-10);
+    assert_eq!(
+        score_pvvep08_indel_edit_nats(&fused, &wt_aa, &wt_ascii, &tsubo).to_bits(),
+        sc_tsubo.to_bits()
+    );
+
+    let mut term_plus_sub = b"HHHH".to_vec();
+    term_plus_sub.extend_from_slice(&wt_ascii);
+    let alt20 = if wt_ascii[20] == b'W' { b'A' } else { b'W' };
+    term_plus_sub[4 + 20] = alt20;
+    let sc_term_sub =
+        score_pvvep08_sequence_edit_unified_mdi_nats_with_3d(&fused, &wt_aa, &term_plus_sub, None);
+    let mut sub20_only = wt_ascii.clone();
+    sub20_only[20] = alt20;
+    // Compare against cond_w-derived single substitution (0.5 * (-1.4) + 0.5 * (-1.6) = -1.5 nats)
+    let exp_sub20 = -1.5_f64;
+    assert!((sc_term_sub - exp_sub20).abs() < 1e-12);
+    assert!(
+        score_pvvep08_sequence_edit_unified_mdi_nats_with_3d(&fused, &wt_aa, &sub20_only, None)
+            .is_finite()
+    );
+
+    let lower_tsubo: Vec<u8> = tsubo.iter().map(u8::to_ascii_lowercase).collect();
+    assert_eq!(
+        score_pvvep08_sequence_edit_unified_mdi_nats_with_3d(&fused, &wt_aa, &lower_tsubo, None)
+            .to_bits(),
+        sc_tsubo.to_bits()
+    );
+    let mut trunc_multi = wt_ascii[..20].to_vec();
+    trunc_multi.extend_from_slice(&wt_ascii[35..50]);
+    assert!(
+        score_pvvep08_sequence_edit_unified_mdi_nats_with_3d(&fused, &wt_aa, &trunc_multi, None)
+            < 0.0
+    );
+}
+
+#[test]
+fn multiedit_gotoh_band_doubling_and_tight_spacing_disjoint_bounds() {
+    use super::multiedit_gotoh::{SequenceEditDecomposition, decompose_sequence_edits};
+
+    // Large opposite-sign del(0..40) + ins(80, 40-aa) exceeds GOTOH_INIT_RADIUS (32) -> band doubles.
+    // Use disjoint block alphabets (A*40 + C*40 + D*40 -> C*40 + W*40 + D*40) so diagonal -40 is
+    // strictly required to match the 40 C residues.
+    let mut wt_aa = Vec::with_capacity(120);
+    wt_aa.extend_from_slice(&[0u8; 40]); // A
+    wt_aa.extend_from_slice(&[1u8; 40]); // C
+    wt_aa.extend_from_slice(&[2u8; 40]); // D
+    let mut big_mut = Vec::with_capacity(120);
+    big_mut.extend_from_slice(&[b'C'; 40]);
+    big_mut.extend_from_slice(&[b'W'; 40]);
+    big_mut.extend_from_slice(&[b'D'; 40]);
+    assert_eq!(big_mut.len(), 120);
+    match decompose_sequence_edits(&wt_aa, &big_mut) {
+        SequenceEditDecomposition::MultiEdit { subs, dels, inss } => {
+            assert!(subs.is_empty());
+            assert_eq!(dels.len(), 1);
+            assert_eq!((dels[0].start(), dels[0].end()), (0, 40));
+            assert_eq!(inss.len(), 1);
+            assert_eq!(inss[0].wt_pos, 80);
+            assert_eq!(inss[0].len(), 40);
+        }
+        other => panic!("expected MultiEdit after band doubling, got {other:?}"),
+    }
+}
+
+fn make_r0_coupled_met1_fixture() -> (Vec<u8>, Vec<u8>, Pvvep08FusedOutput) {
+    let seq_len = 32usize;
+    let mut wt_aa: Vec<u8> = (0..seq_len)
+        .map(|i| u8::try_from((i * 11 + 3) % 20).unwrap_or(0))
+        .collect();
+    wt_aa[0] = crate::types::Residue::M.as_u8();
+    let wt_ascii: Vec<u8> = wt_aa
+        .iter()
+        .map(|&a| b"ACDEFGHIKLMNPQRSTVWY"[usize::from(a)])
+        .collect();
+    let mut h_evo = vec![[0.0_f32; 20]; seq_len];
+    for i in 0..seq_len {
+        h_evo[i][usize::from(wt_aa[i])] = 1.5;
+    }
+    let mut fused = make_rm187_dual_fused_fixture(
+        seq_len,
+        &wt_aa,
+        vec![[0.0_f32; 20]; seq_len],
+        h_evo,
+        vec![0.0_f32; seq_len],
+        vec![1.0_f32; seq_len],
+        0.0_f32,
+    );
+    fused.indel_reg_policy = IndelRegisterPolicy::BoltzmannMarginalized {
+        half_window: 0,
+        beta: 1.0,
+    };
+    if let Some(evo) = fused.evo.as_mut() {
+        let k = evo.k_neighbors;
+        evo.graph.nbr_idx[0] = 2;
+        evo.graph.edge_mask[0] = true;
+        evo.graph.nbr_idx[2 * k] = 0;
+        evo.graph.edge_mask[2 * k] = true;
+        for a in 0..20 {
+            for b in 0..20 {
+                let v = ((a + b) as f32 - 19.0) * 0.04;
+                evo.j_ij[a * 20 + b] = v;
+                evo.j_ij[(2 * k) * 400 + b * 20 + a] = v;
+            }
+        }
+        let mut hop_w = vec![0.0_f32; seq_len * 20 * 2];
+        for i in 0..seq_len {
+            for a in 0..20 {
+                hop_w[(i * 20 + a) * 2] = (((i + a) % 7) as f32 - 3.0) * 0.05;
+                hop_w[(i * 20 + a) * 2 + 1] = (((i * 3 + a) % 5) as f32 - 2.0) * 0.05;
+            }
+        }
+        evo.hopfield = Some(super::kernel_v2::HopfieldGlobalMode {
+            seq_len,
+            rank: 2,
+            w: hop_w,
+            gamma_eff: vec![0.3, -0.2],
+        });
+        fused.evo_cond_w = Some(super::pvvep08_fusion::compute_pvvep08_tower_cond_w_f64(
+            evo,
+            &wt_aa,
+            &fused.beta_evo,
+        ));
+    }
+    (wt_aa, wt_ascii, fused)
+}
+
+#[test]
+fn multiedit_potts_exact_r0_hamiltonian_and_overhang_met1_conservation() {
+    use super::indel_scoring::{
+        AuditIndelPolicy, score_pvvep08_indel_edit_span_unified_mdi_nats_with_audit_policy,
+        score_pvvep08_sequence_edit_unified_mdi_nats_with_audit_policy,
+    };
+
+    let (wt_aa, wt_ascii, fused) = make_r0_coupled_met1_fixture();
+    let seq_len = wt_aa.len();
+    let mask: Vec<bool> = (0..seq_len).map(|i| i < 6).collect();
+    let policy = AuditIndelPolicy {
+        overhang_mask: Some(&mask),
+        exempt_n_prefix_end: 0,
+    };
+
+    // 1. Overhang monotonicity: SingleIndelWithSubs (del[0..6) + sub(20)) > MultiEdit (+ del[25..27))
+    let alt20 = if wt_ascii[20] == b'W' { b'A' } else { b'W' };
+    let mut del_ov_plus_sub = wt_ascii[6..].to_vec();
+    del_ov_plus_sub[20 - 6] = alt20;
+    let mut del_ov_plus_sub_plus_del2 = del_ov_plus_sub[..19].to_vec();
+    del_ov_plus_sub_plus_del2.extend_from_slice(&del_ov_plus_sub[21..]);
+    let s_single_sub = score_pvvep08_sequence_edit_unified_mdi_nats_with_audit_policy(
+        &fused,
+        &wt_aa,
+        &del_ov_plus_sub,
+        None,
+        policy,
+    );
+    let s_multi = score_pvvep08_sequence_edit_unified_mdi_nats_with_audit_policy(
+        &fused,
+        &wt_aa,
+        &del_ov_plus_sub_plus_del2,
+        None,
+        policy,
+    );
+    assert!(s_single_sub > s_multi);
+
+    // 2. Direct unit verification of Met1OverhangGuard::Blocked on M1X + del[1..10) + del[24..26)
+    //    at R=0: bounds.lo == 1 (from M1X at pos 0) MUST block intact-Met1 overhang admission on
+    //    [1..6) identically in both eval_del_and_subs_nats_bounded and effective_potts_del_span!
+    let alt0 = u8::from(wt_aa[0] == 0);
+    let decomp_m1x_del1 = super::multiedit_gotoh::SequenceEditDecomposition::MultiEdit {
+        subs: vec![(0, alt0)],
+        dels: vec![
+            super::indel_scoring::IndelSpan::new_clamped(1, 10, seq_len),
+            super::indel_scoring::IndelSpan::new_clamped(24, 26, seq_len),
+        ],
+        inss: Vec::new(),
+    };
+    let all_false = vec![false; seq_len];
+    let policy_empty_ov = AuditIndelPolicy {
+        overhang_mask: Some(&all_false),
+        exempt_n_prefix_end: 0,
+    };
+    let window_r0 = super::indel_scoring::RegisterShiftWindow::from_policy_physical_nats(
+        fused.indel_reg_policy,
+    );
+    let s_m1x_ov = super::indel_scoring::score_pvvep08_decomp_for_test(
+        &fused,
+        &wt_aa,
+        &wt_ascii,
+        &decomp_m1x_del1,
+        policy,
+        window_r0,
+    );
+    let s_m1x_ref = super::indel_scoring::score_pvvep08_decomp_for_test(
+        &fused,
+        &wt_aa,
+        &wt_ascii,
+        &decomp_m1x_del1,
+        policy_empty_ov,
+        window_r0,
+    );
+    assert!(
+        (s_m1x_ov - s_m1x_ref).abs() < 1e-12,
+        "M1X + del[1..10) must block intact-Met1 overhang leakage: ov={s_m1x_ov}, ref={s_m1x_ref}"
+    );
+
+    // 3. End-to-end sequence API: M1X + keep(1) + del[2..10) matches AuditIndelPolicy::NONE (< 1e-12)
+    let mut_m1 = *b"ACDEFGHIKLMNPQRSTVWY"
+        .iter()
+        .find(|&&ch| ch != wt_ascii[0] && !wt_ascii[1..10].contains(&ch))
+        .expect("unused aa");
+    let mut m1x_del2 = vec![mut_m1, wt_ascii[1]];
+    m1x_del2.extend_from_slice(&wt_ascii[10..]);
+    let s_del2_ov = score_pvvep08_sequence_edit_unified_mdi_nats_with_audit_policy(
+        &fused, &wt_aa, &m1x_del2, None, policy,
+    );
+    let s_del2_none = score_pvvep08_sequence_edit_unified_mdi_nats_with_audit_policy(
+        &fused,
+        &wt_aa,
+        &m1x_del2,
+        None,
+        AuditIndelPolicy::NONE,
+    );
+    let s_del2_explicit = score_pvvep08_indel_edit_span_unified_mdi_nats_with_audit_policy(
+        &fused,
+        &wt_aa,
+        (0, 10),
+        &[mut_m1, wt_ascii[1]],
+        None,
+        AuditIndelPolicy::NONE,
+    );
+    assert!((s_del2_ov - s_del2_none).abs() < 1e-12);
+    assert!((s_del2_none - s_del2_explicit).abs() < 1e-12);
+}
