@@ -737,10 +737,9 @@ impl<S: VaultStorage> McpServer<S> {
             structure_chains,
         ) {
             crate::HandleMintOutcome::Minted(e) => {
-                let (cluster_count, vname) = e.seq_binding().map_or_else(
-                    || (0, concrete_vname),
-                    |s| (s.cluster_bitmap.len(), s.vault_name.clone()),
-                );
+                let (cluster_count, vname) = e.seq_binding().map_or((0, concrete_vname), |s| {
+                    (s.cluster_bitmap.len(), s.vault_name.clone())
+                });
                 outcome.matched_cluster_count = cluster_count;
                 (Some(e.handle_id), None, vname)
             }
@@ -1159,7 +1158,7 @@ impl<S: VaultStorage> McpServer<S> {
             Some(h) => (
                 Some(h.handle_id),
                 h.seq_binding()
-                    .map_or_else(|| concrete_vname, |s| s.vault_name.clone()),
+                    .map_or(concrete_vname, |s| s.vault_name.clone()),
             ),
             None => (None, concrete_vname),
         };
@@ -1226,7 +1225,7 @@ impl<S: VaultStorage> McpServer<S> {
             Some(h) => (
                 Some(h.handle_id),
                 h.seq_binding()
-                    .map_or_else(|| concrete_vname, |s| s.vault_name.clone()),
+                    .map_or(concrete_vname, |s| s.vault_name.clone()),
             ),
             None => (None, concrete_vname),
         };
