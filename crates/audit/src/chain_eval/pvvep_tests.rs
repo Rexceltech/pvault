@@ -2413,7 +2413,7 @@ fn rm187_cftr_p13569_internal_core_deletion_unattenuated() {
     parent.replace_range(79..80, "F");
     let parent_res = residues_from_ascii(&parent);
     let mut land = synthetic_v5_landscape(&parent, true, true);
-    configure_uniform_wt_margins(&mut land, 3.0, 3.0);
+    configure_uniform_wt_margins(&mut land, 4.5, 4.5);
 
     let layer2_ctx = AuditIndelLayer2Context::build(&OverhangMaskBuildInput {
         cargo_len: parent_res.len(),

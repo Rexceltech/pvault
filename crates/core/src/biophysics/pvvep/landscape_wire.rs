@@ -12,7 +12,8 @@
 use super::format_v2::AlignedPvvepBuf;
 use super::indel_scoring::{
     IndelSpan, IndelTransitionSimplex, RegisterShiftWindow, UnifiedMdiEvalBackend,
-    UnifiedMdiPhys3dCtx, ascii_to_aa_u8, log_softmax_20_f64, score_unified_mdi_dispatch,
+    UnifiedMdiPhys3dCtx, ascii_to_aa_u8, durbin_del_emit_log_odds_from_diffs_nats,
+    log_softmax_20_f64, score_unified_mdi_dispatch,
 };
 use super::kernel_v2::Pvvep07TowerOutput;
 use super::multiedit_gotoh::{
@@ -2253,10 +2254,9 @@ impl PvvlUnifiedMdiBackend<'_, '_> {
                 self.eval_tower_del_trans_nats(evo_slab, |i| self.view.beta_evo_at(i), span);
         }
 
-        // Exact zero-sum WT margin: since fused_de[i, a] = cond_fused[i, a] - cond_fused[i, wt_i],
-        // cond_fused[i, wt_i] - mean(cond_fused[i]) == -mean(fused_de[i]) identically!
-        let inv_20 = 1.0_f64 / (NUM_AA_CHANNELS as f64);
-        let mut emit_wt_sum = 0.0_f64;
+        // Exact Durbin (1998) uniform-background deletion log-odds on fused PoE posterior
+        // (`INV-V83-DURBIN-DEL-EMIT-1`): fused_de[i, a] = cond_fused[i, a] - cond_fused[i, wt_i].
+        let mut emit_del_sum = 0.0_f64;
         for i in ds..de {
             let wt_i = usize::from(self.view.wt_aa[i]);
             if wt_i >= NUM_AA_CHANNELS {
@@ -2268,11 +2268,15 @@ impl PvvlUnifiedMdiBackend<'_, '_> {
                 continue;
             }
             let base = i * NUM_AA_CHANNELS;
-            let mut row_sum = 0.0_f64;
-            for a in 0..NUM_AA_CHANNELS {
-                row_sum += f64::from(read_f32_le(self.view.fused_de, base + a));
-            }
-            emit_wt_sum += -(row_sum * inv_20);
+            let diffs = core::array::from_fn(|a| {
+                let v = f64::from(read_f32_le(self.view.fused_de, base + a));
+                if a == wt_i && v.is_finite() {
+                    0.0_f64
+                } else {
+                    v
+                }
+            });
+            emit_del_sum += durbin_del_emit_log_odds_from_diffs_nats(&diffs);
         }
 
         // Internal undirected J_eff over i < j inside [ds..de): note undirected sum == 0.5 * directed sum!
@@ -2313,7 +2317,7 @@ impl PvvlUnifiedMdiBackend<'_, '_> {
             }
         }
 
-        delta_trans + (-emit_wt_sum + internal_j_undir + hop_internal)
+        delta_trans + emit_del_sum + internal_j_undir + hop_internal
     }
 
     fn eval_md_coupling_nats(&self, span: IndelSpan, subs: &[(usize, u8)]) -> f64 {

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import math
 import unittest
 
 import numpy as np
@@ -15,7 +16,9 @@ from ..physics.fusion import (
     fuse_pvvep08_towers_numpy,
 )
 from ..physics.indel_hmm import (
+    durbin_del_emit_log_odds_nats_numpy,
     score_fused_indel_edit_unified_mdi_nats_numpy,
+    score_tower_deletion_span_sqrtw_nats_numpy,
 )
 from ..physics.multiedit_gotoh import (
     decompose_sequence_edits_gotoh_numpy,
@@ -205,20 +208,20 @@ class TestMultieditGotohParity(unittest.TestCase):
 
         # Verify all 5 canonical cases (+ unambiguous G22) match locked Rust golden values (< 1e-6)
         expected_r0 = {
-            "a": -7.463572830601,
-            "a22": -7.527169080436,
-            "b": -9.888136340254,
+            "a": -7.396688358968,
+            "a22": -7.460284608803,
+            "b": -9.514750500800,
             "c": -6.091596160447,
-            "d": -18.535517627598,
-            "e": -14.071101530814,
+            "d": -17.904553897753,
+            "e": -13.856293600694,
         }
         expected_r8 = {
-            "a": -6.155172909134,
-            "a22": -6.752893392781,
-            "b": -9.351411194285,
+            "a": -6.086066702219,
+            "a22": -6.683787185866,
+            "b": -8.992388205033,
             "c": -5.169360995654,
-            "d": -17.187860235368,
-            "e": -12.776692351090,
+            "d": -16.579399031017,
+            "e": -12.569826976058,
         }
         case_seqs = [("a", mut_a), ("a22", mut_a22), ("b", mut_b), ("c", mut_c), ("d", mut_d), ("e", mut_e)]
         for name, mseq in case_seqs:
@@ -245,6 +248,77 @@ class TestMultieditGotohParity(unittest.TestCase):
             ),
             0.0,
         )
+
+    def test_durbin_del_emit_invariants_and_single_tower_parity(self) -> None:
+        ln20 = math.log(float(NUM_AA_CHANNELS))
+        # Uniform -> exact 0.0
+        self.assertEqual(durbin_del_emit_log_odds_nats_numpy(np.zeros((20,), dtype=np.float64), 3), 0.0)
+        # Conserved -> exact -ln(20) without underflow
+        cons = np.full((20,), -1000.0, dtype=np.float64)
+        cons[4] = 1000.0
+        self.assertAlmostEqual(durbin_del_emit_log_odds_nats_numpy(cons, 4), -ln20, places=12)
+        # WT at uniform background p=1/20 despite 18 disallowed AAs at -100 -> exact 0.0 (no D_KL drift!)
+        disallowed = np.full((20,), -100.0, dtype=np.float64)
+        disallowed[0] = 0.0
+        disallowed[1] = math.log(19.0)
+        self.assertAlmostEqual(durbin_del_emit_log_odds_nats_numpy(disallowed, 0), 0.0, places=12)
+        # Shift invariance & T_potts monotonicity
+        row = np.linspace(-2.0, 1.0, 20, dtype=np.float64)
+        row[7] = 4.0
+        base = durbin_del_emit_log_odds_nats_numpy(row, 7, potts_temp=1.2)
+        shifted = durbin_del_emit_log_odds_nats_numpy(row + 123.45, 7, potts_temp=1.2)
+        self.assertAlmostEqual(base, shifted, places=12)
+        prev = -math.inf
+        for temp in (0.5, 1.0, 2.0, 4.0):
+            val = durbin_del_emit_log_odds_nats_numpy(row, 7, potts_temp=temp)
+            self.assertLessEqual(val, 0.0)
+            self.assertGreater(val, prev)
+            prev = val
+        # Non-finite fail-closed
+        bad = row.copy()
+        bad[2] = float("nan")
+        self.assertEqual(durbin_del_emit_log_odds_nats_numpy(bad, 7), 0.0)
+
+        # Single-tower standalone parity with fused scorer (s3d-only and evo-only)
+        wt_aa, _wt_str, s3d, evo, _fused_dual = build_multiedit_golden_fixture()
+        seq_len = int(wt_aa.size)
+        all_t = np.ones((seq_len,), dtype=np.bool_)
+        ts = np.tile(np.array([[0.8, 0.2, 0.05, 0.0]], dtype=np.float32), (seq_len, 1))
+        fused_evo = fuse_pvvep08_towers_numpy(
+            s3d_out=None, evo_out=evo, wt_aa=wt_aa, c_3d=np.zeros((seq_len,), dtype=np.float32),
+            has_msa_col=all_t, tier_neff=200.0, shell_log1p_neff=(2.0, 2.5, 3.0, 3.5, 4.0),
+            s3d_potts_temp=1.25, evo_potts_temp=0.90, fusion_mode=FusionMode.ADDITIVE_BAYESIAN_POE_V82,
+            coord_valid=np.zeros((seq_len,), dtype=np.bool_), structure_modality=StructureModality.NONE,
+            tier_scalars=ts,
+        )
+        assert fused_evo.evo_cond_w is not None
+        s_standalone = score_tower_deletion_span_sqrtw_nats_numpy(
+            fused_evo.evo_cond_w, evo.j_ij, evo.nbr_idx, evo.edge_mask,
+            evo.indel_hmm_logits, fused_evo.beta_evo, wt_aa, 10, 14,
+            potts_temp=0.90, hopfield_w=evo.hopfield_w, hopfield_gamma_eff=evo.hopfield_gamma_eff,
+        )
+        s_fused_single = score_fused_indel_edit_unified_mdi_nats_numpy(
+            wt_aa=wt_aa, del_start=10, del_end=14, ins_aa=np.empty((0,), dtype=np.int64),
+            fused=fused_evo, s3d_out=None, evo_out=evo, indel_reg_half_win=0,
+        )
+        self.assertAlmostEqual(s_standalone, s_fused_single, places=12)
+
+        fused_s3d = fuse_pvvep08_towers_numpy(
+            s3d_out=s3d, evo_out=None, wt_aa=wt_aa, c_3d=np.ones((seq_len,), dtype=np.float32),
+            has_msa_col=np.zeros((seq_len,), dtype=np.bool_), tier_neff=0.0, shell_log1p_neff=(0.0,) * 5,
+            s3d_potts_temp=1.25, evo_potts_temp=0.90, fusion_mode=FusionMode.ADDITIVE_BAYESIAN_POE_V82,
+            coord_valid=all_t, structure_modality=StructureModality.EXPERIMENTAL, tier_scalars=ts,
+        )
+        assert fused_s3d.s3d_cond_w is not None
+        s3d_standalone = score_tower_deletion_span_sqrtw_nats_numpy(
+            fused_s3d.s3d_cond_w, s3d.j_ij, s3d.nbr_idx, s3d.edge_mask,
+            s3d.indel_hmm_logits, fused_s3d.alpha_3d, wt_aa, 10, 14, potts_temp=1.25,
+        )
+        s3d_fused_single = score_fused_indel_edit_unified_mdi_nats_numpy(
+            wt_aa=wt_aa, del_start=10, del_end=14, ins_aa=np.empty((0,), dtype=np.int64),
+            fused=fused_s3d, s3d_out=s3d, evo_out=None, indel_reg_half_win=0,
+        )
+        self.assertAlmostEqual(s3d_standalone, s3d_fused_single, places=12)
 
 
 if __name__ == "__main__":

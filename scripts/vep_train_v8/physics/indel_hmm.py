@@ -72,21 +72,10 @@ def indel_transition_simplex_numpy(
     raw_logits: npt.NDArray[np.float32] | Sequence[float],
 ) -> tuple[float, float, float, float, float, float, float]:
     """Exact fp64 mirror of Rust `IndelTransitionSimplex::from_raw_logits`."""
-    z_md = _sanitize_logit_f64(float(raw_logits[0]))
-    z_dd = _sanitize_logit_f64(float(raw_logits[1]))
-    z_mi = _sanitize_logit_f64(float(raw_logits[2]))
-    z_ii = _sanitize_logit_f64(float(raw_logits[3]))
+    z_md, z_dd, z_mi, z_ii = (_sanitize_logit_f64(float(raw_logits[i])) for i in range(4))
     m_max = max(0.0, z_md, z_mi)
     log_z_m = m_max + math.log(math.exp(-m_max) + math.exp(z_md - m_max) + math.exp(z_mi - m_max))
-    return (
-        -log_z_m,
-        z_md - log_z_m,
-        z_mi - log_z_m,
-        _log_sigmoid_f64(z_dd),
-        _log_sigmoid_f64(-z_dd),
-        _log_sigmoid_f64(z_ii),
-        _log_sigmoid_f64(-z_ii),
-    )
+    return (-log_z_m, z_md - log_z_m, z_mi - log_z_m, _log_sigmoid_f64(z_dd), _log_sigmoid_f64(-z_dd), _log_sigmoid_f64(z_ii), _log_sigmoid_f64(-z_ii))
 
 
 def _log_softmax_20_f64(logits: npt.NDArray[np.float32] | npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
@@ -97,11 +86,21 @@ def _log_softmax_20_f64(logits: npt.NDArray[np.float32] | npt.NDArray[np.float64
     return x - (m + math.log(float(np.sum(np.exp(x - m)))))
 
 
-def _zero_sum_wt_margin_nats(cond_row: npt.NDArray[np.float64], aa_idx: int) -> float:
+def durbin_del_emit_log_odds_nats_numpy(
+    cond_row: npt.NDArray[np.float64], aa_idx: int, *, potts_temp: float = 1.0
+) -> float:
+    """Exact Durbin (1998) uniform-background deletion log-odds `LSE((c - c[wt]) / T) - ln 20` (`INV-V83-DURBIN-DEL-EMIT-1`)."""
     if aa_idx < 0 or aa_idx >= NUM_AA_CHANNELS:
         return 0.0
     row = np.asarray(cond_row, dtype=np.float64)
-    return float(row[aa_idx] - np.mean(row)) if bool(np.all(np.isfinite(row))) else 0.0
+    if not bool(np.all(np.isfinite(row))):
+        return 0.0
+    t = sanitize_potts_temp(potts_temp)
+    diffs = (row - float(row[aa_idx])) / t
+    if not bool(np.all(np.isfinite(diffs))):
+        return 0.0
+    m_max = float(np.max(diffs))
+    return float((m_max + math.log(float(np.sum(np.exp(diffs - m_max))))) - _LOG_NUM_AA)
 
 
 def durbin_forward_log_sum_exp_numpy(cand_scores: Sequence[float] | npt.NDArray[np.float64]) -> float:
@@ -131,6 +130,7 @@ def score_tower_deletion_span_sqrtw_nats_numpy(
     potts_temp: float = 1.0,
     hopfield_w: npt.NDArray[np.float32] | None = None,
     hopfield_gamma_eff: npt.NDArray[np.float32] | None = None,
+    include_emission: bool = True,
 ) -> float:
     """Site 3 of exact `sqrt(w_i w_j)` Hamiltonian: deletion span in calibrated `T = 1.0` nats (fp64)."""
     seq_len = int(cond_w.shape[0])
@@ -139,13 +139,14 @@ def score_tower_deletion_span_sqrtw_nats_numpy(
     if seq_len == 0 or ds >= de:
         return 0.0
 
-    inv_temp = 1.0 / sanitize_potts_temp(potts_temp)
+    t_potts = sanitize_potts_temp(potts_temp)
+    inv_temp = 1.0 / t_potts
     wt = np.asarray(wt_aa, dtype=np.int64)
     em = np.asarray(edge_mask, dtype=np.bool_)
     nbr = np.asarray(nbr_idx, dtype=np.int64)
     w, sw = sanitize_sqrt_site_weights_f64(site_weights, seq_len)
 
-    delta_trans_nats = emit_wt_sum_nats = internal_j_sum_nats = 0.0
+    delta_trans_nats = emit_del_sum_nats = internal_j_sum_nats = 0.0
     for i in range(ds, de):
         w_i, sw_i = float(w[i]), float(sw[i])
         if w_i != 0.0:
@@ -154,7 +155,8 @@ def score_tower_deletion_span_sqrtw_nats_numpy(
         wi = int(wt[i])
         if wi < 0 or wi >= NUM_AA_CHANNELS or w_i == 0.0:
             continue
-        emit_wt_sum_nats += _zero_sum_wt_margin_nats(cond_w[i], wi)
+        if include_emission:
+            emit_del_sum_nats += durbin_del_emit_log_odds_nats_numpy(cond_w[i], wi, potts_temp=t_potts)
         for s in range(nbr.shape[1]):
             if not em[i, s]:
                 continue
@@ -181,7 +183,77 @@ def score_tower_deletion_span_sqrtw_nats_numpy(
         w_sq_m = (w[ds:de, None] * d_slice * d_slice).sum(axis=0)
         hop_internal_nats = 0.5 * float(np.sum(g64 * (sw_d_m * sw_d_m - w_sq_m)))
 
-    return float(delta_trans_nats + (-emit_wt_sum_nats + 0.5 * internal_j_sum_nats + hop_internal_nats) * inv_temp)
+    return float(delta_trans_nats + emit_del_sum_nats + (0.5 * internal_j_sum_nats + hop_internal_nats) * inv_temp)
+
+
+def _eval_fused_subs_nats(
+    wt: npt.NDArray[np.int64], subs: Sequence[tuple[int, int]],
+    s3d_out: Struct3dInferOutput | None, s3d_cond_w: npt.NDArray[np.float64] | None,
+    alpha_3d: npt.NDArray[np.float64], t3: float,
+    evo_out: EvoInferOutput | None, evo_cond_w: npt.NDArray[np.float64] | None,
+    beta_evo: npt.NDArray[np.float64], te: float,
+) -> float:
+    if not subs:
+        return 0.0
+    sc = 0.0
+    if s3d_out is not None and s3d_cond_w is not None:
+        sc += eval_sqrtw_subs_and_mm_raw_nats_numpy(s3d_cond_w, s3d_out.j_ij, s3d_out.nbr_idx, s3d_out.edge_mask, alpha_3d, wt, subs) / t3
+    if evo_out is not None and evo_cond_w is not None:
+        sc += eval_sqrtw_subs_and_mm_raw_nats_numpy(
+            evo_cond_w, evo_out.j_ij, evo_out.nbr_idx, evo_out.edge_mask, beta_evo, wt, subs,
+            hopfield_w=evo_out.hopfield_w, hopfield_gamma_eff=evo_out.hopfield_gamma_eff,
+        ) / te
+    return sc
+
+
+def score_fused_deletion_span_unified_mdi_nats_numpy(
+    *, wt: npt.NDArray[np.int64], ds: int, de: int, subs: Sequence[tuple[int, int]],
+    fused: FusedTowerOutput, s3d_out: Struct3dInferOutput | None, s3d_cond_w: npt.NDArray[np.float64] | None,
+    evo_out: EvoInferOutput | None, evo_cond_w: npt.NDArray[np.float64] | None,
+    indel_3d_track: Indel3dSiteTrack | None, phys3d_mode: IndelPhysicsMode, eff_phys_alpha: float,
+) -> float:
+    """SSOT fused dual-tower deletion + shift-sub candidate evaluator (`INV-V83-DURBIN-DEL-EMIT-1`)."""
+    seq_len = int(wt.size)
+    ds_c = max(min(int(ds), seq_len), 0)
+    de_c = max(min(int(de), seq_len), ds_c)
+    alpha_3d, beta_evo = np.asarray(fused.alpha_3d, dtype=np.float64), np.asarray(fused.beta_evo, dtype=np.float64)
+    t3, te = sanitize_potts_temp(fused.s3d_potts_temp), sanitize_potts_temp(fused.evo_potts_temp)
+    sc = _eval_fused_subs_nats(wt, subs, s3d_out, s3d_cond_w, alpha_3d, t3, evo_out, evo_cond_w, beta_evo, te)
+    if s3d_out is not None and s3d_cond_w is not None:
+        sc += score_tower_deletion_span_sqrtw_nats_numpy(
+            s3d_cond_w, s3d_out.j_ij, s3d_out.nbr_idx, s3d_out.edge_mask,
+            s3d_out.indel_hmm_logits, alpha_3d, wt, ds_c, de_c, potts_temp=t3, include_emission=False,
+        )
+        if subs:
+            sc -= eval_sqrtw_md_coupling_raw_nats_numpy(s3d_out.j_ij, s3d_out.nbr_idx, s3d_out.edge_mask, alpha_3d, wt, ds_c, de_c, subs) / t3
+    if evo_out is not None and evo_cond_w is not None:
+        sc += score_tower_deletion_span_sqrtw_nats_numpy(
+            evo_cond_w, evo_out.j_ij, evo_out.nbr_idx, evo_out.edge_mask,
+            evo_out.indel_hmm_logits, beta_evo, wt, ds_c, de_c, potts_temp=te,
+            hopfield_w=evo_out.hopfield_w, hopfield_gamma_eff=evo_out.hopfield_gamma_eff, include_emission=False,
+        )
+        if subs:
+            sc -= eval_sqrtw_md_coupling_raw_nats_numpy(
+                evo_out.j_ij, evo_out.nbr_idx, evo_out.edge_mask, beta_evo, wt, ds_c, de_c, subs,
+                hopfield_w=evo_out.hopfield_w, hopfield_gamma_eff=evo_out.hopfield_gamma_eff,
+            ) / te
+    for i in range(ds_c, de_c):
+        wi = int(wt[i])
+        if wi < 0 or wi >= NUM_AA_CHANNELS:
+            continue
+        has_active, cond_fused = False, np.zeros((NUM_AA_CHANNELS,), dtype=np.float64)
+        if s3d_out is not None and s3d_cond_w is not None and math.isfinite(float(alpha_3d[i])) and float(alpha_3d[i]) > 0.0:
+            has_active, cond_fused = True, cond_fused + s3d_cond_w[i] / t3
+        if evo_out is not None and evo_cond_w is not None and math.isfinite(float(beta_evo[i])) and float(beta_evo[i]) > 0.0:
+            has_active, cond_fused = True, cond_fused + evo_cond_w[i] / te
+        if has_active:
+            sc += durbin_del_emit_log_odds_nats_numpy(cond_fused, wi)
+    if eff_phys_alpha > 0.0 and indel_3d_track is not None:
+        sc += eff_phys_alpha * score_pure_3d_indel_phys_nats_numpy(
+            wt_aa=wt, del_start=ds_c, del_end=de_c, ins_aa=np.empty((0,), dtype=np.int64),
+            track=indel_3d_track, coverage_gate=np.asarray(fused.c_3d, dtype=np.float64), mode=phys3d_mode,
+        )
+    return float(sc)
 
 
 def score_tower_insertion_span_unified_mdi_nats_numpy(
@@ -479,74 +551,24 @@ def score_fused_indel_edit_unified_mdi_nats_numpy(
             for t in range(del_len)
             if 0 <= int(ins[t]) < NUM_AA_CHANNELS and 0 <= int(wt[ds0 + t]) < NUM_AA_CHANNELS and int(ins[t]) != int(wt[ds0 + t])
         ]
-        if not muts:
-            return 0.0
-        total = 0.0
-        if s3d_out is not None and s3d_cond_w is not None:
-            total += eval_sqrtw_subs_and_mm_raw_nats_numpy(s3d_cond_w, s3d_out.j_ij, s3d_out.nbr_idx, s3d_out.edge_mask, alpha_3d, wt, muts) / t3
-        if evo_out is not None and evo_cond_w is not None:
-            total += eval_sqrtw_subs_and_mm_raw_nats_numpy(
-                evo_cond_w, evo_out.j_ij, evo_out.nbr_idx, evo_out.edge_mask, beta_evo, wt, muts,
-                hopfield_w=evo_out.hopfield_w, hopfield_gamma_eff=evo_out.hopfield_gamma_eff,
-            ) / te
-        return float(total)
+        return float(_eval_fused_subs_nats(wt, muts, s3d_out, s3d_cond_w, alpha_3d, t3, evo_out, evo_cond_w, beta_evo, te))
 
     hw = max(int(indel_reg_half_win), 0)
     eff_phys_alpha = float(phys3d_alpha) if (phys3d_mode is not IndelPhysicsMode.C0_NONE and indel_3d_track is not None) else 0.0
 
     def _eval_del(ds: int, de: int, subs: list[tuple[int, int]]) -> float:
-        sc = 0.0
-        if s3d_out is not None and s3d_cond_w is not None:
-            sc += score_tower_deletion_span_sqrtw_nats_numpy(
-                s3d_cond_w, s3d_out.j_ij, s3d_out.nbr_idx, s3d_out.edge_mask,
-                s3d_out.indel_hmm_logits, alpha_3d, wt, ds, de, potts_temp=t3,
-            )
-            if subs:
-                sc += (
-                    eval_sqrtw_subs_and_mm_raw_nats_numpy(s3d_cond_w, s3d_out.j_ij, s3d_out.nbr_idx, s3d_out.edge_mask, alpha_3d, wt, subs)
-                    - eval_sqrtw_md_coupling_raw_nats_numpy(s3d_out.j_ij, s3d_out.nbr_idx, s3d_out.edge_mask, alpha_3d, wt, ds, de, subs)
-                ) / t3
-        if evo_out is not None and evo_cond_w is not None:
-            sc += score_tower_deletion_span_sqrtw_nats_numpy(
-                evo_cond_w, evo_out.j_ij, evo_out.nbr_idx, evo_out.edge_mask,
-                evo_out.indel_hmm_logits, beta_evo, wt, ds, de, potts_temp=te,
-                hopfield_w=evo_out.hopfield_w, hopfield_gamma_eff=evo_out.hopfield_gamma_eff,
-            )
-            if subs:
-                sc += (
-                    eval_sqrtw_subs_and_mm_raw_nats_numpy(
-                        evo_cond_w, evo_out.j_ij, evo_out.nbr_idx, evo_out.edge_mask, beta_evo, wt, subs,
-                        hopfield_w=evo_out.hopfield_w, hopfield_gamma_eff=evo_out.hopfield_gamma_eff,
-                    )
-                    - eval_sqrtw_md_coupling_raw_nats_numpy(
-                        evo_out.j_ij, evo_out.nbr_idx, evo_out.edge_mask, beta_evo, wt, ds, de, subs,
-                        hopfield_w=evo_out.hopfield_w, hopfield_gamma_eff=evo_out.hopfield_gamma_eff,
-                    )
-                ) / te
-        if eff_phys_alpha > 0.0:
-            sc += eff_phys_alpha * score_pure_3d_indel_phys_nats_numpy(
-                wt_aa=wt, del_start=ds, del_end=de, ins_aa=np.empty((0,), dtype=np.int64),
-                track=indel_3d_track, coverage_gate=c_3d_gate, mode=phys3d_mode,
-            )
-        return sc
+        return score_fused_deletion_span_unified_mdi_nats_numpy(
+            wt=wt, ds=ds, de=de, subs=subs, fused=fused,
+            s3d_out=s3d_out, s3d_cond_w=s3d_cond_w, evo_out=evo_out, evo_cond_w=evo_cond_w,
+            indel_3d_track=indel_3d_track, phys3d_mode=phys3d_mode, eff_phys_alpha=eff_phys_alpha,
+        )
 
     def _eval_ins(pref: int, ins_slice: npt.NDArray[np.int64], subs: list[tuple[int, int]]) -> float:
-        sc = 0.0
+        sc = _eval_fused_subs_nats(wt, subs, s3d_out, s3d_cond_w, alpha_3d, t3, evo_out, evo_cond_w, beta_evo, te)
         if s3d_out is not None:
-            sc += score_tower_insertion_span_unified_mdi_nats_numpy(
-                s3d_out.indel_hmm_logits, s3d_out.ins_aa_logits, alpha_3d, pref, ins_slice
-            )
-            if subs and s3d_cond_w is not None:
-                sc += eval_sqrtw_subs_and_mm_raw_nats_numpy(s3d_cond_w, s3d_out.j_ij, s3d_out.nbr_idx, s3d_out.edge_mask, alpha_3d, wt, subs) / t3
+            sc += score_tower_insertion_span_unified_mdi_nats_numpy(s3d_out.indel_hmm_logits, s3d_out.ins_aa_logits, alpha_3d, pref, ins_slice)
         if evo_out is not None:
-            sc += score_tower_insertion_span_unified_mdi_nats_numpy(
-                evo_out.indel_hmm_logits, evo_out.ins_aa_logits, beta_evo, pref, ins_slice
-            )
-            if subs and evo_cond_w is not None:
-                sc += eval_sqrtw_subs_and_mm_raw_nats_numpy(
-                    evo_cond_w, evo_out.j_ij, evo_out.nbr_idx, evo_out.edge_mask, beta_evo, wt, subs,
-                    hopfield_w=evo_out.hopfield_w, hopfield_gamma_eff=evo_out.hopfield_gamma_eff,
-                ) / te
+            sc += score_tower_insertion_span_unified_mdi_nats_numpy(evo_out.indel_hmm_logits, evo_out.ins_aa_logits, beta_evo, pref, ins_slice)
         if eff_phys_alpha > 0.0:
             sc += eff_phys_alpha * score_pure_3d_indel_phys_nats_numpy(
                 wt_aa=wt, del_start=pref, del_end=pref, ins_aa=ins_slice,

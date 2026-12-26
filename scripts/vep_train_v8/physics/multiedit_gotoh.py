@@ -38,8 +38,8 @@ from .indel_hmm import (
     _extract_pure_del_shift_subs,
     _extract_pure_ins_shift_subs,
     durbin_forward_log_sum_exp_numpy,
+    score_fused_deletion_span_unified_mdi_nats_numpy,
     score_fused_indel_edit_unified_mdi_nats_numpy,
-    score_tower_deletion_span_sqrtw_nats_numpy,
     score_tower_insertion_span_unified_mdi_nats_numpy,
 )
 
@@ -435,40 +435,11 @@ def score_fused_sequence_edit_unified_mdi_nats_numpy(
         return eff_phys_alpha > 0.0 and bool(np.any(c_3d_gate[ev_lo:ev_hi] != 0.0))
 
     def _eval_del_cand(ds: int, de: int, shift_subs: list[tuple[int, int]]) -> float:
-        sc = 0.0
-        if s3d_out is not None and s3d_cond_w is not None:
-            sc += score_tower_deletion_span_sqrtw_nats_numpy(
-                s3d_cond_w, s3d_out.j_ij, s3d_out.nbr_idx, s3d_out.edge_mask,
-                s3d_out.indel_hmm_logits, alpha_3d, wt, ds, de, potts_temp=t3,
-            )
-            if shift_subs:
-                sc += (
-                    eval_sqrtw_subs_and_mm_raw_nats_numpy(s3d_cond_w, s3d_out.j_ij, s3d_out.nbr_idx, s3d_out.edge_mask, alpha_3d, wt, shift_subs)
-                    - eval_sqrtw_md_coupling_raw_nats_numpy(s3d_out.j_ij, s3d_out.nbr_idx, s3d_out.edge_mask, alpha_3d, wt, ds, de, shift_subs)
-                ) / t3
-        if evo_out is not None and evo_cond_w is not None:
-            sc += score_tower_deletion_span_sqrtw_nats_numpy(
-                evo_cond_w, evo_out.j_ij, evo_out.nbr_idx, evo_out.edge_mask,
-                evo_out.indel_hmm_logits, beta_evo, wt, ds, de, potts_temp=te,
-                hopfield_w=evo_out.hopfield_w, hopfield_gamma_eff=evo_out.hopfield_gamma_eff,
-            )
-            if shift_subs:
-                sc += (
-                    eval_sqrtw_subs_and_mm_raw_nats_numpy(
-                        evo_cond_w, evo_out.j_ij, evo_out.nbr_idx, evo_out.edge_mask, beta_evo, wt, shift_subs,
-                        hopfield_w=evo_out.hopfield_w, hopfield_gamma_eff=evo_out.hopfield_gamma_eff,
-                    )
-                    - eval_sqrtw_md_coupling_raw_nats_numpy(
-                        evo_out.j_ij, evo_out.nbr_idx, evo_out.edge_mask, beta_evo, wt, ds, de, shift_subs,
-                        hopfield_w=evo_out.hopfield_w, hopfield_gamma_eff=evo_out.hopfield_gamma_eff,
-                    )
-                ) / te
-        if eff_phys_alpha > 0.0 and indel_3d_track is not None:
-            sc += eff_phys_alpha * score_pure_3d_indel_phys_nats_numpy(
-                wt_aa=wt, del_start=ds, del_end=de, ins_aa=np.empty((0,), dtype=np.int64),
-                track=indel_3d_track, coverage_gate=c_3d_gate, mode=phys3d_mode,
-            )
-        return sc
+        return score_fused_deletion_span_unified_mdi_nats_numpy(
+            wt=wt, ds=ds, de=de, subs=shift_subs, fused=fused,
+            s3d_out=s3d_out, s3d_cond_w=s3d_cond_w, evo_out=evo_out, evo_cond_w=evo_cond_w,
+            indel_3d_track=indel_3d_track, phys3d_mode=phys3d_mode, eff_phys_alpha=eff_phys_alpha,
+        )
 
     def _eval_ins_cand(pref: int, ins_slice: npt.NDArray[np.int64], shift_subs: list[tuple[int, int]]) -> float:
         sc = 0.0

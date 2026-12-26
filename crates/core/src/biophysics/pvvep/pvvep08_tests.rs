@@ -591,6 +591,33 @@ fn test_pvvep08_exact_6site_sqrtw_subs_and_multi_mutants_vs_brute_force() {
     assert!((repl_umdi - repl_mm).abs() < 1e-12);
 }
 
+fn expected_durbin_lse_shift(fused: &Pvvep08FusedOutput, ds: usize, de: usize) -> f64 {
+    let t3 = sanitize_potts_temp(fused.s3d_potts_temp);
+    let te = sanitize_potts_temp(fused.evo_potts_temp);
+    let mut acc = 0.0_f64;
+    for i in ds..de {
+        let mut row = [0.0_f64; 20];
+        if let Some(c3) = fused.struct3d_cond_w.as_deref()
+            && fused.alpha_3d[i] > 0.0
+        {
+            for a in 0..20 {
+                row[a] += c3[i][a] / t3;
+            }
+        }
+        if let Some(ce) = fused.evo_cond_w.as_deref()
+            && fused.beta_evo[i] > 0.0
+        {
+            for a in 0..20 {
+                row[a] += ce[i][a] / te;
+            }
+        }
+        let m = row.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let lse = m + row.iter().map(|&v| (v - m).exp()).sum::<f64>().ln();
+        acc += lse - (20.0_f64).ln();
+    }
+    acc
+}
+
 #[test]
 fn test_pvvep08_exact_6site_sqrtw_deletions_and_delins_vs_brute_force() {
     let seq_len = 16usize;
@@ -651,7 +678,8 @@ fn test_pvvep08_exact_6site_sqrtw_deletions_and_delins_vs_brute_force() {
     let bf_del_potts = bf_fused(&wt_aa, &alive_del) - e_wt;
     let got_del =
         score_pvvep08_indel_edit_span_unified_mdi_nats(&fused_zero_hmm, &wt_aa, (4, 8), b"");
-    let exp_del = bf_del_potts + expected_hmm_del(4, 8);
+    let exp_del =
+        bf_del_potts + expected_durbin_lse_shift(&fused_zero_hmm, 4, 8) + expected_hmm_del(4, 8);
     // Raw f32-centered tower outputs have ~1e-8 gauge residual; exact < 1e-12 is verified on
     // dyadic exact-zero-sum tensors in the companion test immediately below.
     assert!(
@@ -678,7 +706,9 @@ fn test_pvvep08_exact_6site_sqrtw_deletions_and_delins_vs_brute_force() {
     seq_p4[7] = alt_u8;
     let mut alive_p4 = vec![true; seq_len];
     alive_p4[4..7].fill(false);
-    let exp_delins = (bf_fused(&seq_p4, &alive_p4) - e_wt) + expected_hmm_del(4, 7);
+    let exp_delins = (bf_fused(&seq_p4, &alive_p4) - e_wt)
+        + expected_durbin_lse_shift(&fused_zero_hmm, 4, 7)
+        + expected_hmm_del(4, 7);
     let got_delins =
         score_pvvep08_indel_edit_span_unified_mdi_nats(&fused_zero_hmm, &wt_aa, (4, 8), &[alt_c]);
     assert!(
@@ -791,7 +821,9 @@ fn test_pvvep08_exact_6site_sqrtw_dyadic_zero_sum_deletions_and_delins_lt_1e12()
     };
     let e_wt = bf_exact(&wt_aa, &alive_all);
     let got_del = score_pvvep08_indel_edit_span_unified_mdi_nats(&fused, &wt_aa, (4, 8), b"");
-    let exp_del = (bf_exact(&wt_aa, &alive_del) - e_wt) + hmm_del(4, 8);
+    let exp_del = (bf_exact(&wt_aa, &alive_del) - e_wt)
+        + expected_durbin_lse_shift(&fused, 4, 8)
+        + hmm_del(4, 8);
     assert!(
         (got_del - exp_del).abs() < 1e-12,
         "del diff={}",
@@ -799,7 +831,9 @@ fn test_pvvep08_exact_6site_sqrtw_dyadic_zero_sum_deletions_and_delins_lt_1e12()
     );
 
     let got_di = score_pvvep08_indel_edit_span_unified_mdi_nats(&fused, &wt_aa, (4, 8), &[alt_c]);
-    let exp_di = (bf_exact(&seq_p4, &alive_p4) - e_wt) + hmm_del(4, 7);
+    let exp_di = (bf_exact(&seq_p4, &alive_p4) - e_wt)
+        + expected_durbin_lse_shift(&fused, 4, 7)
+        + hmm_del(4, 7);
     assert!(
         (got_di - exp_di).abs() < 1e-12,
         "delins diff={}",
@@ -2731,9 +2765,10 @@ fn rm187_fused_poe_overhang_math_and_open_boundaries() {
 
     let c_tail = score_masked((32, 40));
     let h8: f64 = (1..=8).map(|r| 1.0_f64 / f64::from(r)).sum();
-    let expected_c_tail = -0.95_f64 * h8;
+    let d_site_durbin = (20.0_f64).ln() - (1.0_f64 + 19.0_f64 * (-1.0_f64).exp()).ln();
+    let expected_c_tail = -d_site_durbin * h8;
     assert!(
-        (c_tail - expected_c_tail).abs() < 1e-3,
+        (c_tail - expected_c_tail).abs() < 1e-6,
         "C-tail fused OWA harmonic expected {expected_c_tail}, got {c_tail}"
     );
 
@@ -3304,4 +3339,208 @@ fn multiedit_potts_exact_r0_hamiltonian_and_overhang_met1_conservation() {
     );
     assert!((s_del2_ov - s_del2_none).abs() < 1e-12);
     assert!((s_del2_none - s_del2_explicit).abs() < 1e-12);
+}
+
+#[test]
+fn durbin_del_emit_scalar_identities_and_fail_closed() {
+    use super::indel_scoring::durbin_del_emit_log_odds_from_diffs_nats;
+
+    let ln20 = (20.0_f64).ln();
+
+    // 1. Uniform logits -> exact 0.0
+    assert_eq!(
+        durbin_del_emit_log_odds_from_diffs_nats(&[0.0_f64; 20]),
+        0.0
+    );
+
+    // 2. Completely conserved site (p_T(wt) -> 1.0) -> exact -ln(20), zero underflow
+    let mut conserved = [-2000.0_f64; 20];
+    conserved[0] = 0.0;
+    let sc_cons = durbin_del_emit_log_odds_from_diffs_nats(&conserved);
+    assert!((sc_cons - (-ln20)).abs() < 1e-12, "conserved={sc_cons}");
+
+    // 3. Extreme favored non-WT (+2000) -> finite, zero exp overflow
+    let mut alt_fav = [0.0_f64; 20];
+    alt_fav[3] = 2000.0;
+    let sc_alt = durbin_del_emit_log_odds_from_diffs_nats(&alt_fav);
+    assert!(sc_alt.is_finite() && (sc_alt - (2000.0 - ln20)).abs() < 1e-10);
+
+    // 4. WT at exact uniform background p(wt) == 1/20 despite 18 disallowed AAs at -100 nats:
+    //    1 + exp(ln(19)) + 18*exp(-100) == 20 => LSE(diffs) - ln(20) == 0.0 (zero phantom D_KL!)
+    let mut uniform_wt_disallowed = [-100.0_f64; 20];
+    uniform_wt_disallowed[0] = 0.0;
+    uniform_wt_disallowed[1] = (19.0_f64).ln();
+    let sc_u = durbin_del_emit_log_odds_from_diffs_nats(&uniform_wt_disallowed);
+    assert!(
+        sc_u.abs() < 1e-12,
+        "WT at p=1/20 with disallowed AAs must score 0.0, got {sc_u}"
+    );
+
+    // 5. Non-finite inputs fail closed to 0.0
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let mut row = [0.0_f64; 20];
+        row[5] = bad;
+        assert_eq!(durbin_del_emit_log_odds_from_diffs_nats(&row), 0.0);
+    }
+}
+
+#[test]
+fn durbin_del_emit_dual_tower_bounds_temp_monotonicity_and_pvvl_parity() {
+    use super::landscape_wire::{
+        PvvlEncodeOptions, PvvlEncodeSpec, PvvlLandscapeView, encode_pvvl01,
+    };
+
+    let ln20 = (20.0_f64).ln();
+    let seq_len = 40usize;
+    let wt_aa: Vec<u8> = (0..seq_len)
+        .map(|i| u8::try_from((i * 7 + 2) % 20).expect("aa"))
+        .collect();
+    let mut h_s3d = vec![[-25.0_f32; 20]; seq_len];
+    let mut h_evo = vec![[-25.0_f32; 20]; seq_len];
+    for i in 0..seq_len {
+        let wi = usize::from(wt_aa[i]);
+        h_s3d[i][wi] = 25.0;
+        h_evo[i][wi] = 25.0;
+    }
+    let mut fused_base = make_rm187_dual_fused_fixture(
+        seq_len,
+        &wt_aa,
+        h_s3d.clone(),
+        h_evo.clone(),
+        vec![0.5_f32; seq_len],
+        vec![0.5_f32; seq_len],
+        0.0,
+    );
+    let zero_policy = IndelRegisterPolicy::BoltzmannMarginalized {
+        half_window: 0,
+        beta: 1.0,
+    };
+    fused_base.indel_reg_policy = zero_policy;
+    fused_base
+        .struct3d
+        .as_mut()
+        .expect("s3d")
+        .indel_hmm_logits
+        .fill([0.0_f32; 4]);
+    fused_base
+        .evo
+        .as_mut()
+        .expect("evo")
+        .indel_hmm_logits
+        .fill([0.0_f32; 4]);
+    let mut h_s3d_shifted = h_s3d;
+    let mut h_evo_shifted = h_evo;
+    for i in 0..seq_len {
+        for a in 0..20 {
+            h_s3d_shifted[i][a] += 137.5;
+            h_evo_shifted[i][a] -= 89.25;
+        }
+    }
+    let mut fused_shifted = make_rm187_dual_fused_fixture(
+        seq_len,
+        &wt_aa,
+        h_s3d_shifted,
+        h_evo_shifted,
+        vec![0.5_f32; seq_len],
+        vec![0.5_f32; seq_len],
+        0.0,
+    );
+    fused_shifted.indel_reg_policy = zero_policy;
+    fused_shifted
+        .struct3d
+        .as_mut()
+        .expect("s3d")
+        .indel_hmm_logits
+        .fill([0.0_f32; 4]);
+    fused_shifted
+        .evo
+        .as_mut()
+        .expect("evo")
+        .indel_hmm_logits
+        .fill([0.0_f32; 4]);
+    let s_base = score_pvvep08_indel_edit_span_unified_mdi_nats(&fused_base, &wt_aa, (10, 11), b"");
+    let s_shift =
+        score_pvvep08_indel_edit_span_unified_mdi_nats(&fused_shifted, &wt_aa, (10, 11), b"");
+    assert!((s_base - s_shift).abs() < 1e-10);
+
+    let sx0 = IndelTransitionSimplex::from_raw_logits([0.0_f32; 4]);
+    let hmm_1aa = sx0.del_open_log_odds() + sx0.del_close_log_odds();
+    assert!(((s_base - hmm_1aa) - (-ln20)).abs() < 1e-6);
+
+    let pvvl_buf = encode_pvvl01(
+        &PvvlEncodeSpec {
+            fused: &fused_base,
+            window_start_1: 1,
+            full_seq_len: u32::try_from(seq_len).expect("u32"),
+            functional_lock_mask: None,
+            gnm_dynamics: None,
+        },
+        PvvlEncodeOptions::default(),
+    )
+    .expect("encode pvvl01");
+    let pvvl = PvvlLandscapeView::validate_and_view(pvvl_buf.as_bytes()).expect("view pvvl01");
+    let s_wire = pvvl
+        .score_indel_edit_span_nats((10, 11), b"")
+        .expect("wire");
+    assert!((s_base - s_wire).abs() < 1e-5);
+    // 30-aa truncation must remain strongly negative (truncation_outranks_wt == false)
+    assert!(
+        score_pvvep08_indel_edit_span_unified_mdi_nats(&fused_base, &wt_aa, (10, 40), b"") < -30.0
+    );
+}
+
+#[test]
+fn durbin_del_emit_temp_monotonicity_and_inactive_tower_isolation() {
+    let seq_len = 24usize;
+    let wt_aa: Vec<u8> = (0..seq_len)
+        .map(|i| u8::try_from((i * 7 + 2) % 20).expect("aa"))
+        .collect();
+    let sx0 = IndelTransitionSimplex::from_raw_logits([0.0_f32; 4]);
+    let hmm_1aa = sx0.del_open_log_odds() + sx0.del_close_log_odds();
+    let zero_policy = IndelRegisterPolicy::BoltzmannMarginalized {
+        half_window: 0,
+        beta: 1.0,
+    };
+    let mut h_mod = vec![[0.0_f32; 20]; seq_len];
+    for i in 0..seq_len {
+        h_mod[i][usize::from(wt_aa[i])] = 3.0;
+    }
+    let mut prev_emit = f64::NEG_INFINITY;
+    for temp in [0.5_f32, 1.0, 2.0, 4.0] {
+        let mut f = make_rm187_dual_fused_fixture(
+            seq_len,
+            &wt_aa,
+            vec![[0.0_f32; 20]; seq_len],
+            h_mod.clone(),
+            vec![0.0_f32; seq_len],
+            vec![1.0_f32; seq_len],
+            0.0,
+        );
+        f.indel_reg_policy = zero_policy;
+        f.evo
+            .as_mut()
+            .expect("evo")
+            .indel_hmm_logits
+            .fill([0.0_f32; 4]);
+        f.evo_potts_temp = temp;
+        let emit =
+            score_pvvep08_indel_edit_span_unified_mdi_nats(&f, &wt_aa, (10, 11), b"") - hmm_1aa;
+        assert!(emit <= 0.0 && emit > prev_emit);
+        prev_emit = emit;
+    }
+    let mut f_iso = make_rm187_dual_fused_fixture(
+        seq_len,
+        &wt_aa,
+        vec![[0.0_f32; 20]; seq_len],
+        h_mod,
+        vec![0.0_f32; seq_len],
+        vec![1.0_f32; seq_len],
+        0.0,
+    );
+    let clean_score = score_pvvep08_indel_edit_span_unified_mdi_nats(&f_iso, &wt_aa, (10, 11), b"");
+    f_iso.struct3d_cond_w.as_mut().expect("s3d cond_w")[10][0] = f64::NAN;
+    assert_eq!(
+        clean_score.to_bits(),
+        score_pvvep08_indel_edit_span_unified_mdi_nats(&f_iso, &wt_aa, (10, 11), b"").to_bits()
+    );
 }

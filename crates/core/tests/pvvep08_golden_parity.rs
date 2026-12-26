@@ -802,14 +802,14 @@ fn build_multiedit_golden_cases(wt_str: &str) -> [(&'static str, String, f64, f6
         (
             "a",
             format!("{}G{}", &wt_str[1..21], &wt_str[21..]),
-            -7.463_572_830_601,
-            -6.155_172_909_134,
+            -7.396_688_358_968,
+            -6.086_066_702_219,
         ),
         (
             "a22",
             format!("{}G{}", &wt_str[1..22], &wt_str[22..]),
-            -7.527_169_080_436,
-            -6.752_893_392_781,
+            -7.460_284_608_803,
+            -6.683_787_185_866,
         ),
         (
             "b",
@@ -820,8 +820,8 @@ fn build_multiedit_golden_cases(wt_str: &str) -> [(&'static str, String, f64, f6
                 &wt_str[6..35],
                 &wt_str[38..]
             ),
-            -9.888_136_340_254,
-            -9.351_411_194_285,
+            -9.514_750_500_800,
+            -8.992_388_205_033,
         ),
         (
             "c",
@@ -845,8 +845,8 @@ fn build_multiedit_golden_cases(wt_str: &str) -> [(&'static str, String, f64, f6
                 &wt_str[13..40],
                 &wt_str[43..]
             ),
-            -18.535_517_627_598,
-            -17.187_860_235_368,
+            -17.904_553_897_753,
+            -16.579_399_031_017,
         ),
         (
             "e",
@@ -860,8 +860,8 @@ fn build_multiedit_golden_cases(wt_str: &str) -> [(&'static str, String, f64, f6
                 &wt_str[26..36],
                 &wt_str[36..]
             ),
-            -14.071_101_530_814,
-            -12.776_692_351_090,
+            -13.856_293_600_694,
+            -12.569_826_976_058,
         ),
     ]
 }
@@ -1034,22 +1034,66 @@ fn brute_force_tower_hopfield_delta(
                 q_surv += sw[i] * sw[i] * av * av;
             }
         }
-        let mut del_mean_corr = 0.0_f64;
-        for i in 0..l {
-            if !is_del[i] || sw[i] == 0.0 {
-                continue;
-            }
-            let wv = f64::from(hop.w[(i * 20 + usize::from(wt_aa[i])) * r + m]);
-            let mean_w: f64 = (0..20)
-                .map(|a| f64::from(hop.w[(i * 20 + a) * r + m]))
-                .sum::<f64>()
-                / 20.0;
-            del_mean_corr += g * sw[i] * mean_w * (s_wt - sw[i] * wv);
-        }
-        delta_hop +=
-            0.5_f64 * g * ((s_surv * s_surv - q_surv) - (s_wt * s_wt - q_wt)) + del_mean_corr;
+        delta_hop += 0.5_f64 * g * ((s_surv * s_surv - q_surv) - (s_wt * s_wt - q_wt));
     }
     delta_hop
+}
+
+fn brute_force_tower_cond_row(
+    tower: &Pvvep07TowerOutput,
+    weights: &[f32],
+    wt_aa: &[u8],
+    pos: usize,
+) -> [f64; 20] {
+    let l = tower.seq_len;
+    let k = tower.k_neighbors;
+    let w_i = f64::from(weights[pos]);
+    if !w_i.is_finite() || w_i <= 0.0 {
+        return [0.0_f64; 20];
+    }
+    let sw_i = w_i.sqrt();
+    let mut row: [f64; 20] = core::array::from_fn(|a| w_i * f64::from(tower.h_i[pos][a]));
+    let row_e = pos * k;
+    for s in 0..k {
+        if !tower.graph.edge_mask[row_e + s] {
+            continue;
+        }
+        let j = tower.graph.nbr_idx[row_e + s] as usize;
+        if j == pos || j >= l {
+            continue;
+        }
+        let w_j = f64::from(weights[j]);
+        if !w_j.is_finite() || w_j <= 0.0 {
+            continue;
+        }
+        let w_ij = sw_i * w_j.sqrt();
+        let wj = usize::from(wt_aa[j]);
+        let base = (row_e + s) * 400;
+        for (a, slot) in row.iter_mut().enumerate() {
+            *slot += w_ij * f64::from(tower.j_ij[base + a * 20 + wj]);
+        }
+    }
+    if let Some(hop) = &tower.hopfield {
+        let r = hop.rank;
+        for m in 0..r {
+            let g = f64::from(hop.gamma_eff[m]);
+            let mut sum_other = 0.0_f64;
+            for j in 0..l {
+                if j == pos {
+                    continue;
+                }
+                let w_j = f64::from(weights[j]);
+                if w_j.is_finite() && w_j > 0.0 {
+                    sum_other +=
+                        w_j.sqrt() * f64::from(hop.w[(j * 20 + usize::from(wt_aa[j])) * r + m]);
+                }
+            }
+            for (a, slot) in row.iter_mut().enumerate() {
+                *slot += g * sw_i * f64::from(hop.w[(pos * 20 + a) * r + m]) * sum_other;
+            }
+        }
+    }
+    row
 }
 
 fn brute_force_tower_multidel_sub_nats(
@@ -1109,11 +1153,7 @@ fn brute_force_tower_multidel_sub_nats(
         }
         let wi = usize::from(wt_aa[i]);
         if is_del[i] {
-            let mean_h: f64 = (0..20)
-                .map(|a| w_i * f64::from(tower.h_i[i][a]))
-                .sum::<f64>()
-                / 20.0;
-            delta_h -= w_i * f64::from(tower.h_i[i][wi]) - mean_h;
+            delta_h -= w_i * f64::from(tower.h_i[i][wi]);
         } else {
             let ai = usize::from(mut_aa[i]);
             if ai != wi {
@@ -1141,11 +1181,7 @@ fn brute_force_tower_multidel_sub_nats(
             let w_ij = sw[i] * sw[j];
             let base = (row_e + s) * 400;
             if is_del[i] {
-                let mean_j: f64 = (0..20)
-                    .map(|a| f64::from(tower.j_ij[base + a * 20 + wj]))
-                    .sum::<f64>()
-                    / 20.0;
-                delta_j -= w_ij * (f64::from(tower.j_ij[base + wi * 20 + wj]) - mean_j);
+                delta_j -= w_ij * f64::from(tower.j_ij[base + wi * 20 + wj]);
                 if is_del[j] {
                     delta_j += 0.5_f64 * w_ij * f64::from(tower.j_ij[base + wi * 20 + wj]);
                 }
@@ -1165,13 +1201,16 @@ fn brute_force_tower_multidel_sub_nats(
 }
 
 /// Independent brute-force `R = 0` Potts Hamiltonian evaluator for arbitrary surviving `subs` +
-/// disjoint `dels` to verify zero double-counting in `M×M - M×D + D×D`.
+/// disjoint `dels` to verify zero double-counting in `M×M - M×D + D×D` with exact fused Durbin
+/// uniform-background deletion log-odds (`LSE_a(c_i(a)) - ln 20 - c_i(wt_i)`).
 fn brute_force_multidel_sub_nats(
     fused: &pvault_core::biophysics::pvvep::Pvvep08FusedOutput,
     wt_aa: &[u8],
     subs: &[(usize, u8)],
     dels: &[(usize, usize)],
 ) -> f64 {
+    use pvault_core::biophysics::pvvep::sanitize_potts_temp;
+
     let l = fused.seq_len;
     let mut is_del = vec![false; l];
     for &(ds, de) in dels {
@@ -1206,6 +1245,32 @@ fn brute_force_multidel_sub_nats(
             &is_del,
             dels,
         );
+    }
+    let t3 = sanitize_potts_temp(fused.s3d_potts_temp);
+    let te = sanitize_potts_temp(fused.evo_potts_temp);
+    for &(ds, de) in dels {
+        for i in ds..de {
+            let mut row = [0.0_f64; 20];
+            if let Some(s3d) = &fused.struct3d
+                && fused.alpha_3d[i] > 0.0
+            {
+                let r3 = brute_force_tower_cond_row(s3d, &fused.alpha_3d, wt_aa, i);
+                for a in 0..20 {
+                    row[a] += r3[a] / t3;
+                }
+            }
+            if let Some(evo) = &fused.evo
+                && fused.beta_evo[i] > 0.0
+            {
+                let re = brute_force_tower_cond_row(evo, &fused.beta_evo, wt_aa, i);
+                for a in 0..20 {
+                    row[a] += re[a] / te;
+                }
+            }
+            let m = row.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let lse = m + row.iter().map(|&v| (v - m).exp()).sum::<f64>().ln();
+            total += lse - (20.0_f64).ln();
+        }
     }
     total
 }

@@ -104,7 +104,7 @@ impl AuditIndelPolicy<'_> {
     }
 }
 
-/// Semi-global open-boundary flags for `score_tower_deletion_span_v8_sqrtw_nats_with_bounds`
+/// Semi-global open-boundary flags for `score_tower_deletion_trans_and_internal_nats_with_bounds`
 /// (`INV-AUDIT-OVERHANG-MATH-3`): enforces exact N/C Durbin (1998) Ch. 5 open-terminus symmetry
 /// when an interior non-overhang deletion borders a confirmed terminal overhang or excised leader.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -495,14 +495,68 @@ pub(super) fn log_softmax_20_f64(logits: &[f32; NUM_AA_CHANNELS]) -> [f64; NUM_A
     out
 }
 
+/// Exact Durbin (1998) uniform-background deletion emission log-odds in calibrated physical
+/// `T = 1.0` nats from relative fused conditional logits `diffs[a] = c_i(a) - c_i(wt_i)`
+/// (`diffs[wt_i] == 0.0`, `INV-V83-DURBIN-DEL-EMIT-1`):
+///
+/// `-(ln p_fused(wt_i) + ln 20) = logsumexp_a(diffs[a]) - ln(20) >= -ln(20)`.
+///
+/// Uses max-shifted stabilization (`diffs[a] - max_v <= 0.0`) so `exp(...)` never overflows or
+/// underflows to `-inf`, and fails closed to `0.0` on any non-finite entry.
 #[inline]
-fn zero_sum_wt_margin_nats_from_f64(logits: &[f64; NUM_AA_CHANNELS], aa: usize) -> f64 {
-    if !logits.iter().all(|v| v.is_finite()) {
+pub(super) fn durbin_del_emit_log_odds_from_diffs_nats(diffs: &[f64; NUM_AA_CHANNELS]) -> f64 {
+    let mut max_v = f64::NEG_INFINITY;
+    for &d in diffs {
+        if !d.is_finite() {
+            return 0.0;
+        }
+        if d > max_v {
+            max_v = d;
+        }
+    }
+    let mut sum_exp = 0.0_f64;
+    for &d in diffs {
+        sum_exp += (d - max_v).exp();
+    }
+    (max_v + sum_exp.ln()) - (NUM_AA_CHANNELS as f64).ln()
+}
+
+/// Evaluates the exact Durbin (1998) uniform-background deletion emission log-odds at `pos` on the
+/// fused `PoE-F1` conditional distribution `c_i(a) = cond_w_s3d[i][a]/T_3d + cond_w_evo[i][a]/T_evo`
+/// (`INV-V83-DURBIN-DEL-EMIT-1`, `INV-V83-DURBIN-DEL-EMIT-2`).
+#[inline]
+fn eval_fused_site_del_emit_nats(
+    s3d: Option<&UnifiedMdiTowerSlot<'_>>,
+    evo: Option<&UnifiedMdiTowerSlot<'_>>,
+    wt_aa_u8: &[u8],
+    pos: usize,
+) -> f64 {
+    let wt_i = wt_aa_u8.get(pos).copied().unwrap_or(20);
+    if usize::from(wt_i) >= NUM_AA_CHANNELS {
         return 0.0;
     }
-    let sum: f64 = logits.iter().sum();
-    let mean = sum * (1.0_f64 / (NUM_AA_CHANNELS as f64));
-    logits[aa] - mean
+    let mut has_active = false;
+    let mut cond_fused = [0.0_f64; NUM_AA_CHANNELS];
+    for slot in [s3d, evo].into_iter().flatten() {
+        let Some(cond_w) = slot.cond_w.as_deref() else {
+            continue;
+        };
+        let w_i = f64::from(slot.ctx.site_weights[pos]);
+        if !w_i.is_finite() || w_i <= 0.0_f64 {
+            continue;
+        }
+        has_active = true;
+        let t = slot.ctx.potts_temp;
+        for (dst, &src) in cond_fused.iter_mut().zip(&cond_w[pos]) {
+            *dst += src / t;
+        }
+    }
+    if !has_active {
+        return 0.0;
+    }
+    let wt_val = cond_fused[usize::from(wt_i)];
+    let diffs = core::array::from_fn(|a| cond_fused[a] - wt_val);
+    durbin_del_emit_log_odds_from_diffs_nats(&diffs)
 }
 
 #[inline]
@@ -727,15 +781,18 @@ fn fill_net_ins_subs(mut_view: MutSeqView<'_>, p: usize, net_ins: usize, out: &m
 // UnifiedMdi 3-Way Simplex Unit-Aligned Indel Scorer (`PVVEP07`)
 // ============================================================================
 
-/// Exact Site 3 `PVVEP08` `sqrt(w_i w_j)` deletion span score in calibrated `T = 1.0` physical nats
-/// with optional semi-global open-boundary transition suppression (`INV-AUDIT-OVERHANG-MATH-3`):
+/// Per-tower 3-way simplex HMM deletion transitions and internal `D × D` `sqrt(w_i w_j)` sparse
+/// `J_ij` / Hopfield coupling restoration in calibrated `T = 1.0` physical nats with optional
+/// semi-global open-boundary transition suppression (`INV-AUDIT-OVERHANG-MATH-3`,
+/// `INV-V83-DURBIN-DEL-EMIT-1`):
 /// - Keeps `w_i *` on 1-body `indel_hmm` transitions.
-/// - Omits outer `w_i *` on `cond_w[i]` (already weighted in Pass 2).
-/// - Uses `sqrt(w_i w_j)` on `internal_j`.
-/// - Adds net `+0.5 * sum_m gamma_m * (sw_d_m^2 - w_sq_m)` directly to `delta_emit_raw`.
-fn score_tower_deletion_span_v8_sqrtw_nats_with_bounds(
+/// - Restores internal `+(0.5 * internal_j + hop_internal) / T_t` because fused Durbin deletion
+///   emission `LSE(c_i) - ln 20 - c_i(wt_i)` retains the exact linear `-c_i(wt_i)` dependence on
+///   internal couplings.
+/// - Fused Durbin uniform-background deletion emissions are evaluated once on `cond_fused[i]` in
+///   [`UnifiedMdiTowerViews::eval_fused_del_and_subs_nats_with_bounds`].
+fn score_tower_deletion_trans_and_internal_nats_with_bounds(
     ctx: UnifiedMdiTowerCtx<'_>,
-    cond_w: &[[f64; NUM_AA_CHANNELS]],
     span: IndelSpan,
     bounds: DeletionBoundaryPolicy,
 ) -> f64 {
@@ -770,7 +827,6 @@ fn score_tower_deletion_span_v8_sqrtw_nats_with_bounds(
         }
     }
 
-    let mut emit_wt_sum_nats = 0.0_f64;
     let mut internal_j_sum_nats = 0.0_f64;
     for i in ds..de {
         let wt_i = ctx.wt_aa_u8.get(i).copied().unwrap_or(20);
@@ -782,7 +838,6 @@ fn score_tower_deletion_span_v8_sqrtw_nats_with_bounds(
         if !w_i.is_finite() || w_i <= 0.0_f64 {
             continue;
         }
-        emit_wt_sum_nats += zero_sum_wt_margin_nats_from_f64(&cond_w[i], wi);
         let sw_i = w_i.sqrt();
         let row_e = i * k;
         for s in 0..k {
@@ -832,8 +887,8 @@ fn score_tower_deletion_span_v8_sqrtw_nats_with_bounds(
         }
     }
 
-    let delta_emit_raw = -emit_wt_sum_nats + 0.5_f64 * internal_j_sum_nats + hop_internal_nats;
-    delta_trans_nats + delta_emit_raw * ctx.inv_potts_temp_f64()
+    let internal_raw = 0.5_f64 * internal_j_sum_nats + hop_internal_nats;
+    delta_trans_nats + internal_raw * ctx.inv_potts_temp_f64()
 }
 
 /// Exact single-tower `UnifiedMdi` insertion span score in calibrated physical `T = 1.0` nats
@@ -1141,40 +1196,23 @@ impl UnifiedMdiTowerSlot<'_> {
         (0.5_f64 * cross_j_dir_sum + cross_hop) * self.ctx.inv_potts_temp_f64()
     }
 
-    fn eval_del_and_subs_nats_with_bounds(
+    fn eval_del_trans_internal_and_subs_nats_with_bounds(
         &self,
         span: IndelSpan,
         subs: &[(usize, u8)],
         bounds: DeletionBoundaryPolicy,
     ) -> f64 {
-        let Some(cond_w) = self.cond_w.as_deref() else {
+        if self.cond_w.is_none() {
             return 0.0;
-        };
+        }
         let del_nats =
-            score_tower_deletion_span_v8_sqrtw_nats_with_bounds(self.ctx, cond_w, span, bounds);
+            score_tower_deletion_trans_and_internal_nats_with_bounds(self.ctx, span, bounds);
         if subs.is_empty() {
             return del_nats;
         }
         let md_raw = self.eval_md_coupling_v8_sqrtw_raw_nats(span, subs);
         let subs_raw = self.eval_subs_and_mm_raw_nats(subs);
         del_nats + (subs_raw - md_raw) * self.ctx.inv_potts_temp_f64()
-    }
-
-    #[inline]
-    fn eval_site_del_emit_nats(&self, pos: usize) -> f64 {
-        let Some(cond_w) = self.cond_w.as_deref() else {
-            return 0.0;
-        };
-        let w_i = f64::from(self.ctx.site_weights[pos]);
-        if !w_i.is_finite() || w_i <= 0.0_f64 {
-            return 0.0;
-        }
-        let wt_i = self.ctx.wt_aa_u8.get(pos).copied().unwrap_or(20);
-        if usize::from(wt_i) >= NUM_AA_CHANNELS {
-            return 0.0;
-        }
-        -zero_sum_wt_margin_nats_from_f64(&cond_w[pos], usize::from(wt_i))
-            * self.ctx.inv_potts_temp_f64()
     }
 }
 
@@ -1266,13 +1304,14 @@ impl UnifiedMdiPhys3dCtx<'_> {
 
 /// Evaluates the fused `PoE-F1` OWA harmonic sublinear overhang penalty
 /// (`-sum_{r=1..m} d_{(r)} / r <= 0`) over `[ov_start..ov_end)` in calibrated physical `T = 1.0`
-/// nats (`INV-AUDIT-OVERHANG-MATH-3`, `INV-V82-POE-FUSION-1`).
+/// nats (`INV-AUDIT-OVERHANG-MATH-3`, `INV-V82-POE-FUSION-1`, `INV-V83-DURBIN-DEL-EMIT-2`).
 ///
 /// Uses an inline `[f64; 64]` stack sorting buffer (`0 B` heap for overhangs `<= 64 aa`) and
 /// spills transparently to `Vec<f64>` for `> 64 aa` up to `MAX_VEP_SEQ_LEN`.
 fn eval_fused_overhang_harmonic_nats(
     s3d: Option<&UnifiedMdiTowerSlot<'_>>,
     evo: Option<&UnifiedMdiTowerSlot<'_>>,
+    wt_aa_u8: &[u8],
     ov_start: usize,
     ov_end: usize,
 ) -> f64 {
@@ -1281,13 +1320,7 @@ fn eval_fused_overhang_harmonic_nats(
         return 0.0;
     }
     let site_deleterious = |pos: usize| -> f64 {
-        let mut e_fused = 0.0_f64;
-        if let Some(slot) = s3d {
-            e_fused += slot.eval_site_del_emit_nats(pos);
-        }
-        if let Some(slot) = evo {
-            e_fused += slot.eval_site_del_emit_nats(pos);
-        }
+        let e_fused = eval_fused_site_del_emit_nats(s3d, evo, wt_aa_u8, pos);
         if e_fused.is_finite() && e_fused < 0.0_f64 {
             -e_fused
         } else {
@@ -1489,6 +1522,32 @@ impl<'a> UnifiedMdiTowerViews<'a> {
         sc
     }
 
+    fn eval_fused_del_and_subs_nats_with_bounds(
+        &self,
+        span: IndelSpan,
+        subs: &[(usize, u8)],
+        bounds: DeletionBoundaryPolicy,
+    ) -> f64 {
+        let mut sc = 0.0_f64;
+        if let Some(slot) = &self.s3d {
+            sc += slot.eval_del_trans_internal_and_subs_nats_with_bounds(span, subs, bounds);
+        }
+        if let Some(slot) = &self.evo {
+            sc += slot.eval_del_trans_internal_and_subs_nats_with_bounds(span, subs, bounds);
+        }
+        let ds = span.start().min(self.seq_len);
+        let de = span.end().min(self.seq_len);
+        for pos in ds..de {
+            sc += eval_fused_site_del_emit_nats(
+                self.s3d.as_ref(),
+                self.evo.as_ref(),
+                self.wt_aa_u8,
+                pos,
+            );
+        }
+        sc
+    }
+
     fn eval_del_and_subs_nats_with_met1_guard(
         &self,
         span: IndelSpan,
@@ -1501,14 +1560,11 @@ impl<'a> UnifiedMdiTowerViews<'a> {
             None
         };
         if effective_overhang_mask.is_none() && self.exempt_n_prefix_end == 0 {
-            let mut sc = 0.0_f64;
-            let default_bounds = DeletionBoundaryPolicy::default();
-            if let Some(slot) = &self.s3d {
-                sc += slot.eval_del_and_subs_nats_with_bounds(span, subs, default_bounds);
-            }
-            if let Some(slot) = &self.evo {
-                sc += slot.eval_del_and_subs_nats_with_bounds(span, subs, default_bounds);
-            }
+            let mut sc = self.eval_fused_del_and_subs_nats_with_bounds(
+                span,
+                subs,
+                DeletionBoundaryPolicy::default(),
+            );
             if let Some(p3d) = self.phys3d {
                 sc += p3d.eval_span_nats(span, 0, |_| 20);
             }
@@ -1527,6 +1583,7 @@ impl<'a> UnifiedMdiTowerViews<'a> {
             sc += eval_fused_overhang_harmonic_nats(
                 self.s3d.as_ref(),
                 self.evo.as_ref(),
+                self.wt_aa_u8,
                 split.eff_ds,
                 split.n_end,
             );
@@ -1535,6 +1592,7 @@ impl<'a> UnifiedMdiTowerViews<'a> {
             sc += eval_fused_overhang_harmonic_nats(
                 self.s3d.as_ref(),
                 self.evo.as_ref(),
+                self.wt_aa_u8,
                 split.c_start,
                 split.eff_de,
             );
@@ -1544,12 +1602,7 @@ impl<'a> UnifiedMdiTowerViews<'a> {
                 start: split.n_end,
                 end: split.c_start,
             };
-            if let Some(slot) = &self.s3d {
-                sc += slot.eval_del_and_subs_nats_with_bounds(interior, subs, split.bounds);
-            }
-            if let Some(slot) = &self.evo {
-                sc += slot.eval_del_and_subs_nats_with_bounds(interior, subs, split.bounds);
-            }
+            sc += self.eval_fused_del_and_subs_nats_with_bounds(interior, subs, split.bounds);
             if let Some(p3d) = self.phys3d {
                 sc += p3d.eval_del_cropped_nats(interior, split.bounds);
             }
@@ -1774,6 +1827,7 @@ impl UnifiedMdiEvalBackend for UnifiedMdiTowerViews<'_> {
             eval_fused_overhang_harmonic_nats(
                 self.s3d.as_ref(),
                 self.evo.as_ref(),
+                self.wt_aa_u8,
                 lo_eq,
                 lo_eq + del_len,
             )
@@ -1784,6 +1838,7 @@ impl UnifiedMdiEvalBackend for UnifiedMdiTowerViews<'_> {
             eval_fused_overhang_harmonic_nats(
                 self.s3d.as_ref(),
                 self.evo.as_ref(),
+                self.wt_aa_u8,
                 hi_eq,
                 self.seq_len,
             )
