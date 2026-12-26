@@ -34,7 +34,7 @@ Download a prebuilt binary for Linux (`x86_64` or `aarch64` static `musl`) or ma
 
 ```bash
 # 1. Download prebuilt binary (Linux x86_64-unknown-linux-musl, Linux aarch64-unknown-linux-musl, or macOS aarch64-apple-darwin)
-VERSION="v0.1.0"
+VERSION="v0.2.0"
 TARGET="x86_64-unknown-linux-musl"   # or aarch64-unknown-linux-musl / aarch64-apple-darwin
 curl -fLO "https://github.com/Rexceltech/pvault/releases/download/${VERSION}/pvault-${VERSION}-${TARGET}.tar.gz"
 tar -xzf "pvault-${VERSION}-${TARGET}.tar.gz"
@@ -168,7 +168,7 @@ Detailed guides and walkthroughs are located in [`docs/`](docs/README.md):
 - See [`CONTRIBUTING.md`](CONTRIBUTING.md) and [`CLA.md`](CLA.md) for local build, test, and pull-request guidelines.
 - See [`SECURITY.md`](SECURITY.md) for responsible vulnerability disclosure.
 - See [`CHANGELOG.md`](CHANGELOG.md) for release notes.
-- See [`NOTICE.md`](NOTICE.md) for software and biological dataset licensing attributions, and [`CITATION.cff`](CITATION.cff) for software citation metadata (Zenodo Concept DOI [`10.5281/zenodo.25201269`](https://doi.org/10.5281/zenodo.25201269); `v0.1.0` Version DOI [`10.5281/zenodo.25425692`](https://doi.org/10.5281/zenodo.25425692)).
+- See [`NOTICE.md`](NOTICE.md) for software and biological dataset licensing attributions, and [`CITATION.cff`](CITATION.cff) for software citation metadata (Zenodo Concept DOI [`10.5281/zenodo.25201269`](https://doi.org/10.5281/zenodo.25201269)).
 
 ```bibtex
 @software{heffern_2026_pvault,
@@ -176,7 +176,7 @@ Detailed guides and walkthroughs are located in [`docs/`](docs/README.md):
   title        = {{pvault: Zero-Copy Referential Proteome \& 3D Structure Engine}},
   year         = 2026,
   publisher    = {Zenodo},
-  version      = {0.1.0},
+  version      = {0.2.0},
   doi          = {10.5281/zenodo.25201269},
   url          = {https://doi.org/10.5281/zenodo.25201269}
 }

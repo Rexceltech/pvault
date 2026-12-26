@@ -5,7 +5,7 @@ type: software
 abstract: >-
   pvault is a pure-Rust, zero-copy referential compression, indexing,
   structural homology, and CPU-native neural variant-effect (pvault-VEP) and
-  topology (PVTOPO01) engine for large-scale protein sequence clusters
+  topology/localization (PVTOPO05) engine for large-scale protein sequence clusters
   (.pvault) and 3D macromolecular structure ensembles (.p3d).
 authors:
   - family-names: Heffern
@@ -25,12 +25,9 @@ identifiers:
   - type: doi
     value: "10.5281/zenodo.25201269"
     description: "Zenodo Concept DOI (resolves to the latest release of pvault)"
-  - type: doi
-    value: "10.5281/zenodo.25425692"
-    description: "Zenodo Version DOI for pvault v0.1.0"
 license: AGPL-3.0-or-later
-version: "0.1.0"
-date-released: "2026-12-19"
+version: "0.2.0"
+date-released: "2026-12-26"
 keywords:
   - bioinformatics
   - proteomics

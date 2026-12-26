@@ -16,7 +16,7 @@ All inference runs in memory-safe pure Rust over zero-copy `mmap`-backed 64-byte
 
 | Artifact | Status | Size | Precision | SHA-256 | License |
 | :--- | :--- | ---: | :---: | :--- | :--- |
-| **`pvvep08_v82_poe_c2_fold1.pvvep`** | Active (`v0.1.0`) | `22,309,248 B` (`21.28 MiB`) | `f32` | `4bc595822dd02e2f2ff6b096299f806257601e40c3ee50da25c2eff61269299b` | [`CC-BY-NC-4.0`](../LICENSE-MODEL.md) |
+| **`pvvep08_v82_poe_c2_fold1.pvvep`** | Active (`v0.1.0` / `v0.2.0`) | `22,309,248 B` (`21.28 MiB`) | `f32` | `4bc595822dd02e2f2ff6b096299f806257601e40c3ee50da25c2eff61269299b` | [`CC-BY-NC-4.0`](../LICENSE-MODEL.md) |
 | `pvvep07_v72_fold1.pvvep` | Archived (prior) | `17,623,232 B` (`16.81 MiB`) | `f32` | `85f45e0cd55b118d30c182135b98ead3ca66634df7569a6af2c702966bc0218d` | [`CC-BY-NC-4.0`](../LICENSE-MODEL.md) |
 
 - **Download (Hugging Face, ungated):** <https://huggingface.co/Rexceltech/pvault-models/resolve/main/pvvep08_v82_poe_c2_fold1.pvvep>
@@ -96,7 +96,7 @@ Evaluated end-to-end inside `pvault` (`uniref30_2601` / `sprot2503` / `pfam_a` +
 | **Early-fusion baseline** (`8.5 MiB`) | Single 4-layer MPNN (`d = 128`) combining 3D + MSA inputs | Validated Rust↔PyTorch numerical parity (`< 2e-5`); diagnosed early-fusion modal cancellation between 3D stability and deep MSAs. |
 | **Orthogonal dual-tower split** (`14.7–14.9 MiB`) | Separated sequence-free 3D tower + structure-free MSA tower (`GaussDCA`, reversible CTMC prior, GNM spectral mechanics) | Eliminated 3D/MSA cancellation and lifted both `3D-only` and `3D+MSA` performance. |
 | **Zero-aux balanced retrain** (`pvvep07_v72_fold1.pvvep`, `16.81 MiB`) | Strictly self-supervised retrain on balanced component-capped 5-fold splits with unmasked Profile-HMM indel calibration and unsupervised Potts temperature scaling | Removed all auxiliary functional supervision while calibrating substitution and indel likelihoods on a single physical scale. |
-| **Current `v0.1.0` weights + `UnifiedMdi` scoring fixes** (`pvvep08_v82_poe_c2_fold1.pvvep`, `21.28 MiB`) | Expanded towers (`d = 160`) with low-rank global Hopfield modes, analytical precision-weighted Bayesian Product-of-Experts fusion (6 fixed biophysical priors, zero experimental fitting, zero external tools), 3D physics-based indel potential, banded Gotoh multi-edit decomposition (`M × M − M × D + D × D`), and exact Durbin uniform-background deletion log-odds | Reached `0.498` standalone / `0.5175` vault DMS Subs (`0.5132` on `<30%` unseen), `0.462` `3D-only`, `0.500` standalone (`0.505` `3D-only`, `0.787` NDCG) / `0.5186` vault median (`0.5025` nested-macro; `0.4628` / `0.4290` on `<30%` unseen) DMS Indels, `0.905` / `0.9079` Clinical Subs (`0.9047` on `424` `<30%` unseen genes), `0.878` standalone / `0.888` vault Clinical Indels, and `0.9241` Post-2025 ClinVar Indels. |
+| **Current `v0.2.0` release (frozen `v0.1.0` weights)** (`pvvep08_v82_poe_c2_fold1.pvvep`, `21.28 MiB`) | Expanded towers (`d = 160`) with low-rank global Hopfield modes, analytical precision-weighted Bayesian Product-of-Experts fusion (6 fixed biophysical priors, zero experimental fitting, zero external tools), 3D physics-based indel potential, banded Gotoh multi-edit decomposition (`M × M − M × D + D × D`), and exact Durbin uniform-background deletion log-odds | Reached `0.498` standalone / `0.5175` vault DMS Subs (`0.5132` on `<30%` unseen), `0.462` `3D-only`, `0.500` standalone (`0.505` `3D-only`, `0.787` NDCG) / `0.5186` vault median (`0.5025` nested-macro; `0.4628` / `0.4290` on `<30%` unseen) DMS Indels, `0.905` / `0.9079` Clinical Subs (`0.9047` on `424` `<30%` unseen genes), `0.878` standalone / `0.888` vault Clinical Indels, and `0.9241` Post-2025 ClinVar Indels. |
 
 ---
 
@@ -128,4 +128,4 @@ For full training and binary export instructions, see [`scripts/vep_train/README
 
 ## 7. Citation
 
-If you use `pvault` or `pvault-VEP` in academic research or benchmarks, please cite the archived Zenodo software record (Concept DOI [`10.5281/zenodo.25201269`](https://doi.org/10.5281/zenodo.25201269); `v0.1.0` Version DOI [`10.5281/zenodo.25425692`](https://doi.org/10.5281/zenodo.25425692); see [`CITATION.cff`](../CITATION.cff)).
+If you use `pvault` or `pvault-VEP` in academic research or benchmarks, please cite the archived Zenodo software record (Concept DOI [`10.5281/zenodo.25201269`](https://doi.org/10.5281/zenodo.25201269); see [`CITATION.cff`](../CITATION.cff)).

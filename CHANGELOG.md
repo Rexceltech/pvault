@@ -4,6 +4,21 @@ All notable changes to `pvault` are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-26
+
+### Added
+- **`PVTOPO05` 4-in-1 Topology, Trafficking & 10-Compartment Localization (`pvault topo`)**: Standalone CLI and construct-audit integration (`10.07 MiB`, 5-fold pure CPU) adding `LOC10` subcellular localization, 4-class `DeepLoc 2.1` membrane association (`MemAssoc4`), attention motif spans, and semi-Markov `D_min = 15 aa` transmembrane decoding.
+- **`PVVL01` Binary VEP Landscape Wire Format & `pvault score-variants`**: Zero-copy binary landscape export/scoring with `FunctionalSiteLocks` and `PVVEP08`-backed construct optimization (`pvault_optimize_construct`).
+- **3D Spatial Hotspots & Multi-Chain Complex Context**: Ord & Getis $G_i^*$ spatial hotspot detection, per-ion metal donor-sphere splitting, and same-frame multi-chain partner context for construct audits.
+
+### Changed & Fixed
+- **Major `pvault-VEP` Indels Accuracy Jump (`0.447 → 0.500` `3D+MSA`, `0.441 → 0.505` `3D-only`, `0.872 → 0.878` Clinical Indels)**: Added banded global affine-gap Gotoh multi-edit decomposition (exact `M × M − M × D + D × D` Potts Hamiltonian + disjoint `UnifiedMdi` spans) and replaced zero-sum WT margin deletion emissions with exact Durbin (1998) uniform-background deletion log-odds on the exact same frozen `v0.1.0` model weights (`pvvep08_v82_poe_c2_fold1.pvvep`, `SHA-256: 4bc59582...`), alongside `~2×` faster standalone Indels scoring (`5.71 s` CPU).
+- **MCP & Query Ergonomics**: Dual 3D structure handles, RLE `functional_locks`, query-frame MSA filtering, and tighter `< 9,216 B` lean HTTP tool schema.
+- **Plus**: Numerous construct-audit precision, ColabFold pairing, memory/I/O, and clean-blind evaluation improvements across the engine.
+
+### Removed / Breaking
+- Retired legacy `PVVEP01` and `PVVEP07` formats fail-closed in favor of `PVVEP08` (`pvvep08_v82_poe_c2_fold1.pvvep`).
+
 ## [0.1.0] - 2026-12-19
 
 ### Added
