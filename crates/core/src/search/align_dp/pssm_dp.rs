@@ -930,25 +930,34 @@ impl ExtentComponents {
 
 /// Partitions non-empty homolog rows into disjoint 1D connected components of overlapping
 /// `[row_start[s], row_end[s]]` intervals in $O(L + S)$ using flat 1D CSR storage.
+///
+/// Interval exits at `e + 1` are processed strictly before interval starts at `s`, so immediately
+/// abutting disjoint extents `[a, b]` and `[b + 1, c]` (sharing zero columns) split into separate
+/// components while genuinely overlapping extents `[a, b]` and `[b, c]` remain merged.
 fn partition_extent_components(q_len: usize, extents: &RowExtentSummary) -> ExtentComponents {
-    let mut cov_delta = vec![0i32; q_len + 1];
+    let mut starts = vec![0u32; q_len];
+    let mut exits = vec![0u32; q_len + 1];
     for (&s, &e) in extents.start.iter().zip(extents.end.iter()) {
         if s < q_len {
-            cov_delta[s] += 1;
-            cov_delta[e + 1] -= 1;
+            starts[s] = starts[s].saturating_add(1);
+            exits[e + 1] = exits[e + 1].saturating_add(1);
         }
     }
 
     let mut col_comp = vec![u32::MAX; q_len];
     let mut bounds: Vec<(usize, usize)> = Vec::new();
-    let mut cov = 0i32;
+    let mut cov = 0u32;
     for col in 0..q_len {
-        let prev_cov = cov;
-        cov += cov_delta[col];
-        if cov > 0 {
-            if prev_cov == 0 {
+        cov = cov.saturating_sub(exits[col]);
+        let s_cnt = starts[col];
+        if s_cnt > 0 {
+            if cov == 0 {
                 bounds.push((col, col));
-            } else if let Some(last) = bounds.last_mut() {
+            }
+            cov = cov.saturating_add(s_cnt);
+        }
+        if cov > 0 {
+            if let Some(last) = bounds.last_mut() {
                 last.1 = col;
             }
             if let Ok(cid) = u32::try_from(bounds.len() - 1) {
@@ -5358,7 +5367,7 @@ mod tests {
     }
 
     #[test]
-    fn d3_h4_checkerboard_guard_and_column_derived_extended_pssm_scores() {
+    fn d3_h4_checkerboard_guard_abutting_domain_isolation() {
         use super::{
             PSSM_PROJECTED_GAP_BYTE, ProjectedSeedMsa, PssmProjectedMemberSlab,
             PssmProjectedRowMeta,
@@ -5369,17 +5378,17 @@ mod tests {
             pct_id_aligned: 40,
             parent_seed_idx: None,
         };
-        // (b) Checkerboard guard (> 64 runs/row) preserves disjoint-domain isolation,
-        // clone invariance, and row-permutation invariance:
-        let cb_len = 260usize;
+        let cb_len = 360usize;
         let cb_query: Vec<Residue> = (0..cb_len)
             .map(|i| Residue::ALL[(i * 7 + 1) % 20])
             .collect();
-        // Domain A (0..180): checkerboard with 90 runs/row; Domain B (200..260): gap-free 1 run/row.
+        // Domain A ([1, 179]): checkerboard with 90 runs/row ending at col 179;
+        // Domain B ([180, 359]): immediately abutting gap-free 180-col domain (zero gap columns
+        // between domains) with non-uniform diversity so exact vs K=64 subsampling would differ.
         let mut cb_rows = Vec::new();
         for h in 0..6usize {
             let mut row = vec![PSSM_PROJECTED_GAP_BYTE; cb_len];
-            for qi in (0..180).step_by(2) {
+            for qi in (1..180).step_by(2) {
                 row[qi] = Residue::ALL[(qi + h) % 20].as_u8();
             }
             cb_rows.push(row);
@@ -5412,22 +5421,36 @@ mod tests {
             build_cb(&cb_cloned),
             "checkerboard clone invariance"
         );
-        let mut cb_plus_dom_b = cb_rows.clone();
+        let mut dom_b_rows = Vec::new();
         for h in 0..8usize {
             let mut row = vec![PSSM_PROJECTED_GAP_BYTE; cb_len];
-            for (qi, slot) in row.iter_mut().enumerate().skip(200) {
-                *slot = Residue::ALL[(qi + h) % 20].as_u8();
+            for (qi, slot) in row.iter_mut().enumerate().skip(180) {
+                *slot = if qi % 5 == 0 {
+                    Residue::ALL[(qi + h) % 20].as_u8()
+                } else {
+                    cb_query[qi].as_u8()
+                };
             }
-            cb_plus_dom_b.push(row);
+            dom_b_rows.push(row);
         }
+        let dom_b_only = build_cb(&dom_b_rows);
+        let mut cb_plus_dom_b = cb_rows.clone();
+        cb_plus_dom_b.extend(dom_b_rows);
         let cb_with_b = build_cb(&cb_plus_dom_b);
         assert_eq!(
             &cb_base[..180],
             &cb_with_b[..180],
-            "disjoint Domain B must never perturb checkerboard Domain A"
+            "immediately abutting disjoint Domain B must never perturb checkerboard Domain A"
         );
+        assert_eq!(
+            &dom_b_only[180..],
+            &cb_with_b[180..],
+            "immediately abutting checkerboard Domain A must never evict gap-free Domain B from exact sweep"
+        );
+    }
 
-        // (c) Column-derived ambiguous residue PSSM scores (B/Z/J/U/O/X):
+    #[test]
+    fn d3_h4_column_derived_extended_pssm_scores() {
         // Query residue D sitting in a 99%-K column (1% D, 99% K, eff_obs = 15.0):
         // B must reflect column's round((row[D] + row[N]) / 2), NOT BLOSUM62[D][B] = +4!
         let mut weights = [0.0f32; Residue::COUNT];
@@ -5450,10 +5473,10 @@ mod tests {
         check_midpoint(row[Residue::J.as_usize()], Residue::I, Residue::L);
         assert_eq!(row[Residue::U.as_usize()], row[Residue::C.as_usize()]);
         assert_eq!(row[Residue::O.as_usize()], row[Residue::K.as_usize()]);
-        assert!(
-            row[Residue::X.as_usize()] <= 0,
-            "X score must remain non-positive, got {}",
-            row[Residue::X.as_usize()]
+        assert_eq!(
+            row[Residue::X.as_usize()],
+            -1,
+            "X score must follow canonical BLOSUM62/PSI-BLAST -1 convention"
         );
     }
 
