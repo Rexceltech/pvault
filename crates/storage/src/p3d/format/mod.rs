@@ -896,9 +896,16 @@ impl ResolvedP3dChain {
                 .collect()
         };
         self.cofactor_contact_positions = rebase_vec(&self.cofactor_contact_positions);
-        for lig in &mut self.ligand_contacts {
-            lig.contact_positions = rebase_vec(&lig.contact_positions);
-            lig.direct_metal_contact_positions = rebase_vec(&lig.direct_metal_contact_positions);
+        if !self.ligand_contacts.is_empty() {
+            self.ligand_contacts.retain_mut(|lig| {
+                let originally_empty = lig.contact_positions.is_empty();
+                lig.contact_positions = rebase_vec(&lig.contact_positions);
+                lig.direct_metal_contact_positions =
+                    rebase_vec(&lig.direct_metal_contact_positions);
+                originally_empty || !lig.contact_positions.is_empty()
+            });
+            self.bound_cofactors
+                .retain(|code| self.ligand_contacts.iter().any(|lig| lig.code == *code));
         }
         self.disulfide_pairs = self
             .disulfide_pairs

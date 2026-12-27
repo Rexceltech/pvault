@@ -1336,61 +1336,70 @@ pub(crate) fn rebased_chain_ligand_entries<'a, S: VaultStorage>(
         P3dChainSliceFrame::Subrange { start_0based, .. } => (true, usize::from(start_0based)),
         P3dChainSliceFrame::SubrangeUnresolvedOffset => return Vec::new(),
     };
-    let slice_end = slice_start.saturating_add(atoms_len);
-    let rebase_positions = |raw: &'a [u16]| -> Cow<'a, [u16]> {
-        if is_subrange {
-            Cow::Owned(
-                raw.iter()
-                    .filter_map(|&pos| {
-                        let p = usize::from(pos);
-                        (p >= slice_start && p < slice_end)
-                            .then(|| u16::try_from(p - slice_start).ok())
-                            .flatten()
-                    })
-                    .collect(),
-            )
-        } else {
-            Cow::Borrowed(raw)
-        }
-    };
-    let push_entry = |out: &mut Vec<RebasedLigandContactEntry<'a>>,
-                      code: CofactorCode,
-                      chemistry: RawLigandChemistryDesc,
-                      raw_contacts: &'a [u16],
-                      raw_direct_metal: &'a [u16]| {
-        let originally_empty_contacts = raw_contacts.is_empty();
-        let contact_positions = rebase_positions(raw_contacts);
-        if !originally_empty_contacts && contact_positions.is_empty() {
-            return;
-        }
-        let direct_metal_contact_positions = rebase_positions(raw_direct_metal);
-        out.push(RebasedLigandContactEntry {
-            code,
-            chemistry,
-            contact_positions,
-            direct_metal_contact_positions,
-        });
-    };
     let mut out = Vec::new();
     if let (Some(reader), Some(chain_id)) = (p3d_reader, p3d.p3d_chain_id()) {
+        let slice_end = slice_start.saturating_add(atoms_len);
+        let rebase_positions = |raw: &'a [u16]| -> Cow<'a, [u16]> {
+            if is_subrange {
+                Cow::Owned(
+                    raw.iter()
+                        .filter_map(|&pos| {
+                            let p = usize::from(pos);
+                            (p >= slice_start && p < slice_end)
+                                .then(|| u16::try_from(p - slice_start).ok())
+                                .flatten()
+                        })
+                        .collect(),
+                )
+            } else {
+                Cow::Borrowed(raw)
+            }
+        };
         for entry in reader.chain_ligand_entries_iter(chain_id) {
-            push_entry(
-                &mut out,
-                entry.code,
-                entry.chemistry,
-                entry.contact_positions,
-                entry.direct_metal_contact_positions,
-            );
+            let originally_empty = entry.contact_positions.is_empty();
+            let contact_positions = rebase_positions(entry.contact_positions);
+            if !originally_empty && contact_positions.is_empty() {
+                continue;
+            }
+            out.push(RebasedLigandContactEntry {
+                code: entry.code,
+                chemistry: entry.chemistry,
+                contact_positions,
+                direct_metal_contact_positions: rebase_positions(
+                    entry.direct_metal_contact_positions,
+                ),
+            });
         }
     } else {
+        // `p3d.resolved_3d.ligand_contacts` is already in `p3d.atoms0` coordinates for both
+        // inline/staged uploads (`FullChain`) and `ResolvedP3dChain::slice_to_range` slices
+        // (`Subrange`): never subtract `slice_start` a second time; only guard `< atoms_len`.
+        let bound_positions = |raw: &'a [u16]| -> Cow<'a, [u16]> {
+            if raw.iter().all(|&pos| usize::from(pos) < atoms_len) {
+                Cow::Borrowed(raw)
+            } else {
+                Cow::Owned(
+                    raw.iter()
+                        .copied()
+                        .filter(|&pos| usize::from(pos) < atoms_len)
+                        .collect(),
+                )
+            }
+        };
         for entry in &p3d.resolved_3d.ligand_contacts {
-            push_entry(
-                &mut out,
-                entry.code,
-                entry.chemistry,
-                &entry.contact_positions,
-                &entry.direct_metal_contact_positions,
-            );
+            let originally_empty = entry.contact_positions.is_empty();
+            let contact_positions = bound_positions(&entry.contact_positions);
+            if !originally_empty && contact_positions.is_empty() {
+                continue;
+            }
+            out.push(RebasedLigandContactEntry {
+                code: entry.code,
+                chemistry: entry.chemistry,
+                contact_positions,
+                direct_metal_contact_positions: bound_positions(
+                    &entry.direct_metal_contact_positions,
+                ),
+            });
         }
     }
     out
@@ -1713,6 +1722,12 @@ fn try_resolve_p3d_cof2_sites<'a, S: VaultStorage>(
     bio_cofactors: &[CofactorCode],
     target_acc: Option<&[u8; 16]>,
 ) -> Option<ResolvedP3dSites<'a>> {
+    if matches!(
+        holo_ctx.slice_frame(),
+        pvault_query::service::discovery::P3dChainSliceFrame::SubrangeUnresolvedOffset
+    ) {
+        return None;
+    }
     let chain_id = holo_ctx.p3d_chain_id()?;
     let p3d_view = p3d.index_view();
     let chain_entry = p3d_view.chain_entry(chain_id)?;
@@ -1809,11 +1824,26 @@ fn try_resolve_inline_cof2_sites<'a>(
     bio_cofactors: &[CofactorCode],
     target_acc: Option<&[u8; 16]>,
 ) -> Option<ResolvedP3dSites<'a>> {
+    use pvault_query::service::discovery::P3dChainSliceFrame;
+
+    if matches!(
+        holo_ctx.slice_frame(),
+        P3dChainSliceFrame::SubrangeUnresolvedOffset
+    ) {
+        return None;
+    }
+    let atoms_len = holo_ctx.atoms0.len();
     let entries = &holo_ctx.resolved_3d.ligand_contacts;
     if entries.is_empty()
         || !bio_cofactors
             .iter()
             .all(|c| entries.iter().any(|e| e.code == *c))
+        || entries.iter().any(|e| {
+            e.contact_positions
+                .iter()
+                .chain(e.direct_metal_contact_positions.iter())
+                .any(|&pos| usize::from(pos) >= atoms_len)
+        })
     {
         return None;
     }
@@ -1825,7 +1855,6 @@ fn try_resolve_inline_cof2_sites<'a>(
     if all_unknown_identical {
         return None;
     }
-    let atoms_len = holo_ctx.atoms0.len();
     let mut sites = Vec::with_capacity(bio_cofactors.len());
     let mut glycan_core_sites: Vec<Cow<'a, [u16]>> = Vec::new();
     let mut has_glycan_core = false;
@@ -1890,16 +1919,21 @@ fn resolve_ligand_sites<'a>(
         })
         .flatten();
 
-    if let Some(p3d) = p3d_opt
-        && let Some(resolved) =
-            try_resolve_p3d_cof2_sites(p3d, holo_ctx, bio_cofactors, target_acc.as_ref())
-    {
-        return resolved;
-    }
-    if let Some(resolved) =
-        try_resolve_inline_cof2_sites(holo_ctx, bio_cofactors, target_acc.as_ref())
-    {
-        return resolved;
+    match (p3d_opt, holo_ctx.p3d_chain_id()) {
+        (Some(p3d), Some(_)) => {
+            if let Some(resolved) =
+                try_resolve_p3d_cof2_sites(p3d, holo_ctx, bio_cofactors, target_acc.as_ref())
+            {
+                return resolved;
+            }
+        }
+        _ => {
+            if let Some(resolved) =
+                try_resolve_inline_cof2_sites(holo_ctx, bio_cofactors, target_acc.as_ref())
+            {
+                return resolved;
+            }
+        }
     }
 
     // Legacy synthetic fallback strictly for `p3d_opt.is_none()`, in-memory mutated fixtures, or
@@ -1976,13 +2010,12 @@ pub(crate) fn extract_direct_metal_cof2_atom_contacts<S: VaultStorage>(
     p3d_reader: Option<&StructureVaultReader<S>>,
     p3d_ctx: &PrecomputedCluster3d,
 ) -> Option<(Vec<CofactorCode>, VettedPrimaryMetalAtomContactsBuf)> {
-    let resolved = p3d_reader
-        .and_then(|reader| {
+    let resolved = match (p3d_reader, p3d_ctx.p3d_chain_id()) {
+        (Some(reader), Some(_)) => {
             try_resolve_p3d_cof2_sites(reader, p3d_ctx, &p3d_ctx.resolved_3d.bound_cofactors, None)
-        })
-        .or_else(|| {
-            try_resolve_inline_cof2_sites(p3d_ctx, &p3d_ctx.resolved_3d.bound_cofactors, None)
-        })?;
+        }
+        _ => try_resolve_inline_cof2_sites(p3d_ctx, &p3d_ctx.resolved_3d.bound_cofactors, None),
+    }?;
     let mut accepted_codes = Vec::new();
     let mut non_porphyrin = Vec::new();
     let mut porphyrin_direct = Vec::new();

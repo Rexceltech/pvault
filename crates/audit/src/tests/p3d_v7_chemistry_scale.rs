@@ -642,3 +642,105 @@ fn crit4_inline_heme_chain_preserves_rebased_ligand_entries_and_direct_metal_ext
         );
     }
 }
+
+#[test]
+fn crit4_sliced_subrange_and_unresolved_offset_parity_across_some_and_none_reader() {
+    use crate::chain_eval::holo_propagate::{
+        classify_template_pocket_occupancy, extract_direct_metal_cof2_atom_contacts,
+        rebased_chain_ligand_entries,
+    };
+    use crate::structural_model::PocketOccupancyAuthority;
+    use pvault_core::types::P3dChainId;
+    use pvault_query::service::discovery::P3dChainSliceFrame;
+
+    // 80-aa fusion chain:
+    // - N-terminal partner (0..20) binds out-of-slice `FAD` at positions [5, 8]
+    // - C-terminal domain (20..70) binds in-slice `HEM` at positions [40, 41] (`direct_metal = [40]`)
+    let mut bytes = diverse_non_cys_seq(80, 4242).into_bytes();
+    bytes[40] = b'H';
+    bytes[41] = b'C';
+    let full_seq = String::from_utf8(bytes).expect("ascii");
+    let sto = make_deep_cluster_sto("SLICED_FAM", "P99424", &full_seq, &[40, 41]);
+    let mut hem = make_lig_contact(LigandContactSpec {
+        code: CofactorCode::from_ascii_const(b"HEM"),
+        donor_atom_count: 1,
+        cys_donors: 0,
+        his_asp_glu_donors: 1,
+        min_dist_tenth_a: 21,
+        flags: 0,
+        contact_positions: vec![40, 41],
+    });
+    hem.direct_metal_contact_positions = vec![40];
+    let fad = make_lig_contact(LigandContactSpec {
+        code: CofactorCode::from_ascii_const(b"FAD"),
+        donor_atom_count: 2,
+        cys_donors: 0,
+        his_asp_glu_donors: 1,
+        min_dist_tenth_a: 28,
+        flags: 0,
+        contact_positions: vec![5, 8],
+    });
+    let full_chain = TestP3dChainSpec::new("7SLI_A", &full_seq)
+        .source(StructureSource::WwPdb)
+        .resolution(1.90)
+        .cofactors(
+            vec![
+                CofactorCode::from_ascii_const(b"FAD"),
+                CofactorCode::from_ascii_const(b"HEM"),
+            ],
+            vec![5, 8, 40, 41],
+        )
+        .build();
+    let (_dir, svc) = open_custom_p3d_service(
+        &sto,
+        vec![FullChainRecord {
+            chain: full_chain,
+            ligands: vec![fad, hem],
+            disulfide_pairs: Vec::new(),
+            interchain_disulfide_positions: Vec::new(),
+        }],
+    );
+    let reader = svc.structure_vault().expect("attached p3d reader").as_ref();
+
+    // 1. Subrange 20..70 (start_0based = 20 > 0): FAD dropped, HEM rebased to [20, 21] / direct [20]
+    let sliced = svc
+        .load_p3d_chain_sliced_as_precomputed(P3dChainId::new(0).expect("chain 0"), 20, 50)
+        .expect("sliced precomputed");
+    assert_eq!(
+        sliced.resolved_3d.bound_cofactors,
+        vec![CofactorCode::from_ascii_const(b"HEM")],
+        "slice_to_range must drop out-of-slice fusion-partner FAD from bound_cofactors"
+    );
+    assert_eq!(sliced.resolved_3d.ligand_contacts.len(), 1);
+    assert_eq!(
+        sliced.resolved_3d.ligand_contacts[0].contact_positions,
+        vec![20, 21]
+    );
+    assert_eq!(
+        sliced.resolved_3d.ligand_contacts[0].direct_metal_contact_positions,
+        vec![20]
+    );
+
+    for reader_opt in [Some(reader), None] {
+        let entries = rebased_chain_ligand_entries(reader_opt, &sliced);
+        assert_eq!(entries.len(), 1, "no double-rebasing and no phantom FAD");
+        assert_eq!(entries[0].code, CofactorCode::from_ascii_const(b"HEM"));
+        assert_eq!(entries[0].contact_positions.as_ref(), &[20, 21]);
+        assert_eq!(entries[0].direct_metal_contact_positions.as_ref(), &[20]);
+        let (codes, metal) =
+            extract_direct_metal_cof2_atom_contacts(reader_opt, &sliced).expect("sliced metal");
+        assert_eq!(codes, vec![CofactorCode::from_ascii_const(b"HEM")]);
+        assert_eq!(metal.as_ref().porphyrin_direct_metal_slice(), &[20]);
+        assert_eq!(
+            classify_template_pocket_occupancy(&sliced, reader_opt),
+            PocketOccupancyAuthority::HoloBiologicalOccupied
+        );
+    }
+
+    // 2. `SubrangeUnresolvedOffset` fails closed under BOTH `Some(reader)` and `None`
+    let unresolved = sliced.with_slice_frame(P3dChainSliceFrame::SubrangeUnresolvedOffset);
+    for reader_opt in [Some(reader), None] {
+        assert!(rebased_chain_ligand_entries(reader_opt, &unresolved).is_empty());
+        assert!(extract_direct_metal_cof2_atom_contacts(reader_opt, &unresolved).is_none());
+    }
+}
