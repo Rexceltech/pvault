@@ -239,22 +239,337 @@ pub fn count_shared_non_gap_and_matches(a: &[u8], b: &[u8]) -> (usize, usize) {
     (shared_usize, matches_usize)
 }
 
+/// Single-pass `(non_gap_a, non_gap_b, matches)` tallies for `.a3m` pairwise identity (`D3-M2`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+struct A3mIdentityCounts {
+    non_gap_a: u32,
+    non_gap_b: u32,
+    matches: u32,
+}
+
+#[inline]
+const fn is_a3m_gap_byte(b: u8) -> bool {
+    b == b'-' || b == b'.'
+}
+
+/// Returns `true` for unknown/ambiguous/stop amino-acid symbols (`X/x`, `B/b`, `Z/z`, `J/j`, `*`)
+/// that count as non-gap positions in the sequence length denominator but must NEVER count as an
+/// identity match even when equal across both sequences (`D3-M2`).
+#[inline]
+const fn is_a3m_ambiguous_or_stop_byte(b: u8) -> bool {
+    matches!(b & !0x20, b'X' | b'B' | b'Z' | b'J') || b == b'*'
+}
+
+#[inline]
+const fn count_a3m_non_gap_and_matches_scalar(a: &[u8], b: &[u8]) -> A3mIdentityCounts {
+    let n = if a.len() < b.len() { a.len() } else { b.len() };
+    let mut non_gap_a = 0u32;
+    let mut non_gap_b = 0u32;
+    let mut matches = 0u32;
+    let mut i = 0usize;
+    while i < n {
+        let ca = a[i];
+        let cb = b[i];
+        let ga = is_a3m_gap_byte(ca);
+        let gb = is_a3m_gap_byte(cb);
+        if !ga {
+            non_gap_a += 1;
+        }
+        if !gb {
+            non_gap_b += 1;
+        }
+        if !ga && ca == cb && !is_a3m_ambiguous_or_stop_byte(ca) {
+            matches += 1;
+        }
+        i += 1;
+    }
+    A3mIdentityCounts {
+        non_gap_a,
+        non_gap_b,
+        matches,
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[inline]
+#[must_use]
+#[expect(
+    clippy::cast_ptr_alignment,
+    reason = "_mm256_loadu_si256 supports arbitrary unaligned byte addresses"
+)]
+fn count_a3m_non_gap_and_matches_avx2(a: &[u8], b: &[u8]) -> A3mIdentityCounts {
+    use core::arch::x86_64::{
+        __m256i, _mm256_and_si256, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8,
+        _mm256_or_si256, _mm256_set1_epi8,
+    };
+
+    let n = a.len().min(b.len());
+    let mut non_gap_a = 0u32;
+    let mut non_gap_b = 0u32;
+    let mut matches = 0u32;
+    let mut idx = 0usize;
+
+    // SAFETY: `avx2` is enabled on this target. `_mm256_set1_epi8` broadcasts constants in registers.
+    let (v_dash, v_dot, v_case, v_x, v_b, v_z, v_j, v_star) = unsafe {
+        (
+            _mm256_set1_epi8(b'-'.cast_signed()),
+            _mm256_set1_epi8(b'.'.cast_signed()),
+            _mm256_set1_epi8((!0x20u8).cast_signed()),
+            _mm256_set1_epi8(b'X'.cast_signed()),
+            _mm256_set1_epi8(b'B'.cast_signed()),
+            _mm256_set1_epi8(b'Z'.cast_signed()),
+            _mm256_set1_epi8(b'J'.cast_signed()),
+            _mm256_set1_epi8(b'*'.cast_signed()),
+        )
+    };
+    let pa = a.as_ptr();
+    let pb = b.as_ptr();
+
+    while idx + 32 <= n {
+        // SAFETY: `idx + 32 <= n <= a.len().min(b.len())` guarantees 32 readable bytes at
+        // `pa.add(idx)` and `pb.add(idx)`. `_mm256_loadu_si256` supports unaligned addresses.
+        let (ng_a, ng_b, m) = unsafe {
+            let va = _mm256_loadu_si256(pa.add(idx).cast::<__m256i>());
+            let vb = _mm256_loadu_si256(pb.add(idx).cast::<__m256i>());
+            let gap_a = _mm256_movemask_epi8(_mm256_or_si256(
+                _mm256_cmpeq_epi8(va, v_dash),
+                _mm256_cmpeq_epi8(va, v_dot),
+            ))
+            .cast_unsigned();
+            let gap_b = _mm256_movemask_epi8(_mm256_or_si256(
+                _mm256_cmpeq_epi8(vb, v_dash),
+                _mm256_cmpeq_epi8(vb, v_dot),
+            ))
+            .cast_unsigned();
+            let eq_ab = _mm256_movemask_epi8(_mm256_cmpeq_epi8(va, vb)).cast_unsigned();
+            let up_a = _mm256_and_si256(va, v_case);
+            let ambig = _mm256_or_si256(
+                _mm256_or_si256(
+                    _mm256_or_si256(_mm256_cmpeq_epi8(up_a, v_x), _mm256_cmpeq_epi8(up_a, v_b)),
+                    _mm256_or_si256(_mm256_cmpeq_epi8(up_a, v_z), _mm256_cmpeq_epi8(up_a, v_j)),
+                ),
+                _mm256_cmpeq_epi8(va, v_star),
+            );
+            let ambig_m = _mm256_movemask_epi8(ambig).cast_unsigned();
+            let ng_a = !gap_a;
+            let ng_b = !gap_b;
+            (ng_a, ng_b, eq_ab & ng_a & !ambig_m)
+        };
+        non_gap_a += ng_a.count_ones();
+        non_gap_b += ng_b.count_ones();
+        matches += m.count_ones();
+        idx += 32;
+    }
+
+    if idx < n {
+        let rem = count_a3m_non_gap_and_matches_scalar(&a[idx..n], &b[idx..n]);
+        non_gap_a += rem.non_gap_a;
+        non_gap_b += rem.non_gap_b;
+        matches += rem.matches;
+    }
+
+    A3mIdentityCounts {
+        non_gap_a,
+        non_gap_b,
+        matches,
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[inline]
+#[must_use]
+fn count_a3m_non_gap_and_matches_neon(a: &[u8], b: &[u8]) -> A3mIdentityCounts {
+    use core::arch::aarch64::{
+        vaddlvq_u8, vandq_u8, vbicq_u8, vceqq_u8, vdupq_n_u8, vld1q_u8, vorrq_u8, vshrq_n_u8,
+    };
+
+    let n = a.len().min(b.len());
+    let mut non_gap_a = 0u32;
+    let mut non_gap_b = 0u32;
+    let mut matches = 0u32;
+    let mut idx = 0usize;
+
+    // SAFETY: `neon` is enabled on `aarch64`. `vdupq_n_u8` broadcasts constants in registers.
+    let (v_dash, v_dot, v_case, v_x, v_b, v_z, v_j, v_star, v_ff) = unsafe {
+        (
+            vdupq_n_u8(b'-'),
+            vdupq_n_u8(b'.'),
+            vdupq_n_u8(!0x20u8),
+            vdupq_n_u8(b'X'),
+            vdupq_n_u8(b'B'),
+            vdupq_n_u8(b'Z'),
+            vdupq_n_u8(b'J'),
+            vdupq_n_u8(b'*'),
+            vdupq_n_u8(0xFF),
+        )
+    };
+    let pa = a.as_ptr();
+    let pb = b.as_ptr();
+
+    while idx + 16 <= n {
+        // SAFETY: `idx + 16 <= n` guarantees 16 readable bytes at `pa.add(idx)` and `pb.add(idx)`.
+        let (ng_a, ng_b, m) = unsafe {
+            let va = vld1q_u8(pa.add(idx));
+            let vb = vld1q_u8(pb.add(idx));
+            let gap_a = vorrq_u8(vceqq_u8(va, v_dash), vceqq_u8(va, v_dot));
+            let gap_b = vorrq_u8(vceqq_u8(vb, v_dash), vceqq_u8(vb, v_dot));
+            let ng_a_ones = vshrq_n_u8::<7>(vbicq_u8(v_ff, gap_a));
+            let ng_b_ones = vshrq_n_u8::<7>(vbicq_u8(v_ff, gap_b));
+            let up_a = vandq_u8(va, v_case);
+            let ambig = vorrq_u8(
+                vorrq_u8(
+                    vorrq_u8(vceqq_u8(up_a, v_x), vceqq_u8(up_a, v_b)),
+                    vorrq_u8(vceqq_u8(up_a, v_z), vceqq_u8(up_a, v_j)),
+                ),
+                vceqq_u8(va, v_star),
+            );
+            let m_ones = vbicq_u8(vandq_u8(ng_a_ones, vceqq_u8(va, vb)), ambig);
+            (
+                u32::from(vaddlvq_u8(ng_a_ones)),
+                u32::from(vaddlvq_u8(ng_b_ones)),
+                u32::from(vaddlvq_u8(m_ones)),
+            )
+        };
+        non_gap_a += ng_a;
+        non_gap_b += ng_b;
+        matches += m;
+        idx += 16;
+    }
+
+    if idx < n {
+        let rem = count_a3m_non_gap_and_matches_scalar(&a[idx..n], &b[idx..n]);
+        non_gap_a += rem.non_gap_a;
+        non_gap_b += rem.non_gap_b;
+        matches += rem.matches;
+    }
+
+    A3mIdentityCounts {
+        non_gap_a,
+        non_gap_b,
+        matches,
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline]
+#[must_use]
+#[expect(
+    clippy::cast_ptr_alignment,
+    reason = "v128_load supports arbitrary unaligned byte addresses"
+)]
+fn count_a3m_non_gap_and_matches_wasm_simd128(a: &[u8], b: &[u8]) -> A3mIdentityCounts {
+    use core::arch::wasm32::{
+        u8x16_bitmask, u8x16_eq, u8x16_splat, v128, v128_and, v128_load, v128_or,
+    };
+
+    let n = a.len().min(b.len());
+    let mut non_gap_a = 0u32;
+    let mut non_gap_b = 0u32;
+    let mut matches = 0u32;
+    let mut idx = 0usize;
+
+    let v_dash = u8x16_splat(b'-');
+    let v_dot = u8x16_splat(b'.');
+    let v_case = u8x16_splat(!0x20u8);
+    let v_x = u8x16_splat(b'X');
+    let v_b = u8x16_splat(b'B');
+    let v_z = u8x16_splat(b'Z');
+    let v_j = u8x16_splat(b'J');
+    let v_star = u8x16_splat(b'*');
+    let pa = a.as_ptr();
+    let pb = b.as_ptr();
+
+    while idx + 16 <= n {
+        // SAFETY: `idx + 16 <= n` guarantees 16 readable bytes at `pa.add(idx)` and `pb.add(idx)`.
+        let (va, vb) = unsafe {
+            (
+                v128_load(pa.add(idx).cast::<v128>()),
+                v128_load(pb.add(idx).cast::<v128>()),
+            )
+        };
+        let gap_a = u32::from(u8x16_bitmask(v128_or(
+            u8x16_eq(va, v_dash),
+            u8x16_eq(va, v_dot),
+        )));
+        let gap_b = u32::from(u8x16_bitmask(v128_or(
+            u8x16_eq(vb, v_dash),
+            u8x16_eq(vb, v_dot),
+        )));
+        let eq_ab = u32::from(u8x16_bitmask(u8x16_eq(va, vb)));
+        let up_a = v128_and(va, v_case);
+        let ambig = v128_or(
+            v128_or(
+                v128_or(u8x16_eq(up_a, v_x), u8x16_eq(up_a, v_b)),
+                v128_or(u8x16_eq(up_a, v_z), u8x16_eq(up_a, v_j)),
+            ),
+            u8x16_eq(va, v_star),
+        );
+        let ambig_m = u32::from(u8x16_bitmask(ambig));
+        let ng_a = !gap_a & 0xFFFF;
+        let ng_b = !gap_b & 0xFFFF;
+        let m = eq_ab & ng_a & !ambig_m;
+        non_gap_a += ng_a.count_ones();
+        non_gap_b += ng_b.count_ones();
+        matches += m.count_ones();
+        idx += 16;
+    }
+
+    if idx < n {
+        let rem = count_a3m_non_gap_and_matches_scalar(&a[idx..n], &b[idx..n]);
+        non_gap_a += rem.non_gap_a;
+        non_gap_b += rem.non_gap_b;
+        matches += rem.matches;
+    }
+
+    A3mIdentityCounts {
+        non_gap_a,
+        non_gap_b,
+        matches,
+    }
+}
+
+#[inline]
+#[must_use]
+fn count_a3m_non_gap_and_matches(a: &[u8], b: &[u8]) -> A3mIdentityCounts {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    {
+        count_a3m_non_gap_and_matches_avx2(a, b)
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        count_a3m_non_gap_and_matches_neon(a, b)
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        count_a3m_non_gap_and_matches_wasm_simd128(a, b)
+    }
+    #[cfg(not(any(
+        all(target_arch = "x86_64", target_feature = "avx2"),
+        all(target_arch = "aarch64", target_feature = "neon"),
+        all(target_arch = "wasm32", target_feature = "simd128")
+    )))]
+    {
+        count_a3m_non_gap_and_matches_scalar(a, b)
+    }
+}
+
 /// Computes the rounded-down percentage identity (`0..=100`) of two `.a3m` reference-column slices
 /// normalized by the shorter sequence's non-gap length `min(non_gap_a, non_gap_b)` (canonical
-/// Steinegger et al. 2019 `hhfilter` denominator, `INV-W5-SIMD-A3M-SLAB-1`).
+/// Steinegger et al. 2019 `hhfilter` denominator, `INV-W5-SIMD-A3M-SLAB-1`, `D3-M2`).
+///
+/// Treats `'.'` identically to `'-'` as a gap/padding symbol (excluded from both `non_gap` counts
+/// and matches) and never counts unknown/ambiguous/stop symbols (`X`/`x`, `B`/`b`, `Z`/`z`,
+/// `J`/`j`, `*`) as identity matches while keeping them in the non-gap length denominator.
 #[inline]
 #[must_use]
 pub fn a3m_match_identity_pct(a: &[u8], b: &[u8]) -> u8 {
-    let len = a.len().min(b.len());
-    let a = &a[..len];
-    let b = &b[..len];
-    let (_shared, matches) = count_shared_non_gap_and_matches(a, b);
-    let non_gap_a = count_pairwise_mismatches_and_shared(a, a, b'-').1 as usize;
-    let non_gap_b = count_pairwise_mismatches_and_shared(b, b, b'-').1 as usize;
-    let denom = non_gap_a.min(non_gap_b);
-    (matches * 100)
-        .checked_div(denom)
-        .map_or(0, |pct| u8::try_from(pct.min(100)).unwrap_or(100))
+    let counts = count_a3m_non_gap_and_matches(a, b);
+    let denom = counts.non_gap_a.min(counts.non_gap_b);
+    if denom == 0 {
+        return 0;
+    }
+    let pct = (u64::from(counts.matches) * 100) / u64::from(denom);
+    u8::try_from(pct.min(100)).unwrap_or(100)
 }
 
 // ============================================================================

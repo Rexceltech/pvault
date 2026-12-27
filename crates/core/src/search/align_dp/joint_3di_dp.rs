@@ -52,37 +52,68 @@ impl JointGapPenalties {
         gap_extend: -1,
     };
 
-    /// Derives calibrated [`JointGapPenalties`] coupled to `(w_1d, w_3di)` while preserving exact
-    /// homogeneity under uniform positive weight scaling `(c * w_1d, c * w_3di)`.
+    /// Derives calibrated, continuous, positive-homogeneous [`JointGapPenalties`] coupled to
+    /// `(w_1d, w_3di)` via piecewise-linear convex interpolation in the simplex ratio
+    /// `t = w_3di / (w_1d + w_3di)` scaled by `w_1d + w_3di` across the three canonical calibrated
+    /// operating anchors (`D3-H1`):
+    ///
+    /// - Pure 1D `(1, 0)` (`t = 0`): `(-12, -1)` (NCBI BLAST BLOSUM62 `-11/-1`).
+    /// - Canonical Joint `(1, 2)` (`t = 2/3`): `(-20, -2)` (Foldseek default; exact bit-parity).
+    /// - Pure 3Di `(0, 1)` (`t = 1`): `(-10, -1)` (pure 3Di default; exact bit-parity).
+    ///
+    /// In exact integer algebra (computed in `i64` to prevent premature `i32` saturation):
+    /// - Segment 1 (`0 <= t <= 2/3`, i.e., `2 * w_1d >= w_3di`):
+    ///   `gap_first = -12 * w_1d - 4 * w_3di`, `gap_extend = -((2 * w_1d + w_3di + 1) / 2)`
+    ///   (exact `-w_1d - w_3di / 2` rounded away from zero for odd `w_3di` to remain strictly
+    ///   inside the Karlin–Altschul Gumbel logarithmic phase).
+    /// - Segment 2 (`2/3 <= t <= 1`, i.e., `w_3di >= 2 * w_1d`):
+    ///   `gap_first = -10 * w_3di`, `gap_extend = -w_3di`.
     #[inline]
     #[must_use]
     pub const fn for_weights(w_1d: i32, w_3di: i32) -> Self {
-        if w_3di > 0 && w_1d > 0 {
-            if w_1d == 1 && w_3di == 2 {
-                return Self::JOINT_3DI_1D;
+        const fn clamp_neg_i32(v: i64) -> i32 {
+            if v < i32::MIN as i64 {
+                i32::MIN
+            } else if v > -1 {
+                -1
+            } else {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "v is clamped to [i32::MIN, -1]"
+                )]
+                {
+                    v as i32
+                }
             }
-            if w_1d.saturating_mul(2) == w_3di {
+        }
+
+        if w_3di > 0 && w_1d > 0 {
+            let w1 = w_1d as i64;
+            let w3 = w_3di as i64;
+            if 2 * w1 >= w3 {
+                let gf = -12 * w1 - 4 * w3;
+                let ge = -((2 * w1 + w3 + 1) / 2);
                 return Self {
-                    gap_first: Self::JOINT_3DI_1D.gap_first.saturating_mul(w_1d),
-                    gap_extend: Self::JOINT_3DI_1D.gap_extend.saturating_mul(w_1d),
+                    gap_first: clamp_neg_i32(gf),
+                    gap_extend: clamp_neg_i32(ge),
                 };
             }
-            let sum = w_1d.saturating_add(w_3di);
             return Self {
-                gap_first: (-20i32).saturating_mul(sum) / 3,
-                gap_extend: (-2i32).saturating_mul(sum) / 3,
+                gap_first: clamp_neg_i32(-10 * w3),
+                gap_extend: clamp_neg_i32(-w3),
             };
         }
         if w_3di > 0 {
+            let w3 = w_3di as i64;
             return Self {
-                gap_first: (-10i32).saturating_mul(w_3di),
-                gap_extend: (-1i32).saturating_mul(w_3di),
+                gap_first: clamp_neg_i32(-10 * w3),
+                gap_extend: clamp_neg_i32(-w3),
             };
         }
-        let w = if w_1d > 0 { w_1d } else { 1 };
+        let w = if w_1d > 0 { w_1d as i64 } else { 1 };
         Self {
-            gap_first: Self::BLOSUM62_1D.gap_first.saturating_mul(w),
-            gap_extend: Self::BLOSUM62_1D.gap_extend.saturating_mul(w),
+            gap_first: clamp_neg_i32(-12 * w),
+            gap_extend: clamp_neg_i32(-w),
         }
     }
 }
@@ -1443,6 +1474,117 @@ mod tests {
         assert!(
             sc_ee >= sc_ez && sc_ee > sc_ex,
             "1D bias must apply across all 26 Residue columns: sc_ee={sc_ee}, sc_ez={sc_ez}, sc_ex={sc_ex}"
+        );
+    }
+
+    #[test]
+    fn joint_gap_penalties_continuous_homogeneous_and_log_phase_across_weights() {
+        // 1. Bit-exact preservation of all three canonical calibrated anchors
+        assert_eq!(
+            JointGapPenalties::for_weights(1, 0),
+            JointGapPenalties::BLOSUM62_1D
+        );
+        assert_eq!(
+            JointGapPenalties::for_weights(1, 2),
+            JointGapPenalties::JOINT_3DI_1D
+        );
+        assert_eq!(
+            JointGapPenalties::for_weights(0, 1),
+            JointGapPenalties {
+                gap_first: -10,
+                gap_extend: -1,
+            }
+        );
+        assert_eq!(
+            JointGapPenalties::for_weights(0, 2),
+            JointGapPenalties::PURE_3DI
+        );
+
+        // 2. Continuity across the pure-1D (10,0)->(10,1) and pure-3Di (0,10)->(1,10) boundaries
+        let g_10_0 = JointGapPenalties::for_weights(10, 0);
+        let g_10_1 = JointGapPenalties::for_weights(10, 1);
+        assert_eq!(
+            g_10_0,
+            JointGapPenalties {
+                gap_first: -120,
+                gap_extend: -10
+            }
+        );
+        assert_eq!(
+            g_10_1,
+            JointGapPenalties {
+                gap_first: -124,
+                gap_extend: -11
+            }
+        );
+        assert!(
+            g_10_1.gap_first <= g_10_0.gap_first && g_10_1.gap_extend <= g_10_0.gap_extend,
+            "adding positive 3Di weight to (10,0) must never drop gap penalties into the linear phase"
+        );
+
+        let g_0_10 = JointGapPenalties::for_weights(0, 10);
+        let g_1_10 = JointGapPenalties::for_weights(1, 10);
+        assert_eq!(
+            g_0_10,
+            JointGapPenalties {
+                gap_first: -100,
+                gap_extend: -10
+            }
+        );
+        assert_eq!(g_1_10, g_0_10);
+
+        // 3. Exact homogeneity on all canonical & Segment-2 ratios and even-w_3di Segment-1 ratios,
+        // plus universal gap_first <= gap_extend <= -1 invariant.
+        for &(w1, w3) in &[(1, 0), (1, 2), (0, 1), (1, 4), (1, 10), (3, 2), (5, 4)] {
+            let base = JointGapPenalties::for_weights(w1, w3);
+            assert!(base.gap_first <= base.gap_extend && base.gap_extend <= -1);
+            for c in 2..=5 {
+                let scaled = JointGapPenalties::for_weights(w1 * c, w3 * c);
+                assert_eq!(scaled.gap_first, base.gap_first * c);
+                assert_eq!(scaled.gap_extend, base.gap_extend * c);
+            }
+        }
+        // Overflow safety on huge weights
+        let huge = JointGapPenalties::for_weights(i32::MAX, i32::MAX);
+        assert!(huge.gap_first <= huge.gap_extend && huge.gap_extend <= -1);
+    }
+
+    #[test]
+    fn joint_1d_3di_local_sw_non_canonical_10_1_stays_in_log_phase() {
+        // Random decoy local-SW alignment at (10, 1) stays strictly in the logarithmic Gumbel
+        // phase (score grows sublinearly vs. sequence length, nowhere near linear-phase blowup).
+        let mut rng = 0xD3A1_5EED_CAFE_1234u64;
+        let mut next_u64 = || -> u64 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        let mut synth_rand = |len: usize| -> (Vec<Residue>, Vec<State3Di>) {
+            let mut aa = Vec::with_capacity(len);
+            let mut s3 = Vec::with_capacity(len);
+            for _ in 0..len {
+                aa.push(Residue::ALL[(next_u64() % 20) as usize]);
+                s3.push(State3Di::from_u8((next_u64() % 20) as u8).expect("valid 3di"));
+            }
+            (aa, s3)
+        };
+        let (q_aa, q_3di) = synth_rand(250);
+        let (t_aa, t_3di) = synth_rand(250);
+        let mut scratch = AlignerScratch::new();
+        let sc_10_1 =
+            score_joint_1d_3di_into_scratch(&q_aa, &q_3di, &t_aa, &t_3di, 10, 1, &mut scratch)
+                .expect("score")
+                .0;
+        let sc_10_0 =
+            score_joint_1d_3di_into_scratch(&q_aa, &q_3di, &t_aa, &t_3di, 10, 0, &mut scratch)
+                .expect("score")
+                .0;
+        // At 250x250 random decoys, BLOSUM62 (10,0) local SW peaks around ~350..600; (10,1) must
+        // stay in the same logarithmic order of magnitude (not linear blowup > 2,000).
+        assert!(
+            sc_10_1 < 1_500 && sc_10_1 <= sc_10_0.saturating_mul(3),
+            "random 250x250 decoy score at (10,1) must stay in Gumbel log phase: sc_10_1={sc_10_1}, sc_10_0={sc_10_0}"
         );
     }
 }

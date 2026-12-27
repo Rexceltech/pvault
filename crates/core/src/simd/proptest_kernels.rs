@@ -80,7 +80,7 @@ fn raw_seq_biophys_strategy() -> impl Strategy<Value = RawSeqBiophys> {
 }
 
 fn a3m_char_strategy() -> impl Strategy<Value = u8> {
-    (0usize..11).prop_map(|i| b"ACDEGLW-.ag"[i])
+    (0usize..17).prop_map(|i| b"ACDEGLW-.agXxBZJ*"[i])
 }
 
 proptest! {
@@ -156,28 +156,35 @@ proptest! {
 
         let mut exp_shared = 0usize;
         let mut exp_matches = 0usize;
-        let mut non_gap_a = 0usize;
-        let mut non_gap_b = 0usize;
+        let mut id_non_gap_a = 0usize;
+        let mut id_non_gap_b = 0usize;
+        let mut id_matches = 0usize;
         for (&ca, &cb) in sa.iter().zip(sb.iter()) {
             let is_res_a = ca != b'-';
             let is_res_b = cb != b'-';
-            if is_res_a {
-                non_gap_a += 1;
-            }
-            if is_res_b {
-                non_gap_b += 1;
-            }
             if is_res_a && is_res_b {
                 exp_shared += 1;
                 if ca == cb {
                     exp_matches += 1;
                 }
             }
+            let gap_a = ca == b'-' || ca == b'.';
+            let gap_b = cb == b'-' || cb == b'.';
+            if !gap_a {
+                id_non_gap_a += 1;
+            }
+            if !gap_b {
+                id_non_gap_b += 1;
+            }
+            let ambig_a = matches!(ca & !0x20, b'X' | b'B' | b'Z' | b'J') || ca == b'*';
+            if !gap_a && ca == cb && !ambig_a {
+                id_matches += 1;
+            }
         }
         prop_assert_eq!(count_shared_non_gap_and_matches(sa, sb), (exp_shared, exp_matches));
 
-        let denom = non_gap_a.min(non_gap_b);
-        let exp_pct = (exp_matches * 100)
+        let denom = id_non_gap_a.min(id_non_gap_b);
+        let exp_pct = (id_matches * 100)
             .checked_div(denom)
             .map_or(0, |v| u8::try_from(v.min(100)).unwrap_or(100));
         prop_assert_eq!(a3m_match_identity_pct(sa, sb), exp_pct);

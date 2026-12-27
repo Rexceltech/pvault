@@ -335,30 +335,152 @@ fn compute_ekeberg_neff(flat_msa: &[u8], n_rows: usize, l_cols: usize) -> f32 {
     sum_neff_from_neighbor_histogram(&coalesced.unique, &neighbors, coalesced.total_valid_rows)
 }
 
-/// Result of Ekeberg (2013) 80%-identity sequence reweighting over the strided sampled MSA rows,
-/// returning `(neff, neff_per_sqrt_len, per_col_weighted_aa)` in a single pass with zero extra I/O.
+/// Population sampling regime for Ekeberg (2013) `Neff` and per-column weighted AA estimation.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum EkebergPopulationBasis {
+    /// `flat_msa` (`n_rows`) is the complete evaluated population (e.g., cross-cluster pooled matrix
+    /// or un-subsampled cluster); yields `0.0 ULP` exact Ekeberg `M_eff` and `neff_col`.
+    ExactMatrix = 1,
+    /// `flat_msa` (`n_rows` decoded rows after compaction) is an evenly strided subsample of
+    /// `sampled_slot_count` attempted slots (`sampled_valid.len()`) drawn without replacement from
+    /// `matched_seq_count` cluster sequences (`D3-H5`). Reduces to `ExactMatrix` whenever
+    /// `sampled_slot_count == 0` or `sampled_slot_count >= matched_seq_count as usize`.
+    StridedClusterSample {
+        matched_seq_count: u32,
+        sampled_slot_count: usize,
+    } = 2,
+}
+
+impl EkebergPopulationBasis {
+    #[inline]
+    const fn population_cap(self, n_rows: usize) -> u32 {
+        match self {
+            Self::ExactMatrix => {
+                if n_rows > u32::MAX as usize {
+                    u32::MAX
+                } else {
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        reason = "Guarded by n_rows <= u32::MAX"
+                    )]
+                    {
+                        n_rows as u32
+                    }
+                }
+            }
+            Self::StridedClusterSample {
+                matched_seq_count, ..
+            } => matched_seq_count,
+        }
+    }
+
+    /// Returns `Some((inv_inclusion_prob, n_non_gap_est))` when genuinely strided subsampling is
+    /// active (`0 < sampled_slot_count < matched_seq_count`), or `None` when exact un-subsampled
+    /// Ekeberg weighting applies (`0.0 ULP` identity).
+    #[inline]
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "Cluster sizes and sampled counts (<= 1024) fit accurately in f64 (53-bit significand)"
+    )]
+    fn horvitz_thompson_scale(self, n_sample: usize) -> Option<(f64, f64)> {
+        let Self::StridedClusterSample {
+            matched_seq_count,
+            sampled_slot_count,
+        } = self
+        else {
+            return None;
+        };
+        let n_matched = usize::try_from(matched_seq_count).unwrap_or(usize::MAX);
+        if sampled_slot_count == 0 || sampled_slot_count >= n_matched {
+            return None;
+        }
+        let inv_pi = f64::from(matched_seq_count) / (sampled_slot_count as f64);
+        let n_non_gap_est = (n_sample as f64) * inv_pi;
+        Some((inv_pi, n_non_gap_est))
+    }
+}
+
+/// Evaluates the Horvitz–Thompson estimated full-cluster 80%-ID neighbor cardinality
+/// `E[m_full | m_sample] = 1 + ((N_non_gap_hat - 1) / (n_sample - 1)) * (m_sample - 1)` clamped to
+/// `[1.0, N_non_gap_hat]` (`D3-H5`).
+#[inline]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "Sample neighbor counts m_sample <= n_sample <= 1024 fit losslessly in f64"
+)]
+fn horvitz_thompson_full_neighbor_count(
+    m_sample: usize,
+    n_sample: usize,
+    n_non_gap_est: f64,
+) -> f64 {
+    if n_sample <= 1 {
+        return n_non_gap_est.max(1.0);
+    }
+    let m_f = m_sample as f64;
+    let n_s_minus_1 = (n_sample - 1) as f64;
+    let n_pop_minus_1 = (n_non_gap_est - 1.0).max(0.0);
+    (1.0 + (n_pop_minus_1 / n_s_minus_1) * (m_f - 1.0)).clamp(1.0, n_non_gap_est.max(1.0))
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "M_eff <= matched_seq_count fits cleanly in f32"
+)]
+fn sum_neff_from_neighbor_histogram_ht(
+    unique: &[UniqueEkebergRow],
+    neighbors: &[u32],
+    total_valid_rows: usize,
+    inv_pi: f64,
+    n_non_gap_est: f64,
+) -> f32 {
+    if total_valid_rows <= 1 {
+        return if total_valid_rows == 1 { 1.0 } else { 0.0 };
+    }
+    let mut count_by_m = vec![0u32; total_valid_rows + 1];
+    for (row_meta, &m_u) in unique.iter().zip(neighbors.iter()) {
+        let m_idx = usize::try_from(m_u)
+            .unwrap_or(total_valid_rows)
+            .clamp(1, total_valid_rows);
+        count_by_m[m_idx] = count_by_m[m_idx].saturating_add(row_meta.multiplicity);
+    }
+
+    let mut m_eff = 0.0f64;
+    for (m, &cnt) in count_by_m.iter().enumerate().skip(1) {
+        if cnt > 0 {
+            let m_full = horvitz_thompson_full_neighbor_count(m, total_valid_rows, n_non_gap_est);
+            m_eff += f64::from(cnt) * (inv_pi / m_full);
+        }
+    }
+    m_eff as f32
+}
+
+/// Result of Ekeberg (2013) 80%-identity sequence reweighting over the MSA matrix (with unbiased
+/// Horvitz–Thompson neighbor-expectation rescaling when `basis` is a strided cluster subsample,
+/// `D3-H5`), returning `(neff, neff_per_sqrt_len, per_col_weighted_aa)` in a single pass.
 #[expect(
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
-    reason = "Sampled counts <= 1024 and cluster lengths fit cleanly in f32/f64"
+    reason = "Cluster sequence counts and lengths fit cleanly in f32/f64"
 )]
 fn compute_ekeberg_neff_and_weighted_columns(
     flat_msa: &[u8],
     n_rows: usize,
     l_cols: usize,
-    matched_seq_count: u32,
+    basis: EkebergPopulationBasis,
 ) -> (f32, f32, Vec<[f32; 20]>) {
-    if matched_seq_count == 0 || l_cols == 0 {
+    let pop_cap = basis.population_cap(n_rows);
+    if pop_cap == 0 || l_cols == 0 {
         return (0.0, 0.0, Vec::new());
     }
-    if matched_seq_count == 1 || n_rows <= 1 || flat_msa.len() < n_rows.saturating_mul(l_cols) {
-        let clamped_neff = 1.0f32.clamp(1.0, matched_seq_count as f32);
+    if pop_cap == 1 || n_rows <= 1 || flat_msa.len() < n_rows.saturating_mul(l_cols) {
+        let clamped_neff = 1.0f32.clamp(1.0, pop_cap as f32);
         let per_sqrt = clamped_neff / (l_cols.max(1) as f32).sqrt();
         return (clamped_neff, per_sqrt, Vec::new());
     }
     let coalesced = coalesce_unique_canonical_rows(flat_msa, n_rows, l_cols);
     if coalesced.total_valid_rows == 0 {
-        let clamped_neff = 1.0f32.clamp(1.0, matched_seq_count as f32);
+        let clamped_neff = 1.0f32.clamp(1.0, pop_cap as f32);
         let per_sqrt = clamped_neff / (l_cols.max(1) as f32).sqrt();
         return (clamped_neff, per_sqrt, Vec::new());
     }
@@ -369,12 +491,27 @@ fn compute_ekeberg_neff_and_weighted_columns(
         compute_unique_row_neighbor_counts(flat_msa, l_cols, &coalesced.unique)
     };
 
+    let ht_scale = basis.horvitz_thompson_scale(coalesced.total_valid_rows);
     let mut col_weighted_f64 = vec![[0.0f64; 20]; l_cols];
     for (row_meta, &m_u) in coalesced.unique.iter().zip(neighbors.iter()) {
         let m_idx = usize::try_from(m_u)
             .unwrap_or(coalesced.total_valid_rows)
             .clamp(1, coalesced.total_valid_rows);
-        let w_u = f64::from(row_meta.multiplicity) / (m_idx as f64);
+        let w_u = match ht_scale {
+            Some((inv_pi, n_non_gap_est)) if coalesced.total_valid_rows >= 2 => {
+                let m_full = horvitz_thompson_full_neighbor_count(
+                    m_idx,
+                    coalesced.total_valid_rows,
+                    n_non_gap_est,
+                );
+                f64::from(row_meta.multiplicity) * (inv_pi / m_full)
+            }
+            Some(_) => {
+                // Single non-gap observation in a strided sample: fail conservative (no extrapolation).
+                1.0
+            }
+            None => f64::from(row_meta.multiplicity) / (m_idx as f64),
+        };
         let row = &flat_msa[row_meta.row_offset..row_meta.row_offset + l_cols];
         for (c, &b) in row.iter().enumerate() {
             if b < EKEBERG_CANONICAL_AA_COUNT {
@@ -383,9 +520,21 @@ fn compute_ekeberg_neff_and_weighted_columns(
         }
     }
 
-    let raw_neff =
-        sum_neff_from_neighbor_histogram(&coalesced.unique, &neighbors, coalesced.total_valid_rows);
-    let clamped_neff = raw_neff.clamp(1.0, matched_seq_count as f32);
+    let raw_neff = match ht_scale {
+        Some((inv_pi, n_non_gap_est)) => sum_neff_from_neighbor_histogram_ht(
+            &coalesced.unique,
+            &neighbors,
+            coalesced.total_valid_rows,
+            inv_pi,
+            n_non_gap_est,
+        ),
+        None => sum_neff_from_neighbor_histogram(
+            &coalesced.unique,
+            &neighbors,
+            coalesced.total_valid_rows,
+        ),
+    };
+    let clamped_neff = raw_neff.clamp(1.0, pop_cap as f32);
     let per_sqrt = clamped_neff / (l_cols.max(1) as f32).sqrt();
 
     let col_weighted_f32: Vec<[f32; 20]> = col_weighted_f64
@@ -446,12 +595,12 @@ fn apply_ekeberg_reweighted_column_stats(
                 }
                 col.top_residues =
                     top_residues_from_weighted_freqs(&aa_freqs, canon_total, centroid_aa);
-                w_sum
+                w_sum.clamp(0.0, canon_total_f.min(neff.max(0.0)))
             } else {
-                (neff * col.occupancy).clamp(0.0, canon_total_f)
+                (neff * col.occupancy).clamp(0.0, canon_total_f.min(neff.max(0.0)))
             }
         } else {
-            (neff * col.occupancy).clamp(0.0, canon_total_f)
+            (neff * col.occupancy).clamp(0.0, canon_total_f.min(neff.max(0.0)))
         };
         col.neff_col = neff_col;
         col.smoothed_entropy_bits =
@@ -945,6 +1094,7 @@ impl<S: VaultStorage> VaultConservationExt<S> for VaultReader<S> {
             mut col_counts,
             sampled_rows_flat,
             sampled_valid_count,
+            sampled_slot_count,
         } = fold_counts_and_neff_sample(self, &view, cluster_id, &meta, &profile, &matched_ids)?;
 
         let (mut columns, _) = finalize_column_stats_from_counts(
@@ -958,7 +1108,10 @@ impl<S: VaultStorage> VaultConservationExt<S> for VaultReader<S> {
             &sampled_rows_flat,
             sampled_valid_count,
             c_len,
-            matched_seq_count,
+            EkebergPopulationBasis::StridedClusterSample {
+                matched_seq_count,
+                sampled_slot_count,
+            },
         );
         let foldability_tier = FoldabilityTier::from_neff(neff);
 
@@ -1033,7 +1186,7 @@ pub fn compute_conservation_profile_from_flat_matrix(
         flat_msa,
         n_rows,
         ref_len,
-        total_seqs.max(n_rows_u32),
+        EkebergPopulationBasis::ExactMatrix,
     );
     let foldability_tier = FoldabilityTier::from_neff(neff);
     apply_ekeberg_reweighted_column_stats(
@@ -1250,6 +1403,7 @@ struct ConservationSinglePassFold {
     col_counts: Vec<[u32; Residue::COUNT]>,
     sampled_rows_flat: Vec<u8>,
     sampled_valid_count: usize,
+    sampled_slot_count: usize,
 }
 
 #[inline]
@@ -1316,6 +1470,7 @@ fn fold_counts_and_neff_sample<S: VaultStorage>(
             col_counts: counts,
             sampled_rows_flat: Vec::new(),
             sampled_valid_count: 1,
+            sampled_slot_count: 1,
         });
     }
 
@@ -1326,6 +1481,7 @@ fn fold_counts_and_neff_sample<S: VaultStorage>(
         sampled_valid,
     } = fold_ctx.fold_counts_and_strided_sample(matched_ids, ekeberg_sample_cap_for_len(c_len));
 
+    let sampled_slot_count = sampled_valid.len();
     let (sampled_rows_flat, sampled_valid_count) =
         compact_valid_sampled_rows(sampled_cols, &sampled_valid, c_len);
     Ok(ConservationSinglePassFold {
@@ -1333,6 +1489,7 @@ fn fold_counts_and_neff_sample<S: VaultStorage>(
         col_counts,
         sampled_rows_flat,
         sampled_valid_count,
+        sampled_slot_count,
     })
 }
 
@@ -1789,5 +1946,192 @@ mod tests {
                 res_rev.weights[n_rows - 1 - r].to_bits()
             );
         }
+    }
+
+    fn make_diverse_ekeberg_row(seed: usize, l_cols: usize) -> Vec<u8> {
+        let mut state = (seed as u64)
+            .wrapping_add(1)
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        (0..l_cols)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                u8::try_from(state % 20).expect("mod 20 fits u8")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_horvitz_thompson_strided_neff_and_neff_col_rescaling() {
+        let l_cols = 40usize;
+        let base = make_diverse_ekeberg_row(0, l_cols);
+
+        // 1. N = 2,000 identical clones sampled at n = 1,024 and n = 128 -> exact Neff == 1.0
+        for sample_n in [1_024usize, 128] {
+            let mut flat = Vec::with_capacity(sample_n * l_cols);
+            for _ in 0..sample_n {
+                flat.extend_from_slice(&base);
+            }
+            let (neff, _, wcols) = compute_ekeberg_neff_and_weighted_columns(
+                &flat,
+                sample_n,
+                l_cols,
+                EkebergPopulationBasis::StridedClusterSample {
+                    matched_seq_count: 2_000,
+                    sampled_slot_count: sample_n,
+                },
+            );
+            assert!(
+                (neff - 1.0).abs() < 1e-5,
+                "2000 identical clones (sample={sample_n}) must yield Neff == 1.0, got {neff}"
+            );
+            let col0_sum: f32 = wcols[0].iter().sum();
+            assert!((col0_sum - 1.0).abs() < 1e-5);
+        }
+
+        // 2. N = 2,000 pairwise-diverse sequences sampled at n = 1,024 -> Neff == 2,000.0
+        let n_div = 1_024usize;
+        let mut flat_div = Vec::with_capacity(n_div * l_cols);
+        for s in 0..n_div {
+            flat_div.extend_from_slice(&make_diverse_ekeberg_row(s, l_cols));
+        }
+        let (neff_div, _, wcols_div) = compute_ekeberg_neff_and_weighted_columns(
+            &flat_div,
+            n_div,
+            l_cols,
+            EkebergPopulationBasis::StridedClusterSample {
+                matched_seq_count: 2_000,
+                sampled_slot_count: n_div,
+            },
+        );
+        assert!(
+            (neff_div - 2_000.0).abs() < 1e-2,
+            "2000 diverse sequences must rescale to ~2000.0 (not capped at 1024), got {neff_div}"
+        );
+        let col0_div: f32 = wcols_div[0].iter().sum();
+        assert!((col0_div - 2_000.0).abs() < 1e-2);
+
+        // Verify neff_col clamping when a sparse column has canon_total < sampled HT projection
+        let centroid: Vec<Residue> = base
+            .iter()
+            .map(|&b| Residue::from_u8(b).expect("canonical"))
+            .collect();
+        let mut col_counts = vec![[0u32; Residue::COUNT]; l_cols];
+        for col in &mut col_counts {
+            col[0] = 2_000;
+        }
+        col_counts[1] = [0u32; Residue::COUNT];
+        col_counts[1][0] = 1;
+        let zero_diff = vec![0i32; l_cols];
+        let (mut cols, _) =
+            finalize_column_stats_from_counts(&centroid, &zero_diff, &mut col_counts, 2_000);
+        apply_ekeberg_reweighted_column_stats(
+            &mut cols,
+            &centroid,
+            &col_counts,
+            &wcols_div,
+            neff_div,
+        );
+        assert!(cols[1].neff_col <= 1.0 && cols[1].neff_col >= 0.0);
+        assert!((cols[0].neff_col - 2_000.0).abs() < 1e-2);
+
+        // 3. Mixed cluster: 50 diverse families x 40 clones = 2,000 seqs, strided to 1,024 -> Neff ~= 50.0
+        let families: Vec<Vec<u8>> = (0..50)
+            .map(|s| make_diverse_ekeberg_row(s, l_cols))
+            .collect();
+        let mut flat_mix = Vec::with_capacity(1_024 * l_cols);
+        for slot in 0..1_024usize {
+            let full_idx = strided_sample_index(slot, 2_000, 1_024);
+            flat_mix.extend_from_slice(&families[full_idx / 40]);
+        }
+        let (neff_mix, _, _) = compute_ekeberg_neff_and_weighted_columns(
+            &flat_mix,
+            1_024,
+            l_cols,
+            EkebergPopulationBasis::StridedClusterSample {
+                matched_seq_count: 2_000,
+                sampled_slot_count: 1_024,
+            },
+        );
+        assert!(
+            (neff_mix - 50.0).abs() < 2.5,
+            "50 families x 40 clones strided to 1024 must yield Neff ~= 50.0, got {neff_mix}"
+        );
+    }
+
+    #[test]
+    fn test_horvitz_thompson_strided_neff_corrupt_and_exact_edges() {
+        let l_cols = 40usize;
+        let families: Vec<Vec<u8>> = (0..50)
+            .map(|s| make_diverse_ekeberg_row(s, l_cols))
+            .collect();
+
+        // 1. Exact 0.0 ULP identity when N <= sample_cap (un-subsampled)
+        let n_exact = 80usize;
+        let mut flat_exact = Vec::with_capacity(n_exact * l_cols);
+        for i in 0..n_exact {
+            flat_exact.extend_from_slice(&families[i % 25]);
+        }
+        let exact_ref = compute_ekeberg_neff(&flat_exact, n_exact, l_cols);
+        let (exact_sub, _, _) = compute_ekeberg_neff_and_weighted_columns(
+            &flat_exact,
+            n_exact,
+            l_cols,
+            EkebergPopulationBasis::StridedClusterSample {
+                matched_seq_count: 80,
+                sampled_slot_count: 80,
+            },
+        );
+        assert_eq!(exact_sub.to_bits(), exact_ref.to_bits());
+
+        // 2. Corrupt un-subsampled cluster (500 matched, 500 attempted slots, 50 decoded) -> Neff == 50.0
+        let mut flat_50 = Vec::with_capacity(50 * l_cols);
+        for fam in families.iter().take(50) {
+            flat_50.extend_from_slice(fam);
+        }
+        let (neff_unsub_corrupt, _, _) = compute_ekeberg_neff_and_weighted_columns(
+            &flat_50,
+            50,
+            l_cols,
+            EkebergPopulationBasis::StridedClusterSample {
+                matched_seq_count: 500,
+                sampled_slot_count: 500,
+            },
+        );
+        assert!((neff_unsub_corrupt - 50.0).abs() < 1e-5);
+
+        // 3. Corrupt subsampled cluster (2,000 matched, 1,024 attempted slots, 24 decoded diverse)
+        let mut flat_24 = Vec::with_capacity(24 * l_cols);
+        for fam in families.iter().take(24) {
+            flat_24.extend_from_slice(fam);
+        }
+        let (neff_sub_corrupt, _, _) = compute_ekeberg_neff_and_weighted_columns(
+            &flat_24,
+            24,
+            l_cols,
+            EkebergPopulationBasis::StridedClusterSample {
+                matched_seq_count: 2_000,
+                sampled_slot_count: 1_024,
+            },
+        );
+        let expected_corrupt = 24.0 * (2_000.0 / 1_024.0);
+        assert!((neff_sub_corrupt - expected_corrupt).abs() < 1e-3);
+
+        // 4. Single non-gap row among all-gap rows in strided sample -> conservative Neff == 1.0
+        let mut flat_one_valid = vec![CENTROID_GAP_BYTE; 10 * l_cols];
+        flat_one_valid[..l_cols].copy_from_slice(&families[0]);
+        let (neff_one, _, wcols_one) = compute_ekeberg_neff_and_weighted_columns(
+            &flat_one_valid,
+            10,
+            l_cols,
+            EkebergPopulationBasis::StridedClusterSample {
+                matched_seq_count: 2_000,
+                sampled_slot_count: 1_024,
+            },
+        );
+        assert!(neff_one.is_finite() && (neff_one - 1.0).abs() < 1e-6);
+        let col0_one: f32 = wcols_one[0].iter().sum();
+        assert!(col0_one.is_finite() && (col0_one - 1.0).abs() < 1e-6);
     }
 }

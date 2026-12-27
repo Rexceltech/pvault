@@ -84,22 +84,26 @@ impl FoldSimilarityClass {
     }
 }
 
-/// Xu & Zhang (*Bioinformatics* 2010, 26(7):889–895) SCOP/CATH consensus same-fold phase-transition
-/// midpoint ($\text{TM}_0 = 0.50$).
-const SAME_FOLD_PROB_MIDPOINT_TM: f64 = 0.50;
-/// Logistic phase-transition steepness ($k = 16.0$; 10%→90% transition width
-/// $\Delta\text{TM} = 2\ln(9)/16 \approx 0.275$ across `[0.36, 0.64]`, matching Xu & Zhang 2010).
-const SAME_FOLD_PROB_SLOPE: f64 = 16.0;
+/// Xu & Zhang (*Bioinformatics* 2010, 26(7):889–895, Table 1 / Fig. 4) empirical **CATH**
+/// topology posterior 50% crossing midpoint ($\text{TM}_0 = 0.528$, matching CATH posterior
+/// $P(F = 1 \mid \text{TM} = 0.50) \approx 0.37$ and $P(F = 1 \mid \text{TM} = 0.60) \approx 0.80$;
+/// `D1-M2`).
+const SAME_FOLD_PROB_MIDPOINT_TM: f64 = 0.528;
+/// Logistic phase-transition steepness ($k = 19.2$, derived from the exact Xu & Zhang 2010 CATH
+/// two-point logit slope $(\operatorname{logit}(0.80) - \operatorname{logit}(0.37)) / (0.60 - 0.50)
+/// = 19.185$; `D1-M2`).
+const SAME_FOLD_PROB_SLOPE: f64 = 19.2;
 
 /// Estimates the posterior probability $P(F = 1 \mid \text{TM}) \in [0, 1]$ that two protein
 /// structures share the same global fold given their Zhang–Skolnick `tm_score`
-/// (`INV-3DI-RECALL-FOLD-PROB-3`).
+/// (`INV-3DI-RECALL-FOLD-PROB-3`, `D1-M2`).
 ///
-/// Implements a smooth logistic phase-transition parameterization anchored at the
-/// **Xu & Zhang (*Bioinformatics* 2010, 26(7):889–895, DOI `10.1093/bioinformatics/btq066`)**
-/// canonical SCOP/CATH consensus fold transition midpoint $\text{TM}_0 = 0.50$ with steepness
-/// $k = 16.0$:
-/// $$P(F = 1 \mid \text{TM}) = \frac{1}{1 + \exp\bigl(-16.0 \cdot (\min(\text{TM}, 1.0) - 0.50)\bigr)}$$
+/// Implements a smooth logistic phase-transition parameterization calibrated directly to the
+/// **Xu & Zhang (*Bioinformatics* 2010, 26(7):889–895, Table 1 / Fig. 4, DOI
+/// `10.1093/bioinformatics/btq066`)** empirical **CATH** topology posterior curve
+/// ($P(0.17) < 0.01$, $P(0.50) \approx 0.37$, $P(0.528) = 0.50$, $P(0.60) \approx 0.80$,
+/// $P(0.65) > 0.90$, $P(0.80) > 0.99$):
+/// $$P(F = 1 \mid \text{TM}) = \frac{1}{1 + \exp\bigl(-19.2 \cdot (\min(\text{TM}, 1.0) - 0.528)\bigr)}$$
 ///
 /// Non-finite (`NaN`, `±Inf`) or non-positive (`<= 0.0`) inputs fail closed to `0.0`.
 #[inline]
@@ -1895,26 +1899,36 @@ mod tests {
             assert_eq!(p, 0.0, "expected 0.0 for input {bad:?}, got {p}");
         }
 
-        // Canonical Xu & Zhang (2010) anchor checkpoints.
+        // Canonical Xu & Zhang (2010) CATH posterior anchor checkpoints (Table 1 / Fig. 4).
         let p_rand = compute_same_fold_probability(0.17);
         assert!(
             p_rand > 0.0 && p_rand < 0.01,
-            "P(0.17) should be ~0.0, got {p_rand}"
+            "P(0.17) should be < 0.01, got {p_rand}"
         );
-        let p_mid = compute_same_fold_probability(0.50);
+        let p_half = compute_same_fold_probability(0.50);
         assert!(
-            (p_mid - 0.50).abs() < 1e-6,
-            "P(0.50) must equal 0.50, got {p_mid}"
+            (p_half - 0.37).abs() < 0.01,
+            "CATH P(0.50) must match Xu & Zhang (2010) ~0.37, got {p_half}"
         );
-        let p_twilight = compute_same_fold_probability(0.563);
+        let p_55 = compute_same_fold_probability(0.55);
         assert!(
-            (0.72..=0.75).contains(&p_twilight),
-            "P(0.563) should lie in [0.72, 0.75], got {p_twilight}"
+            p_55 > 0.55 && p_55 < 0.65,
+            "CATH P(0.55) should exceed 0.55 (~0.60), got {p_55}"
+        );
+        let p_60 = compute_same_fold_probability(0.60);
+        assert!(
+            (p_60 - 0.80).abs() < 0.01,
+            "CATH P(0.60) must match Xu & Zhang (2010) ~0.80, got {p_60}"
+        );
+        let p_65 = compute_same_fold_probability(0.65);
+        assert!(
+            p_65 > 0.85 && p_65 <= 1.0,
+            "CATH P(0.65) should exceed 0.85 (~0.91), got {p_65}"
         );
         let p_high = compute_same_fold_probability(0.80);
         assert!(
-            p_high > 0.99 && p_high <= 1.0,
-            "P(0.80) should approach 1.0, got {p_high}"
+            p_high > 0.98 && p_high <= 1.0,
+            "CATH P(0.80) should exceed 0.98 (~0.995), got {p_high}"
         );
         let p_one = compute_same_fold_probability(1.0);
         let p_over = compute_same_fold_probability(1.5);

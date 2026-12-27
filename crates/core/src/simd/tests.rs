@@ -142,6 +142,62 @@ fn count_shared_non_gap_and_matches_and_a3m_match_identity_pct_match_scalar() {
 }
 
 #[test]
+fn a3m_match_identity_pct_treats_dot_as_gap_and_excludes_unknown_and_ambiguous_matches() {
+    // 1. All-X / all-x must report 0% identity (never 100%)
+    assert_eq!(a3m_match_identity_pct(b"XXXX", b"XXXX"), 0);
+    assert_eq!(a3m_match_identity_pct(b"xxxx", b"xxxx"), 0);
+    assert_eq!(a3m_match_identity_pct(b"BBZZJJ**", b"BBZZJJ**"), 0);
+    assert_eq!(a3m_match_identity_pct(b"bbzzjj**", b"bbzzjj**"), 0);
+
+    // 2. X counts in non-gap denominator so masking half a sequence does not inflate to 100%
+    assert_eq!(a3m_match_identity_pct(b"AAAAXXXX", b"AAAAXXXX"), 50);
+
+    // 3. '.' is treated identically to '-' across all SIMD vector/tail boundaries (len 1..=129)
+    for len in [1usize, 7, 15, 16, 17, 31, 32, 33, 64, 65, 129] {
+        let mut a_dash = Vec::with_capacity(len);
+        let mut b_dash = Vec::with_capacity(len);
+        let mut a_dot = Vec::with_capacity(len);
+        let mut b_dot = Vec::with_capacity(len);
+        for i in 0..len {
+            let ca = match i % 7 {
+                0 | 4 => b'-',
+                1 => b'A',
+                2 => b'X',
+                3 => b'C',
+                5 => b'G',
+                _ => b'W',
+            };
+            let cb = match i % 5 {
+                0 => b'-',
+                1 => b'A',
+                2 => b'X',
+                3 => b'D',
+                _ => b'W',
+            };
+            a_dash.push(ca);
+            b_dash.push(cb);
+            a_dot.push(if ca == b'-' { b'.' } else { ca });
+            b_dot.push(if cb == b'-' { b'.' } else { cb });
+        }
+        assert_eq!(
+            a3m_match_identity_pct(&a_dash, &b_dash),
+            a3m_match_identity_pct(&a_dot, &b_dot),
+            "dot vs dash gap parity failed at len={len}"
+        );
+        assert_eq!(
+            a3m_match_identity_pct(&a_dash, &b_dot),
+            a3m_match_identity_pct(&a_dot, &b_dash),
+            "mixed dot/dash gap parity failed at len={len}"
+        );
+    }
+
+    // 4. All-gap slices ('-' / '.') return 0% without panic
+    assert_eq!(a3m_match_identity_pct(b"....----", b"----...."), 0);
+    // 5. Partial dot-padded domain matches exact shorter non-gap length
+    assert_eq!(a3m_match_identity_pct(b"..ACDE..", b"GGACDEWW"), 100);
+}
+
+#[test]
 fn packed_8x_5bit_lane_eq_mask_is_exact_without_cross_lane_borrow() {
     // Test adjacent lane values that would trigger cross-lane borrow in naive subtraction:
     // lane 0 = code, lane 1 = code ^ 1, lane 3 = code, lane 7 = code

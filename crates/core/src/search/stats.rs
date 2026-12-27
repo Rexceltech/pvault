@@ -657,15 +657,18 @@ impl KarlinAltschulParams {
         h: 0.163_800,
     };
 
-    /// Selects the Karlin-Altschul parameter set coupled to `(w_1d, w_3di)` and
-    /// `JointGapPenalties::for_weights(w_1d, w_3di)`.
+    /// Selects the Karlin-Altschul parameter set coupled to `(w_1d, w_3di)` and the continuous
+    /// piecewise-linear [`JointGapPenalties::for_weights`] schedule (`D3-H1`).
     ///
-    /// - Exact `O(1)` fast paths preserve calibrated anchors at `(w_1d, 0)`, `(0, w_3di)`, and `(c, 2c)`.
+    /// - Exact `O(1)` fast paths preserve calibrated anchors at `(w_1d, 0)` (`-12/-1` per `w_1d`),
+    ///   `(c, 2c)` (`-20/-2` per `c`), and `(0, w_3di)` (`-10/-1` per `w_3di`).
     /// - General positive weight ratios solve the exact factorized 400x400 ungapped MGF
     ///   `(lambda_u(w_1d, w_3di), H_u(w_1d, w_3di))` in `< 500 ns` with zero heap allocation
-    ///   and apply piecewise-linear gapped-to-ungapped ratios `(r_lambda(theta), r_H(theta), K(theta))`
-    ///   anchored at `theta in {0, 2/3, 1}`, guaranteeing both ratio awareness (`(2, 1) != (1, 2)`)
-    ///   and exact `1/c` scale invariance.
+    ///   and apply continuous piecewise-linear gapped-to-ungapped ratios `(r_lambda(theta),
+    ///   r_H(theta), ln K(theta))` anchored at the identical simplex knots `theta in {0, 2/3, 1}`,
+    ///   guaranteeing boundary continuity at `(10,0)->(10,1)` and `(0,10)->(1,10)`, ratio
+    ///   awareness (`(2, 1) != (1, 2)`), Gibbs inequality `0 < H_g <= lambda_g * S_max`, and exact
+    ///   `1/c` scale invariance.
     #[inline]
     #[must_use]
     pub fn for_joint_weights(w_1d: i32, w_3di: i32) -> Self {
@@ -2539,7 +2542,11 @@ mod tests {
 
         for &(w1, w3, s_max) in &[
             (1i32, 0i32, 11.0f64),
+            (10, 0, 110.0),
+            (10, 1, 120.0),
             (0, 2, 20.0),
+            (0, 10, 100.0),
+            (1, 10, 111.0),
             (1, 2, 31.0),
             (2, 1, 32.0),
             (1, 1, 21.0),
@@ -2565,6 +2572,7 @@ mod tests {
                 "edge correction must strictly reduce 100x100 pairwise area for ({w1},{w3}), got {eff_area}"
             );
         }
+
         // Log-linear K interpolation: at theta=1/3 (w1=2, w3=1 -> t=0.5), K is the exact geometric mean.
         let p21 = super::KarlinAltschulParams::for_joint_weights(2, 1);
         let geom_mid = (super::KarlinAltschulParams::BLOSUM62_GAPPED.k
@@ -2574,6 +2582,47 @@ mod tests {
             (p21.k - geom_mid).abs() < 1e-12,
             "expected log-linear K geometric midpoint {geom_mid}, got {}",
             p21.k
+        );
+    }
+
+    #[test]
+    fn for_joint_weights_continuous_across_all_simplex_boundaries() {
+        // Continuity across pure-1D (10,0)->(10,1) and pure-3Di (0,10)->(1,10) boundaries
+        let p_10_0 = super::KarlinAltschulParams::for_joint_weights(10, 0);
+        let p_10_1 = super::KarlinAltschulParams::for_joint_weights(10, 1);
+        let p_100_1 = super::KarlinAltschulParams::for_joint_weights(100, 1);
+        let p_100_0 = super::KarlinAltschulParams::for_joint_weights(100, 0);
+        assert!(
+            ((p_100_1.lambda - p_100_0.lambda) / p_100_0.lambda).abs() < 0.05,
+            "KA lambda must be continuous as w_3di -> 0+: (100,0)={} vs (100,1)={}",
+            p_100_0.lambda,
+            p_100_1.lambda
+        );
+        assert!(
+            ((p_10_1.lambda - p_10_0.lambda) / p_10_0.lambda).abs() < 0.15 && p_10_1.lambda > 0.015,
+            "(10,1) lambda must transition smoothly near (10,0): (10,0)={}, (10,1)={}",
+            p_10_0.lambda,
+            p_10_1.lambda
+        );
+        let p_0_100 = super::KarlinAltschulParams::for_joint_weights(0, 100);
+        let p_1_100 = super::KarlinAltschulParams::for_joint_weights(1, 100);
+        assert!(
+            ((p_1_100.lambda - p_0_100.lambda) / p_0_100.lambda).abs() < 0.05,
+            "KA lambda must be continuous as w_1d -> 0+: (0,100)={} vs (1,100)={}",
+            p_0_100.lambda,
+            p_1_100.lambda
+        );
+        // Continuity at the (1,2) knot: (100, 199) and (100, 201) converge to (100, 200)
+        let p_knot = super::KarlinAltschulParams::for_joint_weights(100, 200);
+        let p_knot_lo = super::KarlinAltschulParams::for_joint_weights(100, 199);
+        let p_knot_hi = super::KarlinAltschulParams::for_joint_weights(100, 201);
+        assert!(
+            ((p_knot_lo.lambda - p_knot.lambda) / p_knot.lambda).abs() < 0.02
+                && ((p_knot_hi.lambda - p_knot.lambda) / p_knot.lambda).abs() < 0.02,
+            "KA lambda must be continuous across the (1,2) knot: lo={}, mid={}, hi={}",
+            p_knot_lo.lambda,
+            p_knot.lambda,
+            p_knot_hi.lambda
         );
     }
 
