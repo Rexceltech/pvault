@@ -557,6 +557,7 @@ fn wave15a_cys_partition_retains_factual_3d_geometry_and_decouples_tier1_physics
         interchain_disulfide_mask: &falses,
         raw_disulfide_pairs: &pairs,
         ambiguous_cryoem_disulfide_pairs: &[],
+        authoritative_ssbond_mask: &[],
         raw_exposed_free_cys: &[],
         redox_scope: &RedoxCxxcScope::default(),
     });
@@ -612,6 +613,7 @@ fn wave15a_overflow_composite_disulfides_preserve_untruncated_total_count() {
         interchain_disulfide_mask: &ovf_falses,
         raw_disulfide_pairs: &ovf_pairs,
         ambiguous_cryoem_disulfide_pairs: &[],
+        authoritative_ssbond_mask: &[],
         raw_exposed_free_cys: &[],
         redox_scope: &RedoxCxxcScope::default(),
     });
@@ -670,6 +672,9 @@ fn wave14a_template_rank_key_ssot_uses_unsliced_atom_len_on_subrange_templates()
         secondary_accession: None,
         bound_cofactors: Vec::new(),
         cofactor_contact_positions: Vec::new(),
+        ligand_contacts: Vec::new(),
+        disulfide_pairs: Vec::new(),
+        interchain_disulfide_positions: Vec::new(),
     };
     let sliced = PrecomputedCluster3d::new(seq.clone(), resolved_3d, atoms0).with_slice_frame(
         P3dChainSliceFrame::Subrange {
@@ -723,6 +728,7 @@ proptest! {
             interchain_disulfide_mask: &inter_flags,
             raw_disulfide_pairs: &pairs,
             ambiguous_cryoem_disulfide_pairs: &[],
+            authoritative_ssbond_mask: &[],
             raw_exposed_free_cys: &[],
             redox_scope: &RedoxCxxcScope::default(),
         });

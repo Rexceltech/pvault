@@ -6,51 +6,19 @@ use pvault_core::types::{
     PV3D_SIDECAR_MAGIC, RawConformationEntry, RawP3dChainEntry, STATE3DI_CHECKPOINT_STRIDE,
     SidecarKind, expected_soa_structure3d_byte_len,
 };
-use pvault_core::types::{
-    PV3D_SOA_MAGIC, RawSoaStructure3dHeader, ShardId, Structure3dColumnId,
-    aligned_p3d_u8_col_byte_len, aligned_p3d_u16_col_byte_len,
-};
+use pvault_core::types::{RawSoaStructure3dHeader, ShardId};
 
 #[repr(C, align(64))]
 #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
 struct AlignedCacheLine([u8; 64]);
 
 fn populate_synthetic_p3d_soa_section(buf: &mut [u8], soa_offset: usize, num_chains: usize) {
-    let u8_col_bytes = aligned_p3d_u8_col_byte_len(num_chains);
-    let u16_col_bytes = aligned_p3d_u16_col_byte_len(num_chains);
+    let (soa_hdr, _) = RawSoaStructure3dHeader::build_checked(num_chains as u64, 0, 0, 0, 0, 0)
+        .expect("PV3DSOA4 layout");
     let base_off = core::mem::size_of::<RawSoaStructure3dHeader>();
-    let mut u8_col_offsets = [0u32; Structure3dColumnId::BASE_U8_COL_COUNT];
-    for (i, slot) in u8_col_offsets.iter_mut().enumerate() {
-        *slot = u32::try_from(base_off + i * u8_col_bytes).expect("fits in u32");
-    }
-    let resolution_offset =
-        u32::try_from(base_off + Structure3dColumnId::BASE_U8_COL_COUNT * u8_col_bytes)
-            .expect("fits in u32");
-    let conf_count_offset = u32::try_from(
-        base_off + Structure3dColumnId::BASE_U8_COL_COUNT * u8_col_bytes + u16_col_bytes,
-    )
-    .expect("fits in u32");
-    let release_date_offset = u32::try_from(
-        base_off + Structure3dColumnId::BASE_U8_COL_COUNT * u8_col_bytes + 2 * u16_col_bytes,
-    )
-    .expect("fits in u32");
-    let license_col_offset = u32::try_from(
-        base_off + Structure3dColumnId::BASE_U8_COL_COUNT * u8_col_bytes + 3 * u16_col_bytes,
-    )
-    .expect("fits in u32");
-    let soa_hdr = RawSoaStructure3dHeader {
-        magic: PV3D_SOA_MAGIC,
-        num_chains: num_chains as u64,
-        u8_col_offsets,
-        resolution_offset,
-        conf_count_offset,
-        release_date_offset,
-        license_col_offset,
-        cofactor_arena_offset: 0,
-        gap_arena_offset: 0,
-    };
     buf[soa_offset..soa_offset + base_off].copy_from_slice(bytemuck::bytes_of(&soa_hdr));
-    let conf_count_col_off = soa_offset + (conf_count_offset as usize);
+    let conf_count_col_off =
+        soa_offset + usize::try_from(soa_hdr.conf_count_offset).expect("fits in usize");
     for idx in 0..num_chains {
         let off = conf_count_col_off + idx * 2;
         buf[off..off + 2].copy_from_slice(&1u16.to_le_bytes());

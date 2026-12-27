@@ -104,6 +104,9 @@ fn build_synthetic_folded_p3d(accession: &str, seq: &str) -> PrecomputedCluster3
         secondary_accession: None,
         bound_cofactors: Vec::new(),
         cofactor_contact_positions: Vec::new(),
+        ligand_contacts: Vec::new(),
+        disulfide_pairs: Vec::new(),
+        interchain_disulfide_positions: Vec::new(),
     };
     PrecomputedCluster3d::new(residues, resolved, atoms0)
 }
@@ -508,7 +511,8 @@ fn wave15b_req4_mfa_lyz_post_kex2_apo_crystal_coverage_authority() {
         template: Arc::clone(tpl),
         projection: AtomConstructProjection::build(tpl, &full_res),
         vetted_cofactor_contacts: SortedU16ContactsBuf::default(),
-        vetted_metal_atom_contacts: SortedU16ContactsBuf::default(),
+        vetted_metal_atom_contacts:
+            crate::chain_eval::holo_propagate::VettedPrimaryMetalAtomContactsBuf::default(),
         verified_cofactor_spans: Vec::new(),
         direct_fes_cys_construct_indices: Vec::new(),
         provenance_segments: Vec::new(),

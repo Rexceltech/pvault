@@ -349,6 +349,9 @@ fn pdom_span_is_modeled_globular_3d_rejects_nan_ca_coordinates() {
             secondary_accession: None,
             bound_cofactors: Vec::new(),
             cofactor_contact_positions: Vec::new(),
+            ligand_contacts: Vec::new(),
+            disulfide_pairs: Vec::new(),
+            interchain_disulfide_positions: Vec::new(),
         },
         nan_atoms,
     );

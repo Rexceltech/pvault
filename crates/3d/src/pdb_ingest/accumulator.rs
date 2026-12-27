@@ -144,6 +144,8 @@ pub(super) struct ResidueAccumulatorKey {
 #[derive(Copy, Clone, Debug)]
 pub(super) struct ResidueAtomHeader {
     pub(super) key: ResidueAccumulatorKey,
+    pub(super) auth_res_seq: Option<i32>,
+    pub(super) auth_ins_code: u8,
     pub(super) alt_loc: u8,
     pub(super) occ_q: u16,
     pub(super) residue: Residue,
@@ -242,8 +244,8 @@ pub fn hash_hetatm_instance_key(chain: &[u8], res_seq: &[u8], ins_code: u8) -> u
     h.wrapping_mul(0x0100_0000_01b3_u64)
 }
 
-/// Closed 4-variant metal-coordinating donor element classification for non-water, non-artifact
-/// organic `HETATM` heavy atoms (`size_of == 1`, `INV-COFACTOR-VALENCE-28A`).
+/// Closed 5-variant element classification for non-water, non-artifact `HETATM` heavy atoms
+/// (`size_of == 1`, `INV-COFACTOR-VALENCE-28A`, `INV-COF2-DIRECT-METAL-1`).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub enum HetatmDonorKind {
@@ -252,15 +254,93 @@ pub enum HetatmDonorKind {
     Nitrogen = 1,
     Oxygen = 2,
     Sulfur = 3,
+    /// Biological metal center atom (`FE`, `CO`, `MG`, `MN`, `ZN`, `CU`, `NI`, `V`, `MO`, `W`,
+    /// `RU`, `OS`, `PT`, `PD`, `RH`, `IR`, `CD`, `HG`, `CA`) — mutually exclusive with organic
+    /// `N/O/S` co-ligand donors (`INV-COF2-DIRECT-METAL-1`).
+    MetalCenter = 4,
 }
 
 const _: () = assert!(core::mem::size_of::<HetatmDonorKind>() == 1);
 
+#[inline]
+fn is_metal_element_symbol(elem: &[u8]) -> bool {
+    match elem.len() {
+        1 => matches!(elem[0].to_ascii_uppercase(), b'V' | b'W'),
+        2 => matches!(
+            [elem[0].to_ascii_uppercase(), elem[1].to_ascii_uppercase()],
+            [b'F', b'E']
+                | [b'C', b'O' | b'U' | b'D' | b'A']
+                | [b'M', b'G' | b'N' | b'O']
+                | [b'Z', b'N']
+                | [b'N', b'I']
+                | [b'R', b'U' | b'H']
+                | [b'O', b'S']
+                | [b'P', b'T' | b'D']
+                | [b'I', b'R']
+                | [b'H', b'G']
+        ),
+        _ => false,
+    }
+}
+
+/// Safe disambiguated metal-atom-name detector for legacy `.pdb` polyatomic ligands (`HEM`, `SF4`,
+/// `FES`, `B12`, `CLA`, `F43`, etc.) when cols 77-78 element symbols are omitted.
+///
+/// Accepts exact unnumbered non-carbon metal atom names (`FE`, `CO`, `MG`, `MN`, `ZN`, `CU`, `NI`,
+/// `MO`, `RU`, `OS`, `PT`, `PD`, `RH`, `IR`, `HG`, `V`, `W`) AND digit-suffixed cluster/center
+/// atom names (`FE1`, `CU2`, `MN1`, `MO1`, `NI1`, `CO1`, `ZN1`, `MG1`, `V1`, `W1`, ...), while
+/// strictly excluding organic ring carbon atoms (`CA`, `CD`, `CG`, `CE`, `C*`).
+#[inline]
+fn is_safe_polyatomic_metal_atom_name(name: &[u8]) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    let b0 = name[0].to_ascii_uppercase();
+    if name.len() == 1 {
+        return matches!(b0, b'V' | b'W');
+    }
+    let b1 = name[1].to_ascii_uppercase();
+    // Single-letter metal + all ASCII digits (e.g. "V1", "W1")
+    if matches!(b0, b'V' | b'W') && name[1..].iter().all(u8::is_ascii_digit) {
+        return true;
+    }
+    let is_two_letter_metal = matches!(
+        [b0, b1],
+        [b'F', b'E']
+            | [b'C', b'O' | b'U']
+            | [b'M', b'G' | b'N' | b'O']
+            | [b'Z', b'N']
+            | [b'N', b'I']
+            | [b'R', b'U' | b'H']
+            | [b'O', b'S']
+            | [b'P', b'T' | b'D']
+            | [b'I', b'R']
+            | [b'H', b'G']
+    );
+    is_two_letter_metal && (name.len() == 2 || name[2..].iter().all(u8::is_ascii_digit))
+}
+
 impl HetatmDonorKind {
-    /// Classifies an organic `HETATM` heavy atom as a `N`/`O`/`S` coordination donor.
+    /// Returns `true` strictly for organic `N`/`O`/`S` co-ligand donor atoms (never `MetalCenter`).
+    #[inline]
+    #[must_use]
+    pub const fn is_organic_nos_donor(self) -> bool {
+        matches!(self, Self::Nitrogen | Self::Oxygen | Self::Sulfur)
+    }
+
+    /// Returns `true` strictly for biological metal center atoms (`INV-COF2-DIRECT-METAL-1`).
+    #[inline]
+    #[must_use]
+    pub const fn is_metal_center(self) -> bool {
+        matches!(self, Self::MetalCenter)
+    }
+
+    /// Classifies a `HETATM` heavy atom as a `MetalCenter`, an organic `N`/`O`/`S` coordination
+    /// donor, or `None`.
     ///
-    /// Monoatomic metal ions (`is_monoatomic_biological_metal`) always return `None` so one metal
-    /// ion never counts as an organic co-ligand donor for another.
+    /// Monoatomic metal ions (`is_monoatomic_biological_metal`) always return `MetalCenter` so one
+    /// metal ion never counts as an organic co-ligand donor (`is_organic_nos_donor() == false`)
+    /// while still identifying its exact metal center for `direct_metal_contact_positions`.
     #[inline]
     #[must_use]
     pub fn from_atom_and_element(
@@ -269,10 +349,13 @@ impl HetatmDonorKind {
         element_bytes: &[u8],
     ) -> Self {
         if code.is_monoatomic_biological_metal() {
-            return Self::None;
+            return Self::MetalCenter;
         }
         let elem = trim_ascii_fast(element_bytes);
         if !elem.is_empty() {
+            if is_metal_element_symbol(elem) {
+                return Self::MetalCenter;
+            }
             return match elem {
                 b"N" | b"n" => Self::Nitrogen,
                 b"O" | b"o" => Self::Oxygen,
@@ -281,11 +364,14 @@ impl HetatmDonorKind {
             };
         }
         // Legacy `.pdb` fallback when cols 77-78 element symbol is omitted:
-        // reject 2-letter metal/metalloid symbols starting with N/O/S before checking atom prefix.
         let name = trim_ascii_fast(atom_name_bytes);
         if name.is_empty() {
             return Self::None;
         }
+        if is_safe_polyatomic_metal_atom_name(name) {
+            return Self::MetalCenter;
+        }
+        // Reject 2-letter metal/metalloid symbols starting with N/O/S before checking atom prefix.
         let b0 = name[0].to_ascii_uppercase();
         if name.len() >= 2 {
             let b1 = name[1].to_ascii_uppercase();
@@ -335,6 +421,11 @@ pub struct ResidueAtomAccumulator {
     pub seq_origin: SeqIdOrigin,
     pub res_seq: i32,
     pub ins_code: u8,
+    /// Optional author sequence number (`_atom_site.auth_seq_id` / PDB `resSeq`) retained alongside
+    /// `LabelPolySeq` during `MODEL 1` accumulation for `_struct_conn` fallback (`0 B` on disk).
+    pub auth_res_seq: Option<i32>,
+    /// Author insertion code paired with `auth_res_seq` (`b' '` when absent; `0 B` on disk).
+    pub auth_ins_code: u8,
     pub residue: Residue,
 }
 
@@ -353,6 +444,10 @@ impl ResidueAtomAccumulator {
         ins_code: u8,
         residue: Residue,
     ) -> Self {
+        let (auth_res_seq, auth_ins_code) = match seq_origin {
+            SeqIdOrigin::AuthorResSeq => (Some(res_seq), ins_code),
+            SeqIdOrigin::LabelPolySeq => (None, b' '),
+        };
         Self {
             coords: [[0.0; 3]; 5],
             chi_coords: [[0.0; 3]; 4],
@@ -370,7 +465,19 @@ impl ResidueAtomAccumulator {
             seq_origin,
             res_seq,
             ins_code,
+            auth_res_seq,
+            auth_ins_code,
             residue,
+        }
+    }
+
+    #[inline]
+    pub(super) fn record_auth_seq_coord(&mut self, auth_res_seq: Option<i32>, auth_ins_code: u8) {
+        if self.auth_res_seq.is_none()
+            && let Some(seq) = auth_res_seq
+        {
+            self.auth_res_seq = Some(seq);
+            self.auth_ins_code = auth_ins_code;
         }
     }
 

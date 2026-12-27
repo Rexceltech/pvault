@@ -14,8 +14,9 @@ use super::chain_builder::{
     ChainModelBuilder, group_builders_into_chains, resolve_or_create_builder_idx,
 };
 use super::entity_meta::{
-    ExtractedStructureMeta, MaQaMetricDef, MaQaMetricGlobalRow, RawStructRefSeqSegment,
-    count_mmcif_entity_poly_residues, is_plddt_metric_label, is_uniprot_db_name,
+    ExtractedStructureMeta, MaQaMetricDef, MaQaMetricGlobalRow, RawDisulfideBondRecord,
+    RawDisulfidePartnerRef, RawStructRefSeqSegment, count_mmcif_entity_poly_residues,
+    is_plddt_metric_label, is_uniprot_db_name,
 };
 use crate::pdb_residues::{parse_three_letter_residue_bytes, trim_ascii_fast};
 use pvault_core::types::{
@@ -437,6 +438,7 @@ struct ActiveMmcifResidueCursor<'a> {
     seq_origin: SeqIdOrigin,
     res_seq: i32,
     eff_ins_code: u8,
+    auth_res_seq: Option<i32>,
     residue: Option<Residue>,
     builder_idx: usize,
 }
@@ -456,21 +458,27 @@ struct MmcifRowResidueKey<'a> {
 }
 
 #[inline]
+fn parse_mmcif_auth_seq_opt(auth_seq_tok: &[u8]) -> Option<i32> {
+    clean_mmcif_val_bytes(auth_seq_tok).and_then(|auth_clean| {
+        parse_i32_fast_bytes(auth_clean)
+            .or_else(|| crate::pdb_residues::decode_hybrid36_i32(auth_clean))
+    })
+}
+
+#[inline]
 fn parse_mmcif_seq_coord(
     label_seq_tok: &[u8],
     auth_seq_tok: &[u8],
     raw_ins_code: u8,
-) -> Option<(SeqIdOrigin, i32, u8)> {
+) -> Option<(SeqIdOrigin, i32, u8, Option<i32>)> {
+    let auth_seq_opt = parse_mmcif_auth_seq_opt(auth_seq_tok);
     if let Some(lbl_clean) = clean_mmcif_val_bytes(label_seq_tok)
         && let Some(seq) = parse_i32_fast_bytes(lbl_clean)
     {
-        return Some((SeqIdOrigin::LabelPolySeq, seq, b' '));
+        return Some((SeqIdOrigin::LabelPolySeq, seq, b' ', auth_seq_opt));
     }
-    if let Some(auth_clean) = clean_mmcif_val_bytes(auth_seq_tok)
-        && let Some(seq) = parse_i32_fast_bytes(auth_clean)
-            .or_else(|| crate::pdb_residues::decode_hybrid36_i32(auth_clean))
-    {
-        return Some((SeqIdOrigin::AuthorResSeq, seq, raw_ins_code));
+    if let Some(seq) = auth_seq_opt {
+        return Some((SeqIdOrigin::AuthorResSeq, seq, raw_ins_code, Some(seq)));
     }
     None
 }
@@ -505,6 +513,8 @@ impl<'a> ActiveMmcifResidueCursor<'a> {
                         res_seq: self.res_seq,
                         ins_code: self.eff_ins_code,
                     },
+                    auth_res_seq: self.auth_res_seq,
+                    auth_ins_code: self.raw_ins_code,
                     alt_loc: key.alt_loc,
                     occ_q: key.occ_q,
                     residue: res,
@@ -513,7 +523,7 @@ impl<'a> ActiveMmcifResidueCursor<'a> {
             ));
         }
         let parsed_res = parse_three_letter_residue_bytes(key.comp_tok);
-        let (seq_origin, parsed_seq, eff_ins_code) =
+        let (seq_origin, parsed_seq, eff_ins_code, auth_res_seq) =
             parse_mmcif_seq_coord(key.label_seq_tok, key.auth_seq_tok, key.raw_ins_code)?;
         let b_idx = if parsed_res.is_some() {
             let chain_bytes = clean_mmcif_val_bytes(key.asym_tok).unwrap_or(b"A");
@@ -536,6 +546,7 @@ impl<'a> ActiveMmcifResidueCursor<'a> {
             seq_origin,
             res_seq: parsed_seq,
             eff_ins_code,
+            auth_res_seq,
             residue: parsed_res,
             builder_idx: b_idx,
         };
@@ -546,6 +557,8 @@ impl<'a> ActiveMmcifResidueCursor<'a> {
                     res_seq: parsed_seq,
                     ins_code: eff_ins_code,
                 },
+                auth_res_seq,
+                auth_ins_code: key.raw_ins_code,
                 alt_loc: key.alt_loc,
                 occ_q: key.occ_q,
                 residue: parsed_res?,
@@ -726,6 +739,8 @@ fn resolve_mmcif_row_residue<'a>(
                     res_seq: cursor.res_seq,
                     ins_code: cursor.eff_ins_code,
                 },
+                auth_res_seq: cursor.auth_res_seq,
+                auth_ins_code: cursor.raw_ins_code,
                 alt_loc: flags.alt_loc,
                 occ_q: flags.occ_q,
                 residue: res,
@@ -1188,7 +1203,9 @@ fn apply_mmcif_metadata_kv(key: &str, raw_val: &str, meta: &mut ExtractedStructu
             meta.flush_pending_scalar_chem_comp();
         }
         _ => {
-            if !apply_mmcif_release_date_kv(key, val, meta) {
+            if !apply_mmcif_release_date_kv(key, val, meta)
+                && !apply_mmcif_struct_conn_kv(key, val, meta)
+            {
                 apply_mmcif_assembly_kv(key, val, meta);
             }
         }
@@ -1238,6 +1255,47 @@ fn oper_vector_slot(tag: &str) -> Option<usize> {
     }
 }
 
+fn apply_mmcif_struct_conn_kv(key: &str, val: &str, meta: &mut ExtractedStructureMeta) -> bool {
+    if !key.starts_with("_struct_conn.") {
+        return false;
+    }
+    if key == "_struct_conn.id" && !meta.pending_scalar_struct_conn.conn_type_id.is_empty() {
+        meta.flush_pending_scalar_struct_conn();
+    }
+    let sc = &mut meta.pending_scalar_struct_conn;
+    match key {
+        "_struct_conn.conn_type_id" => val.clone_into(&mut sc.conn_type_id),
+        "_struct_conn.ptnr1_label_asym_id" => val.clone_into(&mut sc.bond.ptnr1.label_asym_id),
+        "_struct_conn.ptnr1_auth_asym_id" => val.clone_into(&mut sc.bond.ptnr1.auth_asym_id),
+        "_struct_conn.ptnr1_label_seq_id" => {
+            sc.bond.ptnr1.label_seq_id = parse_i32_fast_bytes(val.as_bytes());
+        }
+        "_struct_conn.ptnr1_auth_seq_id" => {
+            sc.bond.ptnr1.auth_seq_id = parse_mmcif_auth_seq_opt(val.as_bytes());
+        }
+        "_struct_conn.pdbx_ptnr1_PDB_ins_code" => {
+            let b = val.as_bytes().first().copied().unwrap_or(b' ');
+            sc.bond.ptnr1.ins_code = if matches!(b, b'.' | b'?') { b' ' } else { b };
+        }
+        "_struct_conn.ptnr1_symmetry" => val.clone_into(&mut sc.bond.ptnr1.symmetry),
+        "_struct_conn.ptnr2_label_asym_id" => val.clone_into(&mut sc.bond.ptnr2.label_asym_id),
+        "_struct_conn.ptnr2_auth_asym_id" => val.clone_into(&mut sc.bond.ptnr2.auth_asym_id),
+        "_struct_conn.ptnr2_label_seq_id" => {
+            sc.bond.ptnr2.label_seq_id = parse_i32_fast_bytes(val.as_bytes());
+        }
+        "_struct_conn.ptnr2_auth_seq_id" => {
+            sc.bond.ptnr2.auth_seq_id = parse_mmcif_auth_seq_opt(val.as_bytes());
+        }
+        "_struct_conn.pdbx_ptnr2_PDB_ins_code" => {
+            let b = val.as_bytes().first().copied().unwrap_or(b' ');
+            sc.bond.ptnr2.ins_code = if matches!(b, b'.' | b'?') { b' ' } else { b };
+        }
+        "_struct_conn.ptnr2_symmetry" => val.clone_into(&mut sc.bond.ptnr2.symmetry),
+        _ => {}
+    }
+    true
+}
+
 fn apply_mmcif_assembly_kv(key: &str, val: &str, meta: &mut ExtractedStructureMeta) {
     if key == "_pdbx_struct_oper_list.id" {
         val.clone_into(&mut meta.pending_kv_oper.id);
@@ -1272,6 +1330,7 @@ enum MmcifMetadataTableKind {
     PdbxAuditRevisionHistory = 11,
     DatabasePdbRev = 12,
     PdbxDatabaseStatus = 13,
+    StructConn = 14,
 }
 
 impl MmcifMetadataTableKind {
@@ -1289,6 +1348,8 @@ impl MmcifMetadataTableKind {
             Some(Self::StructRef)
         } else if col_tag.starts_with("_struct_ref_seq.") {
             Some(Self::StructRefSeq)
+        } else if col_tag.starts_with("_struct_conn.") {
+            Some(Self::StructConn)
         } else if col_tag.starts_with("_pdbx_struct_oper_list.") {
             Some(Self::StructOperList)
         } else if col_tag.starts_with("_pdbx_struct_assembly_gen.") {
@@ -1556,6 +1617,115 @@ impl MmcifAssemblyGenTable {
     }
 }
 
+/// Column offsets for `_struct_conn` authoritative disulfide extraction (`INV-P3D-MMCIF-SSBOND-1`).
+#[derive(Copy, Clone, Debug)]
+struct MmcifStructConnTable {
+    num_cols: u8,
+    conn_type_id: Option<u8>,
+    p1_label_asym: Option<u8>,
+    p1_auth_asym: Option<u8>,
+    p1_label_seq: Option<u8>,
+    p1_auth_seq: Option<u8>,
+    p1_ins_code: Option<u8>,
+    p1_sym: Option<u8>,
+    p2_label_asym: Option<u8>,
+    p2_auth_asym: Option<u8>,
+    p2_label_seq: Option<u8>,
+    p2_auth_seq: Option<u8>,
+    p2_ins_code: Option<u8>,
+    p2_sym: Option<u8>,
+}
+
+impl MmcifStructConnTable {
+    fn from_headers(headers: &[&str]) -> Option<Self> {
+        let num_cols = u8::try_from(headers.len()).ok()?;
+        if num_cols == 0 {
+            return None;
+        }
+        let mut t = Self {
+            num_cols,
+            conn_type_id: None,
+            p1_label_asym: None,
+            p1_auth_asym: None,
+            p1_label_seq: None,
+            p1_auth_seq: None,
+            p1_ins_code: None,
+            p1_sym: None,
+            p2_label_asym: None,
+            p2_auth_asym: None,
+            p2_label_seq: None,
+            p2_auth_seq: None,
+            p2_ins_code: None,
+            p2_sym: None,
+        };
+        for (i, &h) in headers.iter().enumerate() {
+            let idx = u8::try_from(i).ok()?;
+            match h {
+                "_struct_conn.conn_type_id" => t.conn_type_id = Some(idx),
+                "_struct_conn.ptnr1_label_asym_id" => t.p1_label_asym = Some(idx),
+                "_struct_conn.ptnr1_auth_asym_id" => t.p1_auth_asym = Some(idx),
+                "_struct_conn.ptnr1_label_seq_id" => t.p1_label_seq = Some(idx),
+                "_struct_conn.ptnr1_auth_seq_id" => t.p1_auth_seq = Some(idx),
+                "_struct_conn.pdbx_ptnr1_PDB_ins_code" => t.p1_ins_code = Some(idx),
+                "_struct_conn.ptnr1_symmetry" => t.p1_sym = Some(idx),
+                "_struct_conn.ptnr2_label_asym_id" => t.p2_label_asym = Some(idx),
+                "_struct_conn.ptnr2_auth_asym_id" => t.p2_auth_asym = Some(idx),
+                "_struct_conn.ptnr2_label_seq_id" => t.p2_label_seq = Some(idx),
+                "_struct_conn.ptnr2_auth_seq_id" => t.p2_auth_seq = Some(idx),
+                "_struct_conn.pdbx_ptnr2_PDB_ins_code" => t.p2_ins_code = Some(idx),
+                "_struct_conn.ptnr2_symmetry" => t.p2_sym = Some(idx),
+                _ => {}
+            }
+        }
+        Some(t)
+    }
+
+    fn apply_row(&self, row: &[String], meta: &mut ExtractedStructureMeta) {
+        let Some(conn_type) = MmcifStandardMetaTable::cell(self.conn_type_id, row) else {
+            return;
+        };
+        if !conn_type.eq_ignore_ascii_case("disulf") {
+            return;
+        }
+        let build_partner = |la, aa, ls, aseq, ic, sym| RawDisulfidePartnerRef {
+            label_asym_id: MmcifStandardMetaTable::cell(la, row)
+                .unwrap_or("")
+                .to_owned(),
+            auth_asym_id: MmcifStandardMetaTable::cell(aa, row)
+                .unwrap_or("")
+                .to_owned(),
+            label_seq_id: MmcifStandardMetaTable::cell(ls, row)
+                .and_then(|s| parse_i32_fast_bytes(s.as_bytes())),
+            auth_seq_id: MmcifStandardMetaTable::cell(aseq, row)
+                .and_then(|s| parse_mmcif_auth_seq_opt(s.as_bytes())),
+            ins_code: MmcifStandardMetaTable::cell(ic, row)
+                .and_then(|s| s.as_bytes().first().copied())
+                .unwrap_or(b' '),
+            symmetry: MmcifStandardMetaTable::cell(sym, row)
+                .unwrap_or("")
+                .to_owned(),
+        };
+        meta.raw_disulfides.push(RawDisulfideBondRecord {
+            ptnr1: build_partner(
+                self.p1_label_asym,
+                self.p1_auth_asym,
+                self.p1_label_seq,
+                self.p1_auth_seq,
+                self.p1_ins_code,
+                self.p1_sym,
+            ),
+            ptnr2: build_partner(
+                self.p2_label_asym,
+                self.p2_auth_asym,
+                self.p2_label_seq,
+                self.p2_auth_seq,
+                self.p2_ins_code,
+                self.p2_sym,
+            ),
+        });
+    }
+}
+
 /// Closed ADT dispatching `mmCIF` metadata `loop_` tables (`INV-P3D-MMCIF-LOOP-XREF-1`).
 #[derive(Copy, Clone, Debug)]
 enum MmcifMetaLoopTable {
@@ -1563,6 +1733,7 @@ enum MmcifMetaLoopTable {
     StructRefSeq(MmcifStructRefSeqTable),
     StructOperList(MmcifOperListTable),
     StructAssemblyGen(MmcifAssemblyGenTable),
+    StructConn(MmcifStructConnTable),
 }
 
 impl MmcifMetaLoopTable {
@@ -1573,6 +1744,7 @@ impl MmcifMetaLoopTable {
             Self::StructRefSeq(t) => t.num_cols,
             Self::StructOperList(t) => t.num_cols,
             Self::StructAssemblyGen(t) => t.num_cols,
+            Self::StructConn(t) => t.num_cols,
         }
     }
 
@@ -1587,6 +1759,9 @@ impl MmcifMetaLoopTable {
             MmcifMetadataTableKind::StructAssemblyGen => {
                 MmcifAssemblyGenTable::from_headers(headers).map(Self::StructAssemblyGen)
             }
+            MmcifMetadataTableKind::StructConn => {
+                MmcifStructConnTable::from_headers(headers).map(Self::StructConn)
+            }
             _ => MmcifStandardMetaTable::from_headers(kind, headers).map(Self::Standard),
         }
     }
@@ -1597,6 +1772,7 @@ impl MmcifMetaLoopTable {
             Self::StructRefSeq(t) => t.apply_row(row, meta),
             Self::StructOperList(t) => t.apply_row(row, meta),
             Self::StructAssemblyGen(t) => t.apply_row(row, meta),
+            Self::StructConn(t) => t.apply_row(row, meta),
         }
     }
 }
@@ -1726,7 +1902,8 @@ impl MmcifStandardMetaTable {
             }
             MmcifMetadataTableKind::StructRefSeq
             | MmcifMetadataTableKind::StructOperList
-            | MmcifMetadataTableKind::StructAssemblyGen => {}
+            | MmcifMetadataTableKind::StructAssemblyGen
+            | MmcifMetadataTableKind::StructConn => {}
         }
     }
 

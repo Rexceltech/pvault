@@ -401,21 +401,14 @@ mod tests {
         let aligned_bytes: &mut [u8] = bytemuck::cast_slice_mut(&mut aligned_blocks);
         aligned_bytes[..sec4_len].copy_from_slice(&p3d_bytes[sec4_start..sec4_start + sec4_len]);
 
-        for legacy_tail in [
-            0usize,
-            pvault_core::types::LEGACY_RAW_P3D_COLUMN_STATS_BYTES,
-        ] {
-            let trimmed_len = base_soa_len + legacy_tail;
-            let legacy_soa = pvault_core::types::SoaStructure3dView::from_bytes(
-                &aligned_bytes[..trimmed_len],
-                2,
-            )
-            .expect("legacy 0B and 5184B tails must open cleanly");
-            assert!(
-                legacy_soa.column_stats().is_none(),
-                "pre-rebuild tail {legacy_tail} must trigger fallback sampler"
-            );
-        }
+        let trimmed_len = base_soa_len;
+        let untailed_soa =
+            pvault_core::types::SoaStructure3dView::from_bytes(&aligned_bytes[..trimmed_len], 2)
+                .expect("0B tail without column stats must open cleanly");
+        assert!(
+            untailed_soa.column_stats().is_none(),
+            "0B tail must trigger fallback sampler"
+        );
         assert!(
             pvault_core::types::SoaStructure3dView::from_bytes(
                 &aligned_bytes[..base_soa_len + 128],

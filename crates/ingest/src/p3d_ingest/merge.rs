@@ -147,6 +147,8 @@ fn prepare_multi_conf_merged_chain(
     let release_date = resolved.release_date;
     let ref_segments = resolved.ref_segments;
     let ligand_contacts = resolved.ligand_contacts;
+    let disulfide_pairs = resolved.disulfide_pairs;
+    let interchain_disulfide_positions = resolved.interchain_disulfide_positions;
     Ok(StructureVaultWriter::prepare_chain_input_with_license(
         P3dChainInput {
             accession: resolved.accession,
@@ -170,7 +172,8 @@ fn prepare_multi_conf_merged_chain(
     .with_release_date(release_date)
     .with_seqres_metrics(seqres_full_len, seqres_n_lead)
     .with_ref_segments(ref_segments)
-    .with_ligand_contacts(ligand_contacts))
+    .with_ligand_contacts(ligand_contacts)
+    .with_disulfides(disulfide_pairs, interchain_disulfide_positions))
 }
 
 struct PreMergeChainState<'a> {
@@ -274,6 +277,10 @@ fn build_zero_redecode_merged_chain(
                 .chain_ligand_entries_iter(ctx.c_idx)
                 .map(pvault_core::types::P3dLigandContactInput::from_entry)
                 .collect(),
+            disulfide_pairs: soa.chain_intra_disulfide_pairs(ctx.c_idx).to_vec(),
+            interchain_disulfide_positions: soa
+                .chain_interchain_disulfide_positions(ctx.c_idx)
+                .to_vec(),
             gap_runs: soa.chain_gap_runs(ctx.c_idx).to_vec(),
             assembly_meta: RawChainAssemblyMeta::EMPTY,
             assembly_entry_id: P3D_NO_ASSEMBLY_ENTRY,

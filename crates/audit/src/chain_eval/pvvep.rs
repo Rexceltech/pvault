@@ -1571,6 +1571,7 @@ impl ChainVepCache {
                         code: e.code,
                         chemistry: e.chemistry,
                         contact_positions: e.contact_positions.as_ref(),
+                        direct_metal_contact_positions: e.direct_metal_contact_positions.as_ref(),
                     });
                 let track =
                     extract_aa_agnostic_cofactor_pocket(p3d.atoms0.len(), entries, &chain_to_self);
@@ -2026,18 +2027,26 @@ fn build_cofactor_blind_holo_masks<S: VaultStorage>(
     let cof2_metal = p3d_reader.and_then(|reader| {
         super::holo_propagate::extract_direct_metal_cof2_atom_contacts(reader, p3d)
     });
-    let (bound_cofactors, raw_contacts): (&[pvault_core::types::CofactorCode], &[u16]) =
-        if let Some((ref accepted_codes, ref metal_contacts)) = cof2_metal {
-            if accepted_codes.is_empty() || metal_contacts.is_empty() {
-                return pvault_3d::HoloCofactorMetalMasks::default();
-            }
-            (accepted_codes.as_slice(), metal_contacts.as_slice())
-        } else {
-            (
-                &p3d.resolved_3d.bound_cofactors,
-                &p3d.resolved_3d.cofactor_contact_positions,
-            )
-        };
+    let (bound_cofactors, raw_contacts, porphyrin_direct): (
+        &[pvault_core::types::CofactorCode],
+        &[u16],
+        &[u16],
+    ) = if let Some((ref accepted_codes, ref metal_contacts)) = cof2_metal {
+        if accepted_codes.is_empty() || metal_contacts.as_ref().is_empty() {
+            return pvault_3d::HoloCofactorMetalMasks::default();
+        }
+        (
+            accepted_codes.as_slice(),
+            metal_contacts.as_ref().non_porphyrin_slice(),
+            metal_contacts.as_ref().porphyrin_direct_metal_slice(),
+        )
+    } else {
+        (
+            &p3d.resolved_3d.bound_cofactors,
+            &p3d.resolved_3d.cofactor_contact_positions,
+            &[],
+        )
+    };
     pvault_3d::build_holo_cofactor_metal_masks(&pvault_3d::HoloCofactorMetalMaskInput {
         atoms: &p3d.atoms0,
         template_residues,
@@ -2047,6 +2056,7 @@ fn build_cofactor_blind_holo_masks<S: VaultStorage>(
         chi_frame: crate::structural_model::Domain3dModality::trusted_chi_frame_for_template(p3d),
         bound_cofactors,
         raw_cofactor_contacts_0based: raw_contacts,
+        porphyrin_direct_metal_contacts_0based: porphyrin_direct,
     })
 }
 
@@ -2098,6 +2108,10 @@ fn compute_cofactor_blind_atom_mask<S: VaultStorage>(
             motif_binuclear_ligand_mask: holo_masks
                 .as_ref()
                 .map(|m| m.motif_binuclear_ligand_mask.as_slice()),
+            authoritative_disulfide_pairs: &p3d.resolved_3d.disulfide_pairs,
+            authoritative_interchain_disulfide_positions: &p3d
+                .resolved_3d
+                .interchain_disulfide_positions,
             apo_metal_trilateration_mode,
             sap_mode: pvault_3d::SapComputeMode::Disabled,
             ..pvault_3d::HseSapInput::new(&p3d.atoms0)

@@ -653,6 +653,7 @@ fn canary_rw3_pv3dcof2_3cys_4fe4s_aconitase() {
             reserved: 0,
         },
         contact_positions: vec![10, 20, 30],
+        direct_metal_contact_positions: vec![10, 20, 30],
     }];
     let sto = format!("# STOCKHOLM 1.0\n#=GF ID AconFam\nACON_WT {acon_seq}\n//\n");
     let svc = build_service_with_ligands(tmp.path(), &sto, vec![(acon_p3d, acon_ligs)]);

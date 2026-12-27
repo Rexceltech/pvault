@@ -49,6 +49,19 @@ struct QueryGeometryExtCtx<'a> {
     ref_segment_target: RefSegmentTarget<'a>,
 }
 
+fn collect_porphyrin_direct_metal_contacts(
+    ligand_contacts: &[pvault_core::types::P3dLigandContactInput],
+) -> Vec<u16> {
+    let mut out: Vec<u16> = ligand_contacts
+        .iter()
+        .filter(|lig| lig.code.is_porphyrin_heme())
+        .flat_map(|lig| lig.direct_metal_contact_positions.iter().copied())
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
 impl<S: VaultStorage> VaultService<S> {
     fn project_column_entropies_and_cols_for_seq(
         &self,
@@ -178,6 +191,8 @@ impl<S: VaultStorage> VaultService<S> {
         let ref_segment_target = RefSegmentTarget::AccessionOrPrimary(
             AccessionDomainQuery::parse(&accession).bare_accession,
         );
+        let porphyrin_direct_metal_contacts_0based =
+            collect_porphyrin_direct_metal_contacts(&resolved_3d.ligand_contacts);
         let mut report = evaluate_3d_geometry_report_rebased(GeometryReportEvalInput {
             seq_id: query.seq_id.get(),
             accession: accession.clone(),
@@ -211,6 +226,10 @@ impl<S: VaultStorage> VaultService<S> {
             ),
             bound_cofactors: &resolved_3d.bound_cofactors,
             raw_cofactor_contacts_0based: &resolved_3d.cofactor_contact_positions,
+            porphyrin_direct_metal_contacts_0based: &porphyrin_direct_metal_contacts_0based,
+            authoritative_disulfide_pairs: &resolved_3d.disulfide_pairs,
+            authoritative_interchain_disulfide_positions: &resolved_3d
+                .interchain_disulfide_positions,
             ref_segments,
             ref_segment_target,
         })?;
@@ -750,6 +769,8 @@ fn measure_staged_chain_geometry_inner(
         resolved_3d.bound_cofactors.clone(),
         resolved_3d.cofactor_contact_positions.clone(),
     );
+    let porphyrin_direct_metal_contacts_0based =
+        collect_porphyrin_direct_metal_contacts(&resolved_3d.ligand_contacts);
     let mut report = evaluate_3d_geometry_report_rebased(GeometryReportEvalInput {
         seq_id: 0,
         accession: chain.accession.clone(),
@@ -766,6 +787,9 @@ fn measure_staged_chain_geometry_inner(
         signal_peptide_override: SignalPeptideOverride::Predicted,
         bound_cofactors: &bound_cofactors,
         raw_cofactor_contacts_0based: &cofactor_contact_positions,
+        porphyrin_direct_metal_contacts_0based: &porphyrin_direct_metal_contacts_0based,
+        authoritative_disulfide_pairs: &resolved_3d.disulfide_pairs,
+        authoritative_interchain_disulfide_positions: &resolved_3d.interchain_disulfide_positions,
         ref_segments,
         ref_segment_target: RefSegmentTarget::PrimaryAccession,
     })?;

@@ -11,11 +11,11 @@ use crate::format::{
 use crate::syncmer_index::SyncmerIndexView;
 use pvault_core::packed::packed_5bit_byte_len;
 use pvault_core::types::{
-    P3dChainId, P3dSectionKind, PV3D_SIDECAR_MAGIC, ProvenanceView, RawAssemblyOp,
-    RawChainAssemblyMeta, RawConformationEntry, RawP3dChainEntry, RawRefSeqSegment,
-    RefSegmentTarget, STATE3DI_CHECKPOINT_STRIDE, SidecarHeader, SidecarKind, SoaStructure3dView,
-    StructureSource, expected_soa_structure3d_byte_len, is_valid_soa_section4_tail_len,
-    validate_chain_ref_segments_bijection,
+    DisulfideSubArenaView, P3dChainId, P3dSectionKind, PV3D_SIDECAR_MAGIC, ProvenanceView,
+    RawAssemblyOp, RawChainAssemblyMeta, RawConformationEntry, RawDisulfidePair, RawP3dChainEntry,
+    RawRefSeqSegment, RefSegmentTarget, STATE3DI_CHECKPOINT_STRIDE, SidecarHeader, SidecarKind,
+    SoaStructure3dView, StructureSource, expected_soa_structure3d_byte_len,
+    is_valid_soa_section4_tail_len, validate_chain_ref_segments_bijection,
 };
 
 /// Maximum number of `.p3d` chains validated via full $O(N_{\text{chains}})$ relational scan
@@ -127,17 +127,24 @@ impl<'a> P3dPinnedIndexView<'a> {
         let stats_size = core::mem::size_of::<RawP3dColumnStats>();
         let soa_3d =
             SoaStructure3dView::from_bytes(metadata_arena, num_chains).ok_or_else(|| {
-                if SoaStructure3dView::detect_legacy_soa_v2_magic(metadata_arena) {
+                if SoaStructure3dView::detect_legacy_soa_v3_magic(metadata_arena) {
+                    anyhow::anyhow!(
+                        "Unsupported legacy .p3d v6 Section 4 SoA magic \"PV3DSOA3\" \
+                         (expected \"PV3DSOA4\" / P3D_VERSION = {P3D_VERSION} with 64-bit offsets, \
+                         PV3DSSB1 disulfides, and PV3DCOF2 direct-metal contacts; rebuild .p3d via \
+                         `pvault ingest-3d` or `--raw-p3d`)"
+                    )
+                } else if SoaStructure3dView::detect_legacy_soa_v2_magic(metadata_arena) {
                     anyhow::anyhow!(
                         "Unsupported legacy .p3d Section 4 SoA magic \"PV3DSOA2\" \
-                         (expected \"PV3DSOA3\" with release_date_days column; rebuild .p3d via \
-                         `pvault ingest-3d`)"
+                         (expected \"PV3DSOA4\" / P3D_VERSION = {P3D_VERSION}; rebuild .p3d via \
+                         `pvault ingest-3d` or `--raw-p3d`)"
                     )
                 } else if SoaStructure3dView::detect_legacy_cofactor_v1_magic(metadata_arena) {
                     anyhow::anyhow!(
                         "Unsupported legacy .p3d Section 4 cofactor sub-arena magic \"PV3DCOF1\" \
                          (expected \"PV3DCOF2\" per-ligand chemistry format; rebuild .p3d via \
-                         `pvault ingest-3d`)"
+                         `pvault ingest-3d` or `--raw-p3d`)"
                     )
                 } else {
                     anyhow::anyhow!(
@@ -149,6 +156,7 @@ impl<'a> P3dPinnedIndexView<'a> {
             && !soa_3d.has_polymer_gap_sub_arena()
             && !soa_3d.has_assembly_sub_arena()
             && !soa_3d.has_ref_seq_sub_arena()
+            && !soa_3d.has_disulfide_sub_arena()
         {
             let valid_tail = metadata_arena
                 .len()
@@ -205,7 +213,7 @@ impl<'a> P3dPinnedIndexView<'a> {
 
         if header.magic != P3D_MAGIC || header.version != P3D_VERSION {
             anyhow::bail!(
-                "Invalid or outdated .p3d magic/version: magic={:?}, version={} (expected {:?} v{P3D_VERSION}; rebuild .p3d via `pvault ingest-3d`)",
+                "Invalid or outdated .p3d magic/version: magic={:?}, version={} (expected {:?} P3D_VERSION = {P3D_VERSION} / PV3DSOA4; rebuild .p3d via `pvault ingest-3d` or `--raw-p3d`)",
                 header.magic,
                 header.version,
                 P3D_MAGIC
@@ -318,6 +326,39 @@ impl<'a> P3dPinnedIndexView<'a> {
                 "Chain {idx} has invalid PV3DREF1 segment bijection for span_len {}",
                 chain.span_len
             );
+        }
+        let span_len = chain.span_len;
+        for pair in soa_3d.chain_intra_disulfide_pairs(idx) {
+            if pair.res_i >= pair.res_j || pair.res_j >= span_len {
+                anyhow::bail!(
+                    "Chain {idx} has out-of-bounds PV3DSSB1 intra-chain pair ({}, {}) for span_len {span_len}",
+                    pair.res_i,
+                    pair.res_j
+                );
+            }
+        }
+        for &pos in soa_3d.chain_interchain_disulfide_positions(idx) {
+            if pos >= span_len {
+                anyhow::bail!(
+                    "Chain {idx} has out-of-bounds PV3DSSB1 inter-chain position {pos} for span_len {span_len}"
+                );
+            }
+        }
+        for lig in soa_3d.chain_ligand_entries_iter(idx) {
+            if lig.contact_positions.last().is_some_and(|&p| p >= span_len) {
+                anyhow::bail!(
+                    "Chain {idx} has out-of-bounds PV3DCOF2 contact position for span_len {span_len}"
+                );
+            }
+            if lig
+                .direct_metal_contact_positions
+                .last()
+                .is_some_and(|&p| p >= span_len)
+            {
+                anyhow::bail!(
+                    "Chain {idx} has out-of-bounds PV3DCOF2 direct_metal_contact_position for span_len {span_len}"
+                );
+            }
         }
         Ok(())
     }
@@ -749,6 +790,48 @@ impl<'a> P3dPinnedIndexView<'a> {
     #[must_use]
     pub const fn has_ref_seq_sub_arena(&self) -> bool {
         self.soa_3d.has_ref_seq_sub_arena()
+    }
+
+    /// Returns `true` when Section 4 contains a `PV3DSSB1` Authoritative Disulfide Sub-Arena.
+    #[inline]
+    #[must_use]
+    pub const fn has_disulfide_sub_arena(&self) -> bool {
+        self.soa_3d.has_disulfide_sub_arena()
+    }
+
+    /// Returns the zero-copy `PV3DSSB1` sub-arena view when present.
+    #[inline]
+    #[must_use]
+    pub const fn disulfide_sub_arena(&self) -> Option<DisulfideSubArenaView<'a>> {
+        if self.soa_3d.has_disulfide_sub_arena() {
+            Some(self.soa_3d.disulfide_sub_arena())
+        } else {
+            None
+        }
+    }
+
+    /// Returns `(intra_chain_pairs, inter_chain_positions)` from `PV3DSSB1` for `chain_id`
+    /// (`(&[], &[])` when absent).
+    #[inline]
+    #[must_use]
+    pub fn chain_disulfides(&self, chain_id: P3dChainId) -> (&'a [RawDisulfidePair], &'a [u16]) {
+        self.soa_3d.chain_disulfides(chain_id.get() as usize)
+    }
+
+    /// Returns authoritative intra-chain disulfide pairs from `PV3DSSB1` for `chain_id` (`&[]` when absent).
+    #[inline]
+    #[must_use]
+    pub fn chain_intra_disulfide_pairs(&self, chain_id: P3dChainId) -> &'a [RawDisulfidePair] {
+        self.soa_3d
+            .chain_intra_disulfide_pairs(chain_id.get() as usize)
+    }
+
+    /// Returns authoritative inter-chain disulfide Cys positions from `PV3DSSB1` for `chain_id` (`&[]` when absent).
+    #[inline]
+    #[must_use]
+    pub fn chain_interchain_disulfide_positions(&self, chain_id: P3dChainId) -> &'a [u16] {
+        self.soa_3d
+            .chain_interchain_disulfide_positions(chain_id.get() as usize)
     }
 
     /// Returns the zero-copy `PV3DREF1` [`RawRefSeqSegment`] slice for `chain_id` (`&[]` on linear chains).

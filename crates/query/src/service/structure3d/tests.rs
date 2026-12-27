@@ -1075,6 +1075,9 @@ fn make_holo_rank_test_ctx(
             .map(|b| CofactorCode::from_ascii_const(b))
             .collect(),
         cofactor_contact_positions: Vec::new(),
+        ligand_contacts: Vec::new(),
+        disulfide_pairs: Vec::new(),
+        interchain_disulfide_positions: Vec::new(),
     };
     crate::service::discovery::PrecomputedCluster3d::new(Vec::new(), resolved, Vec::new())
 }
@@ -1450,6 +1453,9 @@ fn eval_chimeric_chain_geometry(
             signal_peptide_override: pvault_core::biophysics::SignalPeptideOverride::Predicted,
             bound_cofactors: &chain.bound_cofactors,
             raw_cofactor_contacts_0based: &chain.cofactor_contact_positions,
+            porphyrin_direct_metal_contacts_0based: &[],
+            authoritative_disulfide_pairs: &chain.disulfide_pairs,
+            authoritative_interchain_disulfide_positions: &chain.interchain_disulfide_positions,
             ref_segments: &chain.ref_segments,
             ref_segment_target,
         },

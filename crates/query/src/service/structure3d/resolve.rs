@@ -1336,6 +1336,9 @@ impl<S: VaultStorage> VaultService<S> {
             license: Some(resolved.license),
             bound_cofactors,
             cofactor_contact_positions,
+            ligand_contacts: resolved.ligand_contacts,
+            disulfide_pairs: resolved.disulfide_pairs,
+            interchain_disulfide_positions: resolved.interchain_disulfide_positions,
         }
     }
 

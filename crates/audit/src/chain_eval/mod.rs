@@ -2618,7 +2618,7 @@ fn extract_aligned_core_and_parent_edits(
 struct ParentFrameTemplateGuardSource<'a> {
     template: &'a PrecomputedCluster3d,
     gap_runs: &'a [pvault_core::types::PolymerGapRun],
-    dom_vetted_metal_atoms: Option<&'a [u16]>,
+    dom_vetted_metal_atoms: Option<holo_propagate::VettedPrimaryMetalAtomContacts<'a>>,
 }
 
 fn apply_parent_frame_source_guards(
@@ -2639,12 +2639,13 @@ fn apply_parent_frame_source_guards(
     let p2t = FrameProjection::<Construct, ModelAtom>::build(parent, tpl_res);
 
     // 1. Admitted template intramolecular disulfide bonds (catches single-Cys, double-Cys,
-    //    and Cys-deletion knockouts identically to batch mode).
-    let ss_pairs = pvault_3d::hse::solve_native_template_disulfide_pairs(
+    //    and Cys-deletion knockouts identically to batch mode, including authoritative PV3DSSB1).
+    let ss_pairs = pvault_3d::hse::solve_native_template_disulfide_pairs_with_authoritative(
         &src.template.atoms0,
         tpl_res,
         src.gap_runs,
         Some(&src.template.resolved_3d.ensemble.state0),
+        &src.template.resolved_3d.disulfide_pairs,
     );
     for (atom_i, atom_j) in ss_pairs {
         let pi_opt = p2t
@@ -2675,7 +2676,7 @@ fn apply_parent_frame_source_guards(
     //    already-vetted domain contacts (preserving pure unit-test fixtures) AND parent-frame
     //    re-vetting against `parent` (catching mutant-abolished sites like `CA2 H94A:H96A`).
     if let Some(dom_atoms) = src.dom_vetted_metal_atoms {
-        for &atom_u16 in dom_atoms {
+        for atom_u16 in dom_atoms.iter_all() {
             if let Some(p0) = p2t
                 .project_back_raw_0based(usize::from(atom_u16))
                 .map(pvault_core::types::Pos0::as_usize)
@@ -2735,7 +2736,7 @@ pub(crate) fn collect_parent_frame_template_structural_guards(
         sources.push(ParentFrameTemplateGuardSource {
             template: &dom.template,
             gap_runs: &dom.projection.template_gap_runs,
-            dom_vetted_metal_atoms: Some(dom.vetted_metal_atom_contacts.as_ref().as_slice()),
+            dom_vetted_metal_atoms: Some(dom.vetted_metal_atom_contacts.as_ref()),
         });
     }
     if let Some(p3d) = parent_fitness_3d
@@ -3032,6 +3033,38 @@ fn reconcile_single_construct_structural_guards(
     );
 }
 
+fn overlay_authoritative_pv3dssb1_interchain_disulfides(
+    domains: &[crate::structural_model::ProjectedDomain3d],
+    expressed_residues: &[Residue],
+    inter_mask: &mut [bool],
+) {
+    let seq_len = expressed_residues.len();
+    for dom in domains {
+        let inter_positions = &dom.template.resolved_3d.interchain_disulfide_positions;
+        if inter_positions.is_empty() {
+            continue;
+        }
+        for &pos0 in inter_positions {
+            let atom_idx = usize::from(pos0);
+            if dom
+                .per_res_hse
+                .get(atom_idx)
+                .and_then(|r| r.cys_redox_state)
+                != Some(pvault_3d::CysRedoxState::DisulfideBridged)
+            {
+                continue;
+            }
+            if let Some(local_q0) = dom.projection.atom_to_construct_usize(atom_idx)
+                && let Some(expr_q0) = dom.residue_map.local_to_construct0(local_q0)
+                && expr_q0 < seq_len
+                && expressed_residues[expr_q0] == Residue::C
+            {
+                inter_mask[expr_q0] = true;
+            }
+        }
+    }
+}
+
 /// Runs the single-authority disjoint 7-role [`crate::cys_partition::Cysteine3dPartition`] over
 fn shift_interchain_disulfide_mask_to_expressed(
     raw_inter: &[bool],
@@ -3086,6 +3119,10 @@ fn reconcile_chain_cys_partition_and_buffer(
             seq_len,
             Some(mature_span),
         );
+    let authoritative_ssbond_mask = ChainStructuralModel::compute_authoritative_ssbond_mask(
+        &stage3.structural_model.domains,
+        seq_len,
+    );
     let cargo_offset0 = stage1.frame.cargo_offset0();
     let metal_positions = collect_chain_metal_coordinated_positions(
         expressed_residues,
@@ -3095,14 +3132,19 @@ fn reconcile_chain_cys_partition_and_buffer(
         cofactors,
         surf_ref,
     );
-    let Some(ref mut surf) = stage3.structural_model.surface_audit else {
-        return redox_scope;
-    };
-    let inter_mask = shift_interchain_disulfide_mask_to_expressed(
+    let mut inter_mask = shift_interchain_disulfide_mask_to_expressed(
         input.spine.interchain_disulfide_mask.as_bool_slice(),
         cargo_offset0,
         seq_len,
     );
+    overlay_authoritative_pv3dssb1_interchain_disulfides(
+        &stage3.structural_model.domains,
+        expressed_residues,
+        &mut inter_mask,
+    );
+    let Some(ref mut surf) = stage3.structural_model.surface_audit else {
+        return redox_scope;
+    };
 
     let partition = crate::cys_partition::Cysteine3dPartition::partition(
         &crate::cys_partition::Cysteine3dPartitionInput {
@@ -3116,6 +3158,7 @@ fn reconcile_chain_cys_partition_and_buffer(
             ambiguous_cryoem_disulfide_pairs: &stage3
                 .structural_model
                 .ambiguous_cryoem_disulfide_pairs,
+            authoritative_ssbond_mask: &authoritative_ssbond_mask,
             raw_exposed_free_cys: &surf.exposed_free_cysteines,
             redox_scope: &redox_scope,
         },
@@ -3126,6 +3169,12 @@ fn reconcile_chain_cys_partition_and_buffer(
         .evidence
         .ambiguous_cryoem_disulfide_cys_count = partition.ambiguous_cryoem_disulfide_cys_count;
     stage3.structural_model.disulfide_bonded_cys_1based = partition.disulfide_bonded_cys_1based;
+    stage3.structural_model.authoritative_exposed_free_cysteines =
+        partition.authoritative_exposed_free_cysteines;
+    stage3
+        .structural_model
+        .authoritative_exposed_free_cysteines_total_count =
+        partition.authoritative_exposed_free_cysteines_total_count;
     // INV-W15A-REDUCED-TIER1-PHYSICS-1: Tier-1 cleavage/buffer/mass stay strictly reduced
     // (zero redundant Stage-4B buffer recompute pass); refresh structural disulfide telemetry only.
     buf_state.disulfide_state = outcomes::ResolvedDisulfideState::from_surface_in_mature_span(

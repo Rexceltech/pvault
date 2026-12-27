@@ -441,6 +441,7 @@ fn wave9_suite2_mixed_resolution_abstained_low_res_cys_partition_exact_conservat
             ca_distance_a: 5.4,
         }],
         ambiguous_cryoem_disulfide_pairs: &[],
+        authoritative_ssbond_mask: &[],
         raw_exposed_free_cys: &[ExposedFreeCysDto {
             residue_1based: ConstructPos1::new(20).expect("p"),
             hse_up: 3,

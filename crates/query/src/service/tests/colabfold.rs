@@ -129,44 +129,50 @@ fn test_unified_3d_source_license_merge_ranking_and_coupled_join() -> anyhow::Re
             .contains("Mirdita et al.")
     );
 
-    // 2. Verify RawSoaStructure3dHeader 64-byte PV3DSOA3 layout and fail-closed PV3DSOA2 rejection
-    assert_eq!(core::mem::size_of::<RawSoaStructure3dHeader>(), 64);
-    assert_eq!(
-        core::mem::offset_of!(RawSoaStructure3dHeader, release_date_offset),
-        48
-    );
-    assert_eq!(
-        core::mem::offset_of!(RawSoaStructure3dHeader, license_col_offset),
-        52
-    );
-    let mut v6_blocks: Vec<RawSoaStructure3dHeader> = vec![bytemuck::Zeroable::zeroed(); 11];
-    v6_blocks[0] = RawSoaStructure3dHeader {
-        magic: pvault_core::types::PV3D_SOA_MAGIC,
-        num_chains: 2,
-        u8_col_offsets: [64, 128, 192, 256, 320, 384],
-        resolution_offset: 448,
-        conf_count_offset: 512,
-        release_date_offset: 576,
-        license_col_offset: 640,
-        cofactor_arena_offset: 0,
-        gap_arena_offset: 0,
-    };
-    let v6_buf: &mut [u8] = bytemuck::cast_slice_mut(&mut v6_blocks);
-    v6_buf[192] = StructureSource::WwPdb.as_u8();
-    v6_buf[193] = StructureSource::AlphaFold3.as_u8();
-    v6_buf[640] = LicenseKind::Cc0PublicDomain.as_u8();
-    v6_buf[641] = LicenseKind::NonCommercialRestricted.as_u8();
-    let v6_soa = SoaStructure3dView::from_bytes(v6_buf, 2).expect("valid PV3DSOA3");
-    assert!(v6_soa.has_explicit_license_column());
-    assert_eq!(v6_soa.license_kind(0), Some(LicenseKind::Cc0PublicDomain));
-    assert_eq!(
-        v6_soa.license_kind(1),
-        Some(LicenseKind::NonCommercialRestricted)
-    );
-    assert_eq!(v6_soa.release_date(0), None);
-    // Retired PV3DSOA2 header fails closed cleanly
-    v6_blocks[0].magic = pvault_core::types::PV3D_SOA_LEGACY_V2_MAGIC;
-    assert!(SoaStructure3dView::from_bytes(bytemuck::cast_slice(&v6_blocks), 2).is_none());
+    // 2. Verify RawSoaStructure3dHeader 128-byte PV3DSOA4 layout and fail-closed PV3DSOA3/PV3DSOA2 rejection
+    {
+        #[repr(C, align(64))]
+        #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
+        struct Block64([u8; 64]);
+
+        assert_eq!(core::mem::size_of::<RawSoaStructure3dHeader>(), 128);
+        assert_eq!(
+            core::mem::offset_of!(RawSoaStructure3dHeader, release_date_offset),
+            40
+        );
+        assert_eq!(
+            core::mem::offset_of!(RawSoaStructure3dHeader, license_col_offset),
+            48
+        );
+        let (v7_hdr, v7_total_u64) =
+            RawSoaStructure3dHeader::build_checked(2, 0, 0, 0, 0, 0).expect("PV3DSOA4 layout");
+        let v7_total = usize::try_from(v7_total_u64)?;
+        let mut v7_blocks = vec![Block64([0u8; 64]); v7_total / 64];
+        let v7_buf: &mut [u8] = bytemuck::cast_slice_mut(&mut v7_blocks);
+        v7_buf[..128].copy_from_slice(bytemuck::bytes_of(&v7_hdr));
+        let src_off = usize::try_from(v7_hdr.u8_cols_offset)? + 2 * 64;
+        let lic_off = usize::try_from(v7_hdr.license_col_offset)?;
+        v7_buf[src_off] = StructureSource::WwPdb.as_u8();
+        v7_buf[src_off + 1] = StructureSource::AlphaFold3.as_u8();
+        v7_buf[lic_off] = LicenseKind::Cc0PublicDomain.as_u8();
+        v7_buf[lic_off + 1] = LicenseKind::NonCommercialRestricted.as_u8();
+        let v7_soa = SoaStructure3dView::from_bytes(v7_buf, 2).expect("valid PV3DSOA4");
+        assert!(v7_soa.has_explicit_license_column());
+        assert_eq!(v7_soa.license_kind(0), Some(LicenseKind::Cc0PublicDomain));
+        assert_eq!(
+            v7_soa.license_kind(1),
+            Some(LicenseKind::NonCommercialRestricted)
+        );
+        assert_eq!(v7_soa.release_date(0), None);
+        // Retired PV3DSOA3 and PV3DSOA2 headers fail closed cleanly
+        for legacy_magic in [
+            pvault_core::types::PV3D_SOA_LEGACY_V3_MAGIC,
+            pvault_core::types::PV3D_SOA_LEGACY_V2_MAGIC,
+        ] {
+            v7_buf[..8].copy_from_slice(&legacy_magic);
+            assert!(SoaStructure3dView::from_bytes(v7_buf, 2).is_none());
+        }
+    }
 
     // 3. Build a 1D .pvault with 2 sequences (P00533 and Q14118) stamped with UniRef30 (CC-BY-4.0) provenance
     let sto = concat!(

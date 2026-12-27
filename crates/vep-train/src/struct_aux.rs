@@ -1208,6 +1208,7 @@ mod tests {
                     reserved: 0,
                 },
                 contact_positions: pos_6,
+                direct_metal_contact_positions: &[],
             },
             // 2. Interchain crystal-packing ZN even with COORD_VALENCE_VERIFIED -> rejected!
             LigandContactEntry {
@@ -1221,6 +1222,7 @@ mod tests {
                     reserved: 0,
                 },
                 contact_positions: pos_6,
+                direct_metal_contact_positions: pos_6,
             },
             // 3. Vetted ZN (2 donors, not bridged) contacting 2, 3 with min_dist=2.4 A (0.40) and donor_density=2/8=0.25.
             LigandContactEntry {
@@ -1234,6 +1236,7 @@ mod tests {
                     reserved: 0,
                 },
                 contact_positions: pos_2_3,
+                direct_metal_contact_positions: pos_2_3,
             },
             // 4. Vetted ATP contacting 3, 4 with unknown min_dist=255 and donor_density=6/8=0.75.
             LigandContactEntry {
@@ -1247,6 +1250,7 @@ mod tests {
                     reserved: 0,
                 },
                 contact_positions: pos_3_4,
+                direct_metal_contact_positions: &[],
             },
             // 5. Covalent HEC contacting 5 with min_dist=1.8 A (0.30).
             LigandContactEntry {
@@ -1260,6 +1264,7 @@ mod tests {
                     reserved: 0,
                 },
                 contact_positions: pos_5,
+                direct_metal_contact_positions: pos_5,
             },
         ];
 

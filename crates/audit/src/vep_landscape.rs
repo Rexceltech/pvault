@@ -26,7 +26,7 @@ use crate::parent_input::{
 use crate::projection::AtomConstructProjection;
 use crate::structural_model::Domain3dModality;
 use pvault_3d::PerResidue3dQuality;
-use pvault_3d::hse::solve_native_template_disulfide_pairs;
+use pvault_3d::hse::solve_native_template_disulfide_pairs_with_authoritative;
 use pvault_core::biophysics::pvvep::{
     AlignedPvvepBuf, FunctionalLockBits, MAX_VEP_SEQ_LEN, NUM_AA_CHANNELS, PVVL01_GNM_CHANNELS,
     Pvvep08FusedOutput, PvvlEncodeOptions, PvvlEncodeSpec, PvvlError, SiteConstraint,
@@ -1236,11 +1236,12 @@ fn stamp_disulfide_locks(
         return;
     }
     let chi_frame = Domain3dModality::trusted_chi_frame_for_template(p3d);
-    let pairs = solve_native_template_disulfide_pairs(
+    let pairs = solve_native_template_disulfide_pairs_with_authoritative(
         &p3d.atoms0,
         &active_3d[..p3d.atoms0.len()],
         &p3d.resolved_3d.ensemble.state0.gap_runs,
         chi_frame,
+        &p3d.resolved_3d.disulfide_pairs,
     );
     let bit = FunctionalLockBits::INTRACHAIN_DISULFIDE.bits();
     for (idx_a, idx_b) in pairs {
@@ -1336,7 +1337,7 @@ fn stamp_cofactor_metal_locks(
     if let Some(reader) = p3d_reader {
         if let Some((_, metal_atoms)) = extract_direct_metal_cof2_atom_contacts(reader, p3d) {
             used_cof2 = true;
-            atom_contacts.extend_from_slice(&metal_atoms);
+            atom_contacts.extend(metal_atoms.as_ref().iter_all());
         }
         let entries = rebased_chain_ligand_entries(reader, p3d);
         if !entries.is_empty() {
@@ -2169,6 +2170,9 @@ fn load_precomputed_p3d_chain(
         secondary_accession: chain.secondary_accession,
         bound_cofactors,
         cofactor_contact_positions,
+        ligand_contacts: chain.ligand_contacts,
+        disulfide_pairs: chain.disulfide_pairs,
+        interchain_disulfide_positions: chain.interchain_disulfide_positions,
     };
     Some(PrecomputedCluster3d::new(
         chain.residues,
@@ -2582,6 +2586,7 @@ fn build_full_backbone_giant_3d(
                     code: e.code,
                     chemistry: e.chemistry,
                     contact_positions: e.contact_positions.as_ref(),
+                    direct_metal_contact_positions: e.direct_metal_contact_positions.as_ref(),
                 });
             let track =
                 extract_aa_agnostic_cofactor_pocket(p3d.atoms0.len(), entries, &chain_to_self);
@@ -4271,6 +4276,9 @@ mod tests {
             secondary_accession: None,
             bound_cofactors: vec![CofactorCode::from_ascii_const(b"ZN")],
             cofactor_contact_positions: vec![10, 12],
+            ligand_contacts: Vec::new(),
+            disulfide_pairs: Vec::new(),
+            interchain_disulfide_positions: Vec::new(),
         };
         PrecomputedCluster3d::new(residues.to_vec(), resolved, atoms)
     }

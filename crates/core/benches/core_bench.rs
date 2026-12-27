@@ -1304,9 +1304,11 @@ fn bench_epistasis_batch(c: &mut Criterion) {
     group.finish();
 }
 
-fn build_synthetic_pv3dcof2_arena(
-    num_contact_chains: usize,
-) -> Vec<pvault_core::types::RawSoaStructure3dHeader> {
+#[repr(C, align(64))]
+#[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
+struct BenchAligned64Block([u8; 64]);
+
+fn build_synthetic_pv3dcof2_arena(num_contact_chains: usize) -> Vec<BenchAligned64Block> {
     use pvault_core::types::{
         CofactorCode, LIGAND_FLAG_COORD_VALENCE_VERIFIED, PV3D_COFACTOR_MAGIC,
         RawCofactorSubArenaHeader, RawLigandChemistryDesc, expected_cofactor_sub_arena_layout,
@@ -1320,6 +1322,7 @@ fn build_synthetic_pv3dcof2_arena(
     ];
     let total_ligs = num_contact_chains * 2;
     let total_pos = total_ligs * 4;
+    let total_direct_metal_pos = num_contact_chains * 2;
     let mut hdr = RawCofactorSubArenaHeader {
         magic: PV3D_COFACTOR_MAGIC,
         num_cofactors: u32::try_from(codes.len()).expect("fits"),
@@ -1329,12 +1332,14 @@ fn build_synthetic_pv3dcof2_arena(
         bitmap_arena_byte_len: 0,
         flags: 0,
         padded_byte_len: 0,
-        reserved: [0; 3],
+        total_direct_metal_positions: u32::try_from(total_direct_metal_pos).expect("fits"),
+        reserved_u32: 0,
+        reserved: [0; 2],
     };
     let layout = expected_cofactor_sub_arena_layout(&hdr).expect("layout");
     hdr.padded_byte_len = layout.padded_byte_len as u64;
 
-    let mut aligned: Vec<pvault_core::types::RawSoaStructure3dHeader> =
+    let mut aligned: Vec<BenchAligned64Block> =
         vec![bytemuck::Zeroable::zeroed(); layout.padded_byte_len / 64];
     let bytes: &mut [u8] = bytemuck::cast_slice_mut(&mut aligned);
     bytes[..64].copy_from_slice(bytemuck::bytes_of(&hdr));
@@ -1344,10 +1349,13 @@ fn build_synthetic_pv3dcof2_arena(
     let mut contact_chain_ids: Vec<u32> = Vec::with_capacity(num_contact_chains);
     let mut chain_cofactor_offsets: Vec<u32> = Vec::with_capacity(num_contact_chains + 1);
     let mut ligand_pos_offsets: Vec<u32> = Vec::with_capacity(total_ligs + 1);
+    let mut direct_metal_pos_offsets: Vec<u32> = Vec::with_capacity(total_ligs + 1);
     let mut chain_cofactor_ids: Vec<u16> = Vec::with_capacity(total_ligs);
     let mut ligand_contact_positions: Vec<u16> = Vec::with_capacity(total_pos);
+    let mut direct_metal_contact_positions: Vec<u16> = Vec::with_capacity(total_direct_metal_pos);
     chain_cofactor_offsets.push(0u32);
     ligand_pos_offsets.push(0u32);
+    direct_metal_pos_offsets.push(0u32);
 
     for c in 0..num_contact_chains {
         contact_chain_ids.push(u32::try_from(c * 2).expect("fits"));
@@ -1369,7 +1377,13 @@ fn build_synthetic_pv3dcof2_arena(
             for p in 0..4u16 {
                 ligand_contact_positions.push(l * 50 + p * 5);
             }
+            if l == 1 {
+                direct_metal_contact_positions.push(l * 50);
+                direct_metal_contact_positions.push(l * 50 + 5);
+            }
             ligand_pos_offsets.push(u32::try_from(ligand_contact_positions.len()).expect("fits"));
+            direct_metal_pos_offsets
+                .push(u32::try_from(direct_metal_contact_positions.len()).expect("fits"));
         }
         chain_cofactor_offsets.push(u32::try_from(chain_cofactor_ids.len()).expect("fits"));
     }
@@ -1388,6 +1402,10 @@ fn build_synthetic_pv3dcof2_arena(
         .copy_from_slice(bytemuck::cast_slice(&chain_cofactor_ids));
     bytes[layout.ligand_contact_positions.0..layout.ligand_contact_positions.1]
         .copy_from_slice(bytemuck::cast_slice(&ligand_contact_positions));
+    bytes[layout.direct_metal_pos_offsets.0..layout.direct_metal_pos_offsets.1]
+        .copy_from_slice(bytemuck::cast_slice(&direct_metal_pos_offsets));
+    bytes[layout.direct_metal_contact_positions.0..layout.direct_metal_contact_positions.1]
+        .copy_from_slice(bytemuck::cast_slice(&direct_metal_contact_positions));
     aligned
 }
 

@@ -240,8 +240,12 @@ impl P3dSectionKind {
 /// 8-byte sidecar magic for the Phase 3 Columnar 3D Structural Sidecar (`"PV3DSID2"`).
 pub const PV3D_SIDECAR_MAGIC: [u8; 8] = *b"PV3DSID2";
 
-/// 8-byte magic identifier for the `.p3d` v6 `SoaStructure3dView` header (`"PV3DSOA3"`, `INV-P3D-V6-RELEASE-DATE-1`).
-pub const PV3D_SOA_MAGIC: [u8; 8] = *b"PV3DSOA3";
+/// 8-byte magic identifier for the `.p3d` v7 `SoaStructure3dView` header (`"PV3DSOA4"`, `INV-P3D-SOA-U64-OFFSETS`).
+pub const PV3D_SOA_MAGIC: [u8; 8] = *b"PV3DSOA4";
+
+/// Retired legacy `.p3d` v6 `SoaStructure3dView` magic (`"PV3DSOA3"`), retained solely for
+/// fail-closed legacy detection and actionable `pvault ingest-3d` / `--raw-p3d` rebuild diagnostics.
+pub const PV3D_SOA_LEGACY_V3_MAGIC: [u8; 8] = *b"PV3DSOA3";
 
 /// Retired legacy `.p3d` v2..v5 `SoaStructure3dView` magic (`"PV3DSOA2"`), retained solely for
 /// fail-closed legacy detection and actionable `pvault ingest-3d` rebuild diagnostics.
@@ -1212,13 +1216,18 @@ impl RawLigandChemistryDesc {
 }
 
 /// Zero-copy borrowed per-ligand contact & donor chemistry entry yielded from `.p3d` Section 4
-/// `PV3DCOF2` (`INV-COF2-ALIGN-1`, `INV-COF2-COORD-FRAME-3`).
+/// `PV3DCOF2` (`INV-COF2-ALIGN-1`, `INV-COF2-COORD-FRAME-3`, `INV-COF2-DIRECT-METAL-1`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct LigandContactEntry<'a> {
     pub code: CofactorCode,
     pub chemistry: RawLigandChemistryDesc,
     /// Strictly ascending, deduplicated 0-based `ModelAtomIdx0` residue positions (`<= 4.5 Å`).
     pub contact_positions: &'a [u16],
+    /// Strictly ascending, deduplicated 0-based `ModelAtomIdx0` residue positions directly
+    /// coordinating a ligand `MetalCenter` atom (`<= 2.70 Å` porphyrin/metal-organic, `<= 2.80 Å`
+    /// non-porphyrin metal/Fe-S, plus `<= 2.00 Å` covalent `HEC` thioether Cys `SG`), guaranteed
+    /// to be a subset of `contact_positions` (`INV-COF2-DIRECT-METAL-1`).
+    pub direct_metal_contact_positions: &'a [u16],
 }
 
 /// Owned per-ligand contact & donor chemistry record shared across `pvault-3d`, `pvault-storage`,
@@ -1229,6 +1238,9 @@ pub struct P3dLigandContactInput {
     pub chemistry: RawLigandChemistryDesc,
     /// 0-based `ModelAtomIdx0` residue positions (`<= 4.5 Å` of this ligand on this chain).
     pub contact_positions: Vec<u16>,
+    /// 0-based `ModelAtomIdx0` residue positions directly coordinating this ligand's metal center
+    /// (or covalent `HEC` thioether Cys `SG`), strictly a subset of `contact_positions`.
+    pub direct_metal_contact_positions: Vec<u16>,
 }
 
 impl P3dLigandContactInput {
@@ -1240,6 +1252,7 @@ impl P3dLigandContactInput {
             code: entry.code,
             chemistry: entry.chemistry,
             contact_positions: entry.contact_positions.to_vec(),
+            direct_metal_contact_positions: entry.direct_metal_contact_positions.to_vec(),
         }
     }
 
@@ -1341,10 +1354,10 @@ impl LigandSiteRankKey {
     }
 }
 
-/// 64-byte cache-line-aligned header at `cofactor_arena_offset` inside `.p3d` Section 4
-/// (`ChainMetadataArena`, `PV3DCOF2`, `INV-COF2-ALIGN-1`).
+/// 64-byte cache-line-aligned header at `cofactor_arena_offset` inside `.p3d` v7 Section 4
+/// (`ChainMetadataArena`, `PV3DCOF2`, `INV-COF2-ALIGN-1`, `INV-COF2-DIRECT-METAL-1`).
 ///
-/// Followed immediately by 9 strictly 64-byte-aligned contiguous arrays with zero-filled
+/// Followed immediately by 11 strictly 64-byte-aligned contiguous arrays with zero-filled
 /// inter-array and tail alignment padding (`expected_cofactor_sub_arena_layout`):
 /// 1. `cofactor_codes: [CofactorCode; num_cofactors]` (`8 B/elem`, strictly ascending)
 /// 2. `ligand_chemistry_descs: [RawLigandChemistryDesc; total_chain_cofactors]` (`8 B/elem`)
@@ -1354,7 +1367,9 @@ impl LigandSiteRankKey {
 /// 6. `ligand_pos_offsets: [u32; total_chain_cofactors + 1]` (`4 B/elem`, monotonic)
 /// 7. `chain_cofactor_ids: [u16; total_chain_cofactors]` (`2 B/elem`, strictly ascending per chain)
 /// 8. `ligand_contact_positions: [u16; total_contact_positions]` (`2 B/elem`, 0-based `ModelAtomIdx0`, strictly ascending per ligand)
-/// 9. `cofactor_bitmap_arena: [u8; bitmap_arena_byte_len]` (`1 B/elem`, serialized `RoaringBitmap`s)
+/// 9. `direct_metal_pos_offsets: [u32; total_chain_cofactors + 1]` (`4 B/elem`, monotonic)
+/// 10. `direct_metal_contact_positions: [u16; total_direct_metal_positions]` (`2 B/elem`, 0-based `ModelAtomIdx0`, strictly ascending per ligand, guaranteed subset of `ligand_contact_positions`)
+/// 11. `cofactor_bitmap_arena: [u8; bitmap_arena_byte_len]` (`1 B/elem`, serialized `RoaringBitmap`s)
 #[repr(C, align(64))]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct RawCofactorSubArenaHeader {
@@ -1366,7 +1381,9 @@ pub struct RawCofactorSubArenaHeader {
     pub bitmap_arena_byte_len: u32,
     pub flags: u32,
     pub padded_byte_len: u64,
-    pub reserved: [u64; 3],
+    pub total_direct_metal_positions: u32,
+    pub reserved_u32: u32,
+    pub reserved: [u64; 2],
 }
 
 const _: () = assert!(core::mem::size_of::<CofactorCode>() == 8);
@@ -1383,10 +1400,13 @@ const _: () =
     assert!(core::mem::offset_of!(RawCofactorSubArenaHeader, bitmap_arena_byte_len) == 24);
 const _: () = assert!(core::mem::offset_of!(RawCofactorSubArenaHeader, flags) == 28);
 const _: () = assert!(core::mem::offset_of!(RawCofactorSubArenaHeader, padded_byte_len) == 32);
-const _: () = assert!(core::mem::offset_of!(RawCofactorSubArenaHeader, reserved) == 40);
+const _: () =
+    assert!(core::mem::offset_of!(RawCofactorSubArenaHeader, total_direct_metal_positions) == 40);
+const _: () = assert!(core::mem::offset_of!(RawCofactorSubArenaHeader, reserved_u32) == 44);
+const _: () = assert!(core::mem::offset_of!(RawCofactorSubArenaHeader, reserved) == 48);
 
-/// Exact 64-byte-aligned `(start, end)` byte extents for all 9 contiguous arrays inside `PV3DCOF2`
-/// (`INV-COF2-ALIGN-1`).
+/// Exact 64-byte-aligned `(start, end)` byte extents for all 11 contiguous arrays inside `PV3DCOF2`
+/// (`INV-COF2-ALIGN-1`, `INV-COF2-DIRECT-METAL-1`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct CofactorSubArenaLayout {
     pub codes: (usize, usize),
@@ -1397,6 +1417,8 @@ pub struct CofactorSubArenaLayout {
     pub ligand_pos_offsets: (usize, usize),
     pub chain_cofactor_ids: (usize, usize),
     pub ligand_contact_positions: (usize, usize),
+    pub direct_metal_pos_offsets: (usize, usize),
+    pub direct_metal_contact_positions: (usize, usize),
     pub bitmap_arena: (usize, usize),
     pub padded_byte_len: usize,
 }
@@ -1431,6 +1453,7 @@ pub const fn expected_cofactor_sub_arena_layout(
     let num_chains = hdr.num_contact_chains as usize;
     let total_ligs = hdr.total_chain_cofactors as usize;
     let total_pos = hdr.total_contact_positions as usize;
+    let total_direct = hdr.total_direct_metal_positions as usize;
     let bm_len = hdr.bitmap_arena_byte_len as usize;
 
     let Some(num_cof_p1) = num_cof.checked_add(1) else {
@@ -1493,7 +1516,22 @@ pub const fn expected_cofactor_sub_arena_layout(
     else {
         return None;
     };
-    let Some(bitmap_arena) = next_aligned64_extent(ligand_contact_positions.1, bm_len, 1) else {
+    let Some(direct_metal_pos_offsets) = next_aligned64_extent(
+        ligand_contact_positions.1,
+        total_ligs_p1,
+        core::mem::size_of::<u32>(),
+    ) else {
+        return None;
+    };
+    let Some(direct_metal_contact_positions) = next_aligned64_extent(
+        direct_metal_pos_offsets.1,
+        total_direct,
+        core::mem::size_of::<u16>(),
+    ) else {
+        return None;
+    };
+    let Some(bitmap_arena) = next_aligned64_extent(direct_metal_contact_positions.1, bm_len, 1)
+    else {
         return None;
     };
     let Some(padded_byte_len) = align_up_64_checked(bitmap_arena.1) else {
@@ -1508,29 +1546,91 @@ pub const fn expected_cofactor_sub_arena_layout(
         ligand_pos_offsets,
         chain_cofactor_ids,
         ligand_contact_positions,
+        direct_metal_pos_offsets,
+        direct_metal_contact_positions,
         bitmap_arena,
         padded_byte_len,
     })
 }
 
-/// 32-byte header at `gap_arena_offset` inside `.p3d` Section 4 (`ChainMetadataArena`, `INV-PDB-DBREF-SPAN-START-AND-GAP-DOMAIN-4`).
+/// 64-byte cache-line-aligned header at `gap_arena_offset` inside `.p3d` v7 Section 4
+/// (`ChainMetadataArena`, `PV3DGAP1`, `INV-PDB-DBREF-SPAN-START-AND-GAP-DOMAIN-4`, `INV-P3D-SOA-U64-OFFSETS`).
 ///
-/// Followed immediately by 4-byte-aligned CSR arrays (zero-padded to `padded_byte_len`, a multiple of `64 B`):
-/// 1. `gap_chain_ids: [u32; num_gapped_chains]` (`4B` alignment, strictly ascending `P3dChainId`s)
-/// 2. `gap_run_offsets: [u32; num_gapped_chains + 1]` (`4B` alignment, monotonic CSR offsets into `gap_runs`)
-/// 3. `gap_runs: [PolymerGapRun; total_gap_runs]` (`4B` alignment, per-chain strictly ascending `atom_idx >= 1`)
-#[repr(C, align(32))]
+/// Followed immediately by 3 strictly 64-byte-aligned CSR arrays with zero-filled inter-array
+/// and tail alignment padding (`expected_polymer_gap_sub_arena_layout`):
+/// 1. `gap_chain_ids: [u32; num_gapped_chains]` (strictly ascending `P3dChainId`s)
+/// 2. `gap_run_offsets: [u32; num_gapped_chains + 1]` (monotonic CSR offsets into `gap_runs`)
+/// 3. `gap_runs: [PolymerGapRun; total_gap_runs]` (per-chain strictly ascending `atom_idx >= 1`)
+#[repr(C, align(64))]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct RawPolymerGapSubArenaHeader {
     pub magic: [u8; 8],
     pub num_gapped_chains: u32,
     pub total_gap_runs: u32,
-    pub padded_byte_len: u32,
-    pub reserved: [u32; 3],
+    pub flags: u32,
+    pub reserved_u32: u32,
+    pub padded_byte_len: u64,
+    pub reserved: [u64; 4],
 }
 
-const _: () = assert!(core::mem::size_of::<RawPolymerGapSubArenaHeader>() == 32);
-const _: () = assert!(core::mem::align_of::<RawPolymerGapSubArenaHeader>() == 32);
+const _: () = assert!(core::mem::size_of::<RawPolymerGapSubArenaHeader>() == 64);
+const _: () = assert!(core::mem::align_of::<RawPolymerGapSubArenaHeader>() == 64);
+const _: () = assert!(core::mem::offset_of!(RawPolymerGapSubArenaHeader, num_gapped_chains) == 8);
+const _: () = assert!(core::mem::offset_of!(RawPolymerGapSubArenaHeader, total_gap_runs) == 12);
+const _: () = assert!(core::mem::offset_of!(RawPolymerGapSubArenaHeader, flags) == 16);
+const _: () = assert!(core::mem::offset_of!(RawPolymerGapSubArenaHeader, reserved_u32) == 20);
+const _: () = assert!(core::mem::offset_of!(RawPolymerGapSubArenaHeader, padded_byte_len) == 24);
+const _: () = assert!(core::mem::offset_of!(RawPolymerGapSubArenaHeader, reserved) == 32);
+
+/// Exact 64-byte-aligned `(start, end)` byte extents for all 3 contiguous arrays inside `PV3DGAP1`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct PolymerGapSubArenaLayout {
+    pub chain_ids: (usize, usize),
+    pub run_offsets: (usize, usize),
+    pub gap_runs: (usize, usize),
+    pub padded_byte_len: usize,
+}
+
+/// Computes exact 64-byte-aligned array extents for a `PV3DGAP1` sub-arena (`None` on overflow).
+#[inline]
+#[must_use]
+pub const fn expected_polymer_gap_sub_arena_layout(
+    hdr: &RawPolymerGapSubArenaHeader,
+) -> Option<PolymerGapSubArenaLayout> {
+    let num_gapped = hdr.num_gapped_chains as usize;
+    let total_runs = hdr.total_gap_runs as usize;
+    let Some(num_gapped_p1) = num_gapped.checked_add(1) else {
+        return None;
+    };
+    let Some(chain_ids) = next_aligned64_extent(
+        core::mem::size_of::<RawPolymerGapSubArenaHeader>(),
+        num_gapped,
+        core::mem::size_of::<u32>(),
+    ) else {
+        return None;
+    };
+    let Some(run_offsets) =
+        next_aligned64_extent(chain_ids.1, num_gapped_p1, core::mem::size_of::<u32>())
+    else {
+        return None;
+    };
+    let Some(gap_runs) = next_aligned64_extent(
+        run_offsets.1,
+        total_runs,
+        core::mem::size_of::<PolymerGapRun>(),
+    ) else {
+        return None;
+    };
+    let Some(padded_byte_len) = align_up_64_checked(gap_runs.1) else {
+        return None;
+    };
+    Some(PolymerGapSubArenaLayout {
+        chain_ids,
+        run_offsets,
+        gap_runs,
+        padded_byte_len,
+    })
+}
 
 /// 64-byte cache-line-aligned header at the start of the Section 4 `PV3DASM2` Entry-Level
 /// Biological Assembly 1 `SE(3)` Sub-Arena (`P3D_VERSION = 4`, `INV-ASM-ENTRY-1`).
@@ -1949,36 +2049,219 @@ impl Structure3dColumnId {
     }
 }
 
-/// 64-byte (`1 CPU cache line`) header at the start of `.p3d` v6 Section 4 (`ChainMetadataArena`,
-/// `PV3DSOA3`, `INV-P3D-V6-RELEASE-DATE-1`).
+/// 128-byte (`2 CPU cache lines`) header at the start of `.p3d` v7 Section 4 (`ChainMetadataArena`,
+/// `PV3DSOA4`, `INV-P3D-SOA-U64-OFFSETS`).
 ///
-/// Followed immediately by 10 strictly 64-byte-aligned base columns (`6` base `u8` columns +
-/// `resolution_hundredths: [u16]` + `conf_counts: [u16]` + `release_date_days: [u16]` + mandatory
-/// `license_kind: [u8]`) ending at `expected_soa_structure3d_byte_len(num_chains)`, followed by
-/// optional 64-byte-aligned sub-arenas (`PV3DCOF2`, `PV3DGAP1`, `PV3DASM2`, `PV3DREF1`) and
-/// `RawP3dColumnStats`.
+/// Promotes all base-column and optional sub-arena offsets (`PV3DCOF2`, `PV3DGAP1`, `PV3DASM2`,
+/// `PV3DREF1`, `PV3DSSB1`) to 64-bit `u64` byte offsets with 4 reserved `u64` headroom slots
+/// (`+64 B` fixed per `.p3d` file, `0 B/chain`, `0 B/residue`).
+///
+/// Followed immediately at `u8_cols_offset == 128` by 10 strictly 64-byte-aligned base columns
+/// (`6` contiguous `u8` columns + `resolution_hundredths: [u16]` + `conf_counts: [u16]` +
+/// `release_date_days: [u16]` + mandatory `license_kind: [u8]`) ending at
+/// `expected_soa_structure3d_byte_len(num_chains)`, followed by optional 64-byte-aligned
+/// sub-arenas (`PV3DCOF2`, `PV3DGAP1`, `PV3DASM2`, `PV3DREF1`, `PV3DSSB1`) and `RawP3dColumnStats`.
 #[repr(C, align(64))]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct RawSoaStructure3dHeader {
     pub magic: [u8; 8],
     pub num_chains: u64,
-    pub u8_col_offsets: [u32; Structure3dColumnId::BASE_U8_COL_COUNT],
-    pub resolution_offset: u32,
-    pub conf_count_offset: u32,
-    pub release_date_offset: u32,
-    pub license_col_offset: u32,
-    pub cofactor_arena_offset: u32,
-    pub gap_arena_offset: u32,
+    pub u8_cols_offset: u64,
+    pub resolution_offset: u64,
+    pub conf_count_offset: u64,
+    pub release_date_offset: u64,
+    pub license_col_offset: u64,
+    pub cofactor_arena_offset: u64,
+    pub gap_arena_offset: u64,
+    pub assembly_arena_offset: u64,
+    pub ref_arena_offset: u64,
+    pub disulfide_arena_offset: u64,
+    pub reserved: [u64; 4],
 }
 
-const _: () = assert!(core::mem::size_of::<RawSoaStructure3dHeader>() == 64);
+const _: () = assert!(core::mem::size_of::<RawSoaStructure3dHeader>() == 128);
 const _: () = assert!(core::mem::align_of::<RawSoaStructure3dHeader>() == 64);
-const _: () = assert!(core::mem::offset_of!(RawSoaStructure3dHeader, resolution_offset) == 40);
-const _: () = assert!(core::mem::offset_of!(RawSoaStructure3dHeader, conf_count_offset) == 44);
-const _: () = assert!(core::mem::offset_of!(RawSoaStructure3dHeader, release_date_offset) == 48);
-const _: () = assert!(core::mem::offset_of!(RawSoaStructure3dHeader, license_col_offset) == 52);
+const _: () = assert!(core::mem::offset_of!(RawSoaStructure3dHeader, magic) == 0);
+const _: () = assert!(core::mem::offset_of!(RawSoaStructure3dHeader, num_chains) == 8);
+const _: () = assert!(core::mem::offset_of!(RawSoaStructure3dHeader, u8_cols_offset) == 16);
+const _: () = assert!(core::mem::offset_of!(RawSoaStructure3dHeader, resolution_offset) == 24);
+const _: () = assert!(core::mem::offset_of!(RawSoaStructure3dHeader, conf_count_offset) == 32);
+const _: () = assert!(core::mem::offset_of!(RawSoaStructure3dHeader, release_date_offset) == 40);
+const _: () = assert!(core::mem::offset_of!(RawSoaStructure3dHeader, license_col_offset) == 48);
 const _: () = assert!(core::mem::offset_of!(RawSoaStructure3dHeader, cofactor_arena_offset) == 56);
-const _: () = assert!(core::mem::offset_of!(RawSoaStructure3dHeader, gap_arena_offset) == 60);
+const _: () = assert!(core::mem::offset_of!(RawSoaStructure3dHeader, gap_arena_offset) == 64);
+const _: () = assert!(core::mem::offset_of!(RawSoaStructure3dHeader, assembly_arena_offset) == 72);
+const _: () = assert!(core::mem::offset_of!(RawSoaStructure3dHeader, ref_arena_offset) == 80);
+const _: () = assert!(core::mem::offset_of!(RawSoaStructure3dHeader, disulfide_arena_offset) == 88);
+const _: () = assert!(core::mem::offset_of!(RawSoaStructure3dHeader, reserved) == 96);
+
+/// Checked `u64` Section 4 base column offsets computed from `num_chains` (`INV-P3D-SOA-U64-OFFSETS`),
+/// supporting `> u32::MAX` (`> 4 GiB`) Section 4 footprints without allocating RAM.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct SoaStructure3dBaseOffsetsU64 {
+    pub u8_cols_offset: u64,
+    pub u8_col_stride: u64,
+    pub u16_col_stride: u64,
+    pub resolution_offset: u64,
+    pub conf_count_offset: u64,
+    pub release_date_offset: u64,
+    pub license_col_offset: u64,
+    pub base_soa_end: u64,
+}
+
+#[inline]
+#[must_use]
+pub const fn align_up_64_u64(val: u64) -> Option<u64> {
+    match val.checked_add(63) {
+        Some(v) => Some(v & !63),
+        None => None,
+    }
+}
+
+/// Computes exact checked `u64` Section 4 base column offsets and total base length for `num_chains`.
+#[inline]
+#[must_use]
+pub const fn expected_soa_base_offsets_u64(
+    num_chains: u64,
+) -> Option<SoaStructure3dBaseOffsetsU64> {
+    let hdr_size = core::mem::size_of::<RawSoaStructure3dHeader>() as u64;
+    let Some(u8_col_stride) = align_up_64_u64(num_chains) else {
+        return None;
+    };
+    let Some(u16_raw) = num_chains.checked_mul(2) else {
+        return None;
+    };
+    let Some(u16_col_stride) = align_up_64_u64(u16_raw) else {
+        return None;
+    };
+    let Some(base_u8_total) =
+        u8_col_stride.checked_mul(Structure3dColumnId::BASE_U8_COL_COUNT as u64)
+    else {
+        return None;
+    };
+    let Some(resolution_offset) = hdr_size.checked_add(base_u8_total) else {
+        return None;
+    };
+    let Some(conf_count_offset) = resolution_offset.checked_add(u16_col_stride) else {
+        return None;
+    };
+    let Some(release_date_offset) = conf_count_offset.checked_add(u16_col_stride) else {
+        return None;
+    };
+    let Some(license_col_offset) = release_date_offset.checked_add(u16_col_stride) else {
+        return None;
+    };
+    let Some(base_soa_end) = license_col_offset.checked_add(u8_col_stride) else {
+        return None;
+    };
+    Some(SoaStructure3dBaseOffsetsU64 {
+        u8_cols_offset: hdr_size,
+        u8_col_stride,
+        u16_col_stride,
+        resolution_offset,
+        conf_count_offset,
+        release_date_offset,
+        license_col_offset,
+        base_soa_end,
+    })
+}
+
+/// Computes the exact `.p3d` v7 (`PV3DSOA4`) base byte length of Section 4 in checked `u64`.
+#[inline]
+#[must_use]
+pub const fn expected_soa_structure3d_byte_len_u64(num_chains: u64) -> Option<u64> {
+    match expected_soa_base_offsets_u64(num_chains) {
+        Some(o) => Some(o.base_soa_end),
+        None => None,
+    }
+}
+
+impl RawSoaStructure3dHeader {
+    /// Returns the checked `u64` byte offset for any of the 7 `u8` columns in Section 4.
+    #[inline]
+    #[must_use]
+    pub const fn u8_col_offset(&self, col: Structure3dColumnId) -> Option<u64> {
+        if matches!(col, Structure3dColumnId::LicenseKind) {
+            Some(self.license_col_offset)
+        } else {
+            let Some(stride) = align_up_64_u64(self.num_chains) else {
+                return None;
+            };
+            let Some(delta) = stride.checked_mul(col.as_usize() as u64) else {
+                return None;
+            };
+            self.u8_cols_offset.checked_add(delta)
+        }
+    }
+
+    /// Constructs a canonical `PV3DSOA4` header with checked `u64` column and optional sub-arena
+    /// byte offsets (`None` on `u64` overflow or non-64B-aligned sub-arena byte length).
+    #[inline]
+    #[must_use]
+    pub const fn build_checked(
+        num_chains: u64,
+        cof_len: u64,
+        gap_len: u64,
+        asm_len: u64,
+        ref_len: u64,
+        disulfide_len: u64,
+    ) -> Option<(Self, u64)> {
+        if !cof_len.is_multiple_of(64)
+            || !gap_len.is_multiple_of(64)
+            || !asm_len.is_multiple_of(64)
+            || !ref_len.is_multiple_of(64)
+            || !disulfide_len.is_multiple_of(64)
+        {
+            return None;
+        }
+        let Some(base) = expected_soa_base_offsets_u64(num_chains) else {
+            return None;
+        };
+        let mut cursor = base.base_soa_end;
+        let cofactor_arena_offset = if cof_len > 0 { cursor } else { 0 };
+        let Some(c1) = cursor.checked_add(cof_len) else {
+            return None;
+        };
+        cursor = c1;
+        let gap_arena_offset = if gap_len > 0 { cursor } else { 0 };
+        let Some(c2) = cursor.checked_add(gap_len) else {
+            return None;
+        };
+        cursor = c2;
+        let assembly_arena_offset = if asm_len > 0 { cursor } else { 0 };
+        let Some(c3) = cursor.checked_add(asm_len) else {
+            return None;
+        };
+        cursor = c3;
+        let ref_arena_offset = if ref_len > 0 { cursor } else { 0 };
+        let Some(c4) = cursor.checked_add(ref_len) else {
+            return None;
+        };
+        cursor = c4;
+        let disulfide_arena_offset = if disulfide_len > 0 { cursor } else { 0 };
+        let Some(total_len) = cursor.checked_add(disulfide_len) else {
+            return None;
+        };
+        Some((
+            Self {
+                magic: PV3D_SOA_MAGIC,
+                num_chains,
+                u8_cols_offset: base.u8_cols_offset,
+                resolution_offset: base.resolution_offset,
+                conf_count_offset: base.conf_count_offset,
+                release_date_offset: base.release_date_offset,
+                license_col_offset: base.license_col_offset,
+                cofactor_arena_offset,
+                gap_arena_offset,
+                assembly_arena_offset,
+                ref_arena_offset,
+                disulfide_arena_offset,
+                reserved: [0; 4],
+            },
+            total_len,
+        ))
+    }
+}
 
 /// Computes the 64-byte aligned byte length of a `[u8; num_chains]` column in `SoaStructure3dView`.
 #[inline]
@@ -1999,12 +2282,6 @@ pub const fn aligned_p3d_u16_col_byte_len(num_chains: usize) -> usize {
 /// `MeanPlddt` / `MinPlddt` columns for coordinate-only predicted inputs lacking `pLDDT` scores
 /// (`INV-P3D-PER-RESIDUE-CONFIDENCE`).
 pub const UNANNOTATED_PLDDT_SENTINEL: u8 = 255;
-
-/// Pre-RM-120 `RawP3dColumnStats` Section 4 trailing byte length (`81 * 64 = 5,184 B`), accepted
-/// by bounded Section 4 tail validation (`column_stats = None`) so pre-rebuild `.p3d` vaults fall
-/// back cleanly to modality-pure `stratified_block64_ranges` sampling while arbitrary truncated
-/// byte counts fail closed.
-pub const LEGACY_RAW_P3D_COLUMN_STATS_BYTES: usize = 5_184;
 
 /// Quantizes a positive experimental Debye-Waller $B$-factor ($\text{\AA}^2$) in `0.5 Å²` steps
 /// onto `1..=255` (`0.5..=127.5 Å²`), reserving `0` strictly for unannotated / zero-occupancy /
@@ -2057,14 +2334,12 @@ pub fn decode_modality_scalar_quality(
     }
 }
 
-/// Returns `true` iff `tail_len` is a valid `.p3d` Section 4 trailing stats byte length
-/// (`0`, pre-RM-120 `5,184 B`, or current `6,208 B`).
+/// Returns `true` iff `tail_len` is a valid `.p3d` v7 Section 4 trailing stats byte length
+/// (`0` or current `6,208 B` `RawP3dColumnStats`).
 #[inline]
 #[must_use]
 pub const fn is_valid_soa_section4_tail_len(tail_len: usize) -> bool {
-    tail_len == 0
-        || tail_len == LEGACY_RAW_P3D_COLUMN_STATS_BYTES
-        || tail_len == core::mem::size_of::<RawP3dColumnStats>()
+    tail_len == 0 || tail_len == core::mem::size_of::<RawP3dColumnStats>()
 }
 
 /// 64-byte cache-line-aligned on-disk wrapper around [`crate::column_stats::P3dColumnStats`]
@@ -2104,8 +2379,8 @@ impl RawP3dColumnStats {
     }
 }
 
-/// Computes the exact `.p3d` v6 (`PV3DSOA3`) base byte length of Section 4
-/// (`RawSoaStructure3dHeader` + `7 * pad64([u8; num_chains])` + `3 * pad64([u16; num_chains])`,
+/// Computes the exact `.p3d` v7 (`PV3DSOA4`) base byte length of Section 4
+/// (`RawSoaStructure3dHeader` `128 B` + `7 * pad64([u8; num_chains])` + `3 * pad64([u16; num_chains])`,
 /// including `release_date_days: [u16; num_chains]`).
 #[inline]
 #[must_use]
@@ -2117,9 +2392,9 @@ pub const fn expected_soa_structure3d_byte_len(num_chains: usize) -> usize {
         + (3 * u16_col_bytes)
 }
 
-const _: () = assert!(expected_soa_structure3d_byte_len(0) == 64);
+const _: () = assert!(expected_soa_structure3d_byte_len(0) == 128);
 const _: () = assert!(expected_soa_structure3d_byte_len(1).is_multiple_of(64));
-const _: () = assert!(expected_soa_structure3d_byte_len(1) == 64 + 7 * 64 + 3 * 64);
+const _: () = assert!(expected_soa_structure3d_byte_len(1) == 128 + 7 * 64 + 3 * 64);
 const _: () = assert!(expected_soa_structure3d_byte_len(33).is_multiple_of(64));
 const _: () = assert!(expected_soa_structure3d_byte_len(65).is_multiple_of(64));
 
@@ -2312,10 +2587,12 @@ impl RawConformationEntry {
     }
 }
 
+mod disulfides;
 mod ref_segments;
 mod release_date;
 mod soa_view;
 
+pub use self::disulfides::*;
 pub use self::ref_segments::*;
 pub use self::release_date::*;
 pub use self::soa_view::*;

@@ -1913,6 +1913,7 @@ fn wave3_holo_fes_sg_peeling_and_2x4fe4s_split() {
         polymer_gap_runs: &[],
         bound_cofactors: &[fes],
         raw_cofactor_contacts_0based: &[4, 6, 7, 10, 28],
+        porphyrin_direct_metal_contacts_0based: &[],
         chi_frame: Some(&frame),
     });
     assert_eq!(masks.verified_atom_indices, vec![4, 7, 10, 28]);
@@ -1945,6 +1946,7 @@ fn wave3_holo_fes_sg_peeling_and_2x4fe4s_split() {
         polymer_gap_runs: &[],
         bound_cofactors: &[sf4],
         raw_cofactor_contacts_0based: &[2, 5, 8, 12, 22, 25, 28, 32],
+        porphyrin_direct_metal_contacts_0based: &[],
         chi_frame: Some(&frame2),
     });
     assert_eq!(
@@ -1983,6 +1985,7 @@ fn wave3_holo_metal_mixed_donor_polynuclear_and_knuckle_termination() {
         polymer_gap_runs: &[],
         bound_cofactors: &[zn],
         raw_cofactor_contacts_0based: &[3, 6, 10],
+        porphyrin_direct_metal_contacts_0based: &[],
         chi_frame: Some(&frame),
     });
     assert_eq!(masks.verified_atom_indices, vec![3, 6, 10]);
@@ -2017,6 +2020,7 @@ fn wave3_holo_metal_mixed_donor_polynuclear_and_knuckle_termination() {
         polymer_gap_runs: &[],
         bound_cofactors: &[zn],
         raw_cofactor_contacts_0based: &[2, 5, 11, 14, 21, 24],
+        porphyrin_direct_metal_contacts_0based: &[],
         chi_frame: Some(&frame6),
     });
     assert_eq!(masks6.verified_atom_indices, vec![2, 5, 11, 14, 21, 24]);
@@ -2058,6 +2062,7 @@ fn wave3_holo_metal_k2_knuckle_termination() {
         polymer_gap_runs: &[],
         bound_cofactors: &[zn],
         raw_cofactor_contacts_0based: &[4, 7, 30],
+        porphyrin_direct_metal_contacts_0based: &[],
         chi_frame: Some(&frame_k2),
     });
     assert_eq!(local_surv.verified_atom_indices, vec![4, 7]);
@@ -2069,6 +2074,7 @@ fn wave3_holo_metal_k2_knuckle_termination() {
         polymer_gap_runs: &[],
         bound_cofactors: &[zn],
         raw_cofactor_contacts_0based: &[4, 24, 30],
+        porphyrin_direct_metal_contacts_0based: &[],
         chi_frame: Some(&frame_k2),
     });
     assert!(nonlocal_rej.verified_atom_indices.is_empty());
@@ -2153,6 +2159,7 @@ fn wave7_predicted_low_plddt_cys_mask_and_alkali_ion_guard() {
             polymer_gap_runs: &[],
             bound_cofactors: &[code],
             raw_cofactor_contacts_0based: &[4, 7],
+            porphyrin_direct_metal_contacts_0based: &[],
             chi_frame: None,
         });
         assert!(
@@ -2520,6 +2527,7 @@ fn holo_metal_2xwc_dual_zn_split_preserves_all_7_donors_and_c297() {
             u16::try_from(c297).unwrap(),
             u16::try_from(d301).unwrap(),
         ],
+        porphyrin_direct_metal_contacts_0based: &[],
         chi_frame: Some(&frame),
     });
     assert_eq!(
@@ -2628,6 +2636,7 @@ fn holo_metal_orphan_non_cys_elimination_pendant_preemption() {
         polymer_gap_runs: &[],
         bound_cofactors: &[zn],
         raw_cofactor_contacts_0based: &[4, 7, 15, 22],
+        porphyrin_direct_metal_contacts_0based: &[],
         chi_frame: Some(&frame1),
     });
     assert_eq!(masks1.verified_atom_indices, vec![4, 7, 15]);
@@ -2669,6 +2678,7 @@ fn holo_metal_mixed_modeled_orphan_and_fes_cb_fallback_retention() {
         polymer_gap_runs: &[],
         bound_cofactors: &[zn],
         raw_cofactor_contacts_0based: &[3, 6, 10, 20],
+        porphyrin_direct_metal_contacts_0based: &[],
         chi_frame: Some(&frame2),
     });
     assert_eq!(masks2.verified_atom_indices, vec![3, 6, 10]);
@@ -2700,9 +2710,110 @@ fn holo_metal_mixed_modeled_orphan_and_fes_cb_fallback_retention() {
         polymer_gap_runs: &[],
         bound_cofactors: &[sf4],
         raw_cofactor_contacts_0based: &[2, 5, 8, 14],
+        porphyrin_direct_metal_contacts_0based: &[],
         chi_frame: Some(&frame3),
     });
     assert_eq!(masks3.verified_atom_indices, vec![2, 5, 8, 14]);
+}
+
+#[test]
+fn rm190_authoritative_disulfide_cryoem_rescue_mutation_break_and_3tier_precedence() {
+    use crate::hse::{
+        CysRedoxState, HseSapInput, compute_spatial_conservation_hse_sap_with_input,
+        detect_covalent_sg_disulfide_cys_mask,
+    };
+    use pvault_core::types::RawDisulfidePair;
+
+    // 1. Stretched cryo-EM disulfide (`d(CB, CB) = 4.90 Å > DISULFIDE_CB_CUTOFF_A = 4.50 Å`):
+    //    - Geometry fallback without PV3DSSB1 must NOT pair it (`4.50 Å` cutoff intact).
+    //    - With authoritative PV3DSSB1 pair `(4, 15)` it IS rescued as `DisulfideBridged`.
+    //    - Mutating Cys15 -> Ser breaks the authoritative pair so Cys4 stays free!
+    let mut seq = vec![Residue::A; 25];
+    seq[4] = Residue::C;
+    seq[15] = Residue::C;
+    let mut atoms = scaffold_atoms(25);
+    atoms[4].ca = [0.0, 0.0, 0.0];
+    atoms[4].cb = [1.0, 0.0, 0.0];
+    atoms[15].ca = [6.9, 0.0, 0.0];
+    atoms[15].cb = [5.9, 0.0, 0.0]; // CB-CB = 4.90 Å, CA-CA = 6.90 Å
+
+    let (_, geom_only) = compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
+        residues: Some(&seq),
+        ..HseSapInput::new(&atoms)
+    });
+    assert_eq!(
+        geom_only.disulfide_pairs_total_count, 0,
+        "4.90 Å non-SSBOND pair must remain rejected under DISULFIDE_CB_CUTOFF_A = 4.50 Å"
+    );
+
+    let auth_pairs = [RawDisulfidePair::try_new(4, 15).expect("pair")];
+    let (spots_rescued, rescued) = compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
+        residues: Some(&seq),
+        authoritative_disulfide_pairs: &auth_pairs,
+        ..HseSapInput::new(&atoms)
+    });
+    assert_eq!(rescued.disulfide_pairs_total_count, 1);
+    assert_eq!(
+        spots_rescued[4].cys_redox_state,
+        Some(CysRedoxState::DisulfideBridged)
+    );
+    assert_eq!(
+        spots_rescued[15].cys_redox_state,
+        Some(CysRedoxState::DisulfideBridged)
+    );
+
+    // Mutation C15S breaks the authoritative disulfide!
+    let mut seq_mut = seq.clone();
+    seq_mut[15] = Residue::S;
+    let (spots_mut, mutated) = compute_spatial_conservation_hse_sap_with_input(&HseSapInput {
+        residues: Some(&seq_mut),
+        authoritative_disulfide_pairs: &auth_pairs,
+        ..HseSapInput::new(&atoms)
+    });
+    assert_eq!(mutated.disulfide_pairs_total_count, 0);
+    assert_ne!(
+        spots_mut[4].cys_redox_state,
+        Some(CysRedoxState::DisulfideBridged)
+    );
+
+    // 2. 3-tier precedence (`Verified PDB Holo Metal > Authoritative PV3DSSB1 > 1D Apo Metal`):
+    //    Even when `chi_frame == None` (> 3.50 Å cryo-EM), `detect_covalent_sg_disulfide_cys_mask`
+    //    marks authoritative intra-chain AND inter-chain PV3DSSB1 Cys as covalent disulfides while
+    //    yielding strictly to `holo_exclude_mask` verified PDB holo metals!
+    seq[20] = Residue::C;
+    let auth_inter = [20u16];
+    let mask_no_holo = detect_covalent_sg_disulfide_cys_mask(
+        &HseSapInput {
+            residues: Some(&seq),
+            authoritative_disulfide_pairs: &auth_pairs,
+            authoritative_interchain_disulfide_positions: &auth_inter,
+            chi_frame: None,
+            ..HseSapInput::new(&atoms)
+        },
+        None,
+    );
+    assert!(mask_no_holo[4] && mask_no_holo[15] && mask_no_holo[20]);
+
+    let mut holo_exclude = vec![false; 25];
+    holo_exclude[4] = true;
+    let mask_with_holo = detect_covalent_sg_disulfide_cys_mask(
+        &HseSapInput {
+            residues: Some(&seq),
+            authoritative_disulfide_pairs: &auth_pairs,
+            authoritative_interchain_disulfide_positions: &auth_inter,
+            chi_frame: None,
+            ..HseSapInput::new(&atoms)
+        },
+        Some(&holo_exclude),
+    );
+    assert!(
+        !mask_with_holo[4] && !mask_with_holo[15],
+        "Verified PDB holo metal at atom 4 must take precedence over PV3DSSB1 pair (4, 15)"
+    );
+    assert!(
+        mask_with_holo[20],
+        "Uncontested authoritative inter-chain Cys20 remains masked"
+    );
 }
 
 #[test]
@@ -3066,4 +3177,150 @@ fn d2_h2_mononuclear_115a_vs_binuclear_18a_apo_metal_bounds() {
     );
     phd_atoms[3] = mk([20.5, 0.0, 0.0]);
     assert_eq!(eval_phd(&phd_atoms), ApoMetalSpanSelection::Refuted);
+}
+
+#[test]
+fn crit4_porphyrin_direct_metal_contacts_prevent_hbb_cys93_and_fad_pocket_leaks() {
+    use crate::hse::{HoloCofactorMetalMaskInput, build_holo_cofactor_metal_masks};
+    use pvault_core::types::CofactorCode;
+
+    let make_atom = |ca: [f32; 3], cb: [f32; 3]| BackboneResidueAtoms {
+        n: [ca[0] - 1.2, ca[1], ca[2]],
+        ca,
+        c: [ca[0] + 1.2, ca[1], ca[2]],
+        o: [ca[0] + 1.2, ca[1] + 1.2, ca[2]],
+        cb,
+    };
+
+    // 1. Hemoglobin beta: His92 (idx 91) directly coordinates HEM FE (in direct_metal_contacts),
+    //    adjacent Cys93 (idx 92) contacts macrocycle vinyl/pyrrole only (NOT in direct_metal_contacts).
+    let mut hbb_seq = vec![Residue::A; 100];
+    hbb_seq[91] = Residue::H;
+    hbb_seq[92] = Residue::C;
+    let mut hbb_atoms = vec![make_atom([200.0, 0.0, 0.0], [200.0, 1.5, 0.0]); 100];
+    hbb_atoms[91] = make_atom([0.0, 0.0, 0.0], [0.0, 1.5, 0.0]);
+    hbb_atoms[92] = make_atom([3.8, 0.0, 0.0], [3.8, 1.5, 0.0]);
+    let hem = CofactorCode::from_ascii_trimmed("HEM").expect("HEM");
+    let hbb_masks = build_holo_cofactor_metal_masks(&HoloCofactorMetalMaskInput {
+        atoms: &hbb_atoms,
+        template_residues: &hbb_seq,
+        construct_atom_residues: None,
+        unmapped_atom_exclude_mask: None,
+        polymer_gap_runs: &[],
+        bound_cofactors: &[hem],
+        raw_cofactor_contacts_0based: &[91, 92],
+        porphyrin_direct_metal_contacts_0based: &[91],
+        chi_frame: None,
+    });
+    assert_eq!(
+        hbb_masks.verified_atom_indices,
+        vec![91],
+        "Hb beta His92 must be MetalCoordinated while macrocycle-edge Cys93 stays Free"
+    );
+
+    // 2. Cytochrome P450: axial Cys thiolate IS in direct_metal_contacts -> MetalCoordinated
+    let mut p450_seq = vec![Residue::A; 40];
+    p450_seq[15] = Residue::C;
+    let mut p450_atoms = vec![make_atom([200.0, 0.0, 0.0], [200.0, 1.5, 0.0]); 40];
+    p450_atoms[15] = make_atom([0.0, 0.0, 0.0], [0.0, 1.5, 0.0]);
+    let p450_masks = build_holo_cofactor_metal_masks(&HoloCofactorMetalMaskInput {
+        atoms: &p450_atoms,
+        template_residues: &p450_seq,
+        construct_atom_residues: None,
+        unmapped_atom_exclude_mask: None,
+        polymer_gap_runs: &[],
+        bound_cofactors: &[hem],
+        raw_cofactor_contacts_0based: &[],
+        porphyrin_direct_metal_contacts_0based: &[15],
+        chi_frame: None,
+    });
+    assert_eq!(p450_masks.verified_atom_indices, vec![15]);
+
+    // 3. Dual-cofactor HEM + FAD: non-axial Cys in FAD pocket (raw_cofactor_contacts) must NOT
+    //    be stamped by PorphyrinHeme min_k = 1.
+    let mut dual_seq = vec![Residue::A; 60];
+    dual_seq[10] = Residue::H; // HEM axial His
+    dual_seq[45] = Residue::C; // FAD pocket Cys (far from HEM FE)
+    let mut dual_atoms = vec![make_atom([200.0, 0.0, 0.0], [200.0, 1.5, 0.0]); 60];
+    dual_atoms[10] = make_atom([0.0, 0.0, 0.0], [0.0, 1.5, 0.0]);
+    dual_atoms[45] = make_atom([30.0, 0.0, 0.0], [30.0, 1.5, 0.0]);
+    let fad = CofactorCode::from_ascii_trimmed("FAD").expect("FAD");
+    let dual_masks = build_holo_cofactor_metal_masks(&HoloCofactorMetalMaskInput {
+        atoms: &dual_atoms,
+        template_residues: &dual_seq,
+        construct_atom_residues: None,
+        unmapped_atom_exclude_mask: None,
+        polymer_gap_runs: &[],
+        bound_cofactors: &[hem, fad],
+        raw_cofactor_contacts_0based: &[45],
+        porphyrin_direct_metal_contacts_0based: &[10],
+        chi_frame: None,
+    });
+    assert_eq!(
+        dual_masks.verified_atom_indices,
+        vec![10],
+        "Dual-cofactor HEM + FAD must mask HEM axial His10 without leaking onto FAD-pocket Cys45"
+    );
+}
+
+#[test]
+fn d2_m1_fe_s_ccd_ssot_parity_and_rejects_cnf_typo() {
+    use crate::hse::{HoloCofactorMetalMaskInput, build_holo_cofactor_metal_masks};
+    use pvault_core::types::CofactorCode;
+
+    let make_atom = |ca: [f32; 3], cb: [f32; 3]| BackboneResidueAtoms {
+        n: [ca[0] - 1.2, ca[1], ca[2]],
+        ca,
+        c: [ca[0] + 1.2, ca[1], ca[2]],
+        o: [ca[0] + 1.2, ca[1] + 1.2, ca[2]],
+        cb,
+    };
+
+    let mut seq = vec![Residue::A; 40];
+    for &idx in &[5usize, 8, 12, 16] {
+        seq[idx] = Residue::C;
+    }
+    let mut atoms = vec![make_atom([200.0, 0.0, 0.0], [200.0, 1.5, 0.0]); 40];
+    let pts = [
+        [7.3, 0.0, 0.0],
+        [-7.3, 0.0, 0.0],
+        [0.0, 7.3, 0.0],
+        [0.0, -7.3, 0.0],
+    ];
+    for (&idx, pt) in [5usize, 8, 12, 16].iter().zip(pts) {
+        atoms[idx] = make_atom(pt, pt);
+    }
+    let fad = CofactorCode::from_ascii_trimmed("FAD").expect("FAD");
+    let canonical_fe_s = [
+        "SF4", "F4S", "FES", "F3S", "FS2", "FS3", "FS4", "CFM", "CFN", "CLF", "FEO", "ICS", "NFU",
+        "NFE", "FEC", "HC0", "HC1",
+    ];
+    for code_str in canonical_fe_s {
+        let code = CofactorCode::from_ascii_trimmed(code_str).expect("valid CCD");
+        assert!(
+            code.is_polynuclear_fe_s_cluster(),
+            "{code_str} must be recognized by canonical SSOT"
+        );
+        let masks = build_holo_cofactor_metal_masks(&HoloCofactorMetalMaskInput {
+            atoms: &atoms,
+            template_residues: &seq,
+            construct_atom_residues: None,
+            unmapped_atom_exclude_mask: None,
+            polymer_gap_runs: &[],
+            bound_cofactors: &[code, fad],
+            raw_cofactor_contacts_0based: &[5, 8, 12, 16],
+            porphyrin_direct_metal_contacts_0based: &[],
+            chi_frame: None,
+        });
+        assert_eq!(
+            masks.verified_atom_indices,
+            vec![5, 8, 12, 16],
+            "Fe-S CCD {code_str} must use Fe-S 8.20 A shell radius via SSOT"
+        );
+    }
+    let typo_cnf = CofactorCode::from_ascii_trimmed("CNF").expect("CNF");
+    assert!(
+        !typo_cnf.is_polynuclear_fe_s_cluster(),
+        "Typo CCD 'CNF' must NOT be treated as an Fe-S cluster"
+    );
 }

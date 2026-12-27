@@ -1106,6 +1106,53 @@ fn inspect_p3d_release_date_summary_formats_text_and_json() {
 }
 
 #[test]
+fn inspect_p3d_disulfide_sub_arena_formats_text_and_json_present_and_absent() {
+    use super::inspect::{format_p3d_disulfides_text, p3d_disulfides_json};
+    use pvault_core::types::{DisulfideSubArenaView, RawDisulfidePair};
+    use pvault_storage::p3d::{LocalP3dMmapStorage, StructureVaultReader, StructureVaultWriter};
+    use pvault_test_utils::TestP3dChainSpec;
+
+    assert_eq!(format_p3d_disulfides_text(None), "none (0 B overhead)");
+    let absent_j = p3d_disulfides_json(None);
+    assert_eq!(absent_j["present"], false);
+    assert_eq!(absent_j["disulfide_chains"], 0);
+    assert_eq!(absent_j["intra_chain_pairs"], 0);
+    assert_eq!(absent_j["inter_chain_positions"], 0);
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let seq = "ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY";
+    let p3d_path = dir.path().join("ssbond.p3d");
+    let mut writer = StructureVaultWriter::new();
+    let ch = TestP3dChainSpec::new("1SSB_A", seq)
+        .try_build()
+        .expect("chain");
+    writer
+        .add_chain_with_disulfides(
+            ch,
+            vec![RawDisulfidePair {
+                res_i: 1,
+                res_j: 21,
+            }],
+            vec![25],
+        )
+        .expect("add disulfides");
+    writer.finish(&p3d_path).expect("finish");
+    let reader = StructureVaultReader::open(LocalP3dMmapStorage::open(&p3d_path).expect("mmap"))
+        .expect("open");
+    let view: Option<DisulfideSubArenaView<'_>> = reader.index_view().disulfide_sub_arena();
+    assert!(view.is_some());
+    assert_eq!(
+        format_p3d_disulfides_text(view),
+        "PV3DSSB1 (1 chains, 1 intra-chain pairs, 1 inter-chain Cys positions)"
+    );
+    let present_j = p3d_disulfides_json(view);
+    assert_eq!(present_j["present"], true);
+    assert_eq!(present_j["disulfide_chains"], 1);
+    assert_eq!(present_j["intra_chain_pairs"], 1);
+    assert_eq!(present_j["inter_chain_positions"], 1);
+}
+
+#[test]
 fn score_dms_vep_model_preflight_invariants() {
     use super::score_dms::resolve_score_dms_full_preflight_with_env;
     use pvault_core::biophysics::pvvep::{SyntheticPvvep08Spec, build_synthetic_pvvep08_buf};

@@ -205,6 +205,8 @@ fn wave7_inv9_surface_cys_cxxc_reconciliation_boundary_active_site_and_ecoli_mot
             sidechain_guard: SidechainGuardState::AllTrusted,
             excised_disulfide_partners: &[],
             ambiguous_cryoem_disulfide_cys_count: 0,
+            authoritative_exposed_free_cysteines: &[],
+            authoritative_exposed_free_cysteines_total_count: 0,
             redox_scope: &crate::cys_partition::RedoxCxxcScope::chain_wide(
                 crate::cys_partition::RedoxCxxcPolicy::RedoxFoldAnnotated,
             ),

@@ -97,6 +97,9 @@ fn make_precomputed_with_quality(
         secondary_accession: None,
         bound_cofactors: Vec::new(),
         cofactor_contact_positions: Vec::new(),
+        ligand_contacts: Vec::new(),
+        disulfide_pairs: Vec::new(),
+        interchain_disulfide_positions: Vec::new(),
     };
     Arc::new(PrecomputedCluster3d::new(seq.to_vec(), resolved, atoms))
 }
@@ -229,6 +232,8 @@ fn wave3_pillar_d_low_res_sidechain_guard_parity_and_single_skipped_emission() {
             },
             excised_disulfide_partners: &[],
             ambiguous_cryoem_disulfide_cys_count: 0,
+            authoritative_exposed_free_cysteines: &[],
+            authoritative_exposed_free_cysteines_total_count: 0,
             redox_scope: &crate::cys_partition::RedoxCxxcScope::chain_wide(
                 crate::cys_partition::RedoxCxxcPolicy::NonRedoxFold,
             ),

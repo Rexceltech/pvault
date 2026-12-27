@@ -736,6 +736,11 @@ pub struct LigandContactSpec {
 /// Constructs a [`P3dLigandContactInput`] from a [`LigandContactSpec`].
 #[must_use]
 pub fn make_lig_contact(spec: LigandContactSpec) -> P3dLigandContactInput {
+    let direct_metal_contact_positions = if spec.code.is_non_porphyrin_metal_or_cluster() {
+        spec.contact_positions.clone()
+    } else {
+        Vec::new()
+    };
     P3dLigandContactInput {
         code: spec.code,
         chemistry: RawLigandChemistryDesc {
@@ -747,6 +752,7 @@ pub fn make_lig_contact(spec: LigandContactSpec) -> P3dLigandContactInput {
             reserved: 0,
         },
         contact_positions: spec.contact_positions,
+        direct_metal_contact_positions,
     }
 }
 

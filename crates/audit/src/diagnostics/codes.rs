@@ -240,6 +240,7 @@ define_closed_code_enum! {
             DnaBiologicalConflictCaveat => ("DNA_BIOLOGICAL_CONFLICT_CAVEAT", InputValidation),
             DuplicateChainHeader => ("DUPLICATE_CHAIN_HEADER", InputValidation),
             EvolutionaryFitnessDestabilizing => ("EVOLUTIONARY_FITNESS_DESTABILIZING", EvolutionaryEpistasis),
+            ExposedFreeCysteine3d => ("EXPOSED_FREE_CYSTEINE_3D", SurfaceAndDisulfide),
             FastaColonSeparatorIgnored => ("FASTA_COLON_SEPARATOR_IGNORED", InputValidation),
             FeSClusterO2LabileWarn => ("FE_S_CLUSTER_O2_LABILE_WARN", ChemicalLiability),
             InternalWhitespaceStripped => ("INTERNAL_WHITESPACE_STRIPPED", InputValidation),
@@ -314,7 +315,7 @@ mod tests {
     #[test]
     fn code_registries_are_sorted_disjoint_and_roundtrip() {
         assert_eq!(AuditConflictCode::ALL.len(), 29);
-        assert_eq!(AuditObservationCode::ALL.len(), 45);
+        assert_eq!(AuditObservationCode::ALL.len(), 46);
         assert_eq!(AuditSkippedCode::ALL.len(), 21);
         assert!(
             AuditConflictCode::WIRE_NAMES
@@ -372,6 +373,6 @@ mod tests {
             );
             assert!(seen.insert(code.as_str()), "duplicate {}", code.as_str());
         }
-        assert_eq!(seen.len(), 95);
+        assert_eq!(seen.len(), 96);
     }
 }

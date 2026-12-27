@@ -22,10 +22,11 @@ use pvault_codec::tables::FrozenStaticCdfTables;
 use pvault_core::types::{
     Canonical, CanonicalPos1, CanonicalSpan0, CanonicalSpan1, CofactorCode, ConformationStateRole,
     ConstructSpan1, ExperimentalResolution, LicenseKind, ModelAtomSpan1, P3dChainId,
-    P3dSectionKind, PROVENANCE_BLOCK_OFFSET, PolymerGapRun, RawRefSeqSegment, RawSectionDescriptor,
-    Residue, SeqHash64, SequenceTermini, SidecarHeader, State3Di, StructureReleaseDate,
-    StructureSource, TaxId, UNANNOTATED_PLDDT_SENTINEL, canonicalize_polymer_gap_runs,
-    dequantize_experimental_bfactor_half, elect_primary_ref_accession_flags, polymer_sep_slice,
+    P3dSectionKind, PROVENANCE_BLOCK_OFFSET, PolymerGapRun, RawDisulfidePair, RawRefSeqSegment,
+    RawSectionDescriptor, Residue, SeqHash64, SequenceTermini, SidecarHeader, State3Di,
+    StructureReleaseDate, StructureSource, TaxId, UNANNOTATED_PLDDT_SENTINEL,
+    canonicalize_polymer_gap_runs, dequantize_experimental_bfactor_half,
+    elect_primary_ref_accession_flags, polymer_sep_slice,
 };
 pub use pvault_core::types::{
     ChainLigandEntriesIter, LigandContactEntry, P3dLigandContactInput, RawLigandChemistryDesc,
@@ -524,8 +525,10 @@ impl schemars::JsonSchema for Geometry3dReportDto {
 /// 8-byte magic signature identifying a `.p3d` v2.0 (`PVAULT32`) Columnar 3D Structural Sidecar (`INV-P3-SOA-3D`).
 pub const P3D_MAGIC: [u8; 8] = *b"PVAULT32";
 
-/// Current `.p3d` binary format version (`6`: `PV3DSOA3` mandatory `release_date_days: &[u16]` column + `SEC` `ChiMask = 1` + `PV3DREF1` + `PV3DCOF2` + `AnchoredTorsionFrame` v3 + `PV3DGAP1` + `PV3DASM2`).
-pub const P3D_VERSION: u8 = 6;
+/// Current `.p3d` binary format version (`7`: `PV3DSOA4` 128-byte 64-bit `SoA` sub-arena offsets +
+/// `PV3DSSB1` authoritative mmCIF `_struct_conn` / PDB `SSBOND` sub-arena + `PV3DCOF2`
+/// `direct_metal_contact_positions` + 64-byte `PV3DGAP1` + `PV3DASM2` + `PV3DREF1`).
+pub const P3D_VERSION: u8 = 7;
 
 /// Byte offset inside Section 0 (`32 KiB`) where `RawP3dHeader` starts immediately after the 64-byte `SidecarHeader`.
 pub const P3D_HEADER_OFFSET: usize = core::mem::size_of::<SidecarHeader>();
@@ -752,6 +755,12 @@ pub struct ResolvedP3dChain {
     /// Per-ligand contact & heavy-atom donor chemistry entries loaded from Section 4 `PV3DCOF2`
     /// (empty on apo chains).
     pub ligand_contacts: Vec<P3dLigandContactInput>,
+    /// Authoritative intra-chain covalent disulfide pairs loaded from Section 4 `PV3DSSB1`
+    /// (`ModelAtomIdx0`, `res_i < res_j`; empty on AFDB and disulfide-free chains).
+    pub disulfide_pairs: Vec<RawDisulfidePair>,
+    /// Authoritative inter-chain (including symmetry-mate homodimer) disulfide Cys positions
+    /// loaded from Section 4 `PV3DSSB1` (`ModelAtomIdx0`; empty on AFDB and disulfide-free chains).
+    pub interchain_disulfide_positions: Vec<u16>,
     /// Optional piecewise-affine `PV3DREF1` canonical reference segments for chimeric chains
     /// (empty for the ~99.5% of single-monotonic-reference chains).
     pub ref_segments: Vec<RawRefSeqSegment>,
@@ -863,24 +872,7 @@ impl ResolvedP3dChain {
         if self.states_3di.len() >= range.end {
             self.states_3di = self.states_3di[range.clone()].to_vec();
         }
-        let start_u16 = u16::try_from(range.start).unwrap_or(0);
-        let end_u16 = u16::try_from(range.end).unwrap_or(0);
-        self.cofactor_contact_positions = self
-            .cofactor_contact_positions
-            .iter()
-            .copied()
-            .filter(|&pos| pos >= start_u16 && pos < end_u16)
-            .map(|pos| pos - start_u16)
-            .collect();
-        for lig in &mut self.ligand_contacts {
-            lig.contact_positions = lig
-                .contact_positions
-                .iter()
-                .copied()
-                .filter(|&pos| pos >= start_u16 && pos < end_u16)
-                .map(|pos| pos - start_u16)
-                .collect();
-        }
+        self.rebase_slice_contacts_and_disulfides(range.start, range.end);
         self.ensemble.state0 = sliced_state0;
         self.recompute_sliced_quality();
         self.ensemble.variant_deltas.clear();
@@ -891,6 +883,34 @@ impl ResolvedP3dChain {
             };
         }
         true
+    }
+
+    fn rebase_slice_contacts_and_disulfides(&mut self, range_start: usize, range_end: usize) {
+        let start_u16 = u16::try_from(range_start).unwrap_or(0);
+        let end_u16 = u16::try_from(range_end).unwrap_or(0);
+        let rebase_vec = |vals: &[u16]| -> Vec<u16> {
+            vals.iter()
+                .copied()
+                .filter(|&pos| pos >= start_u16 && pos < end_u16)
+                .map(|pos| pos - start_u16)
+                .collect()
+        };
+        self.cofactor_contact_positions = rebase_vec(&self.cofactor_contact_positions);
+        for lig in &mut self.ligand_contacts {
+            lig.contact_positions = rebase_vec(&lig.contact_positions);
+            lig.direct_metal_contact_positions = rebase_vec(&lig.direct_metal_contact_positions);
+        }
+        self.disulfide_pairs = self
+            .disulfide_pairs
+            .iter()
+            .copied()
+            .filter(|p| p.res_i >= start_u16 && p.res_j < end_u16)
+            .map(|p| RawDisulfidePair {
+                res_i: p.res_i - start_u16,
+                res_j: p.res_j - start_u16,
+            })
+            .collect();
+        self.interchain_disulfide_positions = rebase_vec(&self.interchain_disulfide_positions);
     }
 
     fn recompute_sliced_quality(&mut self) {
@@ -1277,6 +1297,15 @@ pub struct ResolvedSequenceEnsemble3D {
     pub secondary_accession: Option<String>,
     pub bound_cofactors: Vec<CofactorCode>,
     pub cofactor_contact_positions: Vec<u16>,
+    /// Per-ligand contact & direct-metal coordination entries propagated from `.p3d` `PV3DCOF2`
+    /// or inline parsed `.cif`/`.pdb` uploads (`INV-COF2-DIRECT-METAL-1`).
+    pub ligand_contacts: Vec<P3dLigandContactInput>,
+    /// Authoritative intra-chain covalent disulfide pairs propagated from `.p3d` `PV3DSSB1`
+    /// or inline parsed `.cif`/`.pdb` uploads (`INV-P3D-MMCIF-SSBOND-1`).
+    pub disulfide_pairs: Vec<RawDisulfidePair>,
+    /// Authoritative inter-chain (including symmetry-mate homodimer) disulfide Cys positions
+    /// propagated from `.p3d` `PV3DSSB1` or inline parsed `.cif`/`.pdb` uploads (`INV-P3D-MMCIF-SSBOND-1`).
+    pub interchain_disulfide_positions: Vec<u16>,
 }
 
 #[cfg(test)]

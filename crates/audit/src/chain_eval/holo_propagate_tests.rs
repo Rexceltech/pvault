@@ -59,19 +59,21 @@ fn tier1_6mo_pgd_colocalized_single_ligand_verified_and_standalone_6mo_rejected(
         ca_blocks: std::cell::OnceCell::new(),
     };
 
+    let mk_6mo = |pos: u16| ResolvedLigandSite {
+        code: code_6mo,
+        chemistry: RawLigandChemistryDesc::default(),
+        atoms: Cow::Owned(vec![pos]),
+        direct_metal_atoms: Cow::Owned(vec![pos]),
+        originally_empty_contacts: false,
+    };
     let make_pgd_site = || ResolvedLigandSite {
         code: code_pgd,
         chemistry: RawLigandChemistryDesc::default(),
         atoms: Cow::Owned(vec![0, 1, 2, 3, 4, 5, 6, 7]),
+        direct_metal_atoms: Cow::Borrowed(&[]),
         originally_empty_contacts: false,
     };
-    let colocalized_6mo = ResolvedLigandSite {
-        code: code_6mo,
-        chemistry: RawLigandChemistryDesc::default(),
-        atoms: Cow::Owned(vec![5]),
-        originally_empty_contacts: false,
-    };
-    let mut sites_coloc = vec![make_pgd_site(), colocalized_6mo];
+    let mut sites_coloc = vec![make_pgd_site(), mk_6mo(5)];
     let (accepted_coloc, organic_coloc) = evaluate_resolved_sites(&mut sites_coloc, &env);
     assert_eq!(organic_coloc, vec![0]);
     assert!(
@@ -83,13 +85,7 @@ fn tier1_6mo_pgd_colocalized_single_ligand_verified_and_standalone_6mo_rejected(
         "Co-localized 1-ligand Ser192-style 6MO must validate alongside PGD: {accepted_coloc:?}"
     );
 
-    let distant_6mo = ResolvedLigandSite {
-        code: code_6mo,
-        chemistry: RawLigandChemistryDesc::default(),
-        atoms: Cow::Owned(vec![11]),
-        originally_empty_contacts: false,
-    };
-    let mut sites_distant = [make_pgd_site(), distant_6mo];
+    let mut sites_distant = [make_pgd_site(), mk_6mo(11)];
     let (accepted_distant, _) = evaluate_resolved_sites(&mut sites_distant, &env);
     assert!(
         !accepted_distant
@@ -97,13 +93,7 @@ fn tier1_6mo_pgd_colocalized_single_ligand_verified_and_standalone_6mo_rejected(
             .any(|a| a.code == code_6mo && a.tier.is_vetted_holo()),
         "Non-colocalized 6MO must NOT be vetted as ProstheticOrVettedMetal: {accepted_distant:?}"
     );
-    let standalone_6mo = ResolvedLigandSite {
-        code: code_6mo,
-        chemistry: RawLigandChemistryDesc::default(),
-        atoms: Cow::Owned(vec![5]),
-        originally_empty_contacts: false,
-    };
-    let mut sites_alone = [standalone_6mo];
+    let mut sites_alone = [mk_6mo(5)];
     let (accepted_alone, _) = evaluate_resolved_sites(&mut sites_alone, &env);
     assert!(
         !accepted_alone.iter().any(|a| a.tier.is_vetted_holo()),
@@ -156,6 +146,7 @@ fn make_2fou_like_sites() -> (
                 reserved: 0,
             },
             atoms: Cow::Owned(vec![0, 1, 2]),
+            direct_metal_atoms: Cow::Borrowed(&[]),
             originally_empty_contacts: false,
         },
         ResolvedLigandSite {
@@ -169,6 +160,7 @@ fn make_2fou_like_sites() -> (
                 reserved: 0,
             },
             atoms: Cow::Owned(vec![0, 1]),
+            direct_metal_atoms: Cow::Owned(vec![0, 1]),
             originally_empty_contacts: false,
         },
         ResolvedLigandSite {
@@ -182,6 +174,7 @@ fn make_2fou_like_sites() -> (
                 reserved: 0,
             },
             atoms: Cow::Owned(vec![6, 7, 8]),
+            direct_metal_atoms: Cow::Owned(vec![6, 7, 8]),
             originally_empty_contacts: false,
         },
     ];
@@ -576,6 +569,7 @@ fn add_chimeric_glycan_p3d_chain(
                     ..RawLigandChemistryDesc::default()
                 },
                 contact_positions: vec![25, 26, 27], // exclusively on fusion partner P22222!
+                direct_metal_contact_positions: Vec::new(),
             },
             pvault_core::types::P3dLigandContactInput {
                 code: gal,
@@ -586,6 +580,7 @@ fn add_chimeric_glycan_p3d_chain(
                     ..RawLigandChemistryDesc::default()
                 },
                 contact_positions: vec![5, 10, 15], // on target P11111!
+                direct_metal_contact_positions: Vec::new(),
             },
         ])
         .with_ref_segments(vec![seg_a, seg_b]);

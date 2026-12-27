@@ -280,12 +280,12 @@ fn project_vetted_cofactor_contacts_to_centroid_cols(
         && !vetted_primary_metal_atom_contacts.is_empty()
     {
         let p3d_res = p3d.active_3d_residues();
-        let p3d_contacts = vetted_primary_metal_atom_contacts.as_slice();
-        if p3d_res != window_res || p3d_contacts != local_contacts.as_slice() {
+        let p3d_contacts = vetted_primary_metal_atom_contacts.to_merged_vec();
+        if p3d_res != window_res || p3d_contacts.as_slice() != local_contacts.as_slice() {
             projected.extend(project_model_atom_contacts_to_centroid_cols(
                 p3d_res,
                 centroid_residues,
-                p3d_contacts,
+                &p3d_contacts,
             ));
         }
     }

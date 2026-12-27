@@ -33,19 +33,19 @@ use pvault_core::types::{
     BiologicalContentAccumulator, BiologicalContentDigest, CanonicalSpan0, CofactorCode,
     DatasetProvenance, ExperimentalResolution, LicenseKind, MAX_ASSEMBLY1_OPS_PER_ENTRY,
     P3D_NO_ASSEMBLY_ENTRY, P3D_SELF_SOURCE_CHAIN_ID, P3dLigandContactInput, P3dSectionKind,
-    PROVENANCE_BLOCK_OFFSET, PV3D_ASSEMBLY_MAGIC, PV3D_COFACTOR_MAGIC, PV3D_GAP_MAGIC,
-    PV3D_REF_SEG_MAGIC, PV3D_SIDECAR_MAGIC, PV3D_SOA_MAGIC, PolymerGapRun, REF_SEG_FLAG_ALL_KNOWN,
+    PROVENANCE_BLOCK_OFFSET, PV3D_ASSEMBLY_MAGIC, PV3D_COFACTOR_MAGIC, PV3D_DISULFIDE_MAGIC,
+    PV3D_GAP_MAGIC, PV3D_REF_SEG_MAGIC, PV3D_SIDECAR_MAGIC, PolymerGapRun, REF_SEG_FLAG_ALL_KNOWN,
     RawAssemblyOp, RawAssemblyOpSubArenaHeader, RawChainAssemblyMeta, RawCofactorSubArenaHeader,
-    RawConformationEntry, RawLigandChemistryDesc, RawP3dChainEntry, RawP3dColumnStats,
-    RawPolymerGapSubArenaHeader, RawProvenanceBlock, RawRefAccessionEntry, RawRefSeqSegment,
-    RawRefSeqSegmentSubArenaHeader, RawSectionDescriptor, RawSeqBiophys, RawSoaStructure3dHeader,
-    Residue, STATE3DI_CHECKPOINT_STRIDE, SectionKind, SeqHash64, SequenceTermini, ShardId,
-    SidecarHeader, SidecarKind, State3Di, Structure3dColumnId, StructureReleaseDate,
-    StructureSource, TaxId, TopologyMode, VaultEntityKind, aligned_p3d_u8_col_byte_len,
-    aligned_p3d_u16_col_byte_len, elect_primary_ref_accession_flags,
+    RawConformationEntry, RawDisulfidePair, RawDisulfideSubArenaHeader, RawLigandChemistryDesc,
+    RawP3dChainEntry, RawP3dColumnStats, RawPolymerGapSubArenaHeader, RawProvenanceBlock,
+    RawRefAccessionEntry, RawRefSeqSegment, RawRefSeqSegmentSubArenaHeader, RawSectionDescriptor,
+    RawSeqBiophys, RawSoaStructure3dHeader, Residue, STATE3DI_CHECKPOINT_STRIDE, SectionKind,
+    SeqHash64, SequenceTermini, ShardId, SidecarHeader, SidecarKind, State3Di, Structure3dColumnId,
+    StructureReleaseDate, StructureSource, TaxId, TopologyMode, VaultEntityKind,
+    aligned_p3d_u8_col_byte_len, elect_primary_ref_accession_flags,
     expected_assembly_sub_arena_layout, expected_cofactor_sub_arena_layout,
-    expected_ref_seq_sub_arena_layout, expected_soa_structure3d_byte_len,
-    validate_chain_ref_segments_bijection,
+    expected_disulfide_sub_arena_layout, expected_polymer_gap_sub_arena_layout,
+    expected_ref_seq_sub_arena_layout, validate_chain_ref_segments_bijection,
 };
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
@@ -227,6 +227,10 @@ pub struct P3dChainCommon {
     /// inputs, `build_cofactor_sub_arena` synthesizes entries from `bound_cofactors` +
     /// `cofactor_contact_positions` with `RawLigandChemistryDesc::UNKNOWN`).
     pub ligand_contacts: Vec<P3dLigandContactInput>,
+    /// Authoritative intra-chain covalent disulfide pairs (`PV3DSSB1`, `ModelAtomIdx0`, `res_i < res_j`).
+    pub disulfide_pairs: Vec<RawDisulfidePair>,
+    /// Authoritative inter-chain (including symmetry-mate homodimer) disulfide Cys positions (`PV3DSSB1`).
+    pub interchain_disulfide_positions: Vec<u16>,
     pub gap_runs: Vec<PolymerGapRun>,
     pub assembly_meta: RawChainAssemblyMeta,
     pub assembly_entry_id: u32,
@@ -353,6 +357,20 @@ impl PreparedP3dChain {
     #[must_use]
     pub fn with_ligand_contacts(mut self, ligand_contacts: Vec<P3dLigandContactInput>) -> Self {
         self.common.ligand_contacts = ligand_contacts;
+        self
+    }
+
+    /// Attaches authoritative mmCIF `_struct_conn` / PDB `SSBOND` disulfide pairs and inter-chain
+    /// Cys positions (`PV3DSSB1`, `INV-P3D-MMCIF-SSBOND-1`).
+    #[inline]
+    #[must_use]
+    pub fn with_disulfides(
+        mut self,
+        disulfide_pairs: Vec<RawDisulfidePair>,
+        interchain_disulfide_positions: Vec<u16>,
+    ) -> Self {
+        self.common.disulfide_pairs = disulfide_pairs;
+        self.common.interchain_disulfide_positions = interchain_disulfide_positions;
         self
     }
 
@@ -506,11 +524,11 @@ impl P3dColumnStatsAccumulator {
 
 struct Soa3dArenaBuilder {
     buf: Vec<u8>,
-    u8_col_offsets: [u32; Structure3dColumnId::BASE_U8_COL_COUNT],
-    resolution_offset: u32,
-    conf_count_offset: u32,
-    release_date_offset: u32,
-    license_col_offset: u32,
+    u8_col_offsets: [usize; Structure3dColumnId::BASE_U8_COL_COUNT],
+    resolution_offset: usize,
+    conf_count_offset: usize,
+    release_date_offset: usize,
+    license_col_offset: usize,
     stats_acc: Box<P3dColumnStatsAccumulator>,
 }
 
@@ -524,35 +542,30 @@ impl Soa3dArenaBuilder {
     ) {
         self.stats_acc
             .record_chain(chain, res_hundredths, conf_count);
-        self.buf
-            [self.u8_col_offsets[Structure3dColumnId::MeanPlddt.as_usize()] as usize + chain_idx] =
+        self.buf[self.u8_col_offsets[Structure3dColumnId::MeanPlddt.as_usize()] + chain_idx] =
             chain.col0_quality_q;
-        self.buf
-            [self.u8_col_offsets[Structure3dColumnId::MinPlddt.as_usize()] as usize + chain_idx] =
+        self.buf[self.u8_col_offsets[Structure3dColumnId::MinPlddt.as_usize()] + chain_idx] =
             chain.col1_worst_quality_q;
-        self.buf[self.u8_col_offsets[Structure3dColumnId::SourceKind.as_usize()] as usize
-            + chain_idx] = chain.source.as_u8();
-        self.buf
-            [self.u8_col_offsets[Structure3dColumnId::HelixPct.as_usize()] as usize + chain_idx] =
+        self.buf[self.u8_col_offsets[Structure3dColumnId::SourceKind.as_usize()] + chain_idx] =
+            chain.source.as_u8();
+        self.buf[self.u8_col_offsets[Structure3dColumnId::HelixPct.as_usize()] + chain_idx] =
             chain.helix_pct_q;
-        self.buf
-            [self.u8_col_offsets[Structure3dColumnId::SheetPct.as_usize()] as usize + chain_idx] =
+        self.buf[self.u8_col_offsets[Structure3dColumnId::SheetPct.as_usize()] + chain_idx] =
             chain.sheet_pct_q;
-        self.buf
-            [self.u8_col_offsets[Structure3dColumnId::CoilPct.as_usize()] as usize + chain_idx] =
+        self.buf[self.u8_col_offsets[Structure3dColumnId::CoilPct.as_usize()] + chain_idx] =
             chain.coil_pct_q;
-        self.buf[(self.license_col_offset as usize) + chain_idx] = chain.license.as_u8();
+        self.buf[self.license_col_offset + chain_idx] = chain.license.as_u8();
 
-        let res_pos = (self.resolution_offset as usize) + chain_idx * 2;
+        let res_pos = self.resolution_offset + chain_idx * 2;
         self.buf[res_pos..res_pos + 2].copy_from_slice(&res_hundredths.to_le_bytes());
 
-        let conf_pos = (self.conf_count_offset as usize) + chain_idx * 2;
+        let conf_pos = self.conf_count_offset + chain_idx * 2;
         self.buf[conf_pos..conf_pos + 2].copy_from_slice(&conf_count.to_le_bytes());
 
         let rel_days = chain
             .release_date
             .map_or(0u16, StructureReleaseDate::days_since_epoch);
-        let rel_pos = (self.release_date_offset as usize) + chain_idx * 2;
+        let rel_pos = self.release_date_offset + chain_idx * 2;
         self.buf[rel_pos..rel_pos + 2].copy_from_slice(&rel_days.to_le_bytes());
     }
 
@@ -953,6 +966,8 @@ impl StructureVaultWriter {
                 bound_cofactors: chain.bound_cofactors,
                 cofactor_contact_positions: chain.cofactor_contact_positions,
                 ligand_contacts: Vec::new(),
+                disulfide_pairs: Vec::new(),
+                interchain_disulfide_positions: Vec::new(),
                 gap_runs,
                 assembly_meta: RawChainAssemblyMeta::EMPTY,
                 assembly_entry_id: P3D_NO_ASSEMBLY_ENTRY,
@@ -1077,10 +1092,24 @@ impl StructureVaultWriter {
         self.add_prepared_chain(prepared)
     }
 
+    pub fn add_chain_with_disulfides(
+        &mut self,
+        chain: P3dChainInput,
+        disulfide_pairs: Vec<RawDisulfidePair>,
+        interchain_disulfide_positions: Vec<u16>,
+    ) -> anyhow::Result<()> {
+        let prepared = Self::prepare_chain_input(chain)?
+            .with_disulfides(disulfide_pairs, interchain_disulfide_positions);
+        self.add_prepared_chain(prepared)
+    }
+
     /// Normalizes a staged chain's per-ligand contact list into strictly ascending unique
-    /// `CofactorCode` order with sanitized `RawLigandChemistryDesc` and strictly ascending unique
-    /// 0-based `ModelAtomIdx0` contact positions (`INV-COF2-ALIGN-1`, `INV-COF2-COORD-FRAME-3`).
+    /// `CofactorCode` order with sanitized `RawLigandChemistryDesc`, strictly ascending unique
+    /// 0-based `ModelAtomIdx0` contact positions (`< span_len`), and strictly ascending unique
+    /// `direct_metal_contact_positions` guaranteed to be a subset of `contact_positions`
+    /// (`INV-COF2-ALIGN-1`, `INV-COF2-COORD-FRAME-3`, `INV-COF2-DIRECT-METAL-1`).
     fn normalize_chain_ligand_contacts(chain: &StagedP3dChain) -> Vec<P3dLigandContactInput> {
+        let span_len = chain.span.len_u16();
         if !chain.ligand_contacts.is_empty() {
             let mut entries = chain.ligand_contacts.clone();
             entries.sort_unstable_by_key(|e| e.code);
@@ -1097,8 +1126,13 @@ impl StructureVaultWriter {
                     .unwrap_or(start);
                 let mut best = entries[best_idx].clone();
                 best.chemistry = best.chemistry.sanitized();
+                best.contact_positions.retain(|&p| p < span_len);
                 best.contact_positions.sort_unstable();
                 best.contact_positions.dedup();
+                best.direct_metal_contact_positions
+                    .retain(|p| best.contact_positions.binary_search(p).is_ok());
+                best.direct_metal_contact_positions.sort_unstable();
+                best.direct_metal_contact_positions.dedup();
                 collapsed.push(best);
                 start = end;
             }
@@ -1111,6 +1145,7 @@ impl StructureVaultWriter {
         dedup_codes.sort_unstable();
         dedup_codes.dedup();
         let mut dedup_pos = chain.cofactor_contact_positions.clone();
+        dedup_pos.retain(|&p| p < span_len);
         dedup_pos.sort_unstable();
         dedup_pos.dedup();
         dedup_codes
@@ -1119,6 +1154,7 @@ impl StructureVaultWriter {
                 code,
                 chemistry: RawLigandChemistryDesc::UNKNOWN,
                 contact_positions: dedup_pos.clone(),
+                direct_metal_contact_positions: Vec::new(),
             })
             .collect()
     }
@@ -1135,9 +1171,11 @@ impl StructureVaultWriter {
         let mut contact_chain_ids: Vec<u32> = Vec::new();
         let mut chain_cofactor_offsets: Vec<u32> = vec![0];
         let mut ligand_pos_offsets: Vec<u32> = vec![0];
+        let mut direct_metal_pos_offsets: Vec<u32> = vec![0];
         let mut chain_cofactor_codes_temp: Vec<CofactorCode> = Vec::new();
         let mut ligand_chemistry_descs: Vec<RawLigandChemistryDesc> = Vec::new();
         let mut ligand_contact_positions: Vec<u16> = Vec::new();
+        let mut direct_metal_contact_positions: Vec<u16> = Vec::new();
 
         for (c_idx, chain) in chains.iter().enumerate() {
             let normalized = Self::normalize_chain_ligand_contacts(chain);
@@ -1152,6 +1190,9 @@ impl StructureVaultWriter {
                 ligand_chemistry_descs.push(entry.chemistry);
                 ligand_contact_positions.extend_from_slice(&entry.contact_positions);
                 ligand_pos_offsets.push(u32::try_from(ligand_contact_positions.len())?);
+                direct_metal_contact_positions
+                    .extend_from_slice(&entry.direct_metal_contact_positions);
+                direct_metal_pos_offsets.push(u32::try_from(direct_metal_contact_positions.len())?);
             }
             chain_cofactor_offsets.push(u32::try_from(chain_cofactor_codes_temp.len())?);
         }
@@ -1191,7 +1232,9 @@ impl StructureVaultWriter {
             bitmap_arena_byte_len: u32::try_from(bitmap_arena.len())?,
             flags: 0,
             padded_byte_len: 0,
-            reserved: [0; 3],
+            total_direct_metal_positions: u32::try_from(direct_metal_contact_positions.len())?,
+            reserved_u32: 0,
+            reserved: [0; 2],
         };
         let layout = expected_cofactor_sub_arena_layout(&hdr)
             .ok_or_else(|| anyhow::anyhow!("PV3DCOF2 sub-arena byte length overflow"))?;
@@ -1215,6 +1258,10 @@ impl StructureVaultWriter {
             .copy_from_slice(bytemuck::cast_slice(&chain_cofactor_ids));
         buf[layout.ligand_contact_positions.0..layout.ligand_contact_positions.1]
             .copy_from_slice(bytemuck::cast_slice(&ligand_contact_positions));
+        buf[layout.direct_metal_pos_offsets.0..layout.direct_metal_pos_offsets.1]
+            .copy_from_slice(bytemuck::cast_slice(&direct_metal_pos_offsets));
+        buf[layout.direct_metal_contact_positions.0..layout.direct_metal_contact_positions.1]
+            .copy_from_slice(bytemuck::cast_slice(&direct_metal_contact_positions));
         buf[layout.bitmap_arena.0..layout.bitmap_arena.1].copy_from_slice(&bitmap_arena);
         Ok(Some(buf))
     }
@@ -1243,25 +1290,101 @@ impl StructureVaultWriter {
             return Ok(None);
         }
 
-        let raw_len = core::mem::size_of::<RawPolymerGapSubArenaHeader>()
-            + core::mem::size_of_val(gap_chain_ids.as_slice())
-            + core::mem::size_of_val(gap_run_offsets.as_slice())
-            + core::mem::size_of_val(gap_runs_flat.as_slice());
-        let padded_len = align_up(raw_len, CACHE_LINE_ALIGN);
-        let hdr = RawPolymerGapSubArenaHeader {
+        let mut hdr = RawPolymerGapSubArenaHeader {
             magic: PV3D_GAP_MAGIC,
             num_gapped_chains: u32::try_from(gap_chain_ids.len())?,
             total_gap_runs: u32::try_from(gap_runs_flat.len())?,
-            padded_byte_len: u32::try_from(padded_len)?,
-            reserved: [0; 3],
+            flags: 0,
+            reserved_u32: 0,
+            padded_byte_len: 0,
+            reserved: [0; 4],
         };
+        let layout = expected_polymer_gap_sub_arena_layout(&hdr)
+            .ok_or_else(|| anyhow::anyhow!("PV3DGAP1 sub-arena layout overflow"))?;
+        hdr.padded_byte_len = u64::try_from(layout.padded_byte_len)?;
 
-        let mut buf = Vec::with_capacity(padded_len);
-        buf.extend_from_slice(bytemuck::bytes_of(&hdr));
-        buf.extend_from_slice(bytemuck::cast_slice(&gap_chain_ids));
-        buf.extend_from_slice(bytemuck::cast_slice(&gap_run_offsets));
-        buf.extend_from_slice(bytemuck::cast_slice(&gap_runs_flat));
-        buf.resize(padded_len, 0);
+        let mut buf = vec![0u8; layout.padded_byte_len];
+        buf[..core::mem::size_of::<RawPolymerGapSubArenaHeader>()]
+            .copy_from_slice(bytemuck::bytes_of(&hdr));
+        buf[layout.chain_ids.0..layout.chain_ids.1]
+            .copy_from_slice(bytemuck::cast_slice(&gap_chain_ids));
+        buf[layout.run_offsets.0..layout.run_offsets.1]
+            .copy_from_slice(bytemuck::cast_slice(&gap_run_offsets));
+        buf[layout.gap_runs.0..layout.gap_runs.1]
+            .copy_from_slice(bytemuck::cast_slice(&gap_runs_flat));
+        Ok(Some(buf))
+    }
+
+    fn build_disulfide_sub_arena(chains: &[StagedP3dChain]) -> anyhow::Result<Option<Vec<u8>>> {
+        let mut chain_ids: Vec<u32> = Vec::new();
+        let mut intra_pair_offsets: Vec<u32> = vec![0];
+        let mut inter_pos_offsets: Vec<u32> = vec![0];
+        let mut intra_pairs_flat: Vec<RawDisulfidePair> = Vec::new();
+        let mut inter_positions_flat: Vec<u16> = Vec::new();
+
+        for (c_idx, chain) in chains.iter().enumerate() {
+            if chain.disulfide_pairs.is_empty() && chain.interchain_disulfide_positions.is_empty() {
+                continue;
+            }
+            let span_len = chain.span.len_u16();
+            let mut intra: Vec<RawDisulfidePair> = chain
+                .disulfide_pairs
+                .iter()
+                .filter_map(|p| RawDisulfidePair::try_new(p.res_i, p.res_j))
+                .filter(|p| p.res_j < span_len)
+                .collect();
+            intra.sort_unstable();
+            intra.dedup();
+
+            let mut inter: Vec<u16> = chain
+                .interchain_disulfide_positions
+                .iter()
+                .copied()
+                .filter(|&pos| pos < span_len)
+                .collect();
+            inter.sort_unstable();
+            inter.dedup();
+
+            if intra.is_empty() && inter.is_empty() {
+                continue;
+            }
+            chain_ids.push(u32::try_from(c_idx)?);
+            intra_pairs_flat.extend_from_slice(&intra);
+            inter_positions_flat.extend_from_slice(&inter);
+            intra_pair_offsets.push(u32::try_from(intra_pairs_flat.len())?);
+            inter_pos_offsets.push(u32::try_from(inter_positions_flat.len())?);
+        }
+
+        if chain_ids.is_empty() {
+            return Ok(None);
+        }
+
+        let mut hdr = RawDisulfideSubArenaHeader {
+            magic: PV3D_DISULFIDE_MAGIC,
+            num_disulfide_chains: u32::try_from(chain_ids.len())?,
+            total_intra_pairs: u32::try_from(intra_pairs_flat.len())?,
+            total_inter_positions: u32::try_from(inter_positions_flat.len())?,
+            flags: 0,
+            padded_byte_len: 0,
+            reserved: [0; 4],
+        };
+        let layout = expected_disulfide_sub_arena_layout(&hdr)
+            .ok_or_else(|| anyhow::anyhow!("PV3DSSB1 sub-arena layout overflow"))?;
+        hdr.padded_byte_len = u64::try_from(layout.padded_byte_len)?;
+
+        let mut buf = vec![0u8; layout.padded_byte_len];
+        buf[..core::mem::size_of::<RawDisulfideSubArenaHeader>()]
+            .copy_from_slice(bytemuck::bytes_of(&hdr));
+        buf[layout.chain_ids.0..layout.chain_ids.1]
+            .copy_from_slice(bytemuck::cast_slice(&chain_ids));
+        buf[layout.intra_pair_offsets.0..layout.intra_pair_offsets.1]
+            .copy_from_slice(bytemuck::cast_slice(&intra_pair_offsets));
+        buf[layout.inter_pos_offsets.0..layout.inter_pos_offsets.1]
+            .copy_from_slice(bytemuck::cast_slice(&inter_pos_offsets));
+        buf[layout.intra_pairs.0..layout.intra_pairs.1]
+            .copy_from_slice(bytemuck::cast_slice(&intra_pairs_flat));
+        buf[layout.inter_positions.0..layout.inter_positions.1]
+            .copy_from_slice(bytemuck::cast_slice(&inter_positions_flat));
         Ok(Some(buf))
     }
 
@@ -1488,76 +1611,64 @@ impl StructureVaultWriter {
         gap_sub_arena: Option<&[u8]>,
         assembly_sub_arena: Option<&[u8]>,
         ref_seq_sub_arena: Option<&[u8]>,
+        disulfide_sub_arena: Option<&[u8]>,
     ) -> anyhow::Result<Soa3dArenaBuilder> {
-        let expected_soa_len = expected_soa_structure3d_byte_len(num_chains);
         let cof_len = cofactor_sub_arena.map_or(0, <[u8]>::len);
         let gap_len = gap_sub_arena.map_or(0, <[u8]>::len);
         let asm_len = assembly_sub_arena.map_or(0, <[u8]>::len);
         let ref_len = ref_seq_sub_arena.map_or(0, <[u8]>::len);
-        let cofactor_arena_offset = if cofactor_sub_arena.is_some() {
-            u32::try_from(expected_soa_len)?
-        } else {
-            0
-        };
-        let gap_arena_offset = if gap_sub_arena.is_some() {
-            u32::try_from(expected_soa_len + cof_len)?
-        } else {
-            0
-        };
-        let u8_col_bytes = aligned_p3d_u8_col_byte_len(num_chains);
-        let u16_col_bytes = aligned_p3d_u16_col_byte_len(num_chains);
+        let ssb_len = disulfide_sub_arena.map_or(0, <[u8]>::len);
+        let (soa_hdr, total_soa_u64) = RawSoaStructure3dHeader::build_checked(
+            num_chains as u64,
+            cof_len as u64,
+            gap_len as u64,
+            asm_len as u64,
+            ref_len as u64,
+            ssb_len as u64,
+        )
+        .ok_or_else(|| anyhow::anyhow!("PV3DSOA4 Section 4 offset arithmetic overflow"))?;
+        let total_soa_len = usize::try_from(total_soa_u64)?;
         let base_off = core::mem::size_of::<RawSoaStructure3dHeader>();
-        let mut u8_col_offsets = [0u32; Structure3dColumnId::BASE_U8_COL_COUNT];
-        for (i, slot) in u8_col_offsets.iter_mut().enumerate() {
-            *slot = u32::try_from(base_off + i * u8_col_bytes)?;
-        }
-        let resolution_offset =
-            u32::try_from(base_off + Structure3dColumnId::BASE_U8_COL_COUNT * u8_col_bytes)?;
-        let conf_count_offset = u32::try_from(
-            base_off + Structure3dColumnId::BASE_U8_COL_COUNT * u8_col_bytes + u16_col_bytes,
-        )?;
-        let release_date_offset = u32::try_from(
-            base_off + Structure3dColumnId::BASE_U8_COL_COUNT * u8_col_bytes + 2 * u16_col_bytes,
-        )?;
-        let license_col_offset = u32::try_from(
-            base_off + Structure3dColumnId::BASE_U8_COL_COUNT * u8_col_bytes + 3 * u16_col_bytes,
-        )?;
-        let total_soa_len = expected_soa_len + cof_len + gap_len + asm_len + ref_len;
         let mut buf = vec![0u8; total_soa_len];
-        let soa_hdr = RawSoaStructure3dHeader {
-            magic: PV3D_SOA_MAGIC,
-            num_chains: num_chains as u64,
-            u8_col_offsets,
-            resolution_offset,
-            conf_count_offset,
-            release_date_offset,
-            license_col_offset,
-            cofactor_arena_offset,
-            gap_arena_offset,
-        };
         buf[..base_off].copy_from_slice(bytemuck::bytes_of(&soa_hdr));
         if let Some(cof_bytes) = cofactor_sub_arena {
-            buf[expected_soa_len..expected_soa_len + cof_len].copy_from_slice(cof_bytes);
+            let start = usize::try_from(soa_hdr.cofactor_arena_offset)?;
+            buf[start..start + cof_len].copy_from_slice(cof_bytes);
         }
         if let Some(gap_bytes) = gap_sub_arena {
-            let gap_start = expected_soa_len + cof_len;
-            buf[gap_start..gap_start + gap_len].copy_from_slice(gap_bytes);
+            let start = usize::try_from(soa_hdr.gap_arena_offset)?;
+            buf[start..start + gap_len].copy_from_slice(gap_bytes);
         }
         if let Some(asm_bytes) = assembly_sub_arena {
-            let asm_start = expected_soa_len + cof_len + gap_len;
-            buf[asm_start..asm_start + asm_len].copy_from_slice(asm_bytes);
+            let start = usize::try_from(soa_hdr.assembly_arena_offset)?;
+            buf[start..start + asm_len].copy_from_slice(asm_bytes);
         }
         if let Some(ref_bytes) = ref_seq_sub_arena {
-            let ref_start = expected_soa_len + cof_len + gap_len + asm_len;
-            buf[ref_start..ref_start + ref_len].copy_from_slice(ref_bytes);
+            let start = usize::try_from(soa_hdr.ref_arena_offset)?;
+            buf[start..start + ref_len].copy_from_slice(ref_bytes);
+        }
+        if let Some(ssb_bytes) = disulfide_sub_arena {
+            let start = usize::try_from(soa_hdr.disulfide_arena_offset)?;
+            buf[start..start + ssb_len].copy_from_slice(ssb_bytes);
+        }
+        let u8_base = usize::try_from(soa_hdr.u8_cols_offset)?;
+        let u8_stride = aligned_p3d_u8_col_byte_len(num_chains);
+        let mut u8_col_offsets = [0usize; Structure3dColumnId::BASE_U8_COL_COUNT];
+        for (i, dst) in u8_col_offsets.iter_mut().enumerate() {
+            *dst = u8_base
+                .checked_add(
+                    i.checked_mul(u8_stride)
+                        .ok_or_else(|| anyhow::anyhow!("PV3DSOA4 u8 column stride overflow"))?,
+                )
+                .ok_or_else(|| anyhow::anyhow!("PV3DSOA4 u8 column offset overflow"))?;
         }
         Ok(Soa3dArenaBuilder {
             buf,
             u8_col_offsets,
-            resolution_offset,
-            conf_count_offset,
-            release_date_offset,
-            license_col_offset,
+            resolution_offset: usize::try_from(soa_hdr.resolution_offset)?,
+            conf_count_offset: usize::try_from(soa_hdr.conf_count_offset)?,
+            release_date_offset: usize::try_from(soa_hdr.release_date_offset)?,
+            license_col_offset: usize::try_from(soa_hdr.license_col_offset)?,
             stats_acc: P3dColumnStatsAccumulator::new_boxed(),
         })
     }
@@ -1605,12 +1716,14 @@ impl StructureVaultWriter {
         let assembly_sub_arena =
             Self::build_assembly_sub_arena(&self.chains, &self.assembly_arena)?;
         let ref_seq_sub_arena = Self::build_ref_seq_sub_arena(&self.chains)?;
+        let disulfide_sub_arena = Self::build_disulfide_sub_arena(&self.chains)?;
         let mut soa_builder = Self::init_soa_3d_arena(
             num_chains,
             cofactor_sub_arena.as_deref(),
             gap_sub_arena.as_deref(),
             assembly_sub_arena.as_deref(),
             ref_seq_sub_arena.as_deref(),
+            disulfide_sub_arena.as_deref(),
         )?;
 
         self.pre_sort_spool.flush_for_random_read()?;

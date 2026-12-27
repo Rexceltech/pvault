@@ -9,6 +9,7 @@
 //! `INV-MORANS-I-FINITE-SYMMETRIC`, `INV-HSE-HEMISPHERE-ORTHONORMAL`).
 
 mod apo_metal;
+mod authoritative_disulfide;
 mod backbone_geom;
 mod cmm;
 mod contacts;
@@ -102,6 +103,7 @@ pub use self::dto::{
 pub use self::excised_disulfide::{
     BrokenDisulfideCause, BrokenNativeDisulfidePartner, ExcisedDisulfidePartnerInput,
     find_excised_native_disulfide_partners, solve_native_template_disulfide_pairs,
+    solve_native_template_disulfide_pairs_with_authoritative,
 };
 pub use self::exposure::{
     compute_outward_sidechain_unit_vector, compute_spatial_conservation_and_hse,

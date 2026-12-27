@@ -1051,8 +1051,9 @@ fn wave11_single_construct_metal_deletion_and_inhibitor_isolation() {
             crate::chain_eval::holo_propagate::VettedCofactorContactsBuf::from_unsorted(vec![50]),
         // Pos 25 is a coordinating metal donor atom.
         vetted_metal_atom_contacts:
-            crate::chain_eval::holo_propagate::VettedPrimaryMetalAtomContactsBuf::from_unsorted(
+            crate::chain_eval::holo_propagate::VettedPrimaryMetalAtomContactsBuf::from_partitioned_unsorted(
                 vec![25],
+                Vec::new(),
             ),
         verified_cofactor_spans: Vec::new(),
         direct_fes_cys_construct_indices: Vec::new(),

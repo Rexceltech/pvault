@@ -242,6 +242,39 @@ pub(super) fn p3d_release_dates_json(
     })
 }
 
+pub(super) fn p3d_disulfides_json(
+    view: Option<pvault_core::types::DisulfideSubArenaView<'_>>,
+) -> serde_json::Value {
+    match view {
+        Some(v) => serde_json::json!({
+            "present": true,
+            "disulfide_chains": v.num_disulfide_chains(),
+            "intra_chain_pairs": v.total_intra_pairs(),
+            "inter_chain_positions": v.total_inter_positions(),
+        }),
+        None => serde_json::json!({
+            "present": false,
+            "disulfide_chains": 0,
+            "intra_chain_pairs": 0,
+            "inter_chain_positions": 0,
+        }),
+    }
+}
+
+pub(super) fn format_p3d_disulfides_text(
+    view: Option<pvault_core::types::DisulfideSubArenaView<'_>>,
+) -> String {
+    match view {
+        Some(v) => format!(
+            "PV3DSSB1 ({} chains, {} intra-chain pairs, {} inter-chain Cys positions)",
+            v.num_disulfide_chains(),
+            v.total_intra_pairs(),
+            v.total_inter_positions(),
+        ),
+        None => "none (0 B overhead)".to_owned(),
+    }
+}
+
 fn inspect_standalone_p3d(
     args: &InspectArgs,
     overrides: CliModelOverrides<'_>,
@@ -256,6 +289,7 @@ fn inspect_standalone_p3d(
 
     let (sources_json, licenses_json) = compute_p3d_source_and_license_breakdown(&p3d);
     let release_dates = view.soa_3d().summarize_release_dates();
+    let disulfides = view.disulfide_sub_arena();
     let p1d_view = p3d.companion_p1d().index_view();
     let (biophys_fp_hex, biophys_fp_status) =
         format_biophys_algo_fingerprint(p1d_view.soa_biophys().as_ref());
@@ -279,6 +313,7 @@ fn inspect_standalone_p3d(
             "biophys_algo_fingerprint": biophys_fp_hex,
             "biophys_algo_fingerprint_status": biophys_fp_status,
             "release_dates": p3d_release_dates_json(release_dates),
+            "disulfides": p3d_disulfides_json(disulfides),
             "sources": sources_json,
             "licenses": licenses_json,
             "structure_sources": p3d.source_breakdown(),
@@ -292,7 +327,7 @@ fn inspect_standalone_p3d(
     }
 
     println!(
-        "3D Structure Vault (.p3d): {}\n  Version:              {}\n  Chains:               {}\n  Conformations:        {}\n  Total Residues:       {}\n  Packed 5-bit Seq:     {}\n  BiophysAlgo:          {} ({})\n  Release Dates:        {}",
+        "3D Structure Vault (.p3d): {}\n  Version:              {}\n  Chains:               {}\n  Conformations:        {}\n  Total Residues:       {}\n  Packed 5-bit Seq:     {}\n  BiophysAlgo:          {} ({})\n  Release Dates:        {}\n  Disulfides (SSBOND):  {}",
         args.vault.display(),
         header.version,
         header.num_chains,
@@ -302,6 +337,7 @@ fn inspect_standalone_p3d(
         biophys_fp_hex.as_deref().unwrap_or("none"),
         biophys_fp_status,
         format_p3d_release_dates_text(release_dates),
+        format_p3d_disulfides_text(disulfides),
     );
     if !sources_json.is_empty() {
         println!("  Dataset Sources:");

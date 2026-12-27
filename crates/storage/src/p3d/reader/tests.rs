@@ -453,13 +453,13 @@ fn test_resolve_and_load_matching_chain_strips_expression_tags_and_rejects_colli
 }
 
 #[test]
-fn test_p3d_v6_plain_release_dates_and_rejects_stale_v5_v4_v3() {
+fn test_p3d_v7_plain_release_dates_and_rejects_stale_v6_v5_v4_v3() {
     use crate::p3d::format::{CrossTableJoinKey, P3D_HEADER_OFFSET, P3D_VERSION};
     use pvault_core::types::StructureReleaseDate;
 
     let dir = tempfile::tempdir().expect("tempdir");
-    // Vault with no assembly or chimeric segment metadata omits PV3DASM2 and PV3DREF1 (0 B overhead)
-    let plain_path = dir.path().join("plain_v6.p3d");
+    // Vault with no assembly, chimeric segment, or disulfide metadata omits PV3DASM2, PV3DREF1, and PV3DSSB1 (0 B overhead)
+    let plain_path = dir.path().join("plain_v7.p3d");
     let seq_a: Vec<Residue> = (0..25usize).map(|i| Residue::ALL[i % 20]).collect();
     let seq_b: Vec<Residue> = (0..25usize).map(|i| Residue::ALL[(i + 3) % 20]).collect();
     let rel_date = StructureReleaseDate::parse_iso_ymd("1996-03-08").expect("1996-03-08");
@@ -476,9 +476,10 @@ fn test_p3d_v6_plain_release_dates_and_rejects_stale_v5_v4_v3() {
     plain_writer.finish(&plain_path).expect("finish plain");
     let plain_reader = StructureVaultReader::open_path(&plain_path).expect("open plain");
     assert_eq!(plain_reader.index_view().header().version, P3D_VERSION);
-    assert_eq!(P3D_VERSION, 6);
+    assert_eq!(P3D_VERSION, 7);
     assert!(!plain_reader.index_view().soa_3d().has_assembly_sub_arena());
     assert!(!plain_reader.index_view().soa_3d().has_ref_seq_sub_arena());
+    assert!(!plain_reader.has_disulfide_sub_arena());
     let summary = plain_reader.index_view().soa_3d().summarize_release_dates();
     assert_eq!(summary.populated_chains, 1);
     assert_eq!(summary.total_chains, 2);
@@ -504,10 +505,16 @@ fn test_p3d_v6_plain_release_dates_and_rejects_stale_v5_v4_v3() {
     assert!(plain_reader.chain_assembly_meta(cid0).is_none());
     assert!(plain_reader.assembly_ops_for_chain(cid0).is_empty());
     assert!(plain_reader.chain_ref_segments(cid0).is_empty());
+    assert!(plain_reader.chain_intra_disulfide_pairs(cid0).is_empty());
+    assert!(
+        plain_reader
+            .chain_interchain_disulfide_positions(cid0)
+            .is_empty()
+    );
 
-    // Reject stale v5, v4, and v3 headers cleanly with an actionable re-ingest hint via page-aligned mmap
+    // Reject stale v6, v5, v4, and v3 headers cleanly with an actionable v7 / PV3DSOA4 / --raw-p3d re-ingest hint
     let plain_bytes = std::fs::read(&plain_path).expect("read plain bytes");
-    for stale_ver in [3u8, 4u8, 5u8] {
+    for stale_ver in [3u8, 4u8, 5u8, 6u8] {
         let mut stale_bytes = plain_bytes.clone();
         stale_bytes[P3D_HEADER_OFFSET + 8] = stale_ver;
         let stale_path = dir.path().join(format!("stale_v{stale_ver}.p3d"));
@@ -522,8 +529,11 @@ fn test_p3d_v6_plain_release_dates_and_rejects_stale_v5_v4_v3() {
         ] {
             let msg = format!("{err:#}");
             assert!(
-                msg.contains("v6") && msg.contains("ingest-3d"),
-                "stale v{stale_ver} error must include actionable v6 re-ingest hint, got: {msg}"
+                msg.contains("P3D_VERSION = 7")
+                    && msg.contains("PV3DSOA4")
+                    && msg.contains("ingest-3d")
+                    && msg.contains("--raw-p3d"),
+                "stale v{stale_ver} error must include actionable v7/PV3DSOA4/--raw-p3d re-ingest hint, got: {msg}"
             );
         }
     }
@@ -992,11 +1002,13 @@ fn build_pv3dcof2_test_holo_vault(dir: &std::path::Path) -> std::path::PathBuf {
                     code: zn,
                     chemistry: zn_chem,
                     contact_positions: vec![4, 8, 12],
+                    direct_metal_contact_positions: vec![4, 8, 12],
                 },
                 P3dLigandContactInput {
                     code: b22,
                     chemistry: b22_chem,
                     contact_positions: vec![12, 20, 24],
+                    direct_metal_contact_positions: Vec::new(),
                 },
             ],
         )
@@ -1061,6 +1073,8 @@ fn test_pv3dcof2_storage_roundtrip_slice_and_apo_omission() {
         LIGAND_FLAG_COORD_VALENCE_VERIFIED
     );
     assert_eq!(entries[1].contact_positions, &[4, 8, 12]);
+    assert_eq!(entries[1].direct_metal_contact_positions, &[4, 8, 12]);
+    assert!(entries[0].direct_metal_contact_positions.is_empty());
     assert_eq!(reader.chain_cofactors(cah_cid), vec![b22, zn]);
     assert_eq!(reader.chain_ligand_entries_iter(cah_cid).len(), 2);
 
@@ -1070,6 +1084,10 @@ fn test_pv3dcof2_storage_roundtrip_slice_and_apo_omission() {
     assert_eq!(loaded.cofactor_contact_positions, vec![2, 6, 14]);
     assert_eq!(loaded.ligand_contacts[0].contact_positions, vec![6, 14]);
     assert_eq!(loaded.ligand_contacts[1].contact_positions, vec![2, 6]);
+    assert_eq!(
+        loaded.ligand_contacts[1].direct_metal_contact_positions,
+        vec![2, 6]
+    );
 
     let cyc_cid = reader
         .resolve_primary_chain_id_for_selector("1CYC_A")
@@ -1240,5 +1258,128 @@ fn test_p3d_load_chain_state0_hinge_metrics_and_prefetch_parity() {
     assert_eq!(
         single_metrics.hinge_backbone_rmsd.to_bits(),
         0.0f32.to_bits()
+    );
+}
+
+#[test]
+fn test_p3d_v7_pv3dssb1_disulfide_sub_arena_roundtrip_slice_and_legacy_soa3_reject() {
+    use pvault_core::types::RawDisulfidePair;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let ssb_path = dir.path().join("disulf_v7.p3d");
+    let mut writer = StructureVaultWriter::new().with_spool_dir(dir.path());
+    let mut seq_exp = vec![Residue::A; 30];
+    for &idx in &[2usize, 6, 12, 18, 22] {
+        seq_exp[idx] = Residue::C;
+    }
+    let seq_afdb: Vec<Residue> = (0..24).map(|i| Residue::ALL[(i * 7 + 1) % 20]).collect();
+
+    // Unordered + duplicate inputs must canonicalize cleanly during build_disulfide_sub_arena.
+    writer
+        .add_chain_with_disulfides(
+            make_ideal_test_chain("1SSB_A", Some("P12345"), 0, seq_exp, 2.0),
+            vec![
+                RawDisulfidePair {
+                    res_i: 18,
+                    res_j: 6,
+                },
+                RawDisulfidePair {
+                    res_i: 2,
+                    res_j: 12,
+                },
+                RawDisulfidePair {
+                    res_i: 6,
+                    res_j: 18,
+                },
+            ],
+            vec![22, 22, 99],
+        )
+        .expect("add disulfide chain");
+    writer
+        .add_chain(make_ideal_test_chain("AF-DIS0", None, 0, seq_afdb, 0.0))
+        .expect("add disulfide-free AFDB chain");
+    writer.finish(&ssb_path).expect("finish v7 ssb");
+
+    let reader = StructureVaultReader::open_path(&ssb_path).expect("open v7 ssb");
+    assert!(reader.has_disulfide_sub_arena());
+    let ssb_view = reader.disulfide_sub_arena().expect("PV3DSSB1 present");
+    assert_eq!(ssb_view.num_disulfide_chains(), 1);
+    assert_eq!(ssb_view.total_intra_pairs(), 2);
+    assert_eq!(ssb_view.total_inter_positions(), 1);
+
+    let exp_cid = reader
+        .resolve_primary_chain_id_for_selector("1SSB_A")
+        .expect("1SSB_A present");
+    let af_cid = reader
+        .resolve_primary_chain_id_for_selector("AF-DIS0")
+        .expect("AF-DIS0 present");
+    assert_eq!(
+        reader.chain_intra_disulfide_pairs(exp_cid),
+        &[
+            RawDisulfidePair {
+                res_i: 2,
+                res_j: 12
+            },
+            RawDisulfidePair {
+                res_i: 6,
+                res_j: 18
+            },
+        ]
+    );
+    assert_eq!(reader.chain_interchain_disulfide_positions(exp_cid), &[22]);
+    assert!(reader.chain_intra_disulfide_pairs(af_cid).is_empty());
+    assert!(
+        reader
+            .chain_interchain_disulfide_positions(af_cid)
+            .is_empty()
+    );
+
+    let mut loaded = reader.load_chain(exp_cid).expect("load 1SSB_A");
+    assert_eq!(loaded.disulfide_pairs.len(), 2);
+    assert_eq!(loaded.interchain_disulfide_positions, vec![22]);
+    // Slice 5..25 drops (2, 12) (res_i < 5), rebases (6, 18) -> (1, 13) and inter 22 -> 17.
+    assert!(loaded.slice_to_range(5..25));
+    assert_eq!(
+        loaded.disulfide_pairs,
+        vec![RawDisulfidePair {
+            res_i: 1,
+            res_j: 13
+        }]
+    );
+    assert_eq!(loaded.interchain_disulfide_positions, vec![17]);
+    assert_legacy_soa3_magic_fails_closed(&ssb_path, dir.path());
+}
+
+fn assert_legacy_soa3_magic_fails_closed(src_p3d: &std::path::Path, dir: &std::path::Path) {
+    use pvault_core::types::{PV3D_SOA_LEGACY_V3_MAGIC, PV3D_SOA_MAGIC};
+
+    let mut raw_bytes = std::fs::read(src_p3d).expect("read v7 bytes");
+    let soa_pos = raw_bytes
+        .windows(8)
+        .position(|w| w == PV3D_SOA_MAGIC)
+        .expect("PV3DSOA4 magic present");
+    raw_bytes[soa_pos..soa_pos + 8].copy_from_slice(&PV3D_SOA_LEGACY_V3_MAGIC);
+    let legacy_soa3_path = dir.join("legacy_soa3.p3d");
+    std::fs::write(&legacy_soa3_path, &raw_bytes).expect("write legacy_soa3");
+    std::fs::copy(
+        crate::format::p3d_p1d_companion_path(src_p3d),
+        crate::format::p3d_p1d_companion_path(&legacy_soa3_path),
+    )
+    .expect("copy p1d");
+    std::fs::copy(
+        crate::format::p3d_pack_companion_path(src_p3d),
+        crate::format::p3d_pack_companion_path(&legacy_soa3_path),
+    )
+    .expect("copy pack");
+    let err = StructureVaultReader::open_path(&legacy_soa3_path)
+        .err()
+        .expect("PV3DSOA3 must fail closed");
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("PV3DSOA3")
+            && msg.contains("PV3DSOA4")
+            && msg.contains("P3D_VERSION = 7")
+            && msg.contains("--raw-p3d"),
+        "Expected actionable PV3DSOA3->PV3DSOA4 error, got: {msg}"
     );
 }

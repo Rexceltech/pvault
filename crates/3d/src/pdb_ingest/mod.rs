@@ -53,8 +53,8 @@ pub use quality::{
 
 use crate::nerf::{AnchoredTorsionFrame, BackboneResidueAtoms, PolymerGapRun};
 use pvault_core::types::{
-    CofactorCode, ExperimentalResolution, P3dLigandContactInput, RawRefSeqSegment, Residue,
-    State3Di, StructureReleaseDate, StructureSource, TaxId,
+    CofactorCode, ExperimentalResolution, P3dLigandContactInput, RawDisulfidePair,
+    RawRefSeqSegment, Residue, State3Di, StructureReleaseDate, StructureSource, TaxId,
 };
 pub use pvault_core::types::{
     LigandContactEntry, P3dLigandContactInput as ParsedLigandContact, RawLigandChemistryDesc,
@@ -265,6 +265,12 @@ pub struct ParsedStructureChain {
     /// Piecewise-affine `UniProt` reference segments for chimeric multi-segment chains (`PV3DREF1`;
     /// empty for single-accession monotonic chains and unmapped chains).
     pub ref_segments: Vec<RawRefSeqSegment>,
+    /// Sorted, deduplicated authoritative intra-chain disulfide pairs (`res_i < res_j`, 0-based
+    /// `MODEL 1` `ModelAtomIdx0`) parsed from mmCIF `_struct_conn` or PDB `SSBOND` (`PV3DSSB1`).
+    pub disulfide_pairs: Vec<RawDisulfidePair>,
+    /// Sorted, deduplicated authoritative inter-chain disulfide Cys positions (0-based `MODEL 1`
+    /// `ModelAtomIdx0`, including crystallographic symmetry-mate homodimers) (`PV3DSSB1`).
+    pub interchain_disulfide_positions: Vec<u16>,
 }
 
 /// Auto-detects [`StructureInputFormat`] (`mmCIF` vs `LegacyPdb`) and parses all polypeptide chains

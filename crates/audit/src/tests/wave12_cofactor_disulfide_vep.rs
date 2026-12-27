@@ -333,6 +333,9 @@ fn wave12_projection_reconciles_gotoh_gap_shift_at_crystallographic_polymer_gap_
         secondary_accession: Some("P07550".to_owned()),
         bound_cofactors: Vec::new(),
         cofactor_contact_positions: Vec::new(),
+        ligand_contacts: Vec::new(),
+        disulfide_pairs: Vec::new(),
+        interchain_disulfide_positions: Vec::new(),
     };
     let p3d_ctx = PrecomputedCluster3d::new(template_res, resolved_3d, atoms0);
     let proj = AtomConstructProjection::<Construct>::build(&p3d_ctx, &construct);
@@ -600,6 +603,9 @@ impl HelicalChainFixture {
             secondary_accession: Some(self.sec_acc.clone()),
             bound_cofactors,
             cofactor_contact_positions: Vec::new(),
+            ligand_contacts: Vec::new(),
+            disulfide_pairs: Vec::new(),
+            interchain_disulfide_positions: Vec::new(),
         };
         PrecomputedCluster3d::new(self.res.clone(), resolved, self.atoms.clone())
     }
@@ -642,6 +648,7 @@ fn wave12_excised_active_site_enforces_chain_local_contact_dist_on_partner_bleed
                     reserved: 0,
                 },
                 contact_positions: vec![20, 22, 24, 26, 28],
+                direct_metal_contact_positions: vec![20],
             }],
         )
         .expect("add hem chain");
@@ -720,6 +727,7 @@ fn wave12_classify_template_pocket_occupancy_subrange_unresolved_and_legacy_full
             },
             // Contacts strictly in C-terminal fusion partner [40..60)
             contact_positions: vec![40, 44, 48, 52],
+            direct_metal_contact_positions: vec![40],
         }],
     )
     .expect("add fusion chain");

@@ -356,6 +356,45 @@ pub(super) struct PendingScalarChemComp {
     pub(super) comp_type: String,
 }
 
+/// One partner endpoint of a parsed mmCIF `_struct_conn` (`conn_type_id == "disulf"`) or legacy
+/// PDB `SSBOND` record (`INV-P3D-MMCIF-SSBOND-1`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct RawDisulfidePartnerRef {
+    pub(super) label_asym_id: String,
+    pub(super) auth_asym_id: String,
+    pub(super) label_seq_id: Option<i32>,
+    pub(super) auth_seq_id: Option<i32>,
+    pub(super) ins_code: u8,
+    pub(super) symmetry: String,
+}
+
+impl Default for RawDisulfidePartnerRef {
+    fn default() -> Self {
+        Self {
+            label_asym_id: String::new(),
+            auth_asym_id: String::new(),
+            label_seq_id: None,
+            auth_seq_id: None,
+            ins_code: b' ',
+            symmetry: String::new(),
+        }
+    }
+}
+
+/// Raw entry-level authoritative disulfide bond parsed from mmCIF `_struct_conn` or PDB `SSBOND`
+/// prior to `MODEL 1` residue resolution (`INV-P3D-MMCIF-SSBOND-1`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct RawDisulfideBondRecord {
+    pub(super) ptnr1: RawDisulfidePartnerRef,
+    pub(super) ptnr2: RawDisulfidePartnerRef,
+}
+
+#[derive(Default)]
+pub(super) struct PendingScalarStructConn {
+    pub(super) conn_type_id: String,
+    pub(super) bond: RawDisulfideBondRecord,
+}
+
 #[inline]
 fn contains_ascii_ignore_case(haystack: &[u8], needle: &[u8]) -> bool {
     !needle.is_empty()
@@ -417,6 +456,8 @@ pub(super) struct ExtractedStructureMeta {
     pub(super) pending_scalar_ma_qa_metric: PendingScalarMaQaMetric,
     pub(super) pending_scalar_ma_qa_global: PendingScalarMaQaMetricGlobal,
     pub(super) pending_scalar_chem_comp: PendingScalarChemComp,
+    pub(super) raw_disulfides: Vec<RawDisulfideBondRecord>,
+    pub(super) pending_scalar_struct_conn: PendingScalarStructConn,
 }
 
 #[inline]
@@ -781,9 +822,17 @@ impl ExtractedStructureMeta {
             }
         }
         self.flush_pending_scalar_chem_comp();
+        self.flush_pending_scalar_struct_conn();
         self.finalize_scalar_struct_refs();
         self.finalize_ma_qa_global_plddt();
         self.finalize_chain_ref_mappings();
+    }
+
+    pub(super) fn flush_pending_scalar_struct_conn(&mut self) {
+        let pending = core::mem::take(&mut self.pending_scalar_struct_conn);
+        if pending.conn_type_id.eq_ignore_ascii_case("disulf") {
+            self.raw_disulfides.push(pending.bond);
+        }
     }
 
     fn finalize_ma_qa_global_plddt(&mut self) {

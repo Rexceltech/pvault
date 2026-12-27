@@ -426,7 +426,7 @@ fn test_partition_cofactor_contact_clusters_separates_distant_pockets() {
     assert_eq!(clusters[1], vec![3, 4]);
 }
 
-const HSE_PROD_FILES: [(&str, &str); 22] = [
+const HSE_PROD_FILES: [(&str, &str); 23] = [
     ("mod.rs", include_str!("mod.rs")),
     ("apo_metal.rs", include_str!("apo_metal.rs")),
     ("fold_authority.rs", include_str!("fold_authority.rs")),
@@ -457,6 +457,10 @@ const HSE_PROD_FILES: [(&str, &str); 22] = [
     ),
     ("shrake_rupley.rs", include_str!("shrake_rupley.rs")),
     ("cys_metal.rs", include_str!("cys_metal.rs")),
+    (
+        "authoritative_disulfide.rs",
+        include_str!("authoritative_disulfide.rs"),
+    ),
     ("cys_metal_solver.rs", include_str!("cys_metal_solver.rs")),
     ("thiolate_cluster.rs", include_str!("thiolate_cluster.rs")),
     ("quality.rs", include_str!("quality.rs")),
@@ -1963,6 +1967,7 @@ fn wave5a_req7a_find_excised_native_disulfide_partners_exact_matching_and_contro
             mapped_unpaired_cys_atoms: unpaired,
             unmapped_atom_mask: unmapped,
             construct_residue_at_atom: construct_res,
+            authoritative_disulfide_pairs: &[],
         })
     };
 

@@ -315,6 +315,20 @@ fn direct_primary_heme_and_mn_retain_metal_masking_and_inhibitor_stays_isolated(
     let mut p3d = svc
         .resolve_precomputed_cluster_3d(ClusterId::ZERO)
         .expect("hem p3d");
+    // CRIT-4 (`INV-COF2-DIRECT-METAL-1`): porphyrin/heme metal masking strictly requires
+    // central-metal direct coordination contacts (`direct_metal_contact_positions`);
+    // attach axial Fe contacts at 10 & 13 while keeping 14 as a macrocycle-only edge contact.
+    let mut hem_contact = make_lig_contact(LigandContactSpec {
+        code: CofactorCode::from_ascii_const(b"HEM"),
+        donor_atom_count: 2,
+        cys_donors: 2,
+        his_asp_glu_donors: 0,
+        min_dist_tenth_a: 23,
+        flags: 0,
+        contact_positions: vec![10, 13, 14],
+    });
+    hem_contact.direct_metal_contact_positions = vec![10, 13];
+    p3d.resolved_3d.ligand_contacts = vec![hem_contact];
 
     let build_core = |p: &PrecomputedCluster3d| {
         let holo = validate_holo_chain_cofactors(p, &seq, false);
@@ -336,12 +350,32 @@ fn direct_primary_heme_and_mn_retain_metal_masking_and_inhibitor_stays_isolated(
             .contains(&CofactorCode::from_ascii_const(b"HEM"))
     );
     assert!(!holo.vetted_primary_metal_atom_contacts.as_ref().is_empty());
+    assert_eq!(
+        holo.vetted_primary_metal_atom_contacts
+            .as_ref()
+            .porphyrin_direct_metal_slice(),
+        &[10, 13],
+        "macrocycle-only edge contact 14 must NOT leak into porphyrin direct-metal mask"
+    );
     assert!(
         core.motif_metal_ligand_mask[10] || core.motif_metal_ligand_mask[13],
-        "HEM masks Cys"
+        "HEM masks axial Cys"
+    );
+    assert!(
+        !core.motif_metal_ligand_mask[14],
+        "HEM macrocycle-only contact 14 stays unmasked under CRIT-4"
     );
 
     p3d.resolved_3d.bound_cofactors = vec![CofactorCode::from_ascii_const(b"ATP")];
+    p3d.resolved_3d.ligand_contacts = vec![make_lig_contact(LigandContactSpec {
+        code: CofactorCode::from_ascii_const(b"ATP"),
+        donor_atom_count: 3,
+        cys_donors: 0,
+        his_asp_glu_donors: 0,
+        min_dist_tenth_a: 30,
+        flags: 0,
+        contact_positions: vec![10, 13, 14],
+    })];
     let (_, core_atp) = build_core(&p3d);
     assert!(
         !core_atp.motif_metal_ligand_mask[10] && !core_atp.motif_metal_ligand_mask[13],
@@ -3069,6 +3103,8 @@ fn eval_cytosolic_surface_cys_diags(
             sidechain_guard: crate::structural_model::SidechainGuardState::AllTrusted,
             excised_disulfide_partners: &[],
             ambiguous_cryoem_disulfide_cys_count: 0,
+            authoritative_exposed_free_cysteines: &[],
+            authoritative_exposed_free_cysteines_total_count: 0,
             redox_scope: &crate::cys_partition::RedoxCxxcScope::resolve(&[], cofs, &[], seq),
         },
     );

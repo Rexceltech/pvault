@@ -238,6 +238,11 @@ fn detect_spine_sg_disulfides_and_corroborate_apo_metals(
             polymer_gap_runs: gap_runs,
             chi_frame: Domain3dModality::trusted_chi_frame_for_template(inp.p3d_ctx),
             native_residues: native_res,
+            authoritative_disulfide_pairs: &inp.p3d_ctx.resolved_3d.disulfide_pairs,
+            authoritative_interchain_disulfide_positions: &inp
+                .p3d_ctx
+                .resolved_3d
+                .interchain_disulfide_positions,
             disulfide_register_untrusted_mask: inp.disulfide_register_untrusted_mask,
             apo_metal_trilateration_mode: apo_mode,
             ..pvault_3d::HseSapInput::new(atoms0)
@@ -1017,7 +1022,12 @@ fn corroborate_3d_holo_cofactor_metal_masks(
             polymer_gap_runs: &p3d_ctx.resolved_3d.ensemble.state0.gap_runs,
             chi_frame: Domain3dModality::trusted_chi_frame_for_template(p3d_ctx),
             bound_cofactors: &mask_bound_cofactors,
-            raw_cofactor_contacts_0based: inp.vetted_primary_metal_atom_contacts.as_slice(),
+            raw_cofactor_contacts_0based: inp
+                .vetted_primary_metal_atom_contacts
+                .non_porphyrin_slice(),
+            porphyrin_direct_metal_contacts_0based: inp
+                .vetted_primary_metal_atom_contacts
+                .porphyrin_direct_metal_slice(),
         });
     if holo_masks.verified_atom_indices.is_empty() {
         return;
@@ -1067,6 +1077,10 @@ fn append_3d_holo_metal_and_disulfide_anchors(
                 polymer_gap_runs: gap_runs,
                 chi_frame: Domain3dModality::trusted_chi_frame_for_template(p3d_ctx),
                 native_residues: native_res,
+                authoritative_disulfide_pairs: &p3d_ctx.resolved_3d.disulfide_pairs,
+                authoritative_interchain_disulfide_positions: &p3d_ctx
+                    .resolved_3d
+                    .interchain_disulfide_positions,
                 disulfide_register_untrusted_mask: inp.disulfide_register_untrusted_mask,
                 apo_metal_trilateration_mode: apo_mode,
                 ..pvault_3d::HseSapInput::new(atoms0)
@@ -1760,6 +1774,10 @@ fn collect_apo_znf_shell_cys_atoms(
             polymer_gap_runs: p3d.resolved_3d.ensemble.state0.gap_runs.as_slice(),
             chi_frame: dom.modality.trusted_chi_frame(p3d),
             native_residues: (!dom.proj.is_identity).then_some(p3d.active_3d_residues()),
+            authoritative_disulfide_pairs: &p3d.resolved_3d.disulfide_pairs,
+            authoritative_interchain_disulfide_positions: &p3d
+                .resolved_3d
+                .interchain_disulfide_positions,
             apo_metal_trilateration_mode: ctx.apo_mode,
             disulfide_register_untrusted_mask: ctx.disulfide_untrusted_mask,
             min_predicted_plddt: ctx.min_predicted_plddt,
@@ -1934,6 +1952,23 @@ fn prepare_window_metal_masks_for_domain<'a>(
     }
 }
 
+fn compute_domain_znf_metal_overlay(
+    ctx: &ApoZnfShellEvalCtx<'_>,
+    base_binuclear_mask: Option<&[bool]>,
+    znf_suppressed_cys_1based: &mut Vec<ConstructPos1>,
+) -> Option<(Vec<bool>, Vec<bool>)> {
+    let znf_atoms = collect_apo_znf_shell_cys_atoms(ctx);
+    (!znf_atoms.is_empty()).then(|| {
+        overlay_apo_znf_metal_masks(
+            ctx.dom.p3d.atoms0.len(),
+            ctx.base_metal_mask,
+            base_binuclear_mask,
+            &znf_atoms,
+            znf_suppressed_cys_1based,
+        )
+    })
+}
+
 fn run_domain_window_hse_sap(
     dom: &AdmittedDomainTemplate<'_>,
     win_slice: &[Residue],
@@ -1970,25 +2005,20 @@ fn run_domain_window_hse_sap(
         crate::structural_model::DisorderOverlayPolicy::PredictedSelf { floor } => floor,
         crate::structural_model::DisorderOverlayPolicy::ExperimentalLiteralCoordinates => 50,
     };
-    let znf_atoms = collect_apo_znf_shell_cys_atoms(&ApoZnfShellEvalCtx {
-        dom,
-        shared,
-        seq_for_audit,
-        base_metal_mask,
-        excised_atom_mask: atom_masks.excised.as_bool_slice(),
-        disulfide_untrusted_mask: disulfide_untrusted_mask.as_deref(),
-        apo_mode,
-        min_predicted_plddt,
-    });
-    let znf_overlay = (!znf_atoms.is_empty()).then(|| {
-        overlay_apo_znf_metal_masks(
-            p3d.atoms0.len(),
+    let znf_overlay = compute_domain_znf_metal_overlay(
+        &ApoZnfShellEvalCtx {
+            dom,
+            shared,
+            seq_for_audit,
             base_metal_mask,
-            base_binuclear_mask,
-            &znf_atoms,
-            znf_suppressed_cys_1based,
-        )
-    });
+            excised_atom_mask: atom_masks.excised.as_bool_slice(),
+            disulfide_untrusted_mask: disulfide_untrusted_mask.as_deref(),
+            apo_mode,
+            min_predicted_plddt,
+        },
+        base_binuclear_mask,
+        znf_suppressed_cys_1based,
+    );
     let (motif_metal_mask, motif_binuclear_mask) = match znf_overlay.as_ref() {
         Some((m, b)) => (Some(m.as_slice()), Some(b.as_slice())),
         None => (base_metal_mask, base_binuclear_mask),
@@ -2018,6 +2048,10 @@ fn run_domain_window_hse_sap(
             native_residues: (!dom.proj.is_identity).then_some(p3d.active_3d_residues()),
             msa_metal_ligand_conservation,
             interchain_disulfide_mask: atom_masks.ic_ss.as_ref().map(FrameMask::as_bool_slice),
+            authoritative_disulfide_pairs: &p3d.resolved_3d.disulfide_pairs,
+            authoritative_interchain_disulfide_positions: &p3d
+                .resolved_3d
+                .interchain_disulfide_positions,
             apo_metal_trilateration_mode: apo_mode,
             disulfide_register_untrusted_mask: disulfide_untrusted_mask.as_deref(),
             min_predicted_plddt,
@@ -2210,6 +2244,7 @@ fn collect_domain_excised_disulfide_partners(
             mapped_unpaired_cys_atoms: &mapped_unpaired_cys_atoms,
             unmapped_atom_mask: &unmapped_atom_mask,
             construct_residue_at_atom: construct_res_at_atom_buf.as_deref(),
+            authoritative_disulfide_pairs: &p3d.resolved_3d.disulfide_pairs,
         },
     );
     if broken.is_empty() {
@@ -3357,6 +3392,8 @@ fn build_no_surface_3d_outcome<S: VaultStorage>(
             redox_occupied_cys_1based,
             ambiguous_cryoem_disulfide_pairs: Vec::new(),
             excised_disulfide_partners: Vec::new(),
+            authoritative_exposed_free_cysteines: Vec::new(),
+            authoritative_exposed_free_cysteines_total_count: 0,
             excised_active_sites,
             evidence: Chain3dEvidence {
                 cover_kind: TemplateCoverKind::None,
@@ -3578,6 +3615,8 @@ fn assemble_unified_structural_model<S: VaultStorage>(
         redox_occupied_cys_1based: acc.redox_occupied_cys_1based,
         ambiguous_cryoem_disulfide_pairs: acc.ambiguous_cryoem_disulfide_pairs,
         excised_disulfide_partners: acc.excised_disulfide_partners,
+        authoritative_exposed_free_cysteines: Vec::new(),
+        authoritative_exposed_free_cysteines_total_count: 0,
         excised_active_sites: acc.excised_active_sites,
         evidence,
         domain_completeness: acc.domain_completeness,

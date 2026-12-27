@@ -357,6 +357,9 @@ pub(crate) fn build_synthetic_precomputed_3d(
             secondary_accession: Some("Q14118".to_owned()),
             bound_cofactors: Vec::new(),
             cofactor_contact_positions: Vec::new(),
+            ligand_contacts: Vec::new(),
+            disulfide_pairs: Vec::new(),
+            interchain_disulfide_positions: Vec::new(),
         },
         atoms0,
     )
@@ -1912,6 +1915,8 @@ impl crate::chain_eval::SurfaceCysEval {
                 sidechain_guard: crate::structural_model::SidechainGuardState::AllTrusted,
                 excised_disulfide_partners: &[],
                 ambiguous_cryoem_disulfide_cys_count: 0,
+                authoritative_exposed_free_cysteines: &[],
+                authoritative_exposed_free_cysteines_total_count: 0,
                 redox_scope: &{
                     let resolved =
                         crate::cys_partition::RedoxCxxcPolicy::resolve(&[], cofactors, &[], &[]);

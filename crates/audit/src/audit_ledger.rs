@@ -368,9 +368,9 @@ pub(crate) const fn observation_ledger_modality(code: AuditObservationCode) -> A
         | O::PdbAlreadySolved
         | O::PdbHomologTemplateAvailable => M::TopologyAndFold,
 
-        O::MultidomainComposite3dProjection | O::NativeCytosolicDisulfide => {
-            M::DisulfidesAndSurface3d
-        }
+        O::ExposedFreeCysteine3d
+        | O::MultidomainComposite3dProjection
+        | O::NativeCytosolicDisulfide => M::DisulfidesAndSurface3d,
 
         O::CofactorBufferStabilityHint
         | O::CofactorSubstrateNote

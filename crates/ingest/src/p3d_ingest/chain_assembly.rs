@@ -632,6 +632,9 @@ pub(super) fn decode_structure_entry(
         let release_date = item.parsed.release_date;
         let ref_segments = std::mem::take(&mut item.parsed.ref_segments);
         let ligand_contacts = std::mem::take(&mut item.parsed.ligand_contacts);
+        let disulfide_pairs = std::mem::take(&mut item.parsed.disulfide_pairs);
+        let interchain_disulfide_positions =
+            std::mem::take(&mut item.parsed.interchain_disulfide_positions);
         let (seqres_full_len, seqres_n_lead) = if item.parsed.source.is_experimental() {
             (item.parsed.seqres_full_len, item.parsed.seqres_n_lead)
         } else {
@@ -655,7 +658,8 @@ pub(super) fn decode_structure_entry(
             .with_seqres_metrics(seqres_full_len, seqres_n_lead)
             .with_assembly_entry(asm_meta, asm_eid)
             .with_ref_segments(ref_segments)
-            .with_ligand_contacts(ligand_contacts);
+            .with_ligand_contacts(ligand_contacts)
+            .with_disulfides(disulfide_pairs, interchain_disulfide_positions);
             out_chains.push((prepared, sifts_prov));
         }
     }

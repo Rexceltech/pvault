@@ -20,8 +20,8 @@ use pvault_3d::state3di::extract_3di_sequence_with_gaps;
 use pvault_core::biophysics::{SignalPeptideOverride, resolve_signal_peptide_residues};
 use pvault_core::types::{
     ByteExtent, Canonical, CanonicalPos1, CanonicalPosError, CanonicalSpan1, CentroidCol1,
-    CofactorCode, P3dChainId, PolymerGapRun, PolypeptideSlice, RawRefSeqSegment, RefSegmentTarget,
-    Residue, SequenceTermini, State3Di, canonical_envelope_1based_with_segments,
+    CofactorCode, P3dChainId, PolymerGapRun, PolypeptideSlice, RawDisulfidePair, RawRefSeqSegment,
+    RefSegmentTarget, Residue, SequenceTermini, State3Di, canonical_envelope_1based_with_segments,
     canonical_pos_1based_for_atom_with_segments, canonicalize_polymer_gap_runs,
     resolve_target_ref_accession, translate_canonical_pos_1based_with_segments,
 };
@@ -65,6 +65,13 @@ pub struct GeometryReportEvalInput<'a> {
     pub signal_peptide_override: SignalPeptideOverride,
     pub bound_cofactors: &'a [CofactorCode],
     pub raw_cofactor_contacts_0based: &'a [u16],
+    /// Direct central-metal donor contacts (`<= 2.70 Å` / covalent `HEC` thioether) strictly for
+    /// porphyrin/tetrapyrrole cofactors (`INV-COF2-DIRECT-METAL-1`).
+    pub porphyrin_direct_metal_contacts_0based: &'a [u16],
+    /// Authoritative intra-chain covalent disulfide pairs (`PV3DSSB1` / parsed `SSBOND`, `INV-P3D-MMCIF-SSBOND-1`).
+    pub authoritative_disulfide_pairs: &'a [RawDisulfidePair],
+    /// Authoritative inter-chain (including symmetry-mate homodimer) disulfide Cys positions (`INV-P3D-MMCIF-SSBOND-1`).
+    pub authoritative_interchain_disulfide_positions: &'a [u16],
     /// Optional piecewise-affine `PV3DREF1` reference segments for chimeric chains (`&[]` on linear chains).
     pub ref_segments: &'a [RawRefSeqSegment],
     /// Active reference accession target for `ref_segments` (`RefSegmentTarget::PrimaryAccession` on linear/chain-ID queries).
@@ -358,6 +365,9 @@ pub fn evaluate_3d_geometry_report_with_entropy(
         signal_peptide_override: SignalPeptideOverride::Predicted,
         bound_cofactors: &[],
         raw_cofactor_contacts_0based: &[],
+        porphyrin_direct_metal_contacts_0based: &[],
+        authoritative_disulfide_pairs: &[],
+        authoritative_interchain_disulfide_positions: &[],
         ref_segments: &[],
         ref_segment_target: RefSegmentTarget::PrimaryAccession,
     })
@@ -396,37 +406,57 @@ struct SpatialAndCofactorSummary {
     cofactor_contact_positions: Vec<CanonicalPos1>,
 }
 
-fn build_spatial_and_cofactor_summary(
-    input: &GeometryReportEvalInput<'_>,
-    full_atoms0: &[BackboneResidueAtoms],
-    canon_gap_runs: &[PolymerGapRun],
-) -> SpatialAndCofactorSummary {
-    let seq_len = input.seq_residues.len();
-    let coord_mode = if input.ref_segments.is_empty() {
-        HseCoordinateMode::PolymerRebased {
-            origin_0based: input.origin_0based,
-        }
-    } else {
-        HseCoordinateMode::RefSegmentRebased {
-            ref_segments: input.ref_segments,
-            target: input.ref_segment_target,
-        }
-    };
-    let unmapped_exclude: Option<Vec<bool>> = (!input.ref_segments.is_empty()).then(|| {
-        (0..seq_len)
-            .map(|i| !coord_mode.includes_atom(seq_len, i))
-            .collect()
-    });
-    let filtered_contacts: Option<Vec<u16>> = (!input.ref_segments.is_empty()).then(|| {
-        input
-            .raw_cofactor_contacts_0based
+fn filter_contacts_for_ref_segments(
+    contacts: &[u16],
+    has_ref_segments: bool,
+    seq_len: usize,
+    coord_mode: HseCoordinateMode<'_>,
+) -> Option<Vec<u16>> {
+    has_ref_segments.then(|| {
+        contacts
             .iter()
             .copied()
             .filter(|&r| {
                 usize::from(r) < seq_len && coord_mode.includes_atom(seq_len, usize::from(r))
             })
             .collect()
+    })
+}
+
+fn build_spatial_and_cofactor_summary(
+    input: &GeometryReportEvalInput<'_>,
+    full_atoms0: &[BackboneResidueAtoms],
+    canon_gap_runs: &[PolymerGapRun],
+) -> SpatialAndCofactorSummary {
+    let seq_len = input.seq_residues.len();
+    let has_ref_segments = !input.ref_segments.is_empty();
+    let coord_mode = if has_ref_segments {
+        HseCoordinateMode::RefSegmentRebased {
+            ref_segments: input.ref_segments,
+            target: input.ref_segment_target,
+        }
+    } else {
+        HseCoordinateMode::PolymerRebased {
+            origin_0based: input.origin_0based,
+        }
+    };
+    let unmapped_exclude: Option<Vec<bool>> = has_ref_segments.then(|| {
+        (0..seq_len)
+            .map(|i| !coord_mode.includes_atom(seq_len, i))
+            .collect()
     });
+    let filtered_contacts = filter_contacts_for_ref_segments(
+        input.raw_cofactor_contacts_0based,
+        has_ref_segments,
+        seq_len,
+        coord_mode,
+    );
+    let filtered_porphyrin_direct = filter_contacts_for_ref_segments(
+        input.porphyrin_direct_metal_contacts_0based,
+        has_ref_segments,
+        seq_len,
+        coord_mode,
+    );
     let holo_masks =
         pvault_3d::build_holo_cofactor_metal_masks(&pvault_3d::HoloCofactorMetalMaskInput {
             atoms: full_atoms0,
@@ -438,6 +468,9 @@ fn build_spatial_and_cofactor_summary(
             raw_cofactor_contacts_0based: filtered_contacts
                 .as_deref()
                 .unwrap_or(input.raw_cofactor_contacts_0based),
+            porphyrin_direct_metal_contacts_0based: filtered_porphyrin_direct
+                .as_deref()
+                .unwrap_or(input.porphyrin_direct_metal_contacts_0based),
             chi_frame: Some(&input.ensemble.state0),
         });
     let sp_excised_mask = build_n_terminal_sp_excised_mask(&SignalPeptideExcisionInput {
@@ -464,6 +497,9 @@ fn build_spatial_and_cofactor_summary(
                 excised_atom_mask: sp_excised_mask.as_deref(),
                 motif_metal_ligand_mask: holo_masks.metal_mask_slice(),
                 motif_binuclear_ligand_mask: holo_masks.binuclear_mask_slice(),
+                authoritative_disulfide_pairs: input.authoritative_disulfide_pairs,
+                authoritative_interchain_disulfide_positions: input
+                    .authoritative_interchain_disulfide_positions,
                 polymer_gap_runs: canon_gap_runs,
                 coord_mode,
                 ..HseSapInput::new(full_atoms0)
@@ -661,6 +697,14 @@ impl<S: VaultStorage> StructureVaultReader<S> {
         } else {
             GeometryCoordinateFrame::Chain1Based
         };
+        let mut porphyrin_direct_metal_contacts_0based: Vec<u16> = resolved
+            .ligand_contacts
+            .iter()
+            .filter(|lig| lig.code.is_porphyrin_heme())
+            .flat_map(|lig| lig.direct_metal_contact_positions.iter().copied())
+            .collect();
+        porphyrin_direct_metal_contacts_0based.sort_unstable();
+        porphyrin_direct_metal_contacts_0based.dedup();
         let mut report = evaluate_3d_geometry_report_rebased(GeometryReportEvalInput {
             seq_id: resolved.chain_id.get(),
             accession: resolved.accession,
@@ -677,6 +721,9 @@ impl<S: VaultStorage> StructureVaultReader<S> {
             signal_peptide_override: SignalPeptideOverride::Predicted,
             bound_cofactors: &resolved.bound_cofactors,
             raw_cofactor_contacts_0based: &resolved.cofactor_contact_positions,
+            porphyrin_direct_metal_contacts_0based: &porphyrin_direct_metal_contacts_0based,
+            authoritative_disulfide_pairs: &resolved.disulfide_pairs,
+            authoritative_interchain_disulfide_positions: &resolved.interchain_disulfide_positions,
             ref_segments: &resolved.ref_segments,
             ref_segment_target,
         })?;
@@ -976,6 +1023,9 @@ mod tests {
             signal_peptide_override: SignalPeptideOverride::Predicted,
             bound_cofactors: &[],
             raw_cofactor_contacts_0based: &[0, 6],
+            porphyrin_direct_metal_contacts_0based: &[],
+            authoritative_disulfide_pairs: &[],
+            authoritative_interchain_disulfide_positions: &[],
             ref_segments: &[],
             ref_segment_target: RefSegmentTarget::PrimaryAccession,
         })
@@ -1006,6 +1056,9 @@ mod tests {
             signal_peptide_override: SignalPeptideOverride::Predicted,
             bound_cofactors: &[],
             raw_cofactor_contacts_0based: &[0, 6],
+            porphyrin_direct_metal_contacts_0based: &[],
+            authoritative_disulfide_pairs: &[],
+            authoritative_interchain_disulfide_positions: &[],
             ref_segments: &[],
             ref_segment_target: RefSegmentTarget::PrimaryAccession,
         })?;
@@ -1141,6 +1194,9 @@ mod tests {
                 signal_peptide_override: SignalPeptideOverride::Predicted,
                 bound_cofactors: &[],
                 raw_cofactor_contacts_0based: &[],
+                porphyrin_direct_metal_contacts_0based: &[],
+                authoritative_disulfide_pairs: &[],
+                authoritative_interchain_disulfide_positions: &[],
                 ref_segments: &[],
                 ref_segment_target: RefSegmentTarget::PrimaryAccession,
             })?;
@@ -1340,6 +1396,8 @@ mod tests {
             bound_cofactors: Vec::new(),
             cofactor_contact_positions: Vec::new(),
             ligand_contacts: Vec::new(),
+            disulfide_pairs: Vec::new(),
+            interchain_disulfide_positions: Vec::new(),
             ref_segments: Vec::new(),
         }
     }

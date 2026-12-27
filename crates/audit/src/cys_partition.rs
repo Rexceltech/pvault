@@ -403,6 +403,10 @@ pub(crate) struct Cysteine3dPartitionInput<'a> {
     /// `4.50..=5.15 Å` convergent `Cβ–Cβ`) routed into the disjoint `FreeAbstainedLowRes` bucket
     /// (`INV-W12-DISULFIDE-SSOT-TWILIGHT-3`).
     pub(crate) ambiguous_cryoem_disulfide_pairs: &'a [(ConstructPos1, ConstructPos1)],
+    /// Per-residue authoritative experimental `PV3DSSB1` provenance mask (`true` strictly on
+    /// `DisulfideRecordAuthority::AuthoritativeStructure && SidechainAuthority != AbstainLowRes`
+    /// domains, `INV-P3D-MMCIF-SSBOND-1`). Evaluated strictly BEFORE wire truncation!
+    pub(crate) authoritative_ssbond_mask: &'a [bool],
     pub(crate) raw_exposed_free_cys: &'a [ExposedFreeCysDto],
     pub(crate) redox_scope: &'a RedoxCxxcScope,
 }
@@ -420,6 +424,12 @@ pub(crate) struct Cysteine3dPartition {
     pub(crate) metal_coordinated_cysteines_count: u16,
     pub(crate) exposed_free_cysteines: Vec<ExposedFreeCysDto>,
     pub(crate) exposed_free_cysteines_total_count: u16,
+    /// Subset of `exposed_free_cysteines` modeled on authoritative experimental `PV3DSSB1`
+    /// provenance domains (`INV-P3D-MMCIF-SSBOND-1`), evaluated strictly BEFORE 32-item truncation.
+    pub(crate) authoritative_exposed_free_cysteines: Vec<ExposedFreeCysDto>,
+    /// Pre-truncation total count of exposed free cysteines on authoritative experimental
+    /// `PV3DSSB1` provenance domains (gates `EXPOSED_FREE_CYSTEINE_3D`).
+    pub(crate) authoritative_exposed_free_cysteines_total_count: u16,
     pub(crate) buried_free_cysteines_count: u16,
     pub(crate) abstained_free_cysteines_count: u16,
     /// Subset of `abstained_free_cysteines_count` attributable to `CryoEmTwilightAmbiguous` pairs.
@@ -477,6 +487,28 @@ impl Cysteine3dPartition {
             low_res_abstained_cys_count.saturating_add(ambiguous_cryoem_disulfide_cys_count);
         let exposed_free_cysteines_total_count =
             u16::try_from(exposed_free_cysteines.len()).unwrap_or(u16::MAX);
+        // Evaluate authoritative experimental SSBOND-provenance exposed free cysteines strictly
+        // BEFORE 32-item wire truncation so composite PDB+AFDB chains with >32 total Cys never
+        // drop a later experimental domain's exposed free thiol (`INV-P3D-MMCIF-SSBOND-1`).
+        let mut authoritative_exposed_free_cysteines: Vec<ExposedFreeCysDto> =
+            if inp.authoritative_ssbond_mask.is_empty() {
+                Vec::new()
+            } else {
+                exposed_free_cysteines
+                    .iter()
+                    .copied()
+                    .filter(|c| {
+                        let idx = usize::from(c.residue_1based.get().saturating_sub(1));
+                        inp.authoritative_ssbond_mask
+                            .get(idx)
+                            .copied()
+                            .unwrap_or(false)
+                    })
+                    .collect()
+            };
+        let authoritative_exposed_free_cysteines_total_count =
+            u16::try_from(authoritative_exposed_free_cysteines.len()).unwrap_or(u16::MAX);
+        authoritative_exposed_free_cysteines.truncate(pvault_3d::MAX_REPORTED_CYS_AUDIT_ENTRIES);
 
         pvault_3d::truncate_cys_audit_lists(&mut disulfide_pairs, &mut exposed_free_cysteines);
 
@@ -491,6 +523,8 @@ impl Cysteine3dPartition {
             metal_coordinated_cysteines_count,
             exposed_free_cysteines,
             exposed_free_cysteines_total_count,
+            authoritative_exposed_free_cysteines,
+            authoritative_exposed_free_cysteines_total_count,
             buried_free_cysteines_count,
             abstained_free_cysteines_count,
             ambiguous_cryoem_disulfide_cys_count,
@@ -812,6 +846,7 @@ mod tests {
                 },
             ],
             ambiguous_cryoem_disulfide_pairs: &[],
+            authoritative_ssbond_mask: &[],
             raw_exposed_free_cys: &[
                 // Bogus exposed entry on unmodeled pos 6 (CD4 bug) must be dropped!
                 ExposedFreeCysDto {
@@ -901,6 +936,7 @@ mod tests {
                 },
             ],
             ambiguous_cryoem_disulfide_pairs: &[],
+            authoritative_ssbond_mask: &[],
             raw_exposed_free_cys: &[],
             redox_scope: &scope,
         });
@@ -978,6 +1014,7 @@ mod tests {
                 },
             ],
             ambiguous_cryoem_disulfide_pairs: &[],
+            authoritative_ssbond_mask: &[],
             raw_exposed_free_cys: &[],
             redox_scope: &RedoxCxxcScope::chain_wide(RedoxCxxcPolicy::NonRedoxFold),
         });
@@ -1013,6 +1050,7 @@ mod tests {
                 },
             ],
             ambiguous_cryoem_disulfide_pairs: &[],
+            authoritative_ssbond_mask: &[],
             raw_exposed_free_cys: &[],
             redox_scope: &RedoxCxxcScope::chain_wide(RedoxCxxcPolicy::NonRedoxFold),
         });
@@ -1052,6 +1090,7 @@ mod tests {
             interchain_disulfide_mask: &falses,
             raw_disulfide_pairs: &pairs,
             ambiguous_cryoem_disulfide_pairs: &[],
+            authoritative_ssbond_mask: &[],
             raw_exposed_free_cys: &[],
             redox_scope: &RedoxCxxcScope::chain_wide(RedoxCxxcPolicy::NonRedoxFold),
         });
@@ -1079,6 +1118,7 @@ mod tests {
             interchain_disulfide_mask: &falses,
             raw_disulfide_pairs: &pairs[..2],
             ambiguous_cryoem_disulfide_pairs: &[],
+            authoritative_ssbond_mask: &[],
             raw_exposed_free_cys: &[],
             redox_scope: &RedoxCxxcScope::chain_wide(RedoxCxxcPolicy::NonRedoxFold),
         });

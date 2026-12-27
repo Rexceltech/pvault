@@ -1043,6 +1043,14 @@ fn build_surface_cys_eval_for_parts(
                 .structural_model
                 .evidence
                 .ambiguous_cryoem_disulfide_cys_count,
+            authoritative_exposed_free_cysteines: &parts
+                .stage3
+                .structural_model
+                .authoritative_exposed_free_cysteines,
+            authoritative_exposed_free_cysteines_total_count: parts
+                .stage3
+                .structural_model
+                .authoritative_exposed_free_cysteines_total_count,
         },
     )
 }

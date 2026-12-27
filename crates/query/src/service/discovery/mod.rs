@@ -489,6 +489,9 @@ impl PrecomputedCluster3d {
             secondary_accession: None,
             bound_cofactors: chain.bound_cofactors.clone(),
             cofactor_contact_positions: chain.cofactor_contact_positions.clone(),
+            ligand_contacts: chain.ligand_contacts.clone(),
+            disulfide_pairs: chain.disulfide_pairs.clone(),
+            interchain_disulfide_positions: chain.interchain_disulfide_positions.clone(),
         };
         Self::new(chain.residues.clone(), resolved_3d, chain.atoms.clone())
     }
@@ -2631,6 +2634,9 @@ impl<S: VaultStorage> VaultService<S> {
             secondary_accession: chain.secondary_accession,
             bound_cofactors,
             cofactor_contact_positions,
+            ligand_contacts: chain.ligand_contacts,
+            disulfide_pairs: chain.disulfide_pairs,
+            interchain_disulfide_positions: chain.interchain_disulfide_positions,
         };
         Some(PrecomputedCluster3d::new(
             chain.residues,

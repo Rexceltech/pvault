@@ -1437,6 +1437,11 @@ pub(crate) struct SurfaceCysEvalContext<'a> {
     /// Disjoint cysteine count abstained in the `> 2.20 Å` cryo-EM disulfide twilight zone
     /// (`INV-W12-DISULFIDE-SSOT-TWILIGHT-3`), already included inside `surf.abstained_free_cysteines_count`.
     pub(crate) ambiguous_cryoem_disulfide_cys_count: u16,
+    /// Exposed free cysteines modeled on authoritative experimental `PV3DSSB1` provenance domains
+    /// (`INV-P3D-MMCIF-SSBOND-1`), evaluated strictly before wire truncation.
+    pub(crate) authoritative_exposed_free_cysteines: &'a [pvault_3d::ExposedFreeCysDto],
+    /// Pre-truncation total count of authoritative experimental exposed free cysteines.
+    pub(crate) authoritative_exposed_free_cysteines_total_count: u16,
 }
 
 /// Single-authority 3D surface & cysteine redox evaluation outcome (`INV-W0-4`,
@@ -1453,6 +1458,8 @@ pub(crate) enum SurfaceCysEval {
         disulfide_in_cytosolic_actionable: bool,
         interchain_disulfide_coverage: InterchainDisulfideCoverage,
         excised_disulfide_partners: Vec<crate::structural_model::ExcisedDisulfidePartnerEntry>,
+        authoritative_exposed_free_cysteines: Vec<pvault_3d::ExposedFreeCysDto>,
+        authoritative_exposed_free_cysteines_total_count: u16,
     },
 }
 
@@ -1669,6 +1676,9 @@ impl SurfaceCysEval {
             disulfide_in_cytosolic_actionable,
             interchain_disulfide_coverage: ctx.interchain_disulfide_coverage,
             excised_disulfide_partners: ctx.excised_disulfide_partners.to_vec(),
+            authoritative_exposed_free_cysteines: ctx.authoritative_exposed_free_cysteines.to_vec(),
+            authoritative_exposed_free_cysteines_total_count: ctx
+                .authoritative_exposed_free_cysteines_total_count,
         }
     }
 

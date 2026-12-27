@@ -11,10 +11,12 @@ struct TestCof2Fixture<'a> {
     ligand_pos_offsets: &'a [u32],
     chain_cofactor_ids: &'a [u16],
     ligand_contact_positions: &'a [u16],
+    direct_metal_pos_offsets: &'a [u32],
+    direct_metal_contact_positions: &'a [u16],
     bitmap_arena: &'a [u8],
 }
 
-fn encode_test_pv3dcof2(fx: &TestCof2Fixture<'_>) -> Vec<RawSoaStructure3dHeader> {
+fn encode_test_pv3dcof2(fx: &TestCof2Fixture<'_>) -> Vec<Aligned64Block> {
     let mut hdr = RawCofactorSubArenaHeader {
         magic: PV3D_COFACTOR_MAGIC,
         num_cofactors: u32::try_from(fx.codes.len()).expect("fits"),
@@ -24,11 +26,14 @@ fn encode_test_pv3dcof2(fx: &TestCof2Fixture<'_>) -> Vec<RawSoaStructure3dHeader
         bitmap_arena_byte_len: u32::try_from(fx.bitmap_arena.len()).expect("fits"),
         flags: 0,
         padded_byte_len: 0,
-        reserved: [0; 3],
+        total_direct_metal_positions: u32::try_from(fx.direct_metal_contact_positions.len())
+            .expect("fits"),
+        reserved_u32: 0,
+        reserved: [0; 2],
     };
     let layout = expected_cofactor_sub_arena_layout(&hdr).expect("layout");
     hdr.padded_byte_len = layout.padded_byte_len as u64;
-    let mut aligned: Vec<RawSoaStructure3dHeader> =
+    let mut aligned: Vec<Aligned64Block> =
         vec![bytemuck::Zeroable::zeroed(); layout.padded_byte_len / 64];
     let bytes: &mut [u8] = bytemuck::cast_slice_mut(&mut aligned);
     bytes[..64].copy_from_slice(bytemuck::bytes_of(&hdr));
@@ -47,6 +52,10 @@ fn encode_test_pv3dcof2(fx: &TestCof2Fixture<'_>) -> Vec<RawSoaStructure3dHeader
         .copy_from_slice(bytemuck::cast_slice(fx.chain_cofactor_ids));
     bytes[layout.ligand_contact_positions.0..layout.ligand_contact_positions.1]
         .copy_from_slice(bytemuck::cast_slice(fx.ligand_contact_positions));
+    bytes[layout.direct_metal_pos_offsets.0..layout.direct_metal_pos_offsets.1]
+        .copy_from_slice(bytemuck::cast_slice(fx.direct_metal_pos_offsets));
+    bytes[layout.direct_metal_contact_positions.0..layout.direct_metal_contact_positions.1]
+        .copy_from_slice(bytemuck::cast_slice(fx.direct_metal_contact_positions));
     bytes[layout.bitmap_arena.0..layout.bitmap_arena.1].copy_from_slice(fx.bitmap_arena);
     aligned
 }
@@ -54,36 +63,27 @@ fn encode_test_pv3dcof2(fx: &TestCof2Fixture<'_>) -> Vec<RawSoaStructure3dHeader
 fn build_test_soa_buf_with_cofactor(
     num_chains: usize,
     cofactor_bytes: &[u8],
-) -> (Vec<RawSoaStructure3dHeader>, usize, usize) {
-    let col_stride = aligned_p3d_u8_col_byte_len(num_chains);
+) -> (Vec<Aligned64Block>, usize, usize) {
     let hdr_len = core::mem::size_of::<RawSoaStructure3dHeader>();
-    let u16_stride = aligned_p3d_u16_col_byte_len(num_chains);
-    let mut u8_col_offsets = [0u32; Structure3dColumnId::BASE_U8_COL_COUNT];
-    for (i, slot) in u8_col_offsets.iter_mut().enumerate() {
-        *slot = u32::try_from(hdr_len + i * col_stride).expect("fits");
-    }
-    let resolution_offset = u32::try_from(hdr_len + 6 * col_stride).expect("fits");
-    let conf_count_offset = u32::try_from(hdr_len + 6 * col_stride + u16_stride).expect("fits");
-    let release_date_offset =
-        u32::try_from(hdr_len + 6 * col_stride + 2 * u16_stride).expect("fits");
-    let license_col_offset =
-        u32::try_from(hdr_len + 6 * col_stride + 3 * u16_stride).expect("fits");
     let cof_off = expected_soa_structure3d_byte_len(num_chains);
     let total_len = cof_off + cofactor_bytes.len();
-    let mut buf_aligned: Vec<RawSoaStructure3dHeader> =
+    let mut buf_aligned: Vec<Aligned64Block> =
         vec![bytemuck::Zeroable::zeroed(); total_len.div_ceil(64)];
     let buf: &mut [u8] = &mut bytemuck::cast_slice_mut(&mut buf_aligned)[..total_len];
-    let hdr = RawSoaStructure3dHeader {
-        magic: PV3D_SOA_MAGIC,
-        num_chains: num_chains as u64,
-        u8_col_offsets,
-        resolution_offset,
-        conf_count_offset,
-        release_date_offset,
-        license_col_offset,
-        cofactor_arena_offset: u32::try_from(cof_off).expect("fits"),
-        gap_arena_offset: 0,
-    };
+    let (hdr, total_len_u64) = RawSoaStructure3dHeader::build_checked(
+        num_chains as u64,
+        cofactor_bytes.len() as u64,
+        0,
+        0,
+        0,
+        0,
+    )
+    .expect("valid v7 header");
+    assert_eq!(usize::try_from(total_len_u64).expect("fits"), total_len);
+    assert_eq!(
+        usize::try_from(hdr.cofactor_arena_offset).expect("fits"),
+        cof_off
+    );
     buf[..hdr_len].copy_from_slice(bytemuck::bytes_of(&hdr));
     buf[cof_off..cof_off + cofactor_bytes.len()].copy_from_slice(cofactor_bytes);
     (buf_aligned, total_len, cof_off)
@@ -121,6 +121,8 @@ fn test_soa_structure3d_and_cofactor_validated_view_parity() {
         ligand_pos_offsets: &[0, 1, 2],
         chain_cofactor_ids: &[1, 0],
         ligand_contact_positions: &[10, 42],
+        direct_metal_pos_offsets: &[0, 1, 2],
+        direct_metal_contact_positions: &[10, 42],
         bitmap_arena: &[],
     });
     let cofactor_bytes: &[u8] = bytemuck::cast_slice(&cof_aligned);
@@ -137,6 +139,7 @@ fn test_soa_structure3d_and_cofactor_validated_view_parity() {
             code: codes[1],
             chemistry: zn_desc,
             contact_positions: &[10],
+            direct_metal_contact_positions: &[10],
         }]
     );
     assert_eq!(
@@ -145,6 +148,7 @@ fn test_soa_structure3d_and_cofactor_validated_view_parity() {
             code: codes[0],
             chemistry: hem_desc,
             contact_positions: &[42],
+            direct_metal_contact_positions: &[42],
         }]
     );
     assert!(
@@ -198,8 +202,11 @@ fn test_pv3dcof2_odd_count_64b_alignment_matrix() {
                 let mut descs = Vec::with_capacity(total_ligs);
                 let mut ligand_pos_offsets = Vec::with_capacity(total_ligs + 1);
                 let mut ligand_contact_positions = Vec::new();
+                let mut direct_metal_pos_offsets = Vec::with_capacity(total_ligs + 1);
+                let mut direct_metal_contact_positions = Vec::new();
                 chain_cofactor_offsets.push(0);
                 ligand_pos_offsets.push(0);
+                direct_metal_pos_offsets.push(0);
 
                 for c in 0..num_contact_chains {
                     for l in 0..eff_ligs {
@@ -214,10 +221,17 @@ fn test_pv3dcof2_odd_count_64b_alignment_matrix() {
                         });
                         let n_pos = (c + l) % 4; // covers 0, 1, 2, 3 positions
                         for p in 0..n_pos {
-                            ligand_contact_positions.push(u16::try_from(p * 3 + l).expect("fits"));
+                            let pos_val = u16::try_from(p * 3 + l).expect("fits");
+                            ligand_contact_positions.push(pos_val);
+                            if p % 2 == 0 {
+                                direct_metal_contact_positions.push(pos_val);
+                            }
                         }
                         ligand_pos_offsets
                             .push(u32::try_from(ligand_contact_positions.len()).expect("fits"));
+                        direct_metal_pos_offsets.push(
+                            u32::try_from(direct_metal_contact_positions.len()).expect("fits"),
+                        );
                     }
                     chain_cofactor_offsets
                         .push(u32::try_from(chain_cofactor_ids.len()).expect("fits"));
@@ -232,6 +246,8 @@ fn test_pv3dcof2_odd_count_64b_alignment_matrix() {
                     ligand_pos_offsets: &ligand_pos_offsets,
                     chain_cofactor_ids: &chain_cofactor_ids,
                     ligand_contact_positions: &ligand_contact_positions,
+                    direct_metal_pos_offsets: &direct_metal_pos_offsets,
+                    direct_metal_contact_positions: &direct_metal_contact_positions,
                     bitmap_arena: &[0xAAu8; 5],
                 });
                 // Fix bitmap_offsets tail to match 5-byte dummy arena
@@ -284,6 +300,8 @@ fn test_pv3dcof2_corruption_and_legacy_v1_rejection() {
         ligand_pos_offsets: &[0, 2, 4],
         chain_cofactor_ids: &[0, 1],
         ligand_contact_positions: &[3, 7, 1, 7],
+        direct_metal_pos_offsets: &[0, 0, 2],
+        direct_metal_contact_positions: &[1, 7],
         bitmap_arena: &[],
     });
     let base_bytes: &[u8] = bytemuck::cast_slice(&base);
@@ -337,50 +355,43 @@ fn test_pv3dcof2_corruption_and_legacy_v1_rejection() {
     assert!(CofactorSubArenaView::from_sub_slice(bytemuck::cast_slice(&dup_lig), 4).is_none());
 
     // 6. Unsorted per-ligand contact positions rejected
-    let mut bad_pos = base;
+    let mut bad_pos = base.clone();
     let pos_mut: &mut [u16] = bytemuck::cast_slice_mut(
         &mut bytemuck::cast_slice_mut::<_, u8>(&mut bad_pos)
             [layout.ligand_contact_positions.0..layout.ligand_contact_positions.1],
     );
     pos_mut[0] = 9;
     assert!(CofactorSubArenaView::from_sub_slice(bytemuck::cast_slice(&bad_pos), 4).is_none());
+
+    // 7. Direct-metal position not in contact_positions (subset invariant violation) rejected
+    let mut bad_dm = base.clone();
+    let dm_mut: &mut [u16] = bytemuck::cast_slice_mut(
+        &mut bytemuck::cast_slice_mut::<_, u8>(&mut bad_dm)
+            [layout.direct_metal_contact_positions.0..layout.direct_metal_contact_positions.1],
+    );
+    dm_mut[0] = 2; // ZN contacts are [1, 7], so 2 violates direct ⊆ contacts
+    assert!(CofactorSubArenaView::from_sub_slice(bytemuck::cast_slice(&bad_dm), 4).is_none());
+
+    // 8. Non-zero padding after direct_metal_pos_offsets rejected
+    let mut bad_dm_pad = base;
+    bytemuck::cast_slice_mut::<_, u8>(&mut bad_dm_pad)[layout.direct_metal_pos_offsets.1] = 1;
+    assert!(CofactorSubArenaView::from_sub_slice(bytemuck::cast_slice(&bad_dm_pad), 4).is_none());
 }
 
-fn build_modality_test_soa_fixture() -> (Vec<RawSoaStructure3dHeader>, usize, usize) {
+fn build_modality_test_soa_fixture() -> (Vec<Aligned64Block>, usize, usize) {
     use crate::column_stats::{ColumnCdf256, P3dColumnStats, p3d_joint_quality_histogram_bins};
 
     let num_chains = 5usize;
-    let col_stride = aligned_p3d_u8_col_byte_len(num_chains);
     let hdr_len = core::mem::size_of::<RawSoaStructure3dHeader>();
-    let u16_stride = aligned_p3d_u16_col_byte_len(num_chains);
-    let mut u8_col_offsets = [0u32; Structure3dColumnId::BASE_U8_COL_COUNT];
-    for (i, slot) in u8_col_offsets.iter_mut().enumerate() {
-        *slot = u32::try_from(hdr_len + i * col_stride).expect("fits");
-    }
-    let resolution_offset = u32::try_from(hdr_len + 6 * col_stride).expect("fits");
-    let conf_count_offset = u32::try_from(hdr_len + 6 * col_stride + u16_stride).expect("fits");
-    let release_date_offset =
-        u32::try_from(hdr_len + 6 * col_stride + 2 * u16_stride).expect("fits");
-    let license_col_offset =
-        u32::try_from(hdr_len + 6 * col_stride + 3 * u16_stride).expect("fits");
     let base_soa_len = expected_soa_structure3d_byte_len(num_chains);
     let stats_bytes_len = core::mem::size_of::<RawP3dColumnStats>();
     let full_len = base_soa_len + stats_bytes_len;
 
-    let mut aligned_words: Vec<RawSoaStructure3dHeader> =
+    let mut aligned_words: Vec<Aligned64Block> =
         vec![bytemuck::Zeroable::zeroed(); full_len.div_ceil(64)];
     let raw_buf: &mut [u8] = &mut bytemuck::cast_slice_mut(&mut aligned_words)[..full_len];
-    let hdr = RawSoaStructure3dHeader {
-        magic: PV3D_SOA_MAGIC,
-        num_chains: num_chains as u64,
-        u8_col_offsets,
-        resolution_offset,
-        conf_count_offset,
-        release_date_offset,
-        license_col_offset,
-        cofactor_arena_offset: 0,
-        gap_arena_offset: 0,
-    };
+    let (hdr, _) = RawSoaStructure3dHeader::build_checked(num_chains as u64, 0, 0, 0, 0, 0)
+        .expect("valid v7 header");
     raw_buf[..hdr_len].copy_from_slice(bytemuck::bytes_of(&hdr));
     let col0 = [37u8, 170, 0, 92, UNANNOTATED_PLDDT_SENTINEL];
     let col1 = [90u8, 220, 0, 68, UNANNOTATED_PLDDT_SENTINEL];
@@ -391,12 +402,24 @@ fn build_modality_test_soa_fixture() -> (Vec<RawSoaStructure3dHeader>, usize, us
         StructureSource::AfdbSwissProt.as_u8(),
         StructureSource::Custom.as_u8(),
     ];
-    raw_buf[u8_col_offsets[0] as usize..u8_col_offsets[0] as usize + num_chains]
-        .copy_from_slice(&col0);
-    raw_buf[u8_col_offsets[1] as usize..u8_col_offsets[1] as usize + num_chains]
-        .copy_from_slice(&col1);
-    raw_buf[u8_col_offsets[2] as usize..u8_col_offsets[2] as usize + num_chains]
-        .copy_from_slice(&col2);
+    let off0 = usize::try_from(
+        hdr.u8_col_offset(Structure3dColumnId::MeanPlddt)
+            .expect("off0"),
+    )
+    .expect("fits");
+    let off1 = usize::try_from(
+        hdr.u8_col_offset(Structure3dColumnId::MinPlddt)
+            .expect("off1"),
+    )
+    .expect("fits");
+    let off2 = usize::try_from(
+        hdr.u8_col_offset(Structure3dColumnId::SourceKind)
+            .expect("off2"),
+    )
+    .expect("fits");
+    raw_buf[off0..off0 + num_chains].copy_from_slice(&col0);
+    raw_buf[off1..off1 + num_chains].copy_from_slice(&col1);
+    raw_buf[off2..off2 + num_chains].copy_from_slice(&col2);
 
     let mut stats = P3dColumnStats::EMPTY;
     let mut mean_plddt_h = [0u16; 256];
@@ -433,12 +456,6 @@ fn test_soa_section4_tail_bounds_and_modality_simd_parity() {
     let view_no_tail =
         SoaStructure3dView::from_bytes(&raw_buf[..base_soa_len], num_chains).expect("0 tail");
     assert!(view_no_tail.column_stats().is_none());
-    let view_legacy_tail = SoaStructure3dView::from_bytes(
-        &raw_buf[..base_soa_len + LEGACY_RAW_P3D_COLUMN_STATS_BYTES],
-        num_chains,
-    )
-    .expect("5184 legacy tail");
-    assert!(view_legacy_tail.column_stats().is_none());
     assert!(
         SoaStructure3dView::from_bytes(&raw_buf[..base_soa_len + 64], num_chains).is_none(),
         "Corrupt/unexpected Section 4 tail length must fail closed"
@@ -537,24 +554,26 @@ fn test_polymer_gap_sub_arena_and_canonical_domain_translation() {
         None
     );
 
-    let mut raw = Vec::new();
-    let raw_unpadded_len = core::mem::size_of::<RawPolymerGapSubArenaHeader>() + 4 + 8 + 4;
-    let padded_len = (raw_unpadded_len + 63) & !63;
-    let gap_hdr = RawPolymerGapSubArenaHeader {
+    let mut gap_hdr = RawPolymerGapSubArenaHeader {
         magic: PV3D_GAP_MAGIC,
         num_gapped_chains: 1,
         total_gap_runs: 1,
-        padded_byte_len: u32::try_from(padded_len).expect("fits"),
-        reserved: [0; 3],
+        flags: 0,
+        reserved_u32: 0,
+        padded_byte_len: 0,
+        reserved: [0; 4],
     };
-    raw.extend_from_slice(bytemuck::bytes_of(&gap_hdr));
-    raw.extend_from_slice(bytemuck::cast_slice(&[2u32]));
-    raw.extend_from_slice(bytemuck::cast_slice(&[0u32, 1]));
-    raw.extend_from_slice(bytemuck::cast_slice(&gaps));
-    raw.resize(padded_len, 0);
-    let mut aligned_words: Vec<RawSoaStructure3dHeader> =
-        vec![bytemuck::Zeroable::zeroed(); padded_len / 64];
-    bytemuck::cast_slice_mut::<_, u8>(&mut aligned_words).copy_from_slice(&raw);
+    let layout = expected_polymer_gap_sub_arena_layout(&gap_hdr).expect("layout");
+    gap_hdr.padded_byte_len = layout.padded_byte_len as u64;
+    let mut aligned_words: Vec<Aligned64Block> =
+        vec![bytemuck::Zeroable::zeroed(); layout.padded_byte_len / 64];
+    let raw_bytes: &mut [u8] = bytemuck::cast_slice_mut(&mut aligned_words);
+    raw_bytes[..64].copy_from_slice(bytemuck::bytes_of(&gap_hdr));
+    raw_bytes[layout.chain_ids.0..layout.chain_ids.1]
+        .copy_from_slice(bytemuck::cast_slice(&[2u32]));
+    raw_bytes[layout.run_offsets.0..layout.run_offsets.1]
+        .copy_from_slice(bytemuck::cast_slice(&[0u32, 1]));
+    raw_bytes[layout.gap_runs.0..layout.gap_runs.1].copy_from_slice(bytemuck::cast_slice(&gaps));
     let sub_bytes: &[u8] = bytemuck::cast_slice(&aligned_words);
     let gv = PolymerGapSubArenaView::from_sub_slice(sub_bytes, 4).expect("valid gap sub-arena");
     assert!(gv.present);
@@ -568,7 +587,7 @@ fn build_test_assembly_sub_arena_bytes(
     chain_to_entry: &[u32],
     entry_op_offsets: &[u32],
     ops: &[RawAssemblyOp],
-) -> Vec<RawSoaStructure3dHeader> {
+) -> Vec<Aligned64Block> {
     let num_chains = metas.len();
     let num_entries = entry_op_offsets.len().saturating_sub(1);
     let total_ops = ops.len();
@@ -583,7 +602,7 @@ fn build_test_assembly_sub_arena_bytes(
         padded_byte_len: layout.padded_byte_len as u64,
         reserved: [0; 4],
     };
-    let mut blocks: Vec<RawSoaStructure3dHeader> =
+    let mut blocks: Vec<Aligned64Block> =
         vec![bytemuck::Zeroable::zeroed(); layout.padded_byte_len / 64];
     let bytes: &mut [u8] = bytemuck::cast_slice_mut(&mut blocks);
     bytes[..64].copy_from_slice(bytemuck::bytes_of(&hdr));
@@ -791,50 +810,23 @@ fn test_assembly_sub_arena_fail_closed_rejections() {
 #[test]
 fn test_soa_view_rejects_stale_pv3dasm1_even_at_column_stats_tail_size() {
     // Regression test for Axis 2: a stats-less stale `PV3DASM1` payload whose total byte length
-    // matches `size_of::<RawP3dColumnStats>()` (`6,208 B` or legacy `5,184 B`) must fail closed
+    // matches `size_of::<RawP3dColumnStats>()` (`6,208 B`) must fail closed
     // instead of falling through to the magic-less `RawP3dColumnStats` tail check.
     let num_chains = 2usize;
     let base_len = expected_soa_structure3d_byte_len(num_chains);
-    for stale_tail_len in [5_184usize, core::mem::size_of::<RawP3dColumnStats>()] {
-        let total_len = base_len + stale_tail_len;
-        let mut blocks: Vec<RawSoaStructure3dHeader> =
-            vec![bytemuck::Zeroable::zeroed(); total_len / 64];
-        let bytes: &mut [u8] = bytemuck::cast_slice_mut(&mut blocks);
-        let col_bytes = aligned_p3d_u8_col_byte_len(num_chains);
-        let mut u8_offs = [0u32; 6];
-        let mut cursor = core::mem::size_of::<RawSoaStructure3dHeader>();
-        for off in &mut u8_offs {
-            *off = u32::try_from(cursor).expect("fits");
-            cursor += col_bytes;
-        }
-        let res_off = u32::try_from(cursor).expect("fits");
-        cursor += aligned_p3d_u16_col_byte_len(num_chains);
-        let conf_off = u32::try_from(cursor).expect("fits");
-        cursor += aligned_p3d_u16_col_byte_len(num_chains);
-        let rel_date_off = u32::try_from(cursor).expect("fits");
-        cursor += aligned_p3d_u16_col_byte_len(num_chains);
-        let lic_off = u32::try_from(cursor).expect("fits");
-        cursor += col_bytes;
-        assert_eq!(cursor, base_len);
-
-        let hdr = RawSoaStructure3dHeader {
-            magic: PV3D_SOA_MAGIC,
-            num_chains: u64::try_from(num_chains).expect("fits"),
-            u8_col_offsets: u8_offs,
-            resolution_offset: res_off,
-            conf_count_offset: conf_off,
-            release_date_offset: rel_date_off,
-            license_col_offset: lic_off,
-            cofactor_arena_offset: 0,
-            gap_arena_offset: 0,
-        };
-        bytes[..64].copy_from_slice(bytemuck::bytes_of(&hdr));
-        bytes[base_len..base_len + 8].copy_from_slice(b"PV3DASM1");
-        assert!(
-            SoaStructure3dView::from_bytes(bytes, num_chains).is_none(),
-            "stale PV3DASM1 payload of {stale_tail_len} B must fail closed"
-        );
-    }
+    let stale_tail_len = core::mem::size_of::<RawP3dColumnStats>();
+    let total_len = base_len + stale_tail_len;
+    let mut blocks: Vec<Aligned64Block> = vec![bytemuck::Zeroable::zeroed(); total_len / 64];
+    let bytes: &mut [u8] = bytemuck::cast_slice_mut(&mut blocks);
+    let (hdr, _) = RawSoaStructure3dHeader::build_checked(num_chains as u64, 0, 0, 0, 0, 0)
+        .expect("valid v7 header");
+    bytes[..core::mem::size_of::<RawSoaStructure3dHeader>()]
+        .copy_from_slice(bytemuck::bytes_of(&hdr));
+    bytes[base_len..base_len + 8].copy_from_slice(b"PV3DASM1");
+    assert!(
+        SoaStructure3dView::from_bytes(bytes, num_chains).is_none(),
+        "stale PV3DASM1 payload of {stale_tail_len} B must fail closed"
+    );
 }
 
 #[test]
@@ -1790,21 +1782,13 @@ fn structure_release_date_pdb_dd_mmm_yy_pivot_and_validation() {
 }
 
 #[test]
-fn soa_v6_release_date_column_zero_copy_and_fail_closed_validation() {
+fn soa_v7_release_date_column_zero_copy_and_fail_closed_validation() {
     // 1. Empty vault (num_chains == 0)
-    let empty_hdr = RawSoaStructure3dHeader {
-        magic: PV3D_SOA_MAGIC,
-        num_chains: 0,
-        u8_col_offsets: [64; 6],
-        resolution_offset: 64,
-        conf_count_offset: 64,
-        release_date_offset: 64,
-        license_col_offset: 64,
-        cofactor_arena_offset: 0,
-        gap_arena_offset: 0,
-    };
+    let (empty_hdr, empty_len) =
+        RawSoaStructure3dHeader::build_checked(0, 0, 0, 0, 0, 0).expect("empty v7 header");
+    assert_eq!(empty_len, 128);
     let empty_view =
-        SoaStructure3dView::from_bytes(bytemuck::bytes_of(&empty_hdr), 0).expect("empty v6");
+        SoaStructure3dView::from_bytes(bytemuck::bytes_of(&empty_hdr), 0).expect("empty v7");
     assert!(empty_view.release_date_days().is_empty());
     assert_eq!(empty_view.release_date(0), None);
     assert_eq!(
@@ -1816,11 +1800,15 @@ fn soa_v6_release_date_column_zero_copy_and_fail_closed_validation() {
     let (mut aligned_words, num_chains, base_soa_len) = build_modality_test_soa_fixture();
     let d_old = StructureReleaseDate::parse_iso_ymd("1996-03-08").expect("old");
     let d_new = StructureReleaseDate::parse_iso_ymd("2024-02-29").expect("new");
-    let rel_off = aligned_words[0].release_date_offset as usize;
+    let hdr_copy: RawSoaStructure3dHeader = *bytemuck::from_bytes(
+        &bytemuck::cast_slice::<_, u8>(&aligned_words)
+            [..core::mem::size_of::<RawSoaStructure3dHeader>()],
+    );
+    let rel_off = usize::try_from(hdr_copy.release_date_offset).expect("fits");
     let raw_mut: &mut [u8] = &mut bytemuck::cast_slice_mut(&mut aligned_words)[..base_soa_len];
     raw_mut[rel_off..rel_off + 2].copy_from_slice(&d_new.days_since_epoch().to_le_bytes());
     raw_mut[rel_off + 4..rel_off + 6].copy_from_slice(&d_old.days_since_epoch().to_le_bytes());
-    let view = SoaStructure3dView::from_bytes(raw_mut, num_chains).expect("valid PV3DSOA3");
+    let view = SoaStructure3dView::from_bytes(raw_mut, num_chains).expect("valid PV3DSOA4");
     assert_eq!(view.release_date(0), Some(d_new));
     assert_eq!(view.release_date(1), None);
     assert_eq!(view.release_date(2), Some(d_old));
@@ -1831,22 +1819,42 @@ fn soa_v6_release_date_column_zero_copy_and_fail_closed_validation() {
     assert_eq!(summary.min_date, Some(d_old));
     assert_eq!(summary.max_date, Some(d_new));
 
-    // 3. Fail-closed on retired PV3DSOA2 magic
+    // 3. Fail-closed on retired PV3DSOA2 and PV3DSOA3 magic
     let mut legacy_v2 = aligned_words.clone();
-    legacy_v2[0].magic = PV3D_SOA_LEGACY_V2_MAGIC;
-    let legacy_bytes: &[u8] = &bytemuck::cast_slice(&legacy_v2)[..base_soa_len];
-    assert!(SoaStructure3dView::detect_legacy_soa_v2_magic(legacy_bytes));
-    assert!(SoaStructure3dView::from_bytes(legacy_bytes, num_chains).is_none());
+    bytemuck::cast_slice_mut::<_, u8>(&mut legacy_v2)[..8]
+        .copy_from_slice(&PV3D_SOA_LEGACY_V2_MAGIC);
+    let legacy_v2_bytes: &[u8] = &bytemuck::cast_slice(&legacy_v2)[..base_soa_len];
+    assert!(SoaStructure3dView::detect_legacy_soa_v2_magic(
+        legacy_v2_bytes
+    ));
+    assert!(SoaStructure3dView::from_bytes(legacy_v2_bytes, num_chains).is_none());
+
+    let mut legacy_v3 = aligned_words.clone();
+    bytemuck::cast_slice_mut::<_, u8>(&mut legacy_v3)[..8]
+        .copy_from_slice(&PV3D_SOA_LEGACY_V3_MAGIC);
+    let legacy_v3_bytes: &[u8] = &bytemuck::cast_slice(&legacy_v3)[..base_soa_len];
+    assert!(SoaStructure3dView::detect_legacy_soa_v3_magic(
+        legacy_v3_bytes
+    ));
+    assert!(SoaStructure3dView::from_bytes(legacy_v3_bytes, num_chains).is_none());
 
     // 4. Fail-closed on misaligned / bad release_date_offset or license_col_offset == 0
     let mut bad_rel = aligned_words.clone();
-    bad_rel[0].release_date_offset += 2;
+    let mut bad_rel_hdr = hdr_copy;
+    bad_rel_hdr.release_date_offset += 2;
+    bytemuck::cast_slice_mut::<_, u8>(&mut bad_rel)
+        [..core::mem::size_of::<RawSoaStructure3dHeader>()]
+        .copy_from_slice(bytemuck::bytes_of(&bad_rel_hdr));
     assert!(
         SoaStructure3dView::from_bytes(&bytemuck::cast_slice(&bad_rel)[..base_soa_len], num_chains)
             .is_none()
     );
     let mut zero_lic = aligned_words;
-    zero_lic[0].license_col_offset = 0;
+    let mut zero_lic_hdr = hdr_copy;
+    zero_lic_hdr.license_col_offset = 0;
+    bytemuck::cast_slice_mut::<_, u8>(&mut zero_lic)
+        [..core::mem::size_of::<RawSoaStructure3dHeader>()]
+        .copy_from_slice(bytemuck::bytes_of(&zero_lic_hdr));
     assert!(
         SoaStructure3dView::from_bytes(
             &bytemuck::cast_slice(&zero_lic)[..base_soa_len],
@@ -1854,6 +1862,148 @@ fn soa_v6_release_date_column_zero_copy_and_fail_closed_validation() {
         )
         .is_none()
     );
+}
+
+#[test]
+fn rm148_soa_v7_u64_offset_arithmetic_exceeds_u32_max_without_allocating() {
+    // 500,000,000 chains -> base SoA spans > 6.5 GiB (far beyond u32::MAX = 4,294,967,295 B).
+    let n_chains: u64 = 500_000_000;
+    let base = expected_soa_base_offsets_u64(n_chains).expect("u64 base offsets must not overflow");
+    assert_eq!(base.u8_cols_offset, 128);
+    assert!(
+        base.base_soa_end > u64::from(u32::MAX),
+        "base_soa_end ({}) must exceed u32::MAX",
+        base.base_soa_end
+    );
+    assert!(base.license_col_offset > u64::from(u32::MAX));
+    assert_eq!(base.base_soa_end % 64, 0);
+
+    let sub_len = 64 * 1024_u64;
+    let (hdr, total_end) = RawSoaStructure3dHeader::build_checked(
+        n_chains, sub_len, sub_len, sub_len, sub_len, sub_len,
+    )
+    .expect("v7 header must represent > 4 GiB offsets");
+    let cof_off = base.base_soa_end;
+    let gap_off = cof_off + sub_len;
+    let asm_off = gap_off + sub_len;
+    let ref_off = asm_off + sub_len;
+    let ssb_off = ref_off + sub_len;
+    assert_eq!(hdr.cofactor_arena_offset, cof_off);
+    assert_eq!(hdr.gap_arena_offset, gap_off);
+    assert_eq!(hdr.assembly_arena_offset, asm_off);
+    assert_eq!(hdr.ref_arena_offset, ref_off);
+    assert_eq!(hdr.disulfide_arena_offset, ssb_off);
+    assert_eq!(total_end, ssb_off + sub_len);
+    assert_eq!(
+        hdr.u8_col_offset(Structure3dColumnId::LicenseKind),
+        Some(base.license_col_offset)
+    );
+    assert!(expected_soa_structure3d_byte_len_u64(u64::MAX).is_none());
+}
+
+#[test]
+fn rm190_pv3dssb1_disulfide_sub_arena_roundtrip_and_fail_closed_matrix() {
+    let cids = [1u32, 3u32];
+    let intra_offs = [0u32, 2u32, 2u32];
+    let inter_offs = [0u32, 1u32, 3u32];
+    let intra_pairs = [
+        RawDisulfidePair::try_new(5, 22).expect("pair"),
+        RawDisulfidePair::try_new(10, 40).expect("pair"),
+    ];
+    let inter_positions = [31u16, 4u16, 19u16];
+    let mut hdr = RawDisulfideSubArenaHeader {
+        magic: PV3D_DISULFIDE_MAGIC,
+        num_disulfide_chains: 2,
+        total_intra_pairs: 2,
+        total_inter_positions: 3,
+        flags: 0,
+        padded_byte_len: 0,
+        reserved: [0; 4],
+    };
+    let layout = expected_disulfide_sub_arena_layout(&hdr).expect("layout");
+    hdr.padded_byte_len = layout.padded_byte_len as u64;
+    let mut blocks: Vec<Aligned64Block> =
+        vec![bytemuck::Zeroable::zeroed(); layout.padded_byte_len / 64];
+    let bytes: &mut [u8] = bytemuck::cast_slice_mut(&mut blocks);
+    bytes[..64].copy_from_slice(bytemuck::bytes_of(&hdr));
+    bytes[layout.chain_ids.0..layout.chain_ids.1].copy_from_slice(bytemuck::cast_slice(&cids));
+    bytes[layout.intra_pair_offsets.0..layout.intra_pair_offsets.1]
+        .copy_from_slice(bytemuck::cast_slice(&intra_offs));
+    bytes[layout.inter_pos_offsets.0..layout.inter_pos_offsets.1]
+        .copy_from_slice(bytemuck::cast_slice(&inter_offs));
+    bytes[layout.intra_pairs.0..layout.intra_pairs.1]
+        .copy_from_slice(bytemuck::cast_slice(&intra_pairs));
+    bytes[layout.inter_positions.0..layout.inter_positions.1]
+        .copy_from_slice(bytemuck::cast_slice(&inter_positions));
+
+    let sub_bytes: &[u8] = bytemuck::cast_slice(&blocks);
+    let full = DisulfideSubArenaView::from_sub_slice(sub_bytes, 5).expect("valid PV3DSSB1");
+    let fast =
+        DisulfideSubArenaView::from_validated_sub_slice(sub_bytes, 5).expect("fast PV3DSSB1");
+    assert!(full.is_present());
+    assert_eq!(full.num_disulfide_chains(), 2);
+    assert_eq!(full.total_intra_pairs(), 2);
+    assert_eq!(full.total_inter_positions(), 3);
+    assert_eq!(full.chain_disulfides(0), (&[][..], &[][..]));
+    assert_eq!(full.chain_disulfides(1), (&intra_pairs[..], &[31u16][..]));
+    assert_eq!(full.chain_disulfides(3), (&[][..], &[4u16, 19u16][..]));
+    assert_eq!(fast.chain_disulfides(1), full.chain_disulfides(1));
+    assert_eq!(fast.chain_disulfides(3), full.chain_disulfides(3));
+
+    // Embed PV3DSSB1 inside a full PV3DSOA4 Section 4 buffer
+    let num_chains = 5usize;
+    let base_len = expected_soa_structure3d_byte_len(num_chains);
+    let total_len = base_len + sub_bytes.len();
+    let mut soa_blocks: Vec<Aligned64Block> =
+        vec![bytemuck::Zeroable::zeroed(); total_len.div_ceil(64)];
+    let soa_bytes: &mut [u8] = &mut bytemuck::cast_slice_mut(&mut soa_blocks)[..total_len];
+    let (soa_hdr, soa_total_u64) = RawSoaStructure3dHeader::build_checked(
+        num_chains as u64,
+        0,
+        0,
+        0,
+        0,
+        sub_bytes.len() as u64,
+    )
+    .expect("soa hdr");
+    assert_eq!(usize::try_from(soa_total_u64).expect("fits"), total_len);
+    assert_eq!(
+        usize::try_from(soa_hdr.disulfide_arena_offset).expect("fits"),
+        base_len
+    );
+    soa_bytes[..128].copy_from_slice(bytemuck::bytes_of(&soa_hdr));
+    soa_bytes[base_len..].copy_from_slice(sub_bytes);
+    let soa_view = SoaStructure3dView::from_bytes(soa_bytes, num_chains).expect("soa with ssb1");
+    assert!(soa_view.has_disulfide_sub_arena());
+    assert_eq!(soa_view.chain_intra_disulfide_pairs(1), &intra_pairs);
+    assert_eq!(soa_view.chain_interchain_disulfide_positions(3), &[4, 19]);
+
+    // Fail-closed corruption checks:
+    // 1. Out-of-bounds chain id
+    assert!(DisulfideSubArenaView::from_sub_slice(sub_bytes, 3).is_none());
+    // 2. Non-zero inter-array padding
+    let mut bad_pad = blocks.clone();
+    bytemuck::cast_slice_mut::<_, u8>(&mut bad_pad)[layout.chain_ids.1] = 1;
+    assert!(DisulfideSubArenaView::from_sub_slice(bytemuck::cast_slice(&bad_pad), 5).is_none());
+    // 3. Invalid pair (res_i >= res_j)
+    let mut bad_pair = blocks.clone();
+    let pairs_mut: &mut [RawDisulfidePair] = bytemuck::cast_slice_mut(
+        &mut bytemuck::cast_slice_mut::<_, u8>(&mut bad_pair)
+            [layout.intra_pairs.0..layout.intra_pairs.1],
+    );
+    pairs_mut[0] = RawDisulfidePair {
+        res_i: 22,
+        res_j: 22,
+    };
+    assert!(DisulfideSubArenaView::from_sub_slice(bytemuck::cast_slice(&bad_pair), 5).is_none());
+    // 4. Empty chain (0 intra and 0 inter) rejected
+    let mut empty_chain = blocks;
+    let inter_offs_mut: &mut [u32] = bytemuck::cast_slice_mut(
+        &mut bytemuck::cast_slice_mut::<_, u8>(&mut empty_chain)
+            [layout.inter_pos_offsets.0..layout.inter_pos_offsets.1],
+    );
+    inter_offs_mut[1] = 3; // chain 3 now has 0 intra and 0 inter!
+    assert!(DisulfideSubArenaView::from_sub_slice(bytemuck::cast_slice(&empty_chain), 5).is_none());
 }
 
 #[test]

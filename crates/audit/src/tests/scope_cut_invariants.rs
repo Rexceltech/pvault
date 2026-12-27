@@ -96,6 +96,9 @@ fn make_synthetic_p3d_template(
         secondary_accession: None,
         bound_cofactors: Vec::new(),
         cofactor_contact_positions: Vec::new(),
+        ligand_contacts: Vec::new(),
+        disulfide_pairs: Vec::new(),
+        interchain_disulfide_positions: Vec::new(),
     };
     let mut pre = PrecomputedCluster3d::new(residues.to_vec(), resolved_3d, atoms0);
     for &idx in corrupt_ca_indices {

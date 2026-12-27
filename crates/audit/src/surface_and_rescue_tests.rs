@@ -84,6 +84,9 @@ fn build_p3d_with_chain(
         secondary_accession: Some("P01308".to_owned()),
         bound_cofactors: Vec::new(),
         cofactor_contact_positions: Vec::new(),
+        ligand_contacts: Vec::new(),
+        disulfide_pairs: Vec::new(),
+        interchain_disulfide_positions: Vec::new(),
     };
     let p3d = PrecomputedCluster3d::new(res, resolved, atoms);
     (dir, reader, p3d)

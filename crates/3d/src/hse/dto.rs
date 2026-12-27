@@ -4,7 +4,8 @@
 pub(super) use super::coord_mode::HseCoordinateMode;
 use crate::nerf::{AnchoredTorsionFrame, BackboneResidueAtoms};
 use pvault_core::types::{
-    CentroidCol1, CofactorCode, Construct, ModelAtomPos1, PolymerGapRun, Pos1, Residue,
+    CentroidCol1, CofactorCode, Construct, ModelAtomPos1, PolymerGapRun, Pos1, RawDisulfidePair,
+    Residue,
 };
 use serde::{Deserialize, Serialize};
 
@@ -400,6 +401,12 @@ pub struct HseSapInput<'a> {
     /// Optional per-atom mask (`0..atoms.len()`) of cysteines verified to form a covalent
     /// inter-chain disulfide bond on an experimental co-complex (`INV-D3-INTERCHAIN-DISULFIDE-1`).
     pub interchain_disulfide_mask: Option<&'a [bool]>,
+    /// Authoritative intra-chain disulfide pairs (`res_i < res_j`, 0-based `ModelAtomIdx0`)
+    /// persisted from mmCIF `_struct_conn` / PDB `SSBOND` (`PV3DSSB1`, `INV-P3D-MMCIF-SSBOND-1`).
+    pub authoritative_disulfide_pairs: &'a [RawDisulfidePair],
+    /// Authoritative inter-chain disulfide Cys positions (0-based `ModelAtomIdx0`, including
+    /// crystallographic symmetry-mate homodimers) persisted in `PV3DSSB1` (`INV-P3D-MMCIF-SSBOND-1`).
+    pub authoritative_interchain_disulfide_positions: &'a [u16],
     /// Optional per-atom mask (`0..atoms.len()`) of cysteines failing local-register confidence
     /// (`< 40%` flanking sequence identity or adjacent alignment indel on a non-identity template).
     /// Marked cysteines abstain cleanly across disulfide pairing (Steps 2a–2b), geometry-only apo
@@ -442,6 +449,8 @@ impl<'a> HseSapInput<'a> {
             native_residues: None,
             msa_metal_ligand_conservation: None,
             interchain_disulfide_mask: None,
+            authoritative_disulfide_pairs: &[],
+            authoritative_interchain_disulfide_positions: &[],
             disulfide_register_untrusted_mask: None,
             apo_metal_trilateration_mode: ApoMetalTrilaterationMode::Enabled,
             min_predicted_plddt: 50,

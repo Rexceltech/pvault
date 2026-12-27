@@ -458,6 +458,9 @@ fn opt_eval_parity_kras_active_site_and_holo_cofactor_lock_ssot() {
         // Experimental holo GDP contacts on 0-based indices 9..=17 (1-based 10..=18, including
         // A18 outside the 1D PROSITE Walker A 10..=17 motif).
         cofactor_contact_positions: (9u16..=17u16).collect(),
+        ligand_contacts: Vec::new(),
+        disulfide_pairs: Vec::new(),
+        interchain_disulfide_positions: Vec::new(),
     };
     let p3d = PrecomputedCluster3d::new(residues.clone(), resolved_3d, atoms0);
 
@@ -727,6 +730,7 @@ fn build_kras_holo_p3d_reader(
                         reserved: 0,
                     },
                     contact_positions: pocket.clone(),
+                    direct_metal_contact_positions: Vec::new(),
                 },
                 P3dLigandContactInput {
                     code: mg,
@@ -739,6 +743,7 @@ fn build_kras_holo_p3d_reader(
                         reserved: 0,
                     },
                     contact_positions: vec![16, 17],
+                    direct_metal_contact_positions: vec![16, 17],
                 },
             ];
             pw.add_chain_with_ligand_contacts(chain_input, entries)

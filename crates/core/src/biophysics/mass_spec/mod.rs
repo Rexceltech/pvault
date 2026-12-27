@@ -1022,6 +1022,19 @@ pub fn analyze_mass_spec_residues(
     residues: &[Residue],
     req: &MassSpecAnalysisRequest,
 ) -> Result<MassSpecAnalysisDto, MassSpecError> {
+    analyze_mass_spec_residues_with_native_disulfides(residues, req, 0)
+}
+
+/// Runs unified `E30` + `E31` mass-spectrometry analysis with an explicit audit-verified
+/// intra-chain structural disulfide bond count (`native_disulfide_bonds`, clamped to `cys_count / 2`)
+/// applied strictly to `native_ms_stoichiometry` (`-2H` = `-2.01565 Da` mono / `-2.01588 Da` avg
+/// per bond via [`ElementalFormula::with_disulfide_bonds`]), keeping `exact_mass` and `esi_ladder`
+/// strictly reduced (`INV-W15A-REDUCED-TIER1-PHYSICS-1`, `INV-P3D-MMCIF-SSBOND-1`).
+pub fn analyze_mass_spec_residues_with_native_disulfides(
+    residues: &[Residue],
+    req: &MassSpecAnalysisRequest,
+    native_disulfide_bonds: u16,
+) -> Result<MassSpecAnalysisDto, MassSpecError> {
     validate_mass_spec_scalars(MassSpecScalarValidation {
         observed_mass_da: req.observed_mass_da,
         tolerance_da: req.tolerance_da,
@@ -1033,7 +1046,8 @@ pub fn analyze_mass_spec_residues(
         detectable_max_aa: req.detectable_max_aa,
     })?;
     let (comp, formula) = validate_sequence_and_targets(residues, req)?;
-    let max_possible_ss = comp.counts[Residue::C.as_usize()] / 2;
+    let cys_count = comp.counts[Residue::C.as_usize()];
+    let max_possible_ss = cys_count / 2;
     let has_his_tag = req
         .has_his_tag
         .unwrap_or_else(|| detect_n_terminal_his_tag(residues));
@@ -1060,8 +1074,19 @@ pub fn analyze_mass_spec_residues(
         MassBasis::Monoisotopic => formula.monoisotopic_mass_da(),
     };
     let esi_ladder = compute_esi_charge_ladder(neutral_mass_da, &comp);
-    let native_ms_stoichiometry =
-        compute_native_ms_stoichiometry(formula, req.oligomer_copies.unwrap_or(1), &req.cofactors);
+    let clamped_native_ss = native_disulfide_bonds.min(max_possible_ss);
+    let native_monomer_formula = if clamped_native_ss > 0 {
+        formula
+            .with_disulfide_bonds(clamped_native_ss, cys_count)
+            .unwrap_or(formula)
+    } else {
+        formula
+    };
+    let native_ms_stoichiometry = compute_native_ms_stoichiometry(
+        native_monomer_formula,
+        req.oligomer_copies.unwrap_or(1),
+        &req.cofactors,
+    );
 
     let digest = if let Some(protease) = req.digest_protease {
         Some(compute_proteolytic_digest(

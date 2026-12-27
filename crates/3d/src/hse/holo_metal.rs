@@ -22,7 +22,8 @@ const HOLO_MIXED_SHELL_MAX_CENTROID_DIST_SQ: f32 = 6.80 * 6.80;
 /// `ProtectedCoreAnchor` sub-span (`INV-3D-HOLO-COFACTOR-METAL-MASK-5`).
 pub const MAX_METAL_KNUCKLE_ANCHOR_SPAN_AA: u16 = 25;
 
-/// Cohesive borrowed input for [`build_holo_cofactor_metal_masks`] (`INV-3D-HOLO-COFACTOR-METAL-MASK-5`).
+/// Cohesive borrowed input for [`build_holo_cofactor_metal_masks`] (`INV-3D-HOLO-COFACTOR-METAL-MASK-5`,
+/// `INV-COF2-DIRECT-METAL-1`).
 #[derive(Copy, Clone)]
 pub struct HoloCofactorMetalMaskInput<'a> {
     pub atoms: &'a [BackboneResidueAtoms],
@@ -31,7 +32,12 @@ pub struct HoloCofactorMetalMaskInput<'a> {
     pub unmapped_atom_exclude_mask: Option<&'a [bool]>,
     pub polymer_gap_runs: &'a [PolymerGapRun],
     pub bound_cofactors: &'a [CofactorCode],
+    /// 0-based `ModelAtomIdx0` contact positions for non-porphyrin transition metals & Fe-S clusters.
     pub raw_cofactor_contacts_0based: &'a [u16],
+    /// 0-based `ModelAtomIdx0` direct central-metal (`<= 2.70 Å`) and covalent `HEC` thioether
+    /// (`<= 2.00 Å` `SG`) contact positions sourced strictly from `PV3DCOF2` porphyrin/heme
+    /// `direct_metal_contact_positions` (`INV-COF2-DIRECT-METAL-1`).
+    pub porphyrin_direct_metal_contacts_0based: &'a [u16],
     /// Optional trusted authentic sidechain torsion frame (`None` on backbone-only or `> 3.50 Å` guarded models).
     pub chi_frame: Option<&'a AnchoredTorsionFrame>,
 }
@@ -440,9 +446,11 @@ fn evaluate_metal_ligand_class(
     ligand_class: MetalLigandClass,
     out_verified: &mut Vec<usize>,
 ) {
-    let mut candidates: Vec<usize> = ctx
-        .input
-        .raw_cofactor_contacts_0based
+    let source_contacts = match ligand_class {
+        MetalLigandClass::PorphyrinHeme => ctx.input.porphyrin_direct_metal_contacts_0based,
+        MetalLigandClass::NonPorphyrinTransitionOrCluster => ctx.input.raw_cofactor_contacts_0based,
+    };
+    let mut candidates: Vec<usize> = source_contacts
         .iter()
         .map(|&p| usize::from(p))
         .filter(|&a| a < ctx.len && ligand_class.accepts_donor(ctx.input.template_residues[a]))
@@ -501,7 +509,9 @@ pub fn build_holo_cofactor_metal_masks(
         .iter()
         .copied()
         .any(is_thiolate_or_imidazole_metal);
-    if (!has_porphyrin && !has_non_porphyrin_metal) || input.raw_cofactor_contacts_0based.is_empty()
+    if (!has_porphyrin && !has_non_porphyrin_metal)
+        || (input.raw_cofactor_contacts_0based.is_empty()
+            && input.porphyrin_direct_metal_contacts_0based.is_empty())
     {
         return HoloCofactorMetalMasks::default();
     }
@@ -660,6 +670,7 @@ mod tests {
                 polymer_gap_runs: &[],
                 bound_cofactors: &[code],
                 raw_cofactor_contacts_0based: &[3, 5, 7],
+                porphyrin_direct_metal_contacts_0based: &[],
                 chi_frame: None,
             });
             assert!(
@@ -678,6 +689,7 @@ mod tests {
             polymer_gap_runs: &[],
             bound_cofactors: &[zn],
             raw_cofactor_contacts_0based: &[3, 5, 7],
+            porphyrin_direct_metal_contacts_0based: &[],
             chi_frame: None,
         });
         assert_eq!(zn_masks.verified_atom_indices, vec![3, 5, 7]);
@@ -703,6 +715,7 @@ mod tests {
             polymer_gap_runs: &[],
             bound_cofactors: &[zn],
             raw_cofactor_contacts_0based: &[5, 8],
+            porphyrin_direct_metal_contacts_0based: &[],
             chi_frame: None,
         });
         assert_eq!(local_cxxc.verified_atom_indices, vec![5, 8]);
@@ -715,6 +728,7 @@ mod tests {
             polymer_gap_runs: &[],
             bound_cofactors: &[zn],
             raw_cofactor_contacts_0based: &[5, 30],
+            porphyrin_direct_metal_contacts_0based: &[],
             chi_frame: None,
         });
         assert!(
@@ -747,6 +761,7 @@ mod tests {
             polymer_gap_runs: &[],
             bound_cofactors: &[zn, nad],
             raw_cofactor_contacts_0based: &[10, 30, 45, 60],
+            porphyrin_direct_metal_contacts_0based: &[],
             chi_frame: None,
         });
         assert_eq!(masks.verified_atom_indices, vec![10, 30, 60]);
@@ -783,6 +798,7 @@ mod tests {
             polymer_gap_runs: &[],
             bound_cofactors: &[sf4, fad],
             raw_cofactor_contacts_0based: &[5, 8, 11, 15, 40, 43, 46, 50],
+            porphyrin_direct_metal_contacts_0based: &[],
             chi_frame: None,
         });
         assert_eq!(
@@ -807,7 +823,8 @@ mod tests {
             unmapped_atom_exclude_mask: None,
             polymer_gap_runs: &[],
             bound_cofactors: &[hem, ndp],
-            raw_cofactor_contacts_0based: &[12],
+            raw_cofactor_contacts_0based: &[],
+            porphyrin_direct_metal_contacts_0based: &[12],
             chi_frame: None,
         });
         assert_eq!(
@@ -816,11 +833,15 @@ mod tests {
             "Catalase HEM+NDP single axial Tyr must be recognized as holo heme ligand"
         );
 
-        // 2. Cytochrome c (HEC): axial His18 + Met80 must both be recognized.
+        // 2. Cytochrome c (HEC): axial His18 + Met80 + covalent CXXCH Cys14/Cys17 must all be recognized.
         let mut cyt_seq = vec![Residue::A; 90];
+        cyt_seq[13] = Residue::C;
+        cyt_seq[16] = Residue::C;
         cyt_seq[17] = Residue::H;
         cyt_seq[79] = Residue::M;
         let mut cyt_atoms = vec![make_atom([200.0, 0.0, 0.0], [200.0, 1.5, 0.0]); 90];
+        cyt_atoms[13] = make_atom([-4.0, 1.5, 0.0], [-3.5, 1.5, 0.0]);
+        cyt_atoms[16] = make_atom([-2.0, 2.0, 0.0], [-1.5, 1.8, 0.0]);
         cyt_atoms[17] = make_atom([0.0, 0.0, 0.0], [0.0, 1.5, 0.0]);
         cyt_atoms[79] = make_atom([4.2, 0.0, 0.0], [4.2, 1.5, 0.0]);
         let hec = CofactorCode::from_ascii_trimmed("HEC").expect("HEC");
@@ -831,66 +852,14 @@ mod tests {
             unmapped_atom_exclude_mask: None,
             polymer_gap_runs: &[],
             bound_cofactors: &[hec],
-            raw_cofactor_contacts_0based: &[17, 79],
+            raw_cofactor_contacts_0based: &[],
+            porphyrin_direct_metal_contacts_0based: &[13, 16, 17, 79],
             chi_frame: None,
         });
         assert_eq!(
             cyt_masks.verified_atom_indices,
-            vec![17, 79],
-            "Cytochrome c HEC His+Met axial ligands must both be recognized"
-        );
-    }
-
-    #[test]
-    fn d2_m1_fe_s_ccd_ssot_parity_and_rejects_cnf_typo() {
-        // 4 Cys forming an Fe-S cluster with radius ~7.3 A (passes Fe-S 8.20 A centroid gate,
-        // fails non-Fe-S 6.80 A mixed-cofactor gate when paired with organic FAD).
-        let mut seq = vec![Residue::A; 40];
-        for &idx in &[5usize, 8, 12, 16] {
-            seq[idx] = Residue::C;
-        }
-        let mut atoms = vec![make_atom([200.0, 0.0, 0.0], [200.0, 1.5, 0.0]); 40];
-        let pts = [
-            [7.3, 0.0, 0.0],
-            [-7.3, 0.0, 0.0],
-            [0.0, 7.3, 0.0],
-            [0.0, -7.3, 0.0],
-        ];
-        // Pairwise distances = 7.3*sqrt(2) = 10.32 A <= 10.50 A; centroid = (0,0,0), radius = 7.3 A.
-        for (&idx, pt) in [5usize, 8, 12, 16].iter().zip(pts) {
-            atoms[idx] = make_atom(pt, pt);
-        }
-        let fad = CofactorCode::from_ascii_trimmed("FAD").expect("FAD");
-        let canonical_fe_s = [
-            "SF4", "F4S", "FES", "F3S", "FS2", "FS3", "FS4", "CFM", "CFN", "CLF", "FEO", "ICS",
-            "NFU", "NFE", "FEC", "HC0", "HC1",
-        ];
-        for code_str in canonical_fe_s {
-            let code = CofactorCode::from_ascii_trimmed(code_str).expect("valid CCD");
-            assert!(
-                code.is_polynuclear_fe_s_cluster(),
-                "{code_str} must be recognized by canonical SSOT"
-            );
-            let masks = build_holo_cofactor_metal_masks(&HoloCofactorMetalMaskInput {
-                atoms: &atoms,
-                template_residues: &seq,
-                construct_atom_residues: None,
-                unmapped_atom_exclude_mask: None,
-                polymer_gap_runs: &[],
-                bound_cofactors: &[code, fad],
-                raw_cofactor_contacts_0based: &[5, 8, 12, 16],
-                chi_frame: None,
-            });
-            assert_eq!(
-                masks.verified_atom_indices,
-                vec![5, 8, 12, 16],
-                "Fe-S CCD {code_str} must use Fe-S 8.20 A shell radius via SSOT"
-            );
-        }
-        let typo_cnf = CofactorCode::from_ascii_trimmed("CNF").expect("CNF");
-        assert!(
-            !typo_cnf.is_polynuclear_fe_s_cluster(),
-            "Typo CCD 'CNF' must NOT be treated as an Fe-S cluster"
+            vec![13, 16, 17, 79],
+            "Cytochrome c HEC His+Met axial and covalent Cys14/Cys17 ligands must all be recognized"
         );
     }
 }

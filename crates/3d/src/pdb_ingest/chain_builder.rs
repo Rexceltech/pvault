@@ -2,12 +2,13 @@
 //! `MODEL 1..M` Chain Grouping (`pvault_3d::pdb_ingest::chain_builder`).
 
 use super::accumulator::{
-    BackboneAtomSlot, ChiAtomSlot, HetatmDonorKind, HetatmHeavyAtom, ResidueAccumulatorKey,
-    ResidueAtomAccumulator, ResidueAtomHeader, SeqIdOrigin,
+    BackboneAtomSlot, ChiAtomSlot, HetatmHeavyAtom, ResidueAccumulatorKey, ResidueAtomAccumulator,
+    ResidueAtomHeader, SeqIdOrigin,
 };
 use super::assembly::{ChainAssemblyInputSnapshot, resolve_entry_assembly1_info};
 use super::entity_meta::{
     ChainRefSequenceMapping, ExtractedStructureMeta, ParsedUniprotRefSegment,
+    RawDisulfideBondRecord, RawDisulfidePartnerRef,
 };
 use super::{ParsedConformationModel, ParsedStructureChain};
 use crate::math::dist_sq;
@@ -16,8 +17,8 @@ use pvault_core::types::{
     COFACTOR_CONTACT_DIST_SQ_ANGSTROM, CofactorCode, LIGAND_FLAG_COORD_VALENCE_VERIFIED,
     LIGAND_FLAG_COVALENT_LINK, LIGAND_FLAG_HAS_BACKBONE_DONOR, LIGAND_FLAG_INTERCHAIN_BRIDGE,
     LIGAND_MIN_DIST_UNKNOWN, LigandSiteRankKey, MAX_COFACTORS_PER_CHAIN,
-    MAX_REF_SEGMENTS_PER_CHAIN, P3dLigandContactInput, RawLigandChemistryDesc, RawRefSeqSegment,
-    Residue, elect_primary_ref_accession_flags, polymer_sep_slice,
+    MAX_REF_SEGMENTS_PER_CHAIN, P3dLigandContactInput, RawDisulfidePair, RawLigandChemistryDesc,
+    RawRefSeqSegment, Residue, elect_primary_ref_accession_flags, polymer_sep_slice,
     validate_chain_ref_segments_bijection,
 };
 use std::collections::{HashMap, HashSet};
@@ -26,6 +27,10 @@ use std::collections::{HashMap, HashSet};
 /// for entry-wide Model-1 metal ion valence validation (`INV-COFACTOR-VALENCE-28A`) and
 /// `PV3DCOF2` non-porphyrin metal/Fe-S first-shell donor counting (`INV-COF2-CHEM-SHELL-5`).
 const METAL_COORD_DIST_SQ_ANGSTROM: f32 = 7.84_f32;
+/// Squared heavy-atom axial metal-center coordination cutoff (`2.70 Å * 2.70 Å = 7.29 Å²`,
+/// Bowman & Bren 2008; Poulos 2014; Harding 2004) for porphyrin/tetrapyrrole/corrin/chlorophyll
+/// and metal-bearing organic cofactors (`INV-COF2-DIRECT-METAL-1`).
+const PORPHYRIN_DIRECT_METAL_DIST_SQ_ANGSTROM: f32 = 2.70_f32 * 2.70_f32;
 /// Squared heavy-atom donor shell cutoff (`4.0 Å * 4.0 Å = 16.0 Å²`) for porphyrins (`HEM`/`HEC`)
 /// and organic cofactors/ligands (`INV-COF2-CHEM-SHELL-5`).
 const ORGANIC_DONOR_DIST_SQ_ANGSTROM: f32 = 16.0_f32;
@@ -50,14 +55,41 @@ struct InstanceChainEval {
     key: LigandInstanceKey,
     chemistry: RawLigandChemistryDesc,
     contact_positions: Vec<u16>,
+    direct_metal_contact_positions: Vec<u16>,
+}
+
+#[derive(Copy, Clone, Debug, Default)]
+struct ResidueContactFlags(u8);
+
+impl ResidueContactFlags {
+    const CONTACT_45A: u8 = 1 << 0;
+    const DIRECT_METAL: u8 = 1 << 1;
+    const BACKBONE_DONOR: u8 = 1 << 2;
+    const SIDECHAIN_DONOR: u8 = 1 << 3;
+
+    #[inline]
+    fn set(&mut self, flag: u8) {
+        self.0 |= flag;
+    }
+
+    #[inline]
+    const fn has(self, flag: u8) -> bool {
+        (self.0 & flag) != 0
+    }
 }
 
 struct ResidueInstanceMetrics {
     min_dist_sq: f32,
-    in_contact_45a: bool,
     donor_atoms_hit: u8,
-    hit_backbone_donor: bool,
-    hit_sidechain_donor: bool,
+    flags: ResidueContactFlags,
+}
+
+#[derive(Default)]
+struct ChainDisulfideLookup {
+    chain_label: String,
+    label_asym_ids: Vec<String>,
+    by_label_seq: HashMap<i32, (u16, Residue)>,
+    by_auth_seq: HashMap<(i32, u8), (u16, Residue)>,
 }
 
 #[derive(Default)]
@@ -79,6 +111,7 @@ pub(super) struct FinalizedChainModel {
     pub(super) model: ParsedConformationModel,
     raw_ligand_evals: Vec<InstanceChainEval>,
     pub(super) ref_segments: Vec<RawRefSeqSegment>,
+    disulfide_lookup: Option<ChainDisulfideLookup>,
 }
 
 #[inline]
@@ -156,7 +189,7 @@ fn filter_validated_hetatm_atoms(
 
     let coligand_donors: Vec<[f32; 3]> = hetatm_atoms
         .iter()
-        .filter(|h| h.donor_kind != HetatmDonorKind::None)
+        .filter(|h| h.donor_kind.is_organic_nos_donor())
         .map(|h| h.xyz)
         .collect();
 
@@ -280,26 +313,54 @@ fn min_dist_sq_to_instance(pt: [f32; 3], inst_atoms: &[HetatmHeavyAtom]) -> f32 
     best
 }
 
+#[inline]
+fn min_dist_sq_to_metal_centers(pt: [f32; 3], inst_atoms: &[HetatmHeavyAtom]) -> f32 {
+    let mut best = f32::INFINITY;
+    for het in inst_atoms {
+        if het.donor_kind.is_metal_center() {
+            let d2 = dist_sq(pt, het.xyz);
+            if d2 < best {
+                best = d2;
+            }
+        }
+    }
+    best
+}
+
 /// Evaluates a single residue's **modeled-only** heavy atoms (`N`, `CA`, `C`, modeled `O`,
 /// modeled `CB`, and coordinating sidechain `N/O/S`) against one contiguous ligand instance
-/// (`INV-COF2-CHEM-SHELL-5`). Each distinct protein heavy donor atom is counted at most once.
+/// (`INV-COF2-CHEM-SHELL-5`, `INV-COF2-DIRECT-METAL-1`). Each distinct protein heavy donor atom
+/// is counted at most once.
 fn eval_residue_against_instance(
     acc: &ResidueAtomAccumulator,
     inst_atoms: &[HetatmHeavyAtom],
+    code: CofactorCode,
     shell_dist_sq: f32,
+    direct_metal_dist_sq: f32,
+    has_metal_center: bool,
 ) -> ResidueInstanceMetrics {
     let mut min_d2 = f32::INFINITY;
     let mut donor_atoms_hit = 0u8;
     let mut hit_backbone_donor = false;
     let mut hit_sidechain_donor = false;
+    let mut in_direct_metal_contact = false;
+    let is_porphyrin_cys = code.is_porphyrin_heme() && acc.residue == Residue::C;
 
-    let n_d2 = min_dist_sq_to_instance(acc.coords[BackboneAtomSlot::N as usize], inst_atoms);
+    let n_xyz = acc.coords[BackboneAtomSlot::N as usize];
+    let n_d2 = min_dist_sq_to_instance(n_xyz, inst_atoms);
     if n_d2 < min_d2 {
         min_d2 = n_d2;
     }
     if n_d2 <= shell_dist_sq {
         donor_atoms_hit = donor_atoms_hit.saturating_add(1);
         hit_backbone_donor = true;
+    }
+    if has_metal_center
+        && !in_direct_metal_contact
+        && n_d2 <= direct_metal_dist_sq
+        && min_dist_sq_to_metal_centers(n_xyz, inst_atoms) <= direct_metal_dist_sq
+    {
+        in_direct_metal_contact = true;
     }
 
     let ca_d2 = min_dist_sq_to_instance(acc.coords[BackboneAtomSlot::Ca as usize], inst_atoms);
@@ -312,13 +373,21 @@ fn eval_residue_against_instance(
     }
 
     if (acc.present_mask & BackboneAtomSlot::O.bit()) != 0 {
-        let o_d2 = min_dist_sq_to_instance(acc.coords[BackboneAtomSlot::O as usize], inst_atoms);
+        let o_xyz = acc.coords[BackboneAtomSlot::O as usize];
+        let o_d2 = min_dist_sq_to_instance(o_xyz, inst_atoms);
         if o_d2 < min_d2 {
             min_d2 = o_d2;
         }
         if o_d2 <= shell_dist_sq {
             donor_atoms_hit = donor_atoms_hit.saturating_add(1);
             hit_backbone_donor = true;
+        }
+        if has_metal_center
+            && !in_direct_metal_contact
+            && o_d2 <= direct_metal_dist_sq
+            && min_dist_sq_to_metal_centers(o_xyz, inst_atoms) <= direct_metal_dist_sq
+        {
+            in_direct_metal_contact = true;
         }
     }
 
@@ -329,7 +398,10 @@ fn eval_residue_against_instance(
         }
     }
 
-    for &sc_xyz in &acc.sidechain_coords[..usize::from(acc.sidechain_count)] {
+    for (k, &sc_xyz) in acc.sidechain_coords[..usize::from(acc.sidechain_count)]
+        .iter()
+        .enumerate()
+    {
         let sc_d2 = min_dist_sq_to_instance(sc_xyz, inst_atoms);
         if sc_d2 < min_d2 {
             min_d2 = sc_d2;
@@ -338,14 +410,41 @@ fn eval_residue_against_instance(
             donor_atoms_hit = donor_atoms_hit.saturating_add(1);
             hit_sidechain_donor = true;
         }
+        if has_metal_center
+            && !in_direct_metal_contact
+            && sc_d2 <= direct_metal_dist_sq
+            && min_dist_sq_to_metal_centers(sc_xyz, inst_atoms) <= direct_metal_dist_sq
+        {
+            in_direct_metal_contact = true;
+        }
+        // Covalent heme-c (`HEC`) `CXXCH` thioether Cys SG–vinyl (`<= 2.00 Å`, strictly below
+        // non-bonded vdW contact `~3.50 Å`, `INV-COF2-DIRECT-METAL-1`).
+        if is_porphyrin_cys
+            && !in_direct_metal_contact
+            && (acc.sidechain_is_sulfur_mask & (1u8 << k)) != 0
+            && sc_d2 <= COVALENT_LINK_DIST_SQ_ANGSTROM
+        {
+            in_direct_metal_contact = true;
+        }
     }
 
+    let mut flags = ResidueContactFlags::default();
+    if min_d2 <= COFACTOR_CONTACT_DIST_SQ_ANGSTROM {
+        flags.set(ResidueContactFlags::CONTACT_45A);
+    }
+    if in_direct_metal_contact {
+        flags.set(ResidueContactFlags::DIRECT_METAL);
+    }
+    if hit_backbone_donor {
+        flags.set(ResidueContactFlags::BACKBONE_DONOR);
+    }
+    if hit_sidechain_donor {
+        flags.set(ResidueContactFlags::SIDECHAIN_DONOR);
+    }
     ResidueInstanceMetrics {
         min_dist_sq: min_d2,
-        in_contact_45a: min_d2 <= COFACTOR_CONTACT_DIST_SQ_ANGSTROM,
         donor_atoms_hit,
-        hit_backbone_donor,
-        hit_sidechain_donor,
+        flags,
     }
 }
 
@@ -363,6 +462,42 @@ fn quantize_min_dist_tenth_a(min_dist_sq: f32) -> u8 {
     }
 }
 
+fn compute_hetatm_aabb(inst_atoms: &[HetatmHeavyAtom]) -> ([f32; 3], [f32; 3]) {
+    let mut inst_min = [f32::INFINITY; 3];
+    let mut inst_max = [f32::NEG_INFINITY; 3];
+    for het in inst_atoms {
+        for k in 0..3 {
+            inst_min[k] = inst_min[k].min(het.xyz[k]);
+            inst_max[k] = inst_max[k].max(het.xyz[k]);
+        }
+    }
+    (inst_min, inst_max)
+}
+
+fn build_ligand_chemistry_flags(
+    is_metal_or_cluster: bool,
+    has_backbone_donor: bool,
+    donor_atom_count: u8,
+    cys_donors: u8,
+    his_asp_glu_donors: u8,
+    min_dist_sq: f32,
+) -> u16 {
+    let mut flags = 0u16;
+    if has_backbone_donor {
+        flags |= LIGAND_FLAG_HAS_BACKBONE_DONOR;
+    }
+    if is_metal_or_cluster
+        && donor_atom_count >= 3
+        && cys_donors.saturating_add(his_asp_glu_donors) >= 2
+    {
+        flags |= LIGAND_FLAG_COORD_VALENCE_VERIFIED;
+    }
+    if !is_metal_or_cluster && min_dist_sq <= COVALENT_LINK_DIST_SQ_ANGSTROM {
+        flags |= LIGAND_FLAG_COVALENT_LINK;
+    }
+    flags
+}
+
 fn evaluate_single_ligand_instance(
     accumulators: &[ResidueAtomAccumulator],
     valid_indices: &[usize],
@@ -371,18 +506,7 @@ fn evaluate_single_ligand_instance(
 ) -> Option<InstanceChainEval> {
     let first = inst_atoms.first()?;
     let code = first.code;
-    let mut inst_min = [f32::INFINITY; 3];
-    let mut inst_max = [f32::NEG_INFINITY; 3];
-    for het in inst_atoms {
-        for k in 0..3 {
-            if het.xyz[k] < inst_min[k] {
-                inst_min[k] = het.xyz[k];
-            }
-            if het.xyz[k] > inst_max[k] {
-                inst_max[k] = het.xyz[k];
-            }
-        }
-    }
+    let (inst_min, inst_max) = compute_hetatm_aabb(inst_atoms);
     let margin = COFACTOR_AABB_MARGIN_A;
     let is_metal_or_cluster = code.is_non_porphyrin_metal_or_cluster();
     let shell_dist_sq = if is_metal_or_cluster {
@@ -390,8 +514,15 @@ fn evaluate_single_ligand_instance(
     } else {
         ORGANIC_DONOR_DIST_SQ_ANGSTROM
     };
+    let direct_metal_dist_sq = if is_metal_or_cluster {
+        METAL_COORD_DIST_SQ_ANGSTROM
+    } else {
+        PORPHYRIN_DIRECT_METAL_DIST_SQ_ANGSTROM
+    };
+    let has_metal_center = inst_atoms.iter().any(|h| h.donor_kind.is_metal_center());
 
     let mut contact_positions: Vec<u16> = Vec::new();
+    let mut direct_metal_contact_positions: Vec<u16> = Vec::new();
     let mut donor_atom_count = 0u8;
     let mut cys_donors = 0u8;
     let mut his_asp_glu_donors = 0u8;
@@ -412,17 +543,25 @@ fn evaluate_single_ligand_instance(
             continue;
         }
         let acc = &accumulators[acc_idx];
-        let m = eval_residue_against_instance(acc, inst_atoms, shell_dist_sq);
-        if !m.in_contact_45a {
+        let m = eval_residue_against_instance(
+            acc,
+            inst_atoms,
+            code,
+            shell_dist_sq,
+            direct_metal_dist_sq,
+            has_metal_center,
+        );
+        if !m.flags.has(ResidueContactFlags::CONTACT_45A) {
             continue;
         }
         contact_positions.push(pos_u16);
-        if m.min_dist_sq < min_dist_sq {
-            min_dist_sq = m.min_dist_sq;
+        if m.flags.has(ResidueContactFlags::DIRECT_METAL) {
+            direct_metal_contact_positions.push(pos_u16);
         }
+        min_dist_sq = min_dist_sq.min(m.min_dist_sq);
         donor_atom_count = donor_atom_count.saturating_add(m.donor_atoms_hit);
-        has_backbone_donor |= m.hit_backbone_donor;
-        if m.hit_sidechain_donor {
+        has_backbone_donor |= m.flags.has(ResidueContactFlags::BACKBONE_DONOR);
+        if m.flags.has(ResidueContactFlags::SIDECHAIN_DONOR) {
             if acc.residue == Residue::C {
                 cys_donors = cys_donors.saturating_add(1);
             } else if matches!(acc.residue, Residue::H | Residue::D | Residue::E) {
@@ -435,19 +574,14 @@ fn evaluate_single_ligand_instance(
         return None;
     }
 
-    let mut flags = 0u16;
-    if has_backbone_donor {
-        flags |= LIGAND_FLAG_HAS_BACKBONE_DONOR;
-    }
-    if is_metal_or_cluster
-        && donor_atom_count >= 3
-        && cys_donors.saturating_add(his_asp_glu_donors) >= 2
-    {
-        flags |= LIGAND_FLAG_COORD_VALENCE_VERIFIED;
-    }
-    if !is_metal_or_cluster && min_dist_sq <= COVALENT_LINK_DIST_SQ_ANGSTROM {
-        flags |= LIGAND_FLAG_COVALENT_LINK;
-    }
+    let flags = build_ligand_chemistry_flags(
+        is_metal_or_cluster,
+        has_backbone_donor,
+        donor_atom_count,
+        cys_donors,
+        his_asp_glu_donors,
+        min_dist_sq,
+    );
 
     Some(InstanceChainEval {
         key: LigandInstanceKey {
@@ -463,6 +597,7 @@ fn evaluate_single_ligand_instance(
             reserved: 0,
         },
         contact_positions,
+        direct_metal_contact_positions,
     })
 }
 
@@ -546,35 +681,49 @@ fn aggregate_code_instances(group: &[InstanceChainEval]) -> Option<P3dLigandCont
         )
     })?;
     let code = winner.key.code;
-    let mut contact_positions = if code.is_non_porphyrin_metal_or_cluster() {
-        if winner.chemistry.is_qualifying_biological_metal() {
+    let (mut contact_positions, mut direct_metal_contact_positions) =
+        if code.is_non_porphyrin_metal_or_cluster() {
+            if winner.chemistry.is_qualifying_biological_metal() {
+                let mut merged = Vec::new();
+                let mut merged_dm = Vec::new();
+                for ev in group {
+                    if ev.chemistry.is_qualifying_biological_metal() {
+                        merged.extend_from_slice(&ev.contact_positions);
+                        merged_dm.extend_from_slice(&ev.direct_metal_contact_positions);
+                    }
+                }
+                (merged, merged_dm)
+            } else {
+                (
+                    winner.contact_positions.clone(),
+                    winner.direct_metal_contact_positions.clone(),
+                )
+            }
+        } else if !winner.chemistry.is_interchain_bridge() {
             let mut merged = Vec::new();
+            let mut merged_dm = Vec::new();
             for ev in group {
-                if ev.chemistry.is_qualifying_biological_metal() {
+                if !ev.chemistry.is_interchain_bridge() {
                     merged.extend_from_slice(&ev.contact_positions);
+                    merged_dm.extend_from_slice(&ev.direct_metal_contact_positions);
                 }
             }
-            merged
+            (merged, merged_dm)
         } else {
-            winner.contact_positions.clone()
-        }
-    } else if !winner.chemistry.is_interchain_bridge() {
-        let mut merged = Vec::new();
-        for ev in group {
-            if !ev.chemistry.is_interchain_bridge() {
-                merged.extend_from_slice(&ev.contact_positions);
-            }
-        }
-        merged
-    } else {
-        winner.contact_positions.clone()
-    };
+            (
+                winner.contact_positions.clone(),
+                winner.direct_metal_contact_positions.clone(),
+            )
+        };
     contact_positions.sort_unstable();
     contact_positions.dedup();
+    direct_metal_contact_positions.sort_unstable();
+    direct_metal_contact_positions.dedup();
     Some(P3dLigandContactInput {
         code,
         chemistry: winner.chemistry,
         contact_positions,
+        direct_metal_contact_positions,
     })
 }
 
@@ -847,28 +996,33 @@ impl ChainModelBuilder {
     #[inline]
     fn resolve_or_insert_accumulator_mut(
         &mut self,
-        key: ResidueAccumulatorKey,
-        residue: Residue,
+        hdr: ResidueAtomHeader,
     ) -> &mut ResidueAtomAccumulator {
+        let key = hdr.key;
         if self
             .accumulators
             .last()
             .is_some_and(|last| last.key() == key)
         {
             let last_idx = self.accumulators.len() - 1;
-            return &mut self.accumulators[last_idx];
+            let acc = &mut self.accumulators[last_idx];
+            acc.record_auth_seq_coord(hdr.auth_res_seq, hdr.auth_ins_code);
+            return acc;
         }
         if let Some(&existing_idx) = self.index_by_key.get(&key) {
-            return &mut self.accumulators[existing_idx];
+            let acc = &mut self.accumulators[existing_idx];
+            acc.record_auth_seq_coord(hdr.auth_res_seq, hdr.auth_ins_code);
+            return acc;
         }
         let new_idx = self.accumulators.len();
-        self.accumulators
-            .push(ResidueAtomAccumulator::new_with_origin(
-                key.seq_origin,
-                key.res_seq,
-                key.ins_code,
-                residue,
-            ));
+        let mut acc = ResidueAtomAccumulator::new_with_origin(
+            key.seq_origin,
+            key.res_seq,
+            key.ins_code,
+            hdr.residue,
+        );
+        acc.record_auth_seq_coord(hdr.auth_res_seq, hdr.auth_ins_code);
+        self.accumulators.push(acc);
         self.index_by_key.insert(key, new_idx);
         &mut self.accumulators[new_idx]
     }
@@ -898,7 +1052,7 @@ impl ChainModelBuilder {
         xyz: [f32; 3],
         b_factor: f32,
     ) {
-        self.resolve_or_insert_accumulator_mut(hdr.key, hdr.residue)
+        self.resolve_or_insert_accumulator_mut(hdr)
             .record_atom_with_alt_occ_res(
                 hdr.alt_loc,
                 hdr.occ_q,
@@ -916,7 +1070,7 @@ impl ChainModelBuilder {
         slot: ChiAtomSlot,
         xyz: [f32; 3],
     ) {
-        self.resolve_or_insert_accumulator_mut(hdr.key, hdr.residue)
+        self.resolve_or_insert_accumulator_mut(hdr)
             .record_chi_atom_with_alt_occ_res(hdr.alt_loc, hdr.occ_q, Some(hdr.residue), slot, xyz);
     }
 
@@ -927,7 +1081,7 @@ impl ChainModelBuilder {
         xyz: [f32; 3],
         is_sulfur: bool,
     ) {
-        self.resolve_or_insert_accumulator_mut(hdr.key, hdr.residue)
+        self.resolve_or_insert_accumulator_mut(hdr)
             .record_sidechain_atom_with_alt_occ_res(
                 hdr.alt_loc,
                 hdr.occ_q,
@@ -942,6 +1096,7 @@ impl ChainModelBuilder {
         global_plddt_override: Option<f32>,
         ref_mapping: &ChainRefSequenceMapping,
         hetatm_atoms: &[HetatmHeavyAtom],
+        build_disulfide_lookup: bool,
     ) -> Option<FinalizedChainModel> {
         let valid_indices: Vec<usize> = self
             .accumulators
@@ -997,6 +1152,35 @@ impl ChainModelBuilder {
             Vec::new()
         };
 
+        let disulfide_lookup = if self.model_num == 1 && build_disulfide_lookup {
+            let mut by_label_seq = HashMap::new();
+            let mut by_auth_seq = HashMap::new();
+            for (pos, &acc_idx) in valid_indices.iter().enumerate() {
+                let Ok(pos_u16) = u16::try_from(pos) else {
+                    break;
+                };
+                let acc = &self.accumulators[acc_idx];
+                if acc.seq_origin == SeqIdOrigin::LabelPolySeq {
+                    by_label_seq
+                        .entry(acc.res_seq)
+                        .or_insert((pos_u16, acc.residue));
+                }
+                if let Some(auth_seq) = acc.auth_res_seq {
+                    by_auth_seq
+                        .entry((auth_seq, acc.auth_ins_code))
+                        .or_insert((pos_u16, acc.residue));
+                }
+            }
+            Some(ChainDisulfideLookup {
+                chain_label: self.chain_label.clone(),
+                label_asym_ids: self.label_asym_ids.clone(),
+                by_label_seq,
+                by_auth_seq,
+            })
+        } else {
+            None
+        };
+
         Some(FinalizedChainModel {
             chain_label: self.chain_label,
             sifts_accession: self.sifts_accession,
@@ -1017,6 +1201,7 @@ impl ChainModelBuilder {
             },
             raw_ligand_evals,
             ref_segments,
+            disulfide_lookup,
         })
     }
 }
@@ -1061,11 +1246,175 @@ struct ChainModelsAccum {
     models: Vec<ParsedConformationModel>,
     raw_ligand_evals: Vec<InstanceChainEval>,
     ref_segments: Vec<RawRefSeqSegment>,
+    disulfide_lookup: Option<ChainDisulfideLookup>,
+}
+
+#[inline]
+fn normalize_disulfide_symmetry(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == "?"
+        || trimmed == "1_555"
+        || trimmed == "1555"
+    {
+        "1_555"
+    } else {
+        trimmed
+    }
+}
+
+fn resolve_disulfide_partner(
+    ptnr: &RawDisulfidePartnerRef,
+    lookups: &[Option<&ChainDisulfideLookup>],
+) -> Option<(usize, u16)> {
+    // 1. Primary mmCIF lookup: (label_asym_id, label_seq_id)
+    if !ptnr.label_asym_id.is_empty()
+        && let Some(lseq) = ptnr.label_seq_id
+    {
+        for (c_idx, lu_opt) in lookups.iter().enumerate() {
+            let Some(lu) = lu_opt else { continue };
+            if lu.label_asym_ids.iter().any(|la| la == &ptnr.label_asym_id)
+                && let Some(&(pos, res)) = lu.by_label_seq.get(&lseq)
+            {
+                return (res == Residue::C).then_some((c_idx, pos));
+            }
+        }
+    }
+    // 2. Fallback: (auth_asym_id, auth_seq_id, ins_code) or label_asym_id matching chain_label
+    if let Some(aseq) = ptnr.auth_seq_id {
+        let target_chain = if ptnr.auth_asym_id.is_empty() {
+            ptnr.label_asym_id.as_str()
+        } else {
+            ptnr.auth_asym_id.as_str()
+        };
+        if !target_chain.is_empty() {
+            for (c_idx, lu_opt) in lookups.iter().enumerate() {
+                let Some(lu) = lu_opt else { continue };
+                if (lu.chain_label == target_chain
+                    || lu.label_asym_ids.iter().any(|la| la == target_chain))
+                    && let Some(&(pos, res)) = lu.by_auth_seq.get(&(aseq, ptnr.ins_code))
+                {
+                    return (res == Residue::C).then_some((c_idx, pos));
+                }
+            }
+        }
+    }
+    // 3. Final fallback: auth_asym_id with label_seq_id if label_asym_id was omitted
+    if !ptnr.auth_asym_id.is_empty()
+        && let Some(lseq) = ptnr.label_seq_id
+    {
+        for (c_idx, lu_opt) in lookups.iter().enumerate() {
+            let Some(lu) = lu_opt else { continue };
+            if lu.chain_label == ptnr.auth_asym_id
+                && let Some(&(pos, res)) = lu.by_label_seq.get(&lseq)
+            {
+                return (res == Residue::C).then_some((c_idx, pos));
+            }
+        }
+    }
+    None
+}
+
+fn partners_share_canonical_chain(
+    p1: &RawDisulfidePartnerRef,
+    p2: &RawDisulfidePartnerRef,
+    resolved_lookup: Option<&ChainDisulfideLookup>,
+    unresolved: &RawDisulfidePartnerRef,
+) -> bool {
+    if !p1.label_asym_id.is_empty() && !p2.label_asym_id.is_empty() {
+        return p1.label_asym_id == p2.label_asym_id;
+    }
+    if !p1.auth_asym_id.is_empty() && !p2.auth_asym_id.is_empty() {
+        return p1.auth_asym_id == p2.auth_asym_id;
+    }
+    if let Some(lu) = resolved_lookup {
+        if !unresolved.label_asym_id.is_empty() {
+            return lu
+                .label_asym_ids
+                .iter()
+                .any(|la| la == &unresolved.label_asym_id)
+                || lu.chain_label == unresolved.label_asym_id;
+        }
+        if !unresolved.auth_asym_id.is_empty() {
+            return lu.chain_label == unresolved.auth_asym_id
+                || lu
+                    .label_asym_ids
+                    .iter()
+                    .any(|la| la == &unresolved.auth_asym_id);
+        }
+    }
+    false
+}
+
+fn resolve_entry_disulfides(
+    raw_disulfides: &[RawDisulfideBondRecord],
+    models_by_chain: &[ChainModelsAccum],
+) -> Vec<(Vec<RawDisulfidePair>, Vec<u16>)> {
+    let n_chains = models_by_chain.len();
+    let mut per_chain: Vec<(Vec<RawDisulfidePair>, Vec<u16>)> =
+        (0..n_chains).map(|_| (Vec::new(), Vec::new())).collect();
+    if raw_disulfides.is_empty() || n_chains == 0 {
+        return per_chain;
+    }
+    let lookups: Vec<Option<&ChainDisulfideLookup>> = models_by_chain
+        .iter()
+        .map(|m| m.disulfide_lookup.as_ref())
+        .collect();
+    for bond in raw_disulfides {
+        let same_sym = normalize_disulfide_symmetry(&bond.ptnr1.symmetry)
+            == normalize_disulfide_symmetry(&bond.ptnr2.symmetry);
+        let r1 = resolve_disulfide_partner(&bond.ptnr1, &lookups);
+        let r2 = resolve_disulfide_partner(&bond.ptnr2, &lookups);
+        match (r1, r2) {
+            (Some((c1, pos1)), Some((c2, pos2))) => {
+                if c1 == c2 && same_sym {
+                    if let Some(pair) = RawDisulfidePair::try_new(pos1, pos2) {
+                        per_chain[c1].0.push(pair);
+                    }
+                } else {
+                    per_chain[c1].1.push(pos1);
+                    per_chain[c2].1.push(pos2);
+                }
+            }
+            (Some((c, pos)), None) => {
+                let same_chain = partners_share_canonical_chain(
+                    &bond.ptnr1,
+                    &bond.ptnr2,
+                    lookups[c],
+                    &bond.ptnr2,
+                );
+                if !(same_chain && same_sym) {
+                    per_chain[c].1.push(pos);
+                }
+            }
+            (None, Some((c, pos))) => {
+                let same_chain = partners_share_canonical_chain(
+                    &bond.ptnr1,
+                    &bond.ptnr2,
+                    lookups[c],
+                    &bond.ptnr1,
+                );
+                if !(same_chain && same_sym) {
+                    per_chain[c].1.push(pos);
+                }
+            }
+            (None, None) => {}
+        }
+    }
+    for (intra, inter) in &mut per_chain {
+        intra.sort_unstable();
+        intra.dedup();
+        inter.sort_unstable();
+        inter.dedup();
+    }
+    per_chain
 }
 
 fn finalize_parsed_structure_chain(
     entry: ChainModelsAccum,
     assembly1: super::assembly::ParsedChainAssembly1Info,
+    (disulfide_pairs, interchain_disulfide_positions): (Vec<RawDisulfidePair>, Vec<u16>),
     instance_chain_counts: &HashMap<LigandInstanceKey, u32>,
     meta: &ExtractedStructureMeta,
     file_name_hint: Option<&str>,
@@ -1114,6 +1463,8 @@ fn finalize_parsed_structure_chain(
         seqres_n_lead,
         assembly1,
         ref_segments: entry.ref_segments,
+        disulfide_pairs,
+        interchain_disulfide_positions,
     }
 }
 
@@ -1124,12 +1475,16 @@ pub(super) fn group_builders_into_chains(
     hetatm_atoms: &[HetatmHeavyAtom],
 ) -> Vec<ParsedStructureChain> {
     let validated_hetatm = filter_validated_hetatm_atoms(&builders, hetatm_atoms);
+    let build_disulfide_lookup = !meta.raw_disulfides.is_empty();
     let mut models_by_chain: Vec<ChainModelsAccum> = Vec::new();
     for builder in builders {
         let chain_ref_mapping = meta.resolve_chain_ref_mapping(&builder.chain_label);
-        let Some(fin) =
-            builder.finalize_model(meta.global_plddt, &chain_ref_mapping, &validated_hetatm)
-        else {
+        let Some(fin) = builder.finalize_model(
+            meta.global_plddt,
+            &chain_ref_mapping,
+            &validated_hetatm,
+            build_disulfide_lookup,
+        ) else {
             continue;
         };
         if let Some(entry) = models_by_chain
@@ -1150,6 +1505,9 @@ pub(super) fn group_builders_into_chains(
             if entry.raw_ligand_evals.is_empty() && !fin.raw_ligand_evals.is_empty() {
                 entry.raw_ligand_evals = fin.raw_ligand_evals;
             }
+            if entry.disulfide_lookup.is_none() && fin.disulfide_lookup.is_some() {
+                entry.disulfide_lookup = fin.disulfide_lookup;
+            }
             // Only attach MODEL 2..M if residue count and sequence match MODEL 1
             if entry.models[0].residues == fin.model.residues {
                 entry.models.push(fin.model);
@@ -1163,9 +1521,12 @@ pub(super) fn group_builders_into_chains(
                 models: vec![fin.model],
                 raw_ligand_evals: fin.raw_ligand_evals,
                 ref_segments: fin.ref_segments,
+                disulfide_lookup: fin.disulfide_lookup,
             });
         }
     }
+
+    let resolved_disulfides = resolve_entry_disulfides(&meta.raw_disulfides, &models_by_chain);
 
     let mut instance_chain_counts: HashMap<LigandInstanceKey, u32> = HashMap::new();
     for entry in &models_by_chain {
@@ -1197,10 +1558,12 @@ pub(super) fn group_builders_into_chains(
     models_by_chain
         .into_iter()
         .zip(assembly_infos)
-        .map(|(entry, assembly1)| {
+        .zip(resolved_disulfides)
+        .map(|((entry, assembly1), disulfides)| {
             finalize_parsed_structure_chain(
                 entry,
                 assembly1,
+                disulfides,
                 &instance_chain_counts,
                 meta,
                 file_name_hint,

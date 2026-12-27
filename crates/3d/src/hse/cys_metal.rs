@@ -56,6 +56,10 @@ impl DisulfideCandidateGeom {
         super::disulfide_geom::DisulfidePairRankKey::from_geom(self)
     }
 }
+pub use super::authoritative_disulfide::detect_covalent_sg_disulfide_cys_mask;
+use super::authoritative_disulfide::{
+    apply_authoritative_pv3dssb1_disulfides, apply_interchain_disulfide_mask,
+};
 use super::exposure::{ResidueHseFrame, compute_outward_sidechain_unit_vector};
 use super::holo_metal::apply_motif_metal_ligand_mask;
 use super::is_mask_set;
@@ -139,7 +143,9 @@ const _: () = assert!(core::mem::size_of::<DisulfidePairingPass>() == 1);
 const _: () = assert!(core::mem::size_of::<Option<DisulfidePairingPass>>() == 1);
 
 #[inline]
-fn valid_chi_frame_for_input<'a>(input: &HseSapInput<'a>) -> Option<&'a AnchoredTorsionFrame> {
+pub(super) fn valid_chi_frame_for_input<'a>(
+    input: &HseSapInput<'a>,
+) -> Option<&'a AnchoredTorsionFrame> {
     input
         .chi_frame
         .filter(|f| frame_has_authentic_sidechain_chis(f, input.atoms.len()))
@@ -153,7 +159,7 @@ fn is_native_residue_at(input: &HseSapInput<'_>, idx: usize, expected: Residue) 
 }
 
 #[inline]
-fn resolve_cys_sg_at(
+pub(super) fn resolve_cys_sg_at(
     input: &HseSapInput<'_>,
     chi_frame: Option<&AnchoredTorsionFrame>,
     idx: usize,
@@ -286,7 +292,10 @@ struct MetalCliqueDetectCtx<'a> {
 }
 
 #[inline]
-fn is_predicted_modeled_atom(predicted_modeled_mask: Option<&[bool]>, idx: usize) -> bool {
+pub(super) fn is_predicted_modeled_atom(
+    predicted_modeled_mask: Option<&[bool]>,
+    idx: usize,
+) -> bool {
     predicted_modeled_mask.is_none_or(|mask| mask.get(idx).copied().unwrap_or(true))
 }
 
@@ -465,12 +474,14 @@ struct DisulfideMetalPipelineCtx<'a> {
     max_reported_disulfides: usize,
 }
 
-/// Unified Step 1a (verified inter-chain disulfides) -> Step 1b (holo/motif metal ligands) ->
+/// Unified Step 1a (geometric co-complex inter-chain disulfides) -> Step 1b (holo/motif metal
+/// ligands) -> Step 1c (authoritative `PV3DSSB1` intra-chain & inter-chain disulfides) ->
 /// Step 2a (`SG`-verified disulfides) -> Step 3a (4-ligand metal cliques) -> Step 2b ($C_\beta$-fallback
 /// disulfides) -> Step 3b (3-ligand metal cliques) -> Step 3c (3D multi-knuckle metal-thiolate
 /// clusters) -> Step 3d (polynuclear metallothionein thiolate cages) pipeline shared by both
 /// [`audit_3d_cysteines`] and [`detect_3d_metal_and_disulfide_anchor_spans_with_input`]
-/// (`INV-A2-1`..`INV-A2-4`, `INV-D3-INTERCHAIN-DISULFIDE-1`, `INV-S1B-3`, `INV-S3B-COFACTOR-STEREOCHEM-2`).
+/// (`INV-A2-1`..`INV-A2-4`, `INV-D3-INTERCHAIN-DISULFIDE-1`, `INV-P3D-MMCIF-SSBOND-1`,
+/// `INV-S1B-3`, `INV-S3B-COFACTOR-STEREOCHEM-2`).
 fn run_disulfide_and_metal_pipeline(
     pipe: &DisulfideMetalPipelineCtx<'_>,
     per_residue_state: &mut [Option<CysRedoxState>],
@@ -478,17 +489,11 @@ fn run_disulfide_and_metal_pipeline(
     let input = pipe.input;
     let seq = pipe.seq;
     let cys_entries = pipe.cys_entries;
-    let mut interchain_disulfide_cysteines_count = 0u16;
-    if let Some(ic_mask) = input.interchain_disulfide_mask {
-        for entry in cys_entries {
-            let idx = entry.atom_idx;
-            if per_residue_state[idx].is_none() && ic_mask.get(idx).copied().unwrap_or(false) {
-                per_residue_state[idx] = Some(CysRedoxState::DisulfideBridged);
-                interchain_disulfide_cysteines_count =
-                    interchain_disulfide_cysteines_count.saturating_add(1);
-            }
-        }
-    }
+    let mut interchain_disulfide_cysteines_count = apply_interchain_disulfide_mask(
+        input.interchain_disulfide_mask,
+        cys_entries,
+        per_residue_state,
+    );
 
     let mut metal_cys_count = 0u16;
     let mut metal_coordinated_atoms = Vec::new();
@@ -512,6 +517,16 @@ fn run_disulfide_and_metal_pipeline(
 
     let mut disulfide_pairs = Vec::new();
     let mut disulfide_pairs_total_count = 0u16;
+    // Step 1c: Authoritative mmCIF `_struct_conn` / PDB `SSBOND` pairs & inter-chain Cys (`INV-P3D-MMCIF-SSBOND-1`).
+    apply_authoritative_pv3dssb1_disulfides(
+        input,
+        seq,
+        pipe.max_reported_disulfides,
+        per_residue_state,
+        &mut disulfide_pairs,
+        &mut disulfide_pairs_total_count,
+        &mut interchain_disulfide_cysteines_count,
+    );
     let mut run_disulfide_pass =
         |pass: DisulfidePairingPass, states: &mut [Option<CysRedoxState>]| {
             pair_disulfide_cysteines_pass(
@@ -581,89 +596,6 @@ fn run_disulfide_and_metal_pipeline(
         metal_coordinated_atoms,
         clique_spans_1based,
     }
-}
-
-/// Computes a chain-wide 0-based boolean mask of cysteines participating in verified covalent
-/// $S_\gamma\text{–}S_\gamma$ disulfide bonds ($d(S_\gamma, S_\gamma) \in [1.70, 2.55]\text{ \AA}$
-/// direct or convergent fallback in $[1.50, 1.70) \cup (2.55, 2.95]\text{ \AA}$, respecting
-/// `native_residues` and excluding verified `holo_exclude_mask` metal ligands, `INV-A2-1`).
-///
-/// Returns an all-`false` mask when `input.chi_frame` lacks authentic sidechain $\chi$ angles.
-#[must_use]
-pub fn detect_covalent_sg_disulfide_cys_mask(
-    input: &HseSapInput<'_>,
-    holo_exclude_mask: Option<&[bool]>,
-) -> Vec<bool> {
-    let Some(seq) = input.residues else {
-        return Vec::new();
-    };
-    let len = input.atoms.len().min(seq.len());
-    let mut mask = vec![false; input.atoms.len()];
-    if len == 0 {
-        return mask;
-    }
-    let Some(chi_frame) = valid_chi_frame_for_input(input) else {
-        return mask;
-    };
-    let canon_gaps = canonicalize_polymer_gap_runs(input.polymer_gap_runs, len);
-    let gap_runs = canon_gaps.as_ref();
-    let predicted_modeled_mask = input.quality_track.build_predicted_modeled_mask(
-        input.atoms,
-        input.excised_atom_mask,
-        gap_runs,
-        input.min_predicted_plddt,
-    );
-    let sg_cys: Vec<IndexedCys> = (0..len)
-        .filter(|&i| {
-            seq[i] == Residue::C
-                && input.includes_atom(i)
-                && !is_mask_set(input.excised_atom_mask, i)
-                && is_predicted_modeled_atom(predicted_modeled_mask.as_deref(), i)
-                && !is_mask_set(input.disulfide_register_untrusted_mask, i)
-                && !is_mask_set(holo_exclude_mask, i)
-        })
-        .filter_map(|i| {
-            let sg = resolve_cys_sg_at(input, Some(chi_frame), i)?;
-            Some(IndexedCys {
-                atom_idx: i,
-                sg: Some(sg),
-            })
-        })
-        .collect();
-    if sg_cys.len() < 2 {
-        return mask;
-    }
-    let mut candidates: Vec<DisulfideCandidateEdge> = Vec::new();
-    for (idx_a, &a) in sg_cys.iter().enumerate() {
-        for &b in sg_cys.iter().skip(idx_a + 1) {
-            if let Some(geom) = evaluate_disulfide_pair_candidate(input.atoms, gap_runs, a, b)
-                && matches!(
-                    geom.evidence,
-                    DisulfideEvidenceKind::SgHeavyAtomVerified
-                        | DisulfideEvidenceKind::CbConvergentQuantizedSgFallback
-                )
-            {
-                let (atom_i, atom_j) = if a.atom_idx <= b.atom_idx {
-                    (a.atom_idx, b.atom_idx)
-                } else {
-                    (b.atom_idx, a.atom_idx)
-                };
-                candidates.push(DisulfideCandidateEdge {
-                    atom_i,
-                    atom_j,
-                    cost_milli_a: disulfide_candidate_cost_milli_a(geom),
-                    geom,
-                });
-            }
-        }
-    }
-    for edge in solve_optimal_disulfide_matching(&candidates) {
-        if !mask[edge.atom_i] && !mask[edge.atom_j] {
-            mask[edge.atom_i] = true;
-            mask[edge.atom_j] = true;
-        }
-    }
-    mask
 }
 
 /// Cohesive `&HseSapInput<'_>` Stage-2 anchor-span extractor (`INV-A2-1`, `INV-WAVE4-CORE-ANCHOR-UNION-1`):

@@ -2616,7 +2616,14 @@ fn d2_r2_direct_mixed_cofactor_preserves_subcore_isolation() {
             polymer_gap_runs: &[],
             chi_frame: None,
             bound_cofactors: &ctx.resolved_3d.bound_cofactors,
-            raw_cofactor_contacts_0based: res.vetted_primary_metal_atom_contacts.as_slice(),
+            raw_cofactor_contacts_0based: res
+                .vetted_primary_metal_atom_contacts
+                .as_ref()
+                .non_porphyrin_slice(),
+            porphyrin_direct_metal_contacts_0based: res
+                .vetted_primary_metal_atom_contacts
+                .as_ref()
+                .porphyrin_direct_metal_slice(),
         });
     assert!(
         [5usize, 7, 9, 11]
@@ -3207,6 +3214,9 @@ fn build_wave1b_p3d_cof2_fixture(
         secondary_accession: None,
         bound_cofactors,
         cofactor_contact_positions: all_contacts,
+        ligand_contacts: Vec::new(),
+        disulfide_pairs: Vec::new(),
+        interchain_disulfide_positions: Vec::new(),
     };
     let p3d_ctx = PrecomputedCluster3d::new(seq.to_vec(), resolved_3d, atoms);
     (dir, reader, p3d_ctx)
@@ -3289,6 +3299,7 @@ fn wave1b_efhand_backbone_carbonyl_donors_wired_in_holo_propagate_and_excised_si
             code: ca_code,
             chemistry,
             contact_positions: vec![0, 1, 2],
+            direct_metal_contact_positions: vec![0, 1, 2],
         };
         build_wave1b_p3d_cof2_fixture(
             acc,
@@ -3425,6 +3436,11 @@ fn wave1b_holo_propagate_preserves_free_glc_man_and_rejects_covalent_and_distal_
         code,
         chemistry,
         contact_positions: vec![0, 1, 2, 3],
+        direct_metal_contact_positions: if code.is_non_porphyrin_metal_or_cluster() {
+            vec![0, 1, 2, 3]
+        } else {
+            Vec::new()
+        },
     };
     let eval = |acc: &str, gaps: &[PolymerGapRun], ligs: Vec<P3dLigandContactInput>| {
         let bound: Vec<CofactorCode> = ligs.iter().map(|l| l.code).collect();

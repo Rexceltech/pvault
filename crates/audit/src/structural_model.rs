@@ -1505,6 +1505,12 @@ pub(crate) struct ChainStructuralModel {
     /// Sorted, deduplicated modeled unpaired cysteines whose covalent native 3D disulfide partner
     /// in an experimental (`<= 3.50 Å` / NMR) template was excised by truncation/deletion.
     pub(crate) excised_disulfide_partners: Vec<ExcisedDisulfidePartnerEntry>,
+    /// Exposed free cysteines modeled on authoritative experimental `PV3DSSB1` provenance domains
+    /// (`DisulfideRecordAuthority::AuthoritativeStructure && SidechainAuthority != AbstainLowRes`),
+    /// evaluated strictly before 32-item wire truncation (`INV-P3D-MMCIF-SSBOND-1`).
+    pub(crate) authoritative_exposed_free_cysteines: Vec<pvault_3d::ExposedFreeCysDto>,
+    /// Pre-truncation total count of authoritative experimental exposed free cysteines.
+    pub(crate) authoritative_exposed_free_cysteines_total_count: u16,
     /// Template-side excised/mutated bio-metal coordination sites and DOMAK-scoped catalytic
     /// motifs (`EXCISED_METAL_OR_CATALYTIC_SITE`).
     pub(crate) excised_active_sites:
@@ -1822,6 +1828,33 @@ impl ChainStructuralModel {
             }
         }
         (modeled, abstained_low_res)
+    }
+
+    /// Computes a per-residue mask (`0..seq_len`) marking construct positions modeled on an
+    /// authoritative experimental `PV3DSSB1` provenance domain
+    /// (`DisulfideRecordAuthority::AuthoritativeStructure && SidechainAuthority != AbstainLowRes`,
+    /// `INV-P3D-MMCIF-SSBOND-1`). Strictly `false` on AFDB, predicted, sequence-only, and
+    /// low-resolution abstained domains.
+    #[must_use]
+    pub(crate) fn compute_authoritative_ssbond_mask(
+        domains: &[ProjectedDomain3d],
+        seq_len: usize,
+    ) -> Vec<bool> {
+        let mut auth_mask = vec![false; seq_len];
+        if seq_len == 0 || domains.is_empty() {
+            return auth_mask;
+        }
+        for dom in domains {
+            let authority = pvault_core::types::DisulfideRecordAuthority::from_is_experimental(
+                dom.modality.is_experimental(),
+            );
+            if authority.is_authoritative()
+                && dom.modality.sidechain_authority() != SidechainAuthority::AbstainLowRes
+            {
+                mark_domain_modeled_residues(dom, &mut auth_mask, None);
+            }
+        }
+        auth_mask
     }
 
     /// Shared post-cleavage target-core modeled mask (`compute_target_core_modeled_mask`) used

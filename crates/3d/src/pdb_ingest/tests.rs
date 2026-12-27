@@ -3428,3 +3428,226 @@ fn lane_f_afdb_mmcif_and_pdb_trembl_vs_swissprot_classification() {
         parse_mmcif_bytes(tr6_cif.as_bytes(), Some("AF-Q12345-F1-model_v4.cif")).expect("tr6 cif");
     assert_eq!(tr6_chains[0].source, StructureSource::AfdbProteome);
 }
+
+#[test]
+fn rm190_mmcif_struct_conn_intra_inter_homodimer_and_unmodeled() {
+    use pvault_core::types::RawDisulfidePair;
+
+    // mmCIF loop_ _struct_conn with:
+    // - Intra-chain pair on chain A (label_seq 1 & 3, same symmetry 1_555)
+    // - Inter-chain heterodimer pair A:2 <-> B:1 (different asym_id)
+    // - Inter-chain homodimer symmetry-mate pair A:4 (1_555) <-> A:4 (2_555)
+    // - Unmodeled same-chain partner A:5 <-> A:99 (same chain + same symmetry -> NOT inter-chain!)
+    // - Non-Cys row A:6 (ALA) <-> A:1 -> ignored
+    // - Non-disulf covale row -> ignored
+    let cif = "\
+data_9SSB
+_entry.id 9SSB
+loop_
+_struct_conn.id
+_struct_conn.conn_type_id
+_struct_conn.ptnr1_label_asym_id
+_struct_conn.ptnr1_auth_asym_id
+_struct_conn.ptnr1_label_seq_id
+_struct_conn.ptnr1_auth_seq_id
+_struct_conn.pdbx_ptnr1_PDB_ins_code
+_struct_conn.ptnr1_symmetry
+_struct_conn.ptnr2_label_asym_id
+_struct_conn.ptnr2_auth_asym_id
+_struct_conn.ptnr2_label_seq_id
+_struct_conn.ptnr2_auth_seq_id
+_struct_conn.pdbx_ptnr2_PDB_ins_code
+_struct_conn.ptnr2_symmetry
+disulf1 DISULF A X 1 10 ? 1_555 A X 3 12 ? 1_555
+disulf2 disulf A X 2 11 ? 1_555 B Y 1 20 ? 1_555
+disulf3 disulf A X 4 13 ? 1_555 A X 4 13 ? 2_555
+disulf4 disulf A X 5 14 ? 1_555 A X 99 108 ? 1_555
+disulf5 disulf A X 6 15 ? 1_555 A X 1 10 ? 1_555
+covale1 covale A X 1 10 ? 1_555 A X 2 11 ? 1_555
+loop_
+_atom_site.group_PDB
+_atom_site.id
+_atom_site.type_symbol
+_atom_site.label_atom_id
+_atom_site.label_alt_id
+_atom_site.label_comp_id
+_atom_site.label_asym_id
+_atom_site.label_seq_id
+_atom_site.auth_seq_id
+_atom_site.pdbx_PDB_ins_code
+_atom_site.Cartn_x
+_atom_site.Cartn_y
+_atom_site.Cartn_z
+_atom_site.B_iso_or_equiv
+_atom_site.auth_asym_id
+_atom_site.pdbx_PDB_model_num
+ATOM 1 N N . CYS A 1 10 ? 0.0 0.0 0.0 15.0 X 1
+ATOM 2 C CA . CYS A 1 10 ? 1.45 0.0 0.0 15.0 X 1
+ATOM 3 C C . CYS A 1 10 ? 2.0 1.4 0.0 15.0 X 1
+ATOM 4 N N . CYS A 2 11 ? 3.3 1.5 0.0 15.0 X 1
+ATOM 5 C CA . CYS A 2 11 ? 4.0 2.8 0.0 15.0 X 1
+ATOM 6 C C . CYS A 2 11 ? 5.5 2.7 0.0 15.0 X 1
+ATOM 7 N N . CYS A 3 12 ? 6.8 2.8 0.0 15.0 X 1
+ATOM 8 C CA . CYS A 3 12 ? 7.5 4.1 0.0 15.0 X 1
+ATOM 9 C C . CYS A 3 12 ? 9.0 4.0 0.0 15.0 X 1
+ATOM 10 N N . CYS A 4 13 ? 10.3 4.1 0.0 15.0 X 1
+ATOM 11 C CA . CYS A 4 13 ? 11.0 5.4 0.0 15.0 X 1
+ATOM 12 C C . CYS A 4 13 ? 12.5 5.3 0.0 15.0 X 1
+ATOM 13 N N . CYS A 5 14 ? 13.8 5.4 0.0 15.0 X 1
+ATOM 14 C CA . CYS A 5 14 ? 14.5 6.7 0.0 15.0 X 1
+ATOM 15 C C . CYS A 5 14 ? 16.0 6.6 0.0 15.0 X 1
+ATOM 16 N N . ALA A 6 15 ? 17.3 6.7 0.0 15.0 X 1
+ATOM 17 C CA . ALA A 6 15 ? 18.0 8.0 0.0 15.0 X 1
+ATOM 18 C C . ALA A 6 15 ? 19.5 7.9 0.0 15.0 X 1
+ATOM 19 N N . CYS B 1 20 ? 30.0 0.0 0.0 15.0 Y 1
+ATOM 20 C CA . CYS B 1 20 ? 31.45 0.0 0.0 15.0 Y 1
+ATOM 21 C C . CYS B 1 20 ? 32.0 1.4 0.0 15.0 Y 1
+ATOM 22 N N . ALA B 2 21 ? 33.3 1.5 0.0 15.0 Y 1
+ATOM 23 C CA . ALA B 2 21 ? 34.0 2.8 0.0 15.0 Y 1
+ATOM 24 C C . ALA B 2 21 ? 35.5 2.7 0.0 15.0 Y 1
+";
+    let chains = parse_mmcif_bytes(cif.as_bytes(), Some("9ssb.cif")).expect("parse 9SSB");
+    assert_eq!(chains.len(), 2);
+    assert_eq!(
+        chains[0].disulfide_pairs,
+        vec![RawDisulfidePair::try_new(0, 2).expect("pair")]
+    );
+    assert_eq!(
+        chains[0].interchain_disulfide_positions,
+        vec![1, 3],
+        "Chain X must record heterodimer Cys idx 1 and symmetry-mate homodimer Cys idx 3, NOT unmodeled same-chain Cys idx 4"
+    );
+    assert!(chains[1].disulfide_pairs.is_empty());
+    assert_eq!(chains[1].interchain_disulfide_positions, vec![0]);
+}
+
+#[test]
+fn rm190_mmcif_scalar_kv_and_pdb_ssbond_disulfides() {
+    use pvault_core::types::RawDisulfidePair;
+
+    // 1. Single-row scalar KV _struct_conn.* with auth_seq_id fallback (label_seq_id = ?)
+    let kv_cif = "\
+data_9SKV
+_entry.id 9SKV
+_struct_conn.id disulf1
+_struct_conn.conn_type_id disulf
+_struct_conn.ptnr1_auth_asym_id A
+_struct_conn.ptnr1_auth_seq_id 10
+_struct_conn.pdbx_ptnr1_PDB_ins_code A
+_struct_conn.ptnr2_auth_asym_id A
+_struct_conn.ptnr2_auth_seq_id 11
+loop_
+_atom_site.group_PDB
+_atom_site.id
+_atom_site.type_symbol
+_atom_site.label_atom_id
+_atom_site.label_comp_id
+_atom_site.label_asym_id
+_atom_site.label_seq_id
+_atom_site.auth_seq_id
+_atom_site.pdbx_PDB_ins_code
+_atom_site.Cartn_x
+_atom_site.Cartn_y
+_atom_site.Cartn_z
+_atom_site.auth_asym_id
+_atom_site.pdbx_PDB_model_num
+ATOM 1 N N CYS A 1 10 A 0.0 0.0 0.0 A 1
+ATOM 2 C CA CYS A 1 10 A 1.45 0.0 0.0 A 1
+ATOM 3 C C CYS A 1 10 A 2.0 1.4 0.0 A 1
+ATOM 4 N N CYS A 2 11 ? 3.3 1.5 0.0 A 1
+ATOM 5 C CA CYS A 2 11 ? 4.0 2.8 0.0 A 1
+ATOM 6 C C CYS A 2 11 ? 5.5 2.7 0.0 A 1
+";
+    let kv_chains = parse_mmcif_bytes(kv_cif.as_bytes(), Some("9skv.cif")).expect("parse 9SKV");
+    assert_eq!(
+        kv_chains[0].disulfide_pairs,
+        vec![RawDisulfidePair::try_new(0, 1).expect("pair")]
+    );
+
+    // 2. Legacy PDB SSBOND (short line without symmetry + homodimer 2555 symmetry line + ins_code)
+    let pdb = "\
+SSBOND   1 CYS A   10A   CYS A   12
+SSBOND   2 CYS A   13    CYS A   13                          1555   2555  2.03
+ATOM      1  N   CYS A  10A      0.000   0.000   0.000  1.00 15.00           N
+ATOM      2  CA  CYS A  10A      1.450   0.000   0.000  1.00 15.00           C
+ATOM      3  C   CYS A  10A      2.000   1.400   0.000  1.00 15.00           C
+ATOM      4  N   CYS A  12       3.300   1.500   0.000  1.00 15.00           N
+ATOM      5  CA  CYS A  12       4.000   2.800   0.000  1.00 15.00           C
+ATOM      6  C   CYS A  12       5.500   2.700   0.000  1.00 15.00           C
+ATOM      7  N   CYS A  13       6.800   2.800   0.000  1.00 15.00           N
+ATOM      8  CA  CYS A  13       7.500   4.100   0.000  1.00 15.00           C
+ATOM      9  C   CYS A  13       9.000   4.000   0.000  1.00 15.00           C
+";
+    let pdb_chains = parse_pdb_bytes(pdb.as_bytes(), Some("9ssb.pdb")).expect("parse PDB SSBOND");
+    assert_eq!(
+        pdb_chains[0].disulfide_pairs,
+        vec![RawDisulfidePair::try_new(0, 1).expect("pair")]
+    );
+    assert_eq!(pdb_chains[0].interchain_disulfide_positions, vec![2]);
+}
+
+#[test]
+fn crit4_ingest_direct_metal_positions_for_hbb_hec_and_legacy_pdb_element_absent_hem() {
+    // 1. Legacy element-absent PDB Hemoglobin beta model:
+    //    - His92 (idx 0): NE2 at 2.10 Å from HEM FE -> IN direct_metal_contact_positions
+    //    - Cys93 (idx 1): SG at 3.60 Å from HEM vinyl CAB (and 6.20 Å from FE) -> IN contact_positions,
+    //      NOT in direct_metal_contact_positions!
+    //    - HEM carbon CA (atom name " CA ", element cols 77-78 omitted!) placed 2.40 Å from Cys93 SG
+    //      must NOT be misclassified as a Calcium metal center!
+    let pdb_hbb = "\
+ATOM      1  N   HIS A  92       0.000   4.000   0.000  1.00 15.00
+ATOM      2  CA  HIS A  92       0.000   3.000   0.000  1.00 15.00
+ATOM      3  C   HIS A  92       1.200   3.000   0.000  1.00 15.00
+ATOM      4  NE2 HIS A  92       0.000   2.100   0.000  1.00 15.00
+ATOM      5  N   CYS A  93       6.200   3.500   0.000  1.00 15.00
+ATOM      6  CA  CYS A  93       6.200   2.500   0.000  1.00 15.00
+ATOM      7  C   CYS A  93       7.400   2.500   0.000  1.00 15.00
+ATOM      8  SG  CYS A  93       6.200   0.000   0.000  1.00 15.00
+TER
+HETATM    9 FE   HEM A 200       0.000   0.000   0.000  1.00 15.00
+HETATM   10  CAB HEM A 200       2.600   0.000   0.000  1.00 15.00
+HETATM   11  CA  HEM A 200       3.800   0.000   0.000  1.00 15.00
+END
+";
+    let hbb_chains = parse_pdb_bytes(pdb_hbb.as_bytes(), Some("1hbb.pdb")).expect("parse HBB");
+    let hem = hbb_chains[0]
+        .ligand_contacts
+        .iter()
+        .find(|l| l.code.as_str() == "HEM")
+        .expect("HEM ligand");
+    assert_eq!(hem.contact_positions, vec![0, 1]);
+    assert_eq!(
+        hem.direct_metal_contact_positions,
+        vec![0],
+        "His92 (2.1 Å to unnumbered FE) must be direct-metal; Cys93 (3.6 Å to CAB, 2.4 Å to ring carbon CA, 6.2 Å to FE) must NOT!"
+    );
+
+    // 2. Cytochrome c (HEC) covalent CXXCH thioether: Cys14 SG at 1.81 Å from CAB (6.0 Å from FE)
+    //    MUST enter direct_metal_contact_positions alongside axial His18 (2.10 Å from FE)!
+    let pdb_cytc = "\
+ATOM      1  N   CYS A  14       6.000   3.500   0.000  1.00 15.00           N
+ATOM      2  CA  CYS A  14       6.000   2.500   0.000  1.00 15.00           C
+ATOM      3  C   CYS A  14       7.200   2.500   0.000  1.00 15.00           C
+ATOM      4  SG  CYS A  14       6.000   0.000   0.000  1.00 15.00           S
+ATOM      5  N   HIS A  18       0.000   4.000   0.000  1.00 15.00           N
+ATOM      6  CA  HIS A  18       0.000   3.000   0.000  1.00 15.00           C
+ATOM      7  C   HIS A  18       1.200   3.000   0.000  1.00 15.00           C
+ATOM      8  NE2 HIS A  18       0.000   2.100   0.000  1.00 15.00           N
+TER
+HETATM    9 FE   HEC A 200       0.000   0.000   0.000  1.00 15.00          FE
+HETATM   10  CAB HEC A 200       4.190   0.000   0.000  1.00 15.00           C
+END
+";
+    let cyt_chains = parse_pdb_bytes(pdb_cytc.as_bytes(), Some("1hrc.pdb")).expect("parse Cyt c");
+    let hec = cyt_chains[0]
+        .ligand_contacts
+        .iter()
+        .find(|l| l.code.as_str() == "HEC")
+        .expect("HEC ligand");
+    assert_eq!(hec.contact_positions, vec![0, 1]);
+    assert_eq!(
+        hec.direct_metal_contact_positions,
+        vec![0, 1],
+        "Covalent HEC thioether Cys14 (1.81 Å SG-CAB) AND axial His18 (2.10 Å NE2-FE) must both enter direct_metal_contact_positions"
+    );
+}

@@ -305,10 +305,6 @@ impl ObservedHoloLigand {
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ConstructContactSpace;
 
-/// Zero-sized coordinate-space marker for vetted coordinating-metal contacts in primary `.p3d` atom space.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct PrimaryMetalAtomContactSpace;
-
 /// Zero-cost phantom-typed sorted/deduplicated `u16` contact slice preventing construct/atom mixups.
 #[repr(transparent)]
 #[derive(Debug, PartialEq, Eq)]
@@ -447,10 +443,141 @@ impl SortedU16ContactsBuf<ConstructContactSpace> {
 
 pub(crate) type VettedCofactorContacts<'a> = SortedU16Contacts<'a, ConstructContactSpace>;
 pub(crate) type VettedCofactorContactsBuf = SortedU16ContactsBuf<ConstructContactSpace>;
-pub(crate) type VettedPrimaryMetalAtomContacts<'a> =
-    SortedU16Contacts<'a, PrimaryMetalAtomContactSpace>;
-pub(crate) type VettedPrimaryMetalAtomContactsBuf =
-    SortedU16ContactsBuf<PrimaryMetalAtomContactSpace>;
+
+/// Partitioned borrowed slice of vetted primary-template metal-coordinating atom contacts
+/// (`INV-COF2-DIRECT-METAL-1`, `CRIT-4`): strictly separates non-porphyrin metal/Fe-S contacts
+/// from porphyrin/tetrapyrrole central-metal axial donor contacts (`<= 2.70 Å` / covalent `HEC`
+/// thioether) so `MetalLigandClass::PorphyrinHeme` never shields macrocycle-edge pocket cysteines
+/// (e.g., Hemoglobin β `Cys93`) or cross-contaminates dual-cofactor (`HEM + FAD/NAD`) pockets.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct VettedPrimaryMetalAtomContacts<'a> {
+    non_porphyrin_atoms: &'a [u16],
+    porphyrin_direct_metal_atoms: &'a [u16],
+}
+
+impl<'a> VettedPrimaryMetalAtomContacts<'a> {
+    #[inline]
+    #[must_use]
+    pub(crate) const fn empty() -> Self {
+        Self {
+            non_porphyrin_atoms: &[],
+            porphyrin_direct_metal_atoms: &[],
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn non_porphyrin_slice(self) -> &'a [u16] {
+        self.non_porphyrin_atoms
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn porphyrin_direct_metal_slice(self) -> &'a [u16] {
+        self.porphyrin_direct_metal_atoms
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn is_empty(self) -> bool {
+        self.non_porphyrin_atoms.is_empty() && self.porphyrin_direct_metal_atoms.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn iter_all(self) -> impl Iterator<Item = u16> + 'a {
+        self.non_porphyrin_atoms
+            .iter()
+            .copied()
+            .chain(self.porphyrin_direct_metal_atoms.iter().copied())
+    }
+
+    #[must_use]
+    pub(crate) fn to_merged_vec(self) -> Vec<u16> {
+        let mut out = Vec::with_capacity(
+            self.non_porphyrin_atoms.len() + self.porphyrin_direct_metal_atoms.len(),
+        );
+        out.extend_from_slice(self.non_porphyrin_atoms);
+        out.extend_from_slice(self.porphyrin_direct_metal_atoms);
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    #[cfg(test)]
+    #[inline]
+    #[must_use]
+    pub(crate) const fn as_slice(self) -> &'a [u16] {
+        if self.non_porphyrin_atoms.is_empty() {
+            self.porphyrin_direct_metal_atoms
+        } else {
+            self.non_porphyrin_atoms
+        }
+    }
+}
+
+/// Partitioned owned buffer of vetted primary-template metal-coordinating atom contacts
+/// (`INV-COF2-DIRECT-METAL-1`, `CRIT-4`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct VettedPrimaryMetalAtomContactsBuf {
+    non_porphyrin_atoms: Vec<u16>,
+    porphyrin_direct_metal_atoms: Vec<u16>,
+}
+
+impl VettedPrimaryMetalAtomContactsBuf {
+    #[inline]
+    #[must_use]
+    pub(crate) const fn empty() -> Self {
+        Self {
+            non_porphyrin_atoms: Vec::new(),
+            porphyrin_direct_metal_atoms: Vec::new(),
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn from_partitioned_unsorted(
+        mut non_porphyrin_atoms: Vec<u16>,
+        mut porphyrin_direct_metal_atoms: Vec<u16>,
+    ) -> Self {
+        non_porphyrin_atoms.sort_unstable();
+        non_porphyrin_atoms.dedup();
+        porphyrin_direct_metal_atoms.sort_unstable();
+        porphyrin_direct_metal_atoms.dedup();
+        Self {
+            non_porphyrin_atoms,
+            porphyrin_direct_metal_atoms,
+        }
+    }
+
+    fn extend_merge_partitioned(&mut self, non_porphyrin: &[u16], porphyrin_direct: &[u16]) {
+        if !non_porphyrin.is_empty() {
+            self.non_porphyrin_atoms.extend_from_slice(non_porphyrin);
+            self.non_porphyrin_atoms.sort_unstable();
+            self.non_porphyrin_atoms.dedup();
+        }
+        if !porphyrin_direct.is_empty() {
+            self.porphyrin_direct_metal_atoms
+                .extend_from_slice(porphyrin_direct);
+            self.porphyrin_direct_metal_atoms.sort_unstable();
+            self.porphyrin_direct_metal_atoms.dedup();
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn as_ref(&self) -> VettedPrimaryMetalAtomContacts<'_> {
+        VettedPrimaryMetalAtomContacts {
+            non_porphyrin_atoms: &self.non_porphyrin_atoms,
+            porphyrin_direct_metal_atoms: &self.porphyrin_direct_metal_atoms,
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    #[must_use]
+    pub(crate) fn as_slice(&self) -> &[u16] {
+        self.as_ref().as_slice()
+    }
+}
 
 /// Closed 1-byte cross-stage carrier indicating whether `SameAccessionCofactorCensus` found at
 /// least one high-resolution (`<= 3.00 Å`) unoccupied experimental apo sibling crystal covering the
@@ -634,6 +761,7 @@ struct ResolvedLigandSite<'a> {
     code: CofactorCode,
     chemistry: RawLigandChemistryDesc,
     atoms: Cow<'a, [u16]>,
+    direct_metal_atoms: Cow<'a, [u16]>,
     originally_empty_contacts: bool,
 }
 
@@ -1175,12 +1303,13 @@ fn filter_clusters_to_ref_accession(
 }
 
 /// Single-source-of-truth slice-rebased `PV3DCOF2` ligand contact entry aligned strictly to
-/// `PrecomputedCluster3d::atoms0` (`INV-W12-DISULFIDE-SSOT-TWILIGHT-3`, `P0-3a`).
+/// `PrecomputedCluster3d::atoms0` (`INV-W12-DISULFIDE-SSOT-TWILIGHT-3`, `P0-3a`, `INV-COF2-DIRECT-METAL-1`).
 #[derive(Clone)]
 pub(crate) struct RebasedLigandContactEntry<'a> {
     pub(crate) code: CofactorCode,
     pub(crate) chemistry: RawLigandChemistryDesc,
     pub(crate) contact_positions: Cow<'a, [u16]>,
+    pub(crate) direct_metal_contact_positions: Cow<'a, [u16]>,
 }
 
 /// Iterates and rebases raw `PV3DCOF2` ligand entries for `p3d` into `p3d.atoms0` coordinates via
@@ -1206,31 +1335,35 @@ pub(crate) fn rebased_chain_ligand_entries<'a, S: VaultStorage>(
         P3dChainSliceFrame::SubrangeUnresolvedOffset => return Vec::new(),
     };
     let slice_end = slice_start.saturating_add(atoms_len);
+    let rebase_positions = |raw: &'a [u16]| -> Cow<'a, [u16]> {
+        if is_subrange {
+            Cow::Owned(
+                raw.iter()
+                    .filter_map(|&pos| {
+                        let p = usize::from(pos);
+                        (p >= slice_start && p < slice_end)
+                            .then(|| u16::try_from(p - slice_start).ok())
+                            .flatten()
+                    })
+                    .collect(),
+            )
+        } else {
+            Cow::Borrowed(raw)
+        }
+    };
     let mut out = Vec::new();
     for entry in p3d_reader.chain_ligand_entries_iter(chain_id) {
         let originally_empty_contacts = entry.contact_positions.is_empty();
-        let contact_positions = if is_subrange {
-            let rebased: Vec<u16> = entry
-                .contact_positions
-                .iter()
-                .filter_map(|&pos| {
-                    let p = usize::from(pos);
-                    (p >= slice_start && p < slice_end)
-                        .then(|| u16::try_from(p - slice_start).ok())
-                        .flatten()
-                })
-                .collect();
-            if !originally_empty_contacts && rebased.is_empty() {
-                continue;
-            }
-            Cow::Owned(rebased)
-        } else {
-            Cow::Borrowed(entry.contact_positions)
-        };
+        let contact_positions = rebase_positions(entry.contact_positions);
+        if !originally_empty_contacts && contact_positions.is_empty() {
+            continue;
+        }
+        let direct_metal_contact_positions = rebase_positions(entry.direct_metal_contact_positions);
         out.push(RebasedLigandContactEntry {
             code: entry.code,
             chemistry: entry.chemistry,
             contact_positions,
+            direct_metal_contact_positions,
         });
     }
     out
@@ -1482,6 +1615,61 @@ pub(crate) fn classify_template_holo_overlap<S: VaultStorage>(
     outcome
 }
 
+fn rebase_slice_u16_positions(
+    raw: &[u16],
+    is_subrange: bool,
+    slice_start: usize,
+    slice_end: usize,
+) -> Cow<'_, [u16]> {
+    if !is_subrange {
+        return Cow::Borrowed(raw);
+    }
+    Cow::Owned(
+        raw.iter()
+            .filter_map(|&pos| {
+                let p = usize::from(pos);
+                (p >= slice_start && p < slice_end)
+                    .then(|| u16::try_from(p - slice_start).ok())
+                    .flatten()
+            })
+            .collect(),
+    )
+}
+
+fn filter_site_atoms_to_ref_acc<'a>(
+    segs: &[RawRefSeqSegment],
+    target_acc: &[u8; 16],
+    atoms_len: usize,
+    atoms: &mut Cow<'a, [u16]>,
+    direct_metal_atoms: &mut Cow<'a, [u16]>,
+) -> bool {
+    if atoms.is_empty() {
+        return true;
+    }
+    let in_seg: Vec<u16> = atoms
+        .iter()
+        .copied()
+        .filter(|&a| is_atom_in_ref_acc(segs, target_acc, usize::from(a), atoms_len))
+        .collect();
+    if in_seg.len().saturating_mul(2) < atoms.len() || in_seg.is_empty() {
+        return false;
+    }
+    if in_seg.len() < atoms.len() {
+        *atoms = Cow::Owned(in_seg);
+    }
+    if !direct_metal_atoms.is_empty() {
+        let dm_in_seg: Vec<u16> = direct_metal_atoms
+            .iter()
+            .copied()
+            .filter(|&a| is_atom_in_ref_acc(segs, target_acc, usize::from(a), atoms_len))
+            .collect();
+        if dm_in_seg.len() < direct_metal_atoms.len() {
+            *direct_metal_atoms = Cow::Owned(dm_in_seg);
+        }
+    }
+    true
+}
+
 fn try_resolve_p3d_cof2_sites<'a, S: VaultStorage>(
     p3d: &'a StructureVaultReader<S>,
     holo_ctx: &'a PrecomputedCluster3d,
@@ -1519,6 +1707,7 @@ fn try_resolve_p3d_cof2_sites<'a, S: VaultStorage>(
             .or_else(|| find_slice_start_offset(p3d, chain_id, holo_ctx, chain_entry.span_start))?,
         std::cmp::Ordering::Greater => return None,
     };
+    let is_subrange = !(slice_start == 0 && atoms_len == full_len);
     let slice_end = slice_start.saturating_add(atoms_len);
 
     let mut sites = Vec::with_capacity(bio_cofactors.len());
@@ -1530,39 +1719,31 @@ fn try_resolve_p3d_cof2_sites<'a, S: VaultStorage>(
             continue;
         }
         let originally_empty = entry.contact_positions.is_empty();
-        let mut atoms: Cow<'a, [u16]> = if slice_start == 0 && atoms_len == full_len {
-            Cow::Borrowed(entry.contact_positions)
-        } else {
-            let rebased: Vec<u16> = entry
-                .contact_positions
-                .iter()
-                .filter_map(|&pos| {
-                    let p = usize::from(pos);
-                    (p >= slice_start && p < slice_end)
-                        .then(|| u16::try_from(p - slice_start).ok())
-                        .flatten()
-                })
-                .collect();
-            Cow::Owned(rebased)
-        };
+        let mut atoms = rebase_slice_u16_positions(
+            entry.contact_positions,
+            is_subrange,
+            slice_start,
+            slice_end,
+        );
+        let mut direct_metal_atoms = rebase_slice_u16_positions(
+            entry.direct_metal_contact_positions,
+            is_subrange,
+            slice_start,
+            slice_end,
+        );
         if !originally_empty && atoms.is_empty() {
             continue;
         }
         if let Some(acc) = target_acc
-            && !atoms.is_empty()
+            && !filter_site_atoms_to_ref_acc(
+                &holo_ctx.resolved_3d.ref_segments,
+                acc,
+                atoms_len,
+                &mut atoms,
+                &mut direct_metal_atoms,
+            )
         {
-            let segs = &holo_ctx.resolved_3d.ref_segments;
-            let in_seg: Vec<u16> = atoms
-                .iter()
-                .copied()
-                .filter(|&a| is_atom_in_ref_acc(segs, acc, usize::from(a), atoms_len))
-                .collect();
-            if in_seg.len().saturating_mul(2) < atoms.len() || in_seg.is_empty() {
-                continue;
-            }
-            if in_seg.len() < atoms.len() {
-                atoms = Cow::Owned(in_seg);
-            }
+            continue;
         }
         if is_core_marker && !atoms.is_empty() {
             glycan_core_sites.push(atoms.clone());
@@ -1572,6 +1753,7 @@ fn try_resolve_p3d_cof2_sites<'a, S: VaultStorage>(
                 code: entry.code,
                 chemistry: entry.chemistry,
                 atoms,
+                direct_metal_atoms,
                 originally_empty_contacts: originally_empty,
             });
         }
@@ -1582,6 +1764,79 @@ fn try_resolve_p3d_cof2_sites<'a, S: VaultStorage>(
         sites,
         glycan_core_sites,
         glycan_core_presence,
+    })
+}
+
+fn try_resolve_inline_cof2_sites<'a>(
+    holo_ctx: &'a PrecomputedCluster3d,
+    bio_cofactors: &[CofactorCode],
+    target_acc: Option<&[u8; 16]>,
+) -> Option<ResolvedP3dSites<'a>> {
+    let entries = &holo_ctx.resolved_3d.ligand_contacts;
+    if entries.is_empty()
+        || !bio_cofactors
+            .iter()
+            .all(|c| entries.iter().any(|e| e.code == *c))
+    {
+        return None;
+    }
+    let all_unknown_identical = entries.len() > 1
+        && entries.iter().all(|e| {
+            e.chemistry.min_dist_tenth_a == LIGAND_MIN_DIST_UNKNOWN
+                && e.contact_positions == entries[0].contact_positions
+        });
+    if all_unknown_identical {
+        return None;
+    }
+    let atoms_len = holo_ctx.atoms0.len();
+    let mut sites = Vec::with_capacity(bio_cofactors.len());
+    let mut glycan_core_sites: Vec<Cow<'a, [u16]>> = Vec::new();
+    let mut has_glycan_core = false;
+    for entry in entries {
+        let is_core_marker = is_glycan_core_marker(entry.code);
+        let in_bio = bio_cofactors.contains(&entry.code);
+        if is_core_marker {
+            has_glycan_core = true;
+        }
+        if !in_bio && !is_core_marker {
+            continue;
+        }
+        let originally_empty = entry.contact_positions.is_empty();
+        let mut atoms: Cow<'a, [u16]> = Cow::Borrowed(&entry.contact_positions);
+        let mut direct_metal_atoms: Cow<'a, [u16]> =
+            Cow::Borrowed(&entry.direct_metal_contact_positions);
+        if let Some(acc) = target_acc
+            && !filter_site_atoms_to_ref_acc(
+                &holo_ctx.resolved_3d.ref_segments,
+                acc,
+                atoms_len,
+                &mut atoms,
+                &mut direct_metal_atoms,
+            )
+        {
+            continue;
+        }
+        if is_core_marker && !atoms.is_empty() {
+            glycan_core_sites.push(atoms.clone());
+        }
+        if in_bio {
+            sites.push(ResolvedLigandSite {
+                code: entry.code,
+                chemistry: entry.chemistry,
+                atoms,
+                direct_metal_atoms,
+                originally_empty_contacts: originally_empty,
+            });
+        }
+    }
+    Some(ResolvedP3dSites {
+        sites,
+        glycan_core_sites,
+        glycan_core_presence: if has_glycan_core {
+            SugarChainPresence::HasGlycanCore
+        } else {
+            SugarChainPresence::NoGlycanCore
+        },
     })
 }
 
@@ -1601,6 +1856,11 @@ fn resolve_ligand_sites<'a>(
     if let Some(p3d) = p3d_opt
         && let Some(resolved) =
             try_resolve_p3d_cof2_sites(p3d, holo_ctx, bio_cofactors, target_acc.as_ref())
+    {
+        return resolved;
+    }
+    if let Some(resolved) =
+        try_resolve_inline_cof2_sites(holo_ctx, bio_cofactors, target_acc.as_ref())
     {
         return resolved;
     }
@@ -1628,6 +1888,7 @@ fn resolve_ligand_sites<'a>(
                     code,
                     chemistry: RawLigandChemistryDesc::UNKNOWN,
                     atoms: Cow::Borrowed(&[]),
+                    direct_metal_atoms: Cow::Borrowed(&[]),
                     originally_empty_contacts: true,
                 });
             }
@@ -1639,6 +1900,7 @@ fn resolve_ligand_sites<'a>(
                 code,
                 chemistry: RawLigandChemistryDesc::UNKNOWN,
                 atoms: Cow::Owned(atoms),
+                direct_metal_atoms: Cow::Borrowed(&[]),
                 originally_empty_contacts: false,
             });
         }
@@ -1676,7 +1938,7 @@ fn resolve_ligand_sites<'a>(
 pub(crate) fn extract_direct_metal_cof2_atom_contacts<S: VaultStorage>(
     p3d_reader: &StructureVaultReader<S>,
     p3d_ctx: &PrecomputedCluster3d,
-) -> Option<(Vec<CofactorCode>, Vec<u16>)> {
+) -> Option<(Vec<CofactorCode>, VettedPrimaryMetalAtomContactsBuf)> {
     let resolved = try_resolve_p3d_cof2_sites(
         p3d_reader,
         p3d_ctx,
@@ -1684,7 +1946,8 @@ pub(crate) fn extract_direct_metal_cof2_atom_contacts<S: VaultStorage>(
         None,
     )?;
     let mut accepted_codes = Vec::new();
-    let mut contacts = Vec::new();
+    let mut non_porphyrin = Vec::new();
+    let mut porphyrin_direct = Vec::new();
     for site in resolved.sites {
         let is_thiolate_imidazole_or_heme = site.code.is_porphyrin_heme()
             || (site.code.is_non_porphyrin_metal_or_cluster()
@@ -1701,11 +1964,19 @@ pub(crate) fn extract_direct_metal_cof2_atom_contacts<S: VaultStorage>(
         if !accepted_codes.contains(&site.code) {
             accepted_codes.push(site.code);
         }
-        contacts.extend_from_slice(site.atoms.as_ref());
+        if site.code.is_porphyrin_heme() {
+            porphyrin_direct.extend_from_slice(site.direct_metal_atoms.as_ref());
+        } else {
+            non_porphyrin.extend_from_slice(site.atoms.as_ref());
+        }
     }
-    contacts.sort_unstable();
-    contacts.dedup();
-    Some((accepted_codes, contacts))
+    Some((
+        accepted_codes,
+        VettedPrimaryMetalAtomContactsBuf::from_partitioned_unsorted(
+            non_porphyrin,
+            porphyrin_direct,
+        ),
+    ))
 }
 
 // =============================================================================
@@ -2712,7 +2983,8 @@ fn finalize_accepted_sites(
         return;
     }
     let mut construct_contacts = Vec::new();
-    let mut primary_metal_atom_contacts = Vec::new();
+    let mut primary_non_porphyrin_metal_atoms = Vec::new();
+    let mut primary_porphyrin_direct_metal_atoms = Vec::new();
     let mut primary_alkaline_metal_construct_contacts = Vec::new();
     let mut direct_fes_cys_q: Vec<usize> = Vec::new();
     let mut best_by_code: Vec<(CofactorCode, &AcceptedSite)> = Vec::new();
@@ -2726,16 +2998,18 @@ fn finalize_accepted_sites(
         } else {
             best_by_code.push((acc.code, acc));
         }
-        // INV-C4 & INV-CORE-METAL-INHIBITOR-ISO-4: strictly vetted biological holo tiers populate
-        // `cofactor_pocket_mask` / `vetted_construct_contacts`, and strictly `ProstheticOrVettedMetal`
-        // Cys-coordinating metals/hemes/Fe-S populate `vetted_primary_metal_atom_contacts` & Fe-S
-        // Cys shielding; alkaline-earth metals (`MG`/`CA`) populate only
-        // `vetted_primary_alkaline_metal_construct_contacts` for Stage-3 same-site exclusion.
+        // INV-C4 & INV-CORE-METAL-INHIBITOR-ISO-4 & INV-COF2-DIRECT-METAL-1: strictly vetted
+        // biological holo tiers populate `cofactor_pocket_mask` / `vetted_construct_contacts`;
+        // strictly `ProstheticOrVettedMetal` non-porphyrin Cys-coordinating metals/Fe-S populate
+        // `non_porphyrin_atoms` while porphyrin/tetrapyrrole cofactors populate ONLY their
+        // `direct_metal_atoms` (`<= 2.70 Å` axial donors / covalent `HEC` thioether) into
+        // `porphyrin_direct_metal_atoms`, never shielding macrocycle-edge pocket cysteines!
         if !acc.tier.is_vetted_holo() {
             continue;
         }
         let is_vetted_coordinating_metal =
             acc.tier.is_prosthetic_or_vetted_metal() && is_cys_shielding_metal_or_cluster(acc.code);
+        let is_porphyrin = acc.code.is_porphyrin_heme();
         let is_vetted_alkaline_metal = acc.tier.is_prosthetic_or_vetted_metal()
             && pvault_3d::MetalClass::from_code(acc.code)
                 == Some(pvault_3d::MetalClass::AlkalineEarthHard);
@@ -2763,9 +3037,13 @@ fn finalize_accepted_sites(
                     direct_fes_cys_q.push(q_idx);
                 }
             }
-            if is_vetted_coordinating_metal {
-                primary_metal_atom_contacts.push(pos0);
+            if is_vetted_coordinating_metal && !is_porphyrin {
+                primary_non_porphyrin_metal_atoms.push(pos0);
             }
+        }
+        if is_vetted_coordinating_metal && is_porphyrin {
+            primary_porphyrin_direct_metal_atoms
+                .extend_from_slice(sites[acc.site_idx].direct_metal_atoms.as_ref());
         }
     }
     for (code, best) in best_by_code {
@@ -2790,7 +3068,10 @@ fn finalize_accepted_sites(
     }
     out.vetted_construct_contacts = VettedCofactorContactsBuf::from_unsorted(construct_contacts);
     out.vetted_primary_metal_atom_contacts =
-        VettedPrimaryMetalAtomContactsBuf::from_unsorted(primary_metal_atom_contacts);
+        VettedPrimaryMetalAtomContactsBuf::from_partitioned_unsorted(
+            primary_non_porphyrin_metal_atoms,
+            primary_porphyrin_direct_metal_atoms,
+        );
     out.vetted_primary_alkaline_metal_construct_contacts =
         VettedCofactorContactsBuf::from_unsorted(primary_alkaline_metal_construct_contacts);
     direct_fes_cys_q.sort_unstable();
@@ -2924,7 +3205,11 @@ pub(crate) fn collect_parent_frame_vetted_metal_atom_indices(
             raw_cofactor_contacts_0based: holo
                 .vetted_primary_metal_atom_contacts
                 .as_ref()
-                .as_slice(),
+                .non_porphyrin_slice(),
+            porphyrin_direct_metal_contacts_0based: holo
+                .vetted_primary_metal_atom_contacts
+                .as_ref()
+                .porphyrin_direct_metal_slice(),
         });
     holo_masks
         .verified_atom_indices
@@ -2999,6 +3284,10 @@ fn validate_direct_template_cofactors_scoped(
             residues: Some(template_slice),
             polymer_gap_runs: gap_runs,
             chi_frame,
+            authoritative_disulfide_pairs: &holo_ctx.resolved_3d.disulfide_pairs,
+            authoritative_interchain_disulfide_positions: &holo_ctx
+                .resolved_3d
+                .interchain_disulfide_positions,
             ..pvault_3d::HseSapInput::new(atoms0)
         },
         None,
@@ -3100,7 +3389,7 @@ impl OccupiedMetalConstructState {
     ) -> Self {
         let mut occupied = vec![false; construct_len];
         let mut any_occupied = false;
-        for &atom_u16 in out.vetted_primary_metal_atom_contacts.as_ref().as_slice() {
+        for atom_u16 in out.vetted_primary_metal_atom_contacts.as_ref().iter_all() {
             if let Some(q_idx) = primary_proj.atom_to_construct_usize(usize::from(atom_u16))
                 && let Some(slot) = occupied.get_mut(q_idx)
             {
@@ -4024,11 +4313,17 @@ fn collect_same_accession_cofactor_census(
 fn reproject_sibling_metal_donors_to_primary(
     cand_metal_construct_positions: &[usize],
     rep_p3d: &PrecomputedCluster3d,
-    rep_atoms_slice: &[u16],
+    rep_contacts: VettedPrimaryMetalAtomContacts<'_>,
+    is_porphyrin: bool,
     primary_proj: &AtomConstructProjection,
     primary_3d: &PrecomputedCluster3d,
     out: &mut ValidatedHoloCofactorResult,
 ) {
+    let rep_atoms_slice = if is_porphyrin {
+        rep_contacts.porphyrin_direct_metal_slice()
+    } else {
+        rep_contacts.non_porphyrin_slice()
+    };
     let mut reprojected_primary_atoms: Vec<u16> = Vec::new();
     for &q_idx in cand_metal_construct_positions {
         if let Some(prim_a) = primary_proj.construct_to_atom_usize(q_idx)
@@ -4054,9 +4349,13 @@ fn reproject_sibling_metal_donors_to_primary(
         }
     }
     if !reprojected_primary_atoms.is_empty() {
-        out.vetted_primary_metal_atom_contacts.extend_merge(
-            &VettedPrimaryMetalAtomContactsBuf::from_unsorted(reprojected_primary_atoms),
-        );
+        if is_porphyrin {
+            out.vetted_primary_metal_atom_contacts
+                .extend_merge_partitioned(&[], &reprojected_primary_atoms);
+        } else {
+            out.vetted_primary_metal_atom_contacts
+                .extend_merge_partitioned(&reprojected_primary_atoms, &[]);
+        }
     }
 }
 
@@ -4083,10 +4382,10 @@ fn merge_verified_sibling_cofactor_into_primary(
     let mut cand_metal_construct_positions: Vec<usize> = Vec::new();
     if is_cys_metal {
         let rproj = AtomConstructProjection::<Construct>::build(rep_p3d, construct_residues);
-        for &rep_atom_u16 in rep_holo
+        for rep_atom_u16 in rep_holo
             .vetted_primary_metal_atom_contacts
             .as_ref()
-            .as_slice()
+            .iter_all()
         {
             if let Some(q_idx) = rproj.atom_to_construct_usize(usize::from(rep_atom_u16))
                 && q_idx < metal_occupancy.occupied.len()
@@ -4155,10 +4454,8 @@ fn merge_verified_sibling_cofactor_into_primary(
         reproject_sibling_metal_donors_to_primary(
             &cand_metal_construct_positions,
             rep_p3d,
-            rep_holo
-                .vetted_primary_metal_atom_contacts
-                .as_ref()
-                .as_slice(),
+            rep_holo.vetted_primary_metal_atom_contacts.as_ref(),
+            cand.code.is_porphyrin_heme(),
             primary_proj,
             primary_3d,
             out,

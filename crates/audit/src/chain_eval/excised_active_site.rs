@@ -773,6 +773,7 @@ fn collect_template_ligand_buckets<'a, S: VaultStorage>(
                     code: lig.code,
                     chemistry: lig.chemistry,
                     contact_positions: std::borrow::Cow::Owned(scoped_atoms),
+                    direct_metal_contact_positions: lig.direct_metal_contact_positions.clone(),
                 });
             }
             buckets.metals.push(lig.clone());
@@ -807,6 +808,7 @@ fn collect_template_ligand_buckets<'a, S: VaultStorage>(
                     code: lig.code,
                     chemistry: lig.chemistry,
                     contact_positions: std::borrow::Cow::Owned(scoped_atoms),
+                    direct_metal_contact_positions: std::borrow::Cow::Borrowed(&[]),
                 });
         }
     }
@@ -874,6 +876,11 @@ impl<'a, S: VaultStorage> LazyActiveSiteResources<'a, S> {
                     residues: Some(self.template_res),
                     polymer_gap_runs: &self.p3d.resolved_3d.ensemble.state0.gap_runs,
                     chi_frame,
+                    authoritative_disulfide_pairs: &self.p3d.resolved_3d.disulfide_pairs,
+                    authoritative_interchain_disulfide_positions: &self
+                        .p3d
+                        .resolved_3d
+                        .interchain_disulfide_positions,
                     ..pvault_3d::HseSapInput::new(&self.p3d.atoms0)
                 },
                 None,

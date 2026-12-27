@@ -16,7 +16,7 @@ use pvault_core::biophysics::{
     MAX_MS_OLIGOMER_COPIES, MAX_PROTEOFORM_MATCHES_MCP_INLINE, MassBasis, MassSpecAnalysisDto,
     MassSpecAnalysisRequest, MassSpecScalarValidation, MassSpecSequenceFrame,
     NativeMsCofactorBindingSpec, NativeMsCofactorKind, VariantPanelDigestInput,
-    analyze_mass_spec_residues, compute_proteolytic_digest_with_isolation,
+    analyze_mass_spec_residues_with_native_disulfides, compute_proteolytic_digest_with_isolation,
     validate_mass_spec_scalars,
 };
 use pvault_core::types::{P3dChainId, Residue};
@@ -273,8 +273,31 @@ fn extract_mature_slice<'a>(
     }
 }
 
+fn resolve_native_ms_disulfide_bonds(
+    intent: pvault_core::biophysics::ConstructCompartmentIntent,
+    chain_dto: &ChainViabilityDto,
+    intact_frame: MassSpecSequenceFrame,
+) -> u16 {
+    if intent == pvault_core::biophysics::ConstructCompartmentIntent::Cytosolic {
+        return 0;
+    }
+    let active_frame_span = match intact_frame {
+        MassSpecSequenceFrame::Mature => chain_dto
+            .cleavage_profile
+            .as_ref()
+            .and_then(|cp| cp.mature_span),
+        MassSpecSequenceFrame::Expressed => None,
+    };
+    crate::chain_eval::outcomes::ResolvedDisulfideState::from_surface_in_mature_span(
+        chain_dto.surface_audit.as_ref(),
+        active_frame_span,
+    )
+    .structural_intra_pairs_count
+}
+
 fn evaluate_valid_chain_mass_spec(
     ms_q: &ConstructMassSpecQuery,
+    intent: pvault_core::biophysics::ConstructCompartmentIntent,
     expressed: &[Residue],
     chain_dto: &ChainViabilityDto,
     oligomer_copies: u8,
@@ -307,28 +330,39 @@ fn evaluate_valid_chain_mass_spec(
         ..MassSpecAnalysisRequest::default()
     };
 
-    let mut analysis =
-        match analyze_mass_spec_residues(primary_intact_res, &build_e30_req(allow_met1)) {
-            Ok(a) => a,
-            Err(e) => {
-                return ChainMassSpecReportDto {
-                    chain_id: chain_dto.chain_id,
-                    header: chain_dto.header.clone(),
-                    intact_frame,
-                    intact_frame_note: None,
-                    digest_frame: None,
-                    oligomer_source,
-                    analysis: None,
-                    skipped_reason: Some(e.to_string()),
-                };
-            }
-        };
+    let primary_native_disulfides =
+        resolve_native_ms_disulfide_bonds(intent, chain_dto, intact_frame);
+    let mut analysis = match analyze_mass_spec_residues_with_native_disulfides(
+        primary_intact_res,
+        &build_e30_req(allow_met1),
+        primary_native_disulfides,
+    ) {
+        Ok(a) => a,
+        Err(e) => {
+            return ChainMassSpecReportDto {
+                chain_id: chain_dto.chain_id,
+                header: chain_dto.header.clone(),
+                intact_frame,
+                intact_frame_note: None,
+                digest_frame: None,
+                oligomer_source,
+                analysis: None,
+                skipped_reason: Some(e.to_string()),
+            };
+        }
+    };
 
     let mut intact_frame_note = None;
+    let expressed_native_disulfides =
+        resolve_native_ms_disulfide_bonds(intent, chain_dto, MassSpecSequenceFrame::Expressed);
     if intact_frame == MassSpecSequenceFrame::Mature
         && ms_q.observed_mass_da.is_some()
         && analysis.proteoform_matches.is_empty()
-        && let Ok(expressed_analysis) = analyze_mass_spec_residues(expressed, &build_e30_req(true))
+        && let Ok(expressed_analysis) = analyze_mass_spec_residues_with_native_disulfides(
+            expressed,
+            &build_e30_req(true),
+            expressed_native_disulfides,
+        )
         && !expressed_analysis.proteoform_matches.is_empty()
     {
         analysis = expressed_analysis;
@@ -447,6 +481,7 @@ pub(crate) fn build_construct_mass_spec_report<S: VaultStorage>(
         let variants_for_chain = if idx == 0 { primary_variants } else { &[] };
         out_chains.push(evaluate_valid_chain_mass_spec(
             ms_q,
+            query.intent,
             &valid.expressed_chain.residues,
             chain_dto,
             oligomer_copies,
@@ -614,7 +649,15 @@ mod tests {
             ..Default::default()
         };
         let variants = vec!["good_iso=I23L".to_owned(), "bad_entry=INVALID".to_owned()];
-        let ch_rep = evaluate_valid_chain_mass_spec(&ms_q, &expressed, &dto, 1, None, &variants);
+        let ch_rep = evaluate_valid_chain_mass_spec(
+            &ms_q,
+            pvault_core::biophysics::ConstructCompartmentIntent::Cytosolic,
+            &expressed,
+            &dto,
+            1,
+            None,
+            &variants,
+        );
         // Mature had 0 matches for full expressed mass -> fell back cleanly to Expressed!
         assert_eq!(ch_rep.intact_frame, MassSpecSequenceFrame::Expressed);
         assert!(ch_rep.intact_frame_note.is_some());

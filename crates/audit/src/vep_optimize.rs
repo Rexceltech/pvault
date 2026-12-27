@@ -3385,6 +3385,9 @@ mod tests {
             secondary_accession: None,
             bound_cofactors: Vec::new(),
             cofactor_contact_positions: Vec::new(),
+            ligand_contacts: Vec::new(),
+            disulfide_pairs: Vec::new(),
+            interchain_disulfide_positions: Vec::new(),
         };
         Arc::new(PrecomputedCluster3d::new(template_res, resolved_3d, atoms0))
     }
@@ -4174,6 +4177,9 @@ mod tests {
             secondary_accession: None,
             bound_cofactors: Vec::new(),
             cofactor_contact_positions: Vec::new(),
+            ligand_contacts: Vec::new(),
+            disulfide_pairs: Vec::new(),
+            interchain_disulfide_positions: Vec::new(),
         };
         Arc::new(PrecomputedCluster3d::new(
             q8_res.to_vec(),

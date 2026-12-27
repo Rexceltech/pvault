@@ -8,8 +8,8 @@ use super::{
 use crate::nerf::{AnchoredTorsionFrame, BackboneResidueAtoms};
 use crate::state3di::extract_3di_sequence_with_gaps;
 use pvault_core::types::{
-    CofactorCode, P3dLigandContactInput, RawRefSeqSegment, Residue, State3Di, StructureSource,
-    decode_modality_scalar_quality,
+    CofactorCode, P3dLigandContactInput, RawDisulfidePair, RawRefSeqSegment, Residue, State3Di,
+    StructureSource, decode_modality_scalar_quality,
 };
 
 /// Hard upper bound (`64`) on valid polypeptide chains accepted in a single inline or staged
@@ -373,6 +373,8 @@ pub struct ParsedInlineChain {
     pub cofactor_contact_positions: Vec<u16>,
     pub ligand_contacts: Vec<P3dLigandContactInput>,
     pub ref_segments: Vec<RawRefSeqSegment>,
+    pub disulfide_pairs: Vec<RawDisulfidePair>,
+    pub interchain_disulfide_positions: Vec<u16>,
 }
 
 /// Multi-chain result produced by [`parse_inline_structure_chains`].
@@ -498,6 +500,8 @@ fn build_parsed_inline_chain(
         cofactor_contact_positions: chain.cofactor_contact_positions,
         ligand_contacts: chain.ligand_contacts,
         ref_segments: chain.ref_segments,
+        disulfide_pairs: chain.disulfide_pairs,
+        interchain_disulfide_positions: chain.interchain_disulfide_positions,
     })
 }
 

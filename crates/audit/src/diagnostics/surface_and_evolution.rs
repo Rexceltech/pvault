@@ -31,6 +31,8 @@ struct AuditedSurfaceCysView<'a> {
     interchain_disulfide_coverage: InterchainDisulfideCoverage,
     sidechain_guard: SidechainGuardState,
     excised_disulfide_partners: &'a [crate::structural_model::ExcisedDisulfidePartnerEntry],
+    authoritative_exposed_free_cysteines: &'a [pvault_3d::ExposedFreeCysDto],
+    authoritative_exposed_free_cys_total: usize,
 }
 
 #[derive(Copy, Clone)]
@@ -62,6 +64,8 @@ pub(super) fn append_chain_surface_and_cys_diagnostics(
             interchain_disulfide_coverage,
             sidechain_guard,
             excised_disulfide_partners,
+            authoritative_exposed_free_cysteines,
+            authoritative_exposed_free_cysteines_total_count,
             ..
         } => {
             let surf_opt = chain.surface_audit.as_ref();
@@ -84,6 +88,11 @@ pub(super) fn append_chain_surface_and_cys_diagnostics(
                 interchain_disulfide_coverage: *interchain_disulfide_coverage,
                 sidechain_guard: *sidechain_guard,
                 excised_disulfide_partners,
+                authoritative_exposed_free_cysteines,
+                authoritative_exposed_free_cys_total: usize::from(
+                    *authoritative_exposed_free_cysteines_total_count,
+                )
+                .max(authoritative_exposed_free_cysteines.len()),
             };
             append_chain_3d_surface_diagnostics(slice, &view, out);
         }
@@ -664,6 +673,37 @@ fn append_excised_metal_or_catalytic_site_conflict(
     }
 }
 
+fn append_authoritative_exposed_free_cysteine_obs(
+    chain: &ChainViabilityDto,
+    cys_list: &[pvault_3d::ExposedFreeCysDto],
+    total: usize,
+    out: &mut DiagnosticSink,
+) {
+    if total == 0 {
+        return;
+    }
+    let spans: Vec<ConstructSpan1> = cys_list
+        .iter()
+        .filter_map(|c| ConstructSpan1::try_new(c.residue_1based, c.residue_1based))
+        .collect();
+    let preview = format_capped_preview_with_policy(
+        cys_list,
+        4,
+        PreviewOverflow::FromTotal(total),
+        |buf, c| {
+            let _ = write!(buf, "Cys{} (HSE-up {})", c.residue_1based.get(), c.hse_up);
+        },
+    );
+    out.emit_observation(AuditObservationDto::for_chain(
+        chain.chain_id,
+        spans,
+        AuditObservationCode::ExposedFreeCysteine3d,
+        format!(
+            "{total} solvent-exposed free cysteine(s) observed on authoritative experimental 3D structure ({preview}); unpaired surface thiols are reactive and may form intermolecular disulfides or adducts under oxidizing conditions."
+        ),
+    ));
+}
+
 fn append_chain_3d_surface_diagnostics(
     slice: &AuditedSlice<'_>,
     view: &AuditedSurfaceCysView<'_>,
@@ -689,6 +729,12 @@ fn append_chain_3d_surface_diagnostics(
     if has_excised_disulfide_partner {
         append_excised_disulfide_partner_conflict(chain, view.excised_disulfide_partners, out);
     }
+    append_authoritative_exposed_free_cysteine_obs(
+        chain,
+        view.authoritative_exposed_free_cysteines,
+        view.authoritative_exposed_free_cys_total,
+        out,
+    );
     append_long_unmodeled_3d_spans_obs(chain, slice.tm_spans, out);
     append_nmr_bound_state_afdb_idp_obs(chain, slice.nmr_afdb_idp_summary, out);
     append_multidomain_composite_projection_obs(chain, chain.surface_audit.as_ref(), out);

@@ -13,7 +13,10 @@ use super::assembly::{ParsedAssemblyGenRule, ParsedAssemblyOper, Se3Transform};
 use super::chain_builder::{
     ChainModelBuilder, group_builders_into_chains, resolve_or_create_builder_idx,
 };
-use super::entity_meta::{ChainRefAlignment, ExtractedStructureMeta, RawStructRefSeqSegment};
+use super::entity_meta::{
+    ChainRefAlignment, ExtractedStructureMeta, RawDisulfideBondRecord, RawDisulfidePartnerRef,
+    RawStructRefSeqSegment,
+};
 use crate::pdb_residues::{parse_three_letter_residue_bytes, trim_ascii_fast};
 use pvault_core::types::{
     CofactorCode, ExperimentalResolution, MAX_HETATM_ATOMS_PER_ENTRY, StructureReleaseDate, TaxId,
@@ -543,6 +546,66 @@ fn parse_pdb_header_date(line: &str) -> Option<StructureReleaseDate> {
     StructureReleaseDate::parse_pdb_dd_mmm_yy(&line[50..end])
 }
 
+fn parse_pdb_ssbond_line(line: &str) -> Option<RawDisulfideBondRecord> {
+    let bytes = line.as_bytes();
+    if bytes.len() < 35 {
+        return None;
+    }
+    let ch1 = bytes.get(15).copied().unwrap_or(b' ');
+    let chain1 = if ch1.is_ascii_whitespace() {
+        "A".to_owned()
+    } else {
+        (ch1 as char).to_string()
+    };
+    let seq1 = parse_i32_fast_bytes(&bytes[17..21])
+        .or_else(|| crate::pdb_residues::decode_hybrid36_i32(&bytes[17..21]))?;
+    let ins1 = bytes.get(21).copied().unwrap_or(b' ');
+
+    let ch2 = bytes.get(29).copied().unwrap_or(b' ');
+    let chain2 = if ch2.is_ascii_whitespace() {
+        "A".to_owned()
+    } else {
+        (ch2 as char).to_string()
+    };
+    let seq2 = parse_i32_fast_bytes(&bytes[31..35])
+        .or_else(|| crate::pdb_residues::decode_hybrid36_i32(&bytes[31..35]))?;
+    let ins2 = bytes.get(35).copied().unwrap_or(b' ');
+
+    let sym1 = bytes
+        .get(59..bytes.len().min(65))
+        .and_then(|sl| std::str::from_utf8(sl).ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("1555")
+        .to_owned();
+    let sym2 = bytes
+        .get(66..bytes.len().min(72))
+        .and_then(|sl| std::str::from_utf8(sl).ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("1555")
+        .to_owned();
+
+    Some(RawDisulfideBondRecord {
+        ptnr1: RawDisulfidePartnerRef {
+            label_asym_id: String::new(),
+            auth_asym_id: chain1,
+            label_seq_id: None,
+            auth_seq_id: Some(seq1),
+            ins_code: ins1,
+            symmetry: sym1,
+        },
+        ptnr2: RawDisulfidePartnerRef {
+            label_asym_id: String::new(),
+            auth_asym_id: chain2,
+            label_seq_id: None,
+            auth_seq_id: Some(seq2),
+            ins_code: ins2,
+            symmetry: sym2,
+        },
+    })
+}
+
 #[cold]
 fn apply_pdb_metadata_line(
     line: &str,
@@ -553,6 +616,12 @@ fn apply_pdb_metadata_line(
         state.pending_dbref1 = None;
     }
     if apply_pdb_dbref_record(line, meta, state) {
+        return;
+    }
+    if line.starts_with("SSBOND") {
+        if let Some(bond) = parse_pdb_ssbond_line(line) {
+            meta.raw_disulfides.push(bond);
+        }
         return;
     }
     if line.starts_with("TER") {
@@ -812,6 +881,8 @@ fn push_pdb_atom_line(
             res_seq,
             ins_code,
         },
+        auth_res_seq: Some(res_seq),
+        auth_ins_code: ins_code,
         alt_loc,
         occ_q,
         residue,

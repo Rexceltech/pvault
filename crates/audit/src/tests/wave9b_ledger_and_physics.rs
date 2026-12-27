@@ -498,6 +498,7 @@ fn wave9b_a3_a5_redox_cxxc_policy_and_disulfide_only_non_titratable_cys() {
         interchain_disulfide_mask: &no_inter,
         raw_disulfide_pairs: &[dpp4_pair],
         ambiguous_cryoem_disulfide_pairs: &[],
+        authoritative_ssbond_mask: &[],
         raw_exposed_free_cys: &[],
         redox_scope: &RedoxCxxcScope::chain_wide(RedoxCxxcPolicy::NonRedoxFold),
     });
@@ -513,6 +514,7 @@ fn wave9b_a3_a5_redox_cxxc_policy_and_disulfide_only_non_titratable_cys() {
         interchain_disulfide_mask: &no_inter,
         raw_disulfide_pairs: &[dpp4_pair],
         ambiguous_cryoem_disulfide_pairs: &[],
+        authoritative_ssbond_mask: &[],
         raw_exposed_free_cys: &[],
         redox_scope: &RedoxCxxcScope::chain_wide(RedoxCxxcPolicy::RedoxFoldAnnotated),
     });
@@ -538,6 +540,7 @@ fn wave9b_a5_metal_thiolates_partition_cleanly_into_metal_bucket() {
         interchain_disulfide_mask: &adh_false,
         raw_disulfide_pairs: &[],
         ambiguous_cryoem_disulfide_pairs: &[],
+        authoritative_ssbond_mask: &[],
         raw_exposed_free_cys: &[],
         redox_scope: &RedoxCxxcScope::chain_wide(RedoxCxxcPolicy::NonRedoxFold),
     });

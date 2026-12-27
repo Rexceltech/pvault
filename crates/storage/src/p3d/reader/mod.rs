@@ -30,10 +30,11 @@ use pvault_core::packed::{
 };
 use pvault_core::types::{
     ByteExtent, ChainLigandEntriesIter, ClusterId, CofactorCode, ConformationStateRole,
-    DatasetProvenance, LigandContactEntry, P3dChainId, P3dLigandContactInput, ProvenanceView,
-    RawAssemblyOp, RawChainAssemblyMeta, RawConformationEntry, RawP3dChainEntry, RawRefSeqSegment,
-    RefSegmentTarget, Residue, SectionKind, SeqId, State3Di, StructureSource,
-    StructureSourceSummaryDto, decode_modality_scalar_quality,
+    DatasetProvenance, DisulfideSubArenaView, LigandContactEntry, P3dChainId,
+    P3dLigandContactInput, ProvenanceView, RawAssemblyOp, RawChainAssemblyMeta,
+    RawConformationEntry, RawDisulfidePair, RawP3dChainEntry, RawRefSeqSegment, RefSegmentTarget,
+    Residue, SectionKind, SeqId, State3Di, StructureSource, StructureSourceSummaryDto,
+    decode_modality_scalar_quality,
 };
 use roaring::RoaringBitmap;
 use std::num::NonZeroU16;
@@ -555,6 +556,44 @@ impl<S: VaultStorage> StructureVaultReader<S> {
         P3dPinnedIndexView::from_validated(self.storage.index_bytes()).chain_ref_segments(chain_id)
     }
 
+    /// Returns `true` when Section 4 contains a `PV3DSSB1` Authoritative Disulfide Sub-Arena.
+    #[inline]
+    #[must_use]
+    pub fn has_disulfide_sub_arena(&self) -> bool {
+        self.index_view().has_disulfide_sub_arena()
+    }
+
+    /// Returns the zero-copy `PV3DSSB1` sub-arena view when present.
+    #[inline]
+    #[must_use]
+    pub fn disulfide_sub_arena(&self) -> Option<DisulfideSubArenaView<'_>> {
+        P3dPinnedIndexView::from_validated(self.storage.index_bytes()).disulfide_sub_arena()
+    }
+
+    /// Returns `(intra_chain_pairs, inter_chain_positions)` from `PV3DSSB1` for `chain_id`
+    /// (`(&[], &[])` when absent).
+    #[inline]
+    #[must_use]
+    pub fn chain_disulfides(&self, chain_id: P3dChainId) -> (&[RawDisulfidePair], &[u16]) {
+        P3dPinnedIndexView::from_validated(self.storage.index_bytes()).chain_disulfides(chain_id)
+    }
+
+    /// Returns authoritative intra-chain disulfide pairs from `PV3DSSB1` for `chain_id` (`&[]` when absent).
+    #[inline]
+    #[must_use]
+    pub fn chain_intra_disulfide_pairs(&self, chain_id: P3dChainId) -> &[RawDisulfidePair] {
+        P3dPinnedIndexView::from_validated(self.storage.index_bytes())
+            .chain_intra_disulfide_pairs(chain_id)
+    }
+
+    /// Returns authoritative inter-chain disulfide Cys positions from `PV3DSSB1` for `chain_id` (`&[]` when absent).
+    #[inline]
+    #[must_use]
+    pub fn chain_interchain_disulfide_positions(&self, chain_id: P3dChainId) -> &[u16] {
+        P3dPinnedIndexView::from_validated(self.storage.index_bytes())
+            .chain_interchain_disulfide_positions(chain_id)
+    }
+
     /// Computes the $O(1)$ zero-copy [`ChainPriorityRankKey`] for `cid` using Section 1 (`ChainJoinDir`)
     /// and Section 4 (`SoaStructure3dView`) (`INV-P3D-COVERAGE-TIER-PRIORITY`).
     ///
@@ -1013,6 +1052,10 @@ impl<S: VaultStorage> StructureVaultReader<S> {
             bound_cofactors,
             cofactor_contact_positions,
             ligand_contacts,
+            disulfide_pairs: soa.chain_intra_disulfide_pairs(c_idx).to_vec(),
+            interchain_disulfide_positions: soa
+                .chain_interchain_disulfide_positions(c_idx)
+                .to_vec(),
             ref_segments: soa.chain_ref_segments(c_idx).to_vec(),
         })
     }

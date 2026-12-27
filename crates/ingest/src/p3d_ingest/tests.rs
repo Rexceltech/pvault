@@ -2192,3 +2192,97 @@ ATOM      9  C   LEU A   3       8.000   5.600   0.000  1.00 12.00           C
     assert_eq!(summary.min_date, expected_lzm);
     assert_eq!(summary.max_date, Some(nmr_date));
 }
+
+#[test]
+fn test_p3d_v7_ingest_and_merge_recompute_3di_preserves_pv3dssb1_and_direct_metal_cof2() {
+    use pvault_core::types::{CofactorCode, RawDisulfidePair};
+    use pvault_storage::p3d::StructureVaultReader;
+
+    let dir = tempfile::tempdir().unwrap();
+    let in_dir = dir.path().join("in_v7");
+    std::fs::create_dir_all(&in_dir).unwrap();
+
+    // mmCIF with:
+    // - 1 intra-chain disulfide (CYS 1 <-> CYS 3) + 1 symmetry-mate inter-chain disulfide (CYS 4)
+    // - HEM cofactor: HIS 2 NE2 at 2.10 Å from FE (direct metal), CYS 5 SG at 3.50 Å from vinyl C (macrocycle only, > 5.5 Å from FE)
+    let cif_body = "\
+data_9V7M
+_entry.id 9V7M
+loop_
+_struct_conn.id
+_struct_conn.conn_type_id
+_struct_conn.ptnr1_label_asym_id
+_struct_conn.ptnr1_auth_asym_id
+_struct_conn.ptnr1_label_seq_id
+_struct_conn.ptnr1_symmetry
+_struct_conn.ptnr2_label_asym_id
+_struct_conn.ptnr2_auth_asym_id
+_struct_conn.ptnr2_label_seq_id
+_struct_conn.ptnr2_symmetry
+ss1 disulf A A 1 1_555 A A 3 1_555
+ss2 disulf A A 4 1_555 A A 4 2_555
+loop_
+_atom_site.group_PDB
+_atom_site.id
+_atom_site.type_symbol
+_atom_site.label_atom_id
+_atom_site.label_comp_id
+_atom_site.label_asym_id
+_atom_site.label_seq_id
+_atom_site.auth_seq_id
+_atom_site.Cartn_x
+_atom_site.Cartn_y
+_atom_site.Cartn_z
+_atom_site.auth_asym_id
+_atom_site.pdbx_PDB_model_num
+ATOM 1 N N CYS A 1 1 0.0 0.0 0.0 A 1
+ATOM 2 C CA CYS A 1 1 1.45 0.0 0.0 A 1
+ATOM 3 C C CYS A 1 1 2.0 1.4 0.0 A 1
+ATOM 4 N N HIS A 2 2 3.3 1.5 0.0 A 1
+ATOM 5 C CA HIS A 2 2 4.0 2.8 0.0 A 1
+ATOM 6 C C HIS A 2 2 5.5 2.7 0.0 A 1
+ATOM 7 N NE2 HIS A 2 2 4.0 5.0 0.0 A 1
+ATOM 8 N N CYS A 3 3 6.8 2.8 0.0 A 1
+ATOM 9 C CA CYS A 3 3 7.5 4.1 0.0 A 1
+ATOM 10 C C CYS A 3 3 9.0 4.0 0.0 A 1
+ATOM 11 N N CYS A 4 4 10.3 4.1 0.0 A 1
+ATOM 12 C CA CYS A 4 4 11.0 5.4 0.0 A 1
+ATOM 13 C C CYS A 4 4 12.5 5.3 0.0 A 1
+ATOM 14 N N CYS A 5 5 13.8 5.4 0.0 A 1
+ATOM 15 C CA CYS A 5 5 14.5 6.7 0.0 A 1
+ATOM 16 C C CYS A 5 5 16.0 6.6 0.0 A 1
+ATOM 17 S SG CYS A 5 5 11.0 7.1 0.0 A 1
+HETATM 18 FE FE HEM B . 201 4.0 7.1 0.0 A 1
+HETATM 19 C CAB HEM B . 201 7.6 7.1 0.0 A 1
+";
+    std::fs::write(in_dir.join("9v7m.cif"), cif_body).unwrap();
+
+    let shard = dir.path().join("v7_shard.p3d");
+    ingest_3d_path(&in_dir, &shard, &P3dIngestOptions::default()).unwrap();
+
+    let merged = dir.path().join("v7_merged_re3di.p3d");
+    let merge_opts = P3dIngestOptions {
+        recompute_3di: true,
+        ..P3dIngestOptions::default()
+    };
+    merge_p3d_vaults(&[shard], &merged, &merge_opts).unwrap();
+
+    let reader = StructureVaultReader::open_path(&merged).unwrap();
+    assert!(reader.has_disulfide_sub_arena());
+    let cid = reader
+        .resolve_primary_chain_id_for_selector("9V7M_A")
+        .expect("9V7M_A present");
+    assert_eq!(
+        reader.chain_intra_disulfide_pairs(cid),
+        &[RawDisulfidePair { res_i: 0, res_j: 2 }]
+    );
+    assert_eq!(reader.chain_interchain_disulfide_positions(cid), &[3]);
+
+    let hem = CofactorCode::from_ascii_trimmed("HEM").unwrap();
+    let entries = reader.chain_ligand_entries(cid);
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].code, hem);
+    assert!(entries[0].contact_positions.contains(&1));
+    assert!(entries[0].contact_positions.contains(&4));
+    assert_eq!(entries[0].direct_metal_contact_positions, &[1]);
+}

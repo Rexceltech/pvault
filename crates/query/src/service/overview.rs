@@ -945,6 +945,15 @@ impl<S: VaultStorage> VaultService<S> {
                 .resolution_angstroms
                 .is_some_and(|r| r > 3.50)))
         .then_some(&ctx.resolved_3d.ensemble.state0);
+        let mut porphyrin_direct_metal_contacts_0based: Vec<u16> = ctx
+            .resolved_3d
+            .ligand_contacts
+            .iter()
+            .filter(|lig| lig.code.is_porphyrin_heme())
+            .flat_map(|lig| lig.direct_metal_contact_positions.iter().copied())
+            .collect();
+        porphyrin_direct_metal_contacts_0based.sort_unstable();
+        porphyrin_direct_metal_contacts_0based.dedup();
         let holo_masks =
             pvault_3d::build_holo_cofactor_metal_masks(&pvault_3d::HoloCofactorMetalMaskInput {
                 atoms: ctx.atoms0,
@@ -954,6 +963,7 @@ impl<S: VaultStorage> VaultService<S> {
                 polymer_gap_runs: canon_gaps.as_ref(),
                 bound_cofactors: &ctx.resolved_3d.bound_cofactors,
                 raw_cofactor_contacts_0based: &ctx.resolved_3d.cofactor_contact_positions,
+                porphyrin_direct_metal_contacts_0based: &porphyrin_direct_metal_contacts_0based,
                 chi_frame,
             });
         let coord_mode = pvault_3d::HseCoordinateMode::PolymerRebased { origin_0based };
@@ -971,6 +981,10 @@ impl<S: VaultStorage> VaultService<S> {
                     excised_atom_mask: sp_excised_mask.as_deref(),
                     motif_metal_ligand_mask: holo_masks.metal_mask_slice(),
                     motif_binuclear_ligand_mask: holo_masks.binuclear_mask_slice(),
+                    authoritative_disulfide_pairs: &ctx.resolved_3d.disulfide_pairs,
+                    authoritative_interchain_disulfide_positions: &ctx
+                        .resolved_3d
+                        .interchain_disulfide_positions,
                     polymer_gap_runs: canon_gaps.as_ref(),
                     coord_mode,
                     ..pvault_3d::HseSapInput::new(ctx.atoms0)
