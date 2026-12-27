@@ -717,7 +717,7 @@ fn filter_contacts_to_target_acc(
 
 fn collect_template_ligand_buckets<'a, S: VaultStorage>(
     p3d_reader: Option<&'a StructureVaultReader<S>>,
-    p3d: &PrecomputedCluster3d,
+    p3d: &'a PrecomputedCluster3d,
     proj: &AtomConstructProjection,
     template_res: &[Residue],
 ) -> TemplateLigandBuckets<'a> {
@@ -730,10 +730,7 @@ fn collect_template_ligand_buckets<'a, S: VaultStorage>(
         catalytic_substrates: Vec::new(),
         catalytic_mg: Vec::new(),
     };
-    let Some(reader) = p3d_reader else {
-        return buckets;
-    };
-    let raw_entries = rebased_chain_ligand_entries(reader, p3d);
+    let raw_entries = rebased_chain_ligand_entries(p3d_reader, p3d);
     if raw_entries.is_empty() {
         return buckets;
     }
@@ -748,15 +745,25 @@ fn collect_template_ligand_buckets<'a, S: VaultStorage>(
     );
     let glycan_core_sites =
         build_rebased_glycan_tree_sites(p3d, template_res, &canon_gaps, &raw_entries);
-    let glycan_core_presence = p3d
-        .p3d_chain_id()
-        .map_or(SugarChainPresence::NoGlycanCore, |cid| {
+    let glycan_core_presence = p3d_reader.zip(p3d.p3d_chain_id()).map_or_else(
+        || {
+            if raw_entries
+                .iter()
+                .any(|e| super::holo_propagate::is_glycan_core_marker(e.code))
+            {
+                SugarChainPresence::HasGlycanCore
+            } else {
+                SugarChainPresence::NoGlycanCore
+            }
+        },
+        |(reader, cid)| {
             resolve_chain_glycan_core_presence(
                 &reader.index_view().soa_3d(),
                 cid.get() as usize,
                 target_acc.as_ref(),
             )
-        });
+        },
+    );
     for lig in &raw_entries {
         if !passes_chain_local_contact_dist(lig.chemistry) || lig.contact_positions.is_empty() {
             continue;

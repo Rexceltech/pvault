@@ -1033,7 +1033,7 @@ fn lane_c_apply_vetted_cofactor_pocket_tags_blocks_non_vetted_tiers() {
     };
     let mut track = pvault_core::epistasis::PerResidue3dSiteTrack::empty(q_res.len());
     let mut best_rank = vec![None; q_res.len()];
-    apply_vetted_cofactor_pocket_tags(&reader, &dom, &[], &mut best_rank, &mut track);
+    apply_vetted_cofactor_pocket_tags(Some(&reader), &dom, &[], &mut best_rank, &mut track);
     assert!(
         track.entries.iter().all(|e| e.cofactor_ccd.is_none()),
         "Non-vetted tiers must never leak into PerResidue3dSiteTrack"

@@ -1558,9 +1558,10 @@ impl ChainVepCache {
         };
         let cofactor_pocket = is_experimental
             .then(|| {
-                let reader = self.p3d_reader.as_deref()?;
-                let rebased =
-                    crate::chain_eval::holo_propagate::rebased_chain_ligand_entries(reader, p3d);
+                let rebased = crate::chain_eval::holo_propagate::rebased_chain_ligand_entries(
+                    self.p3d_reader.as_deref(),
+                    p3d,
+                );
                 if rebased.is_empty() {
                     return None;
                 }
@@ -2024,9 +2025,8 @@ fn build_cofactor_blind_holo_masks<S: VaultStorage>(
     p3d_reader: Option<&StructureVaultReader<S>>,
     template_residues: &[Residue],
 ) -> pvault_3d::HoloCofactorMetalMasks {
-    let cof2_metal = p3d_reader.and_then(|reader| {
-        super::holo_propagate::extract_direct_metal_cof2_atom_contacts(reader, p3d)
-    });
+    let cof2_metal =
+        super::holo_propagate::extract_direct_metal_cof2_atom_contacts(p3d_reader, p3d);
     let (bound_cofactors, raw_contacts, porphyrin_direct): (
         &[pvault_core::types::CofactorCode],
         &[u16],

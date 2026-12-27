@@ -1334,34 +1334,32 @@ fn stamp_cofactor_metal_locks(
     let mut atom_contacts: Vec<u16> = Vec::new();
     let mut used_cof2 = false;
 
-    if let Some(reader) = p3d_reader {
-        if let Some((_, metal_atoms)) = extract_direct_metal_cof2_atom_contacts(reader, p3d) {
-            used_cof2 = true;
-            atom_contacts.extend(metal_atoms.as_ref().iter_all());
-        }
-        let entries = rebased_chain_ligand_entries(reader, p3d);
-        if !entries.is_empty() {
-            used_cof2 = true;
-            for entry in entries {
-                if entry.code.is_coordinating_metal_or_cluster() {
-                    continue;
-                }
-                let is_bio_cofactor = matches!(
-                    entry.code.classify_cofactor(),
-                    Some(
-                        CofactorClass::ProstheticMetalOrRedox
-                            | CofactorClass::FoldingEssentialLigand
-                            | CofactorClass::ReversibleCatalyticSubstrate
-                    )
-                );
-                if !is_bio_cofactor {
-                    continue;
-                }
-                let dist_ok = entry.chemistry.min_dist_tenth_a == LIGAND_MIN_DIST_UNKNOWN
-                    || entry.chemistry.min_dist_tenth_a <= MAX_COFACTOR_LOCK_DIST_TENTH_A;
-                if dist_ok {
-                    atom_contacts.extend_from_slice(entry.contact_positions.as_ref());
-                }
+    if let Some((_, metal_atoms)) = extract_direct_metal_cof2_atom_contacts(p3d_reader, p3d) {
+        used_cof2 = true;
+        atom_contacts.extend(metal_atoms.as_ref().iter_all());
+    }
+    let entries = rebased_chain_ligand_entries(p3d_reader, p3d);
+    if !entries.is_empty() {
+        used_cof2 = true;
+        for entry in entries {
+            if entry.code.is_coordinating_metal_or_cluster() {
+                continue;
+            }
+            let is_bio_cofactor = matches!(
+                entry.code.classify_cofactor(),
+                Some(
+                    CofactorClass::ProstheticMetalOrRedox
+                        | CofactorClass::FoldingEssentialLigand
+                        | CofactorClass::ReversibleCatalyticSubstrate
+                )
+            );
+            if !is_bio_cofactor {
+                continue;
+            }
+            let dist_ok = entry.chemistry.min_dist_tenth_a == LIGAND_MIN_DIST_UNKNOWN
+                || entry.chemistry.min_dist_tenth_a <= MAX_COFACTOR_LOCK_DIST_TENTH_A;
+            if dist_ok {
+                atom_contacts.extend_from_slice(entry.contact_positions.as_ref());
             }
         }
     }
@@ -2574,8 +2572,7 @@ fn build_full_backbone_giant_3d(
     });
     let cofactor_pocket = is_experimental
         .then(|| {
-            let reader = p3d_reader?;
-            let rebased = rebased_chain_ligand_entries(reader, p3d);
+            let rebased = rebased_chain_ligand_entries(p3d_reader, p3d);
             if rebased.is_empty() {
                 return None;
             }

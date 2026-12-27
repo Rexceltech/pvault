@@ -803,7 +803,7 @@ pub(crate) fn is_crystallographic_buffer_sugar(code: CofactorCode) -> bool {
 /// Returns `true` for obligate covalent N-/O-glycan core/linker monosaccharides (`XYP`, `NAG`,
 /// `NDG`, `NGA`) and the canonical eukaryotic N-glycan core $\beta$-1,4-mannose branch point (`BMA`).
 #[inline]
-fn is_glycan_core_marker(code: CofactorCode) -> bool {
+pub(super) fn is_glycan_core_marker(code: CofactorCode) -> bool {
     code.is_obligate_covalent_glycan() || code.as_str() == "BMA"
 }
 
@@ -1314,20 +1314,22 @@ pub(crate) struct RebasedLigandContactEntry<'a> {
 
 /// Iterates and rebases raw `PV3DCOF2` ligand entries for `p3d` into `p3d.atoms0` coordinates via
 /// [`pvault_query::service::discovery::P3dChainSliceFrame`]:
+/// - When `(Some(reader), Some(chain_id))` is present (`.p3d`-backed chain), iterates zero-copy
+///   `PV3DCOF2` entries from `reader`.
+/// - When `p3d.p3d_chain_id().is_none()` (inline/staged `@s_xxxx` uploads, whether or not a live
+///   server `p3d_reader` is attached) or `p3d_reader.is_none()`, borrows directly from
+///   `p3d.resolved_3d.ligand_contacts` (`INV-6`).
 /// - `FullChain` -> $O(1)$ zero-copy `Cow::Borrowed` slices.
 /// - `Subrange { start_0based }` -> filters contacts to `[start_0based, start_0based + atoms0.len())`,
 ///   rebases by `-start_0based`, and drops ligands whose rebased contact set is empty (excluding
 ///   ligands bound exclusively to truncated fusion partners).
 /// - `SubrangeUnresolvedOffset` -> fails closed (returns empty `Vec`).
 pub(crate) fn rebased_chain_ligand_entries<'a, S: VaultStorage>(
-    p3d_reader: &'a StructureVaultReader<S>,
-    p3d: &PrecomputedCluster3d,
+    p3d_reader: Option<&'a StructureVaultReader<S>>,
+    p3d: &'a PrecomputedCluster3d,
 ) -> Vec<RebasedLigandContactEntry<'a>> {
     use pvault_query::service::discovery::P3dChainSliceFrame;
 
-    let Some(chain_id) = p3d.p3d_chain_id() else {
-        return Vec::new();
-    };
     let atoms_len = p3d.atoms0.len();
     let (is_subrange, slice_start) = match p3d.slice_frame() {
         P3dChainSliceFrame::FullChain => (false, 0usize),
@@ -1351,20 +1353,45 @@ pub(crate) fn rebased_chain_ligand_entries<'a, S: VaultStorage>(
             Cow::Borrowed(raw)
         }
     };
-    let mut out = Vec::new();
-    for entry in p3d_reader.chain_ligand_entries_iter(chain_id) {
-        let originally_empty_contacts = entry.contact_positions.is_empty();
-        let contact_positions = rebase_positions(entry.contact_positions);
+    let push_entry = |out: &mut Vec<RebasedLigandContactEntry<'a>>,
+                      code: CofactorCode,
+                      chemistry: RawLigandChemistryDesc,
+                      raw_contacts: &'a [u16],
+                      raw_direct_metal: &'a [u16]| {
+        let originally_empty_contacts = raw_contacts.is_empty();
+        let contact_positions = rebase_positions(raw_contacts);
         if !originally_empty_contacts && contact_positions.is_empty() {
-            continue;
+            return;
         }
-        let direct_metal_contact_positions = rebase_positions(entry.direct_metal_contact_positions);
+        let direct_metal_contact_positions = rebase_positions(raw_direct_metal);
         out.push(RebasedLigandContactEntry {
-            code: entry.code,
-            chemistry: entry.chemistry,
+            code,
+            chemistry,
             contact_positions,
             direct_metal_contact_positions,
         });
+    };
+    let mut out = Vec::new();
+    if let (Some(reader), Some(chain_id)) = (p3d_reader, p3d.p3d_chain_id()) {
+        for entry in reader.chain_ligand_entries_iter(chain_id) {
+            push_entry(
+                &mut out,
+                entry.code,
+                entry.chemistry,
+                entry.contact_positions,
+                entry.direct_metal_contact_positions,
+            );
+        }
+    } else {
+        for entry in &p3d.resolved_3d.ligand_contacts {
+            push_entry(
+                &mut out,
+                entry.code,
+                entry.chemistry,
+                &entry.contact_positions,
+                &entry.direct_metal_contact_positions,
+            );
+        }
     }
     out
 }
@@ -1407,14 +1434,12 @@ pub(crate) fn classify_template_pocket_occupancy<S: VaultStorage>(
 ) -> crate::structural_model::PocketOccupancyAuthority {
     use crate::structural_model::PocketOccupancyAuthority;
 
-    let Some(reader) = p3d_reader else {
-        return PocketOccupancyAuthority::from_bound_cofactors(&p3d.resolved_3d.bound_cofactors);
-    };
-    let entries = rebased_chain_ligand_entries(reader, p3d);
+    let entries = rebased_chain_ligand_entries(p3d_reader, p3d);
     if entries.is_empty() {
-        let raw_has_cof2 = p3d
-            .p3d_chain_id()
-            .is_some_and(|cid| reader.chain_ligand_entries_iter(cid).next().is_some());
+        let raw_has_cof2 = p3d_reader
+            .zip(p3d.p3d_chain_id())
+            .is_some_and(|(reader, cid)| reader.chain_ligand_entries_iter(cid).next().is_some())
+            || !p3d.resolved_3d.ligand_contacts.is_empty();
         if matches!(
             p3d.slice_frame(),
             pvault_query::service::discovery::P3dChainSliceFrame::Subrange { .. }
@@ -1427,15 +1452,22 @@ pub(crate) fn classify_template_pocket_occupancy<S: VaultStorage>(
     let has_non_inhibitor_organic = entries.iter().any(|e| {
         is_metal_coassist_organic_cofactor(e.code) && passes_chain_local_contact_dist(e.chemistry)
     });
-    let glycan_core_presence = p3d
-        .p3d_chain_id()
-        .map_or(SugarChainPresence::NoGlycanCore, |cid| {
+    let glycan_core_presence = p3d_reader.zip(p3d.p3d_chain_id()).map_or_else(
+        || {
+            if entries.iter().any(|e| is_glycan_core_marker(e.code)) {
+                SugarChainPresence::HasGlycanCore
+            } else {
+                SugarChainPresence::NoGlycanCore
+            }
+        },
+        |(reader, cid)| {
             resolve_chain_glycan_core_presence(
                 &reader.index_view().soa_3d(),
                 cid.get() as usize,
                 None,
             )
-        });
+        },
+    );
     let active = p3d.active_3d_residues();
     let template_res = &active[..p3d.atoms0.len().min(active.len())];
     let canon_gaps = pvault_core::types::canonicalize_polymer_gap_runs(
@@ -1523,14 +1555,12 @@ pub(crate) fn classify_template_holo_overlap<S: VaultStorage>(
 ) -> crate::structural_model::TemplateHoloOverlapOutcome {
     use crate::structural_model::TemplateHoloOverlapOutcome;
 
-    let Some(reader) = p3d_reader else {
-        return fallback_template_holo_overlap_from_target_cov(p3d, proj);
-    };
-    let entries = rebased_chain_ligand_entries(reader, p3d);
+    let entries = rebased_chain_ligand_entries(p3d_reader, p3d);
     if entries.is_empty() {
-        let raw_has_cof2 = p3d
-            .p3d_chain_id()
-            .is_some_and(|cid| reader.chain_ligand_entries_iter(cid).next().is_some());
+        let raw_has_cof2 = p3d_reader
+            .zip(p3d.p3d_chain_id())
+            .is_some_and(|(reader, cid)| reader.chain_ligand_entries_iter(cid).next().is_some())
+            || !p3d.resolved_3d.ligand_contacts.is_empty();
         if matches!(
             p3d.slice_frame(),
             pvault_query::service::discovery::P3dChainSliceFrame::Subrange { .. }
@@ -1548,15 +1578,22 @@ pub(crate) fn classify_template_holo_overlap<S: VaultStorage>(
             elect_query_aligned_ref_accession(&p3d.resolved_3d.ref_segments, proj, p3d.atoms0.len())
         })
         .flatten();
-    let glycan_core_presence = p3d
-        .p3d_chain_id()
-        .map_or(SugarChainPresence::NoGlycanCore, |cid| {
+    let glycan_core_presence = p3d_reader.zip(p3d.p3d_chain_id()).map_or_else(
+        || {
+            if entries.iter().any(|e| is_glycan_core_marker(e.code)) {
+                SugarChainPresence::HasGlycanCore
+            } else {
+                SugarChainPresence::NoGlycanCore
+            }
+        },
+        |(reader, cid)| {
             resolve_chain_glycan_core_presence(
                 &reader.index_view().soa_3d(),
                 cid.get() as usize,
                 target_acc.as_ref(),
             )
-        });
+        },
+    );
     let active = p3d.active_3d_residues();
     let template_res = &active[..p3d.atoms0.len().min(active.len())];
     let canon_gaps = pvault_core::types::canonicalize_polymer_gap_runs(
@@ -1936,15 +1973,16 @@ fn resolve_ligand_sites<'a>(
 /// `compute_cofactor_blind_atom_mask` to fall back to flat `PV3DCOF1`), and `Some((codes, contacts))`
 /// whenever `PV3DCOF2` is present — even if empty after rejecting crystal salts/inhibitors.
 pub(crate) fn extract_direct_metal_cof2_atom_contacts<S: VaultStorage>(
-    p3d_reader: &StructureVaultReader<S>,
+    p3d_reader: Option<&StructureVaultReader<S>>,
     p3d_ctx: &PrecomputedCluster3d,
 ) -> Option<(Vec<CofactorCode>, VettedPrimaryMetalAtomContactsBuf)> {
-    let resolved = try_resolve_p3d_cof2_sites(
-        p3d_reader,
-        p3d_ctx,
-        &p3d_ctx.resolved_3d.bound_cofactors,
-        None,
-    )?;
+    let resolved = p3d_reader
+        .and_then(|reader| {
+            try_resolve_p3d_cof2_sites(reader, p3d_ctx, &p3d_ctx.resolved_3d.bound_cofactors, None)
+        })
+        .or_else(|| {
+            try_resolve_inline_cof2_sites(p3d_ctx, &p3d_ctx.resolved_3d.bound_cofactors, None)
+        })?;
     let mut accepted_codes = Vec::new();
     let mut non_porphyrin = Vec::new();
     let mut porphyrin_direct = Vec::new();

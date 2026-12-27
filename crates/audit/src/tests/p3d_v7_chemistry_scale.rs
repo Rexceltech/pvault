@@ -589,3 +589,56 @@ fn rm190_composite_pdb_domain_exposed_free_cys_survives_32_item_wire_cap() {
         40
     );
 }
+
+#[test]
+fn crit4_inline_heme_chain_preserves_rebased_ligand_entries_and_direct_metal_extraction() {
+    use crate::chain_eval::holo_propagate::{
+        extract_direct_metal_cof2_atom_contacts, rebased_chain_ligand_entries,
+    };
+    use pvault_3d::pdb_ingest::parse_inline_structure_chains;
+    use pvault_query::service::discovery::PrecomputedCluster3d;
+    use pvault_storage::p3d::LocalP3dMmapStorage;
+
+    // Inline mmCIF with HEM FE 2.1 Å from His18 (idx 17) and vinyl C 3.3 Å from Cys19 (idx 18),
+    // parsed directly into `PrecomputedCluster3d::from_inline_chain` (`p3d_chain_id() == None`).
+    let seq = "MAACAAAACAAACAAAAHCAAAAA";
+    let cif = synthesize_inline_hbb_ssbond_mmcif(seq);
+    let parsed = parse_inline_structure_chains(&cif, None).expect("parse inline mmcif");
+    let chain = parsed.chains.into_iter().next().expect("chain A");
+    let inline_p3d = PrecomputedCluster3d::from_inline_chain(&chain);
+    assert!(inline_p3d.p3d_chain_id().is_none());
+
+    // Build an unrelated live `.p3d` reader to prove inline uploads work identically BOTH when
+    // `p3d_reader = None` AND when `p3d_reader = Some(&live_reader)`!
+    let dir = tempfile::tempdir().expect("tempdir");
+    let p3d_path = dir.path().join("unrelated.p3d");
+    let mut writer = StructureVaultWriter::new();
+    let dummy = TestP3dChainSpec::new("9DUM_A", seq).build();
+    writer.add_chain(dummy).expect("add dummy");
+    writer.finish(&p3d_path).expect("finish");
+    let live_reader =
+        StructureVaultReader::open(LocalP3dMmapStorage::open(&p3d_path).expect("open"))
+            .expect("reader");
+
+    for reader_opt in [None, Some(&live_reader)] {
+        let entries = rebased_chain_ligand_entries(reader_opt, &inline_p3d);
+        assert_eq!(entries.len(), 1, "inline HEM entry must not be dropped");
+        assert_eq!(entries[0].code, CofactorCode::from_ascii_const(b"HEM"));
+        assert_eq!(entries[0].contact_positions.as_ref(), &[17, 18]);
+        assert_eq!(
+            entries[0].direct_metal_contact_positions.as_ref(),
+            &[17],
+            "only axial His18 (idx 17) is a direct metal contact; macrocycle-edge Cys19 (idx 18) excluded"
+        );
+
+        let (codes, contacts) = extract_direct_metal_cof2_atom_contacts(reader_opt, &inline_p3d)
+            .expect("inline direct metal contacts must resolve");
+        assert_eq!(codes, vec![CofactorCode::from_ascii_const(b"HEM")]);
+        assert!(contacts.as_ref().non_porphyrin_slice().is_empty());
+        assert_eq!(
+            contacts.as_ref().porphyrin_direct_metal_slice(),
+            &[17],
+            "inline porphyrin direct metal slice must contain His18 (17) and exclude Cys19 (18)"
+        );
+    }
+}

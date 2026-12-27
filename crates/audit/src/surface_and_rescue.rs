@@ -3182,21 +3182,19 @@ fn build_per_residue_3d_site_track<S: VaultStorage>(
             }
         }
 
-        if let Some(reader) = p3d_reader {
-            apply_vetted_cofactor_pocket_tags(
-                reader,
-                dom,
-                verified_3d_cofactors,
-                &mut best_cof_rank,
-                &mut track,
-            );
-        }
+        apply_vetted_cofactor_pocket_tags(
+            p3d_reader,
+            dom,
+            verified_3d_cofactors,
+            &mut best_cof_rank,
+            &mut track,
+        );
     }
     track
 }
 
 pub(crate) fn apply_vetted_cofactor_pocket_tags<S: VaultStorage>(
-    reader: &pvault_storage::p3d::StructureVaultReader<S>,
+    p3d_reader: Option<&pvault_storage::p3d::StructureVaultReader<S>>,
     dom: &ProjectedDomain3d,
     verified_3d_cofactors: &[pvault_core::types::CofactorCode],
     best_cof_rank: &mut [Option<(
@@ -3210,7 +3208,7 @@ pub(crate) fn apply_vetted_cofactor_pocket_tags<S: VaultStorage>(
 
     let construct_len = track.entries.len();
     for entry in
-        crate::chain_eval::holo_propagate::rebased_chain_ligand_entries(reader, &dom.template)
+        crate::chain_eval::holo_propagate::rebased_chain_ligand_entries(p3d_reader, &dom.template)
     {
         let is_vetted = verified_3d_cofactors.contains(&entry.code)
             || dom
