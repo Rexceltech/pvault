@@ -289,54 +289,98 @@ fn wave8_a7_igg_hinge_cppc_cpsc_exempt_while_cgpc_cavc_retained() {
         "A".repeat(25),
         "A".repeat(25)
     ));
-
-    // Secreted CPPC/CPSC -> exempt!
-    let ctx_sec = ContextualMotifContext {
-        construct_slice: PolypeptideSlice::full_length(&hinge_seq),
-        intent: ConstructCompartmentIntent::Secreted,
-        effective_host: EffectiveExpressionHost::Mammalian,
-        ..ContextualMotifContext::default()
-    };
-    let part_sec = partition_chain_motifs(&[], &ctx_sec);
-    assert!(
-        !part_sec
-            .liability_motifs
-            .iter()
-            .any(crate::chain_eval::StructuredLiabilityMotif::is_free_dithiol_cx2c),
-        "Secreted IgG hinge CPPC/CPSC must be exempt from @free_dithiol_cx2c: {:?}",
-        part_sec.liability_motifs
-    );
-
-    // Cytosolic WITH Ig biology class -> exempt!
-    let ctx_ig = ContextualMotifContext {
-        construct_slice: PolypeptideSlice::full_length(&hinge_seq),
-        intent: ConstructCompartmentIntent::Cytosolic,
-        ig_class: IgBiologyClass::FullIgHeavy,
-        ..ContextualMotifContext::default()
-    };
-    let part_ig = partition_chain_motifs(&[], &ctx_ig);
-    assert!(
-        !part_ig
+    let has_cx2c = |ctx: &ContextualMotifContext<'_>| {
+        partition_chain_motifs(&[], ctx)
             .liability_motifs
             .iter()
             .any(crate::chain_eval::StructuredLiabilityMotif::is_free_dithiol_cx2c)
-    );
+    };
 
+    // D6-M3: Secreted NON-Ig protein (`IgBiologyClass::None`) with CPPC/CPSC MUST NOT be exempted!
+    assert!(has_cx2c(&ContextualMotifContext {
+        construct_slice: PolypeptideSlice::full_length(&hinge_seq),
+        intent: ConstructCompartmentIntent::Secreted,
+        effective_host: EffectiveExpressionHost::Mammalian,
+        ig_class: IgBiologyClass::None,
+        ..ContextualMotifContext::default()
+    }));
+    // Secreted & cytosolic FullIgHeavy with CPPC/CPSC -> exempt!
+    for intent in [
+        ConstructCompartmentIntent::Secreted,
+        ConstructCompartmentIntent::Cytosolic,
+    ] {
+        assert!(!has_cx2c(&ContextualMotifContext {
+            construct_slice: PolypeptideSlice::full_length(&hinge_seq),
+            intent,
+            effective_host: EffectiveExpressionHost::Mammalian,
+            ig_class: IgBiologyClass::FullIgHeavy,
+            ..ContextualMotifContext::default()
+        }));
+    }
     // Catalytic CGPC / CAVC under Secreted + FullIgHeavy -> MUST NOT be suppressed!
-    let ctx_cat = ContextualMotifContext {
+    assert!(has_cx2c(&ContextualMotifContext {
         construct_slice: PolypeptideSlice::full_length(&catalytic_seq),
         intent: ConstructCompartmentIntent::Secreted,
         ig_class: IgBiologyClass::FullIgHeavy,
         ..ContextualMotifContext::default()
+    }));
+}
+
+#[test]
+fn d6_m3_other_ig_domain_cppc_requires_dual_c1_set_or_conserved_ch2_signature() {
+    let has_cx2c = |seq: &[Residue], pdom_summary| {
+        partition_chain_motifs(
+            &[],
+            &ContextualMotifContext {
+                construct_slice: PolypeptideSlice::full_length(seq),
+                intent: ConstructCompartmentIntent::Secreted,
+                ig_class: IgBiologyClass::OtherIgDomain,
+                pdom_summary,
+                ..ContextualMotifContext::default()
+            },
+        )
+        .liability_motifs
+        .iter()
+        .any(crate::chain_eval::StructuredLiabilityMotif::is_free_dithiol_cx2c)
     };
-    let part_cat = partition_chain_motifs(&[], &ctx_cat);
+    let hinge_seq = parse_res(&format!(
+        "M{}CPPCP{}CPSC{}",
+        "A".repeat(25),
+        "A".repeat(25),
+        "A".repeat(25)
+    ));
+    let generic_nsty_seq = parse_res(&format!(
+        "M{}CPPCP{}NSTY{}",
+        "A".repeat(25),
+        "A".repeat(25),
+        "A".repeat(25)
+    ));
+    let fc_ch2_seq = parse_res(&format!(
+        "M{}CPPCP{}FLFPPK{}",
+        "A".repeat(25),
+        "A".repeat(25),
+        "A".repeat(25)
+    ));
+    let mut single_c1 = crate::linkers_orthologs::PdomFamilySummary::default();
+    single_c1.record_family_name("PF07654 (C1-set)");
     assert!(
-        part_cat
-            .liability_motifs
-            .iter()
-            .any(crate::chain_eval::StructuredLiabilityMotif::is_free_dithiol_cx2c),
-        "Genuine CGPC/CAVC free dithiol motifs must NOT be suppressed: {:?}",
-        part_cat.liability_motifs
+        has_cx2c(&generic_nsty_seq, single_c1),
+        "Single-C1-set MHC-like OtherIgDomain with generic NSTY must NOT be exempted"
+    );
+
+    let mut dual_c1 = crate::linkers_orthologs::PdomFamilySummary::default();
+    dual_c1.record_family_name("PF07654 (C1-set)");
+    dual_c1.record_family_name("PF07654 (C1-set)");
+    assert!(
+        !has_cx2c(&hinge_seq, dual_c1),
+        "Dual-C1-set Fc-only OtherIgDomain must exempt CPPC/CPSC"
+    );
+    assert!(
+        !has_cx2c(
+            &fc_ch2_seq,
+            crate::linkers_orthologs::PdomFamilySummary::default()
+        ),
+        "OtherIgDomain with conserved IgG CH2 FLFPPK must exempt CPPC/CPSC"
     );
 }
 

@@ -159,12 +159,21 @@ fn synthesize_apo_znf_backbone(
     // Fold an N-terminal globular domain so the unannotated scaffold satisfies GlobularCompact
     // while keeping non-ZnF cysteines (e.g. C87, C194) and the apo-relaxed ZnF knuckle exposed.
     fill_compact_globular_span(&mut base_angles, 0, n_lo);
+    // Fold compact alpha-helical/beta-turn geometry across each Cys knuckle (`C-x2-C` / `C-x3-C`)
+    // so intra-knuckle and cross-knuckle Cbeta-Cbeta distances lie within the physical <= 11.50 A
+    // mononuclear Zn2+ coordination envelope (D2-H2), while keeping non-ZnF tails extended.
+    let helix = (-60.0_f32.to_radians(), -45.0_f32.to_radians(), PI);
+    for knuckle in [n_knuckle_1based, c_knuckle_1based] {
+        let lo = usize::from(*knuckle.first().unwrap()).saturating_sub(1);
+        let hi = usize::from(*knuckle.last().unwrap()).min(res.len());
+        base_angles[lo..hi].fill(helix);
+    }
     let n_mid = usize::from(n_knuckle_1based[n_knuckle_1based.len() - 1]) - 1;
     let c_mid = usize::from(c_knuckle_1based[0]) - 1;
     let turn_center = usize::midpoint(n_mid, c_mid);
 
-    let phi_grid_deg = [-90.0_f32, -60.0, 60.0, 80.0, -120.0];
-    let psi_grid_deg = [-30.0_f32, 0.0, 30.0, -120.0, 120.0];
+    let phi_grid_deg = [-120.0_f32, -90.0, -60.0, 60.0, 80.0, 120.0];
+    let psi_grid_deg = [-120.0_f32, -45.0, 0.0, 30.0, 90.0, 120.0];
     for &phi1 in &phi_grid_deg {
         for &psi1 in &psi_grid_deg {
             for &phi2 in &phi_grid_deg {
@@ -182,9 +191,35 @@ fn synthesize_apo_znf_backbone(
                             min_cb = min_cb.min(d);
                         }
                     }
+                    // Verify at least one 4-Cys mononuclear tetrad satisfies <= 11.40 A max pairwise Cbeta.
+                    let mut has_compact_tetrad = false;
+                    for a in 0..n_knuckle_1based.len() {
+                        for b in (a + 1)..n_knuckle_1based.len() {
+                            for c in 0..c_knuckle_1based.len() {
+                                for d in (c + 1)..c_knuckle_1based.len() {
+                                    let q = [
+                                        usize::from(n_knuckle_1based[a]) - 1,
+                                        usize::from(n_knuckle_1based[b]) - 1,
+                                        usize::from(c_knuckle_1based[c]) - 1,
+                                        usize::from(c_knuckle_1based[d]) - 1,
+                                    ];
+                                    let max_d = (0..4)
+                                        .flat_map(|x| ((x + 1)..4).map(move |y| (x, y)))
+                                        .map(|(x, y)| dist3(cand[q[x]].cb, cand[q[y]].cb))
+                                        .fold(0.0_f32, f32::max);
+                                    if max_d <= 11.40 {
+                                        has_compact_tetrad = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
                     let holo_spans =
                         pvault_3d::detect_3d_metal_and_disulfide_anchor_spans(&cand, res, None);
-                    if (7.2..=10.6).contains(&min_cb) && holo_spans.0.is_empty() {
+                    if (5.0..=10.6).contains(&min_cb)
+                        && has_compact_tetrad
+                        && holo_spans.0.is_empty()
+                    {
                         return cand;
                     }
                 }

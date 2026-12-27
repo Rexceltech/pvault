@@ -441,6 +441,7 @@ impl PrecomputedChainSpineCore {
         let membrane_slabs_3d = DualTrackMembraneSlabs3d::build(
             Some((primary_tm_track, Some(seq_for_audit))),
             afdb_tm_track.map(|t| (t, None)),
+            sp_override,
         );
 
         let (soluble_core_crop, tm_refutation) = build_spine_crop_with_3d_tm_guard(
@@ -1675,6 +1676,7 @@ fn collect_znf_domain_donors(
     dom: &AdmittedDomainTemplate<'_>,
     construct_residues: &[Residue],
     span: ConstructSpan1,
+    sg_disulfide_cys_mask: &[bool],
 ) -> Vec<(usize, ConstructPos1, bool, [f32; 3])> {
     let atoms0 = &dom.p3d.atoms0;
     let construct_len = construct_residues.len();
@@ -1691,6 +1693,9 @@ fn collect_znf_domain_donors(
         let Some(a_idx) = dom.proj.construct_to_atom_usize(local_q0) else {
             continue;
         };
+        if res == Residue::C && sg_disulfide_cys_mask.get(a_idx).copied().unwrap_or(false) {
+            continue;
+        }
         let Some(atom) = atoms0.get(a_idx) else {
             continue;
         };
@@ -1708,6 +1713,17 @@ fn collect_znf_domain_donors(
     donors
 }
 
+struct ApoZnfShellEvalCtx<'a> {
+    dom: &'a AdmittedDomainTemplate<'a>,
+    shared: &'a UnifiedWindowEvalShared<'a>,
+    seq_for_audit: &'a [Residue],
+    base_metal_mask: Option<&'a [bool]>,
+    excised_atom_mask: &'a [bool],
+    disulfide_untrusted_mask: Option<&'a [bool]>,
+    apo_mode: pvault_3d::hse::ApoMetalTrilaterationMode,
+    min_predicted_plddt: u8,
+}
+
 /// Collects `(atom_idx, construct_pos1, is_binuclear)` triples for construct `Residue::C` sites
 /// inside canonical zinc-finger `.pdom` spans (`is_znf_pfam_domain_label`) that belong to a
 /// 3D-connected `{Cys, His}` coordination shell (`>= 3` donors, `>= 2` Cys within `d_Cb <= 10.5 Å`).
@@ -1715,12 +1731,15 @@ fn collect_znf_domain_donors(
 /// Mononuclear `ZnF` families (`is_binuclear == false`) enforce tetrahedral valence (`K = 4`,
 /// never over-masking supernumerary neighboring cysteines such as `SSCCLC` in FLZ13), whereas
 /// binuclear 2-Zn2+ families (RING/PHD/LIM/FYVE/dual-C4) also set `motif_binuclear_ligand_mask`.
+/// Never overwrites cysteines participating in verified covalent $S_\gamma\text{–}S_\gamma$
+/// disulfides (`sg_disulfide_cys_mask`, `D2-H2`).
 /// Activates strictly when `dom.modality.disulfide_authority() == ApoPredictedMaskZnfPfam`.
 fn collect_apo_znf_shell_cys_atoms(
-    dom: &AdmittedDomainTemplate<'_>,
-    shared: &UnifiedWindowEvalShared<'_>,
-    base_metal_mask: Option<&[bool]>,
+    ctx: &ApoZnfShellEvalCtx<'_>,
 ) -> Vec<(usize, ConstructPos1, bool)> {
+    let dom = ctx.dom;
+    let shared = ctx.shared;
+    let base_metal_mask = ctx.base_metal_mask;
     if dom.modality.disulfide_authority() != DisulfideAuthority::ApoPredictedMaskZnfPfam {
         return Vec::new();
     }
@@ -1732,6 +1751,22 @@ fn collect_apo_znf_shell_cys_atoms(
     if !has_znf {
         return Vec::new();
     }
+    let p3d = dom.p3d.as_ref();
+    let sg_disulfide_cys_mask = pvault_3d::hse::detect_covalent_sg_disulfide_cys_mask(
+        &pvault_3d::HseSapInput {
+            residues: Some(ctx.seq_for_audit),
+            quality_track: p3d.quality_track(),
+            excised_atom_mask: Some(ctx.excised_atom_mask),
+            polymer_gap_runs: p3d.resolved_3d.ensemble.state0.gap_runs.as_slice(),
+            chi_frame: dom.modality.trusted_chi_frame(p3d),
+            native_residues: (!dom.proj.is_identity).then_some(p3d.active_3d_residues()),
+            apo_metal_trilateration_mode: ctx.apo_mode,
+            disulfide_register_untrusted_mask: ctx.disulfide_untrusted_mask,
+            min_predicted_plddt: ctx.min_predicted_plddt,
+            ..pvault_3d::HseSapInput::new(&p3d.atoms0)
+        },
+        base_metal_mask,
+    );
     let mut masked = Vec::new();
     for ld in shared.labeled_domains {
         let Some(fname) = ld.family_name.as_deref() else {
@@ -1741,7 +1776,12 @@ fn collect_apo_znf_shell_cys_atoms(
             continue;
         }
         let is_binuclear = crate::linkers_orthologs::is_binuclear_znf_pfam_domain_label(fname);
-        let donors = collect_znf_domain_donors(dom, shared.construct_residues, ld.span);
+        let donors = collect_znf_domain_donors(
+            dom,
+            shared.construct_residues,
+            ld.span,
+            &sg_disulfide_cys_mask,
+        );
         if donors.len() < 3 {
             continue;
         }
@@ -1920,7 +1960,26 @@ fn run_domain_window_hse_sap(
         disulfide_untrusted_mask.as_deref(),
         &mut owned_metal_prep,
     );
-    let znf_atoms = collect_apo_znf_shell_cys_atoms(dom, shared, base_metal_mask);
+    let atom_masks =
+        project_window_atom_masks(&dom.proj, shared, &dom.residue_map, dom.from_primary_spine);
+    let apo_mode = pvault_3d::hse::ApoMetalTrilaterationMode::from_experimental_and_cofactors(
+        dom.modality.is_experimental(),
+        &p3d.resolved_3d.bound_cofactors,
+    );
+    let min_predicted_plddt = match dom.modality.disorder_overlay_policy() {
+        crate::structural_model::DisorderOverlayPolicy::PredictedSelf { floor } => floor,
+        crate::structural_model::DisorderOverlayPolicy::ExperimentalLiteralCoordinates => 50,
+    };
+    let znf_atoms = collect_apo_znf_shell_cys_atoms(&ApoZnfShellEvalCtx {
+        dom,
+        shared,
+        seq_for_audit,
+        base_metal_mask,
+        excised_atom_mask: atom_masks.excised.as_bool_slice(),
+        disulfide_untrusted_mask: disulfide_untrusted_mask.as_deref(),
+        apo_mode,
+        min_predicted_plddt,
+    });
     let znf_overlay = (!znf_atoms.is_empty()).then(|| {
         overlay_apo_znf_metal_masks(
             p3d.atoms0.len(),
@@ -1934,8 +1993,6 @@ fn run_domain_window_hse_sap(
         Some((m, b)) => (Some(m.as_slice()), Some(b.as_slice())),
         None => (base_metal_mask, base_binuclear_mask),
     };
-    let atom_masks =
-        project_window_atom_masks(&dom.proj, shared, &dom.residue_map, dom.from_primary_spine);
     let msa_metal_freqs = project_domain_msa_metal_freqs(dom, seq_for_audit, p3d.atoms0.len());
     let msa_metal_ligand_conservation =
         msa_metal_freqs
@@ -1944,14 +2001,6 @@ fn run_domain_window_hse_sap(
                 neff: *neff,
                 cys_his_freq_per_atom: freqs.as_slice(),
             });
-    let apo_mode = pvault_3d::hse::ApoMetalTrilaterationMode::from_experimental_and_cofactors(
-        dom.modality.is_experimental(),
-        &p3d.resolved_3d.bound_cofactors,
-    );
-    let min_predicted_plddt = match dom.modality.disorder_overlay_policy() {
-        crate::structural_model::DisorderOverlayPolicy::PredictedSelf { floor } => floor,
-        crate::structural_model::DisorderOverlayPolicy::ExperimentalLiteralCoordinates => 50,
-    };
     let (per_res, summary) =
         pvault_3d::compute_spatial_conservation_hse_sap_in::<ModelAtom>(&pvault_3d::HseSapInput {
             atoms: &p3d.atoms0,

@@ -13,7 +13,7 @@ use super::{MembraneSlabClass, MembraneSlabResult, MembraneSlabSpan, PreparedSla
 use crate::hse::SURFACE_LIABILITY_HSE_UP_MAX;
 use crate::math::jacobi_eigenvectors_sym3x3;
 use core::f64::consts::TAU;
-use pvault_core::types::SecondaryStructure;
+use pvault_core::types::{Residue, SecondaryStructure};
 
 /// Minimum structured `DSSP::Sheet` residues required to activate Branch B.
 pub(crate) const MIN_CHAIN_SHEET_AA: usize = 48;
@@ -666,16 +666,20 @@ fn validate_beta_barrel_plane(
             if radial_cos > 0.15 && a.hse_up <= SURFACE_LIABILITY_HSE_UP_MAX {
                 if z_abs <= half_h + 1e-4 {
                     // Single-phase transfer energy: strictly never sums `core_e + aro_e`.
-                    // Outward aromatic girdle residues (`W, F, Y`, `aro_e > 0`) sitting in the
-                    // inner interfacial rim `[half_h - 1.5, half_h]` take `max(core_e, aro_e)`
-                    // (promoting `Tyr` `0.71 -> 0.94`), while non-aromatic polar/charged residues
-                    // preserve exact negative `core_e` penalties (`INV-W1B-SLAB-DISJOINT-1`).
-                    let single_phase_e =
-                        if z_abs >= half_h - BETA_INNER_GIRDLE_MARGIN_A && a.aro_e > 0.0 {
-                            a.core_e.max(a.aro_e)
-                        } else {
-                            a.core_e
-                        };
+                    // Outward aromatic girdle residues (`W, F, Y`, Wimley–White / Ulmschneider
+                    // aromatic belt) sitting in the inner interfacial rim `[half_h - 1.5, half_h]`
+                    // take `max(core_e, aro_e)` (promoting `Tyr` `0.71 -> 0.94`), while all
+                    // non-aromatic residues (including Cysteine `0.02` vs. `aro_e = 0.24`) keep
+                    // exact `core_e` (`INV-W1B-SLAB-DISJOINT-1`, `D5-M1`).
+                    let is_aromatic_girdle = matches!(a.res, Residue::W | Residue::F | Residue::Y);
+                    let single_phase_e = if z_abs >= half_h - BETA_INNER_GIRDLE_MARGIN_A
+                        && is_aromatic_girdle
+                        && a.aro_e > 0.0
+                    {
+                        a.core_e.max(a.aro_e)
+                    } else {
+                        a.core_e
+                    };
                     out_e_sum += single_phase_e;
                     out_cnt += 1;
                     span_out_e += single_phase_e;
@@ -900,6 +904,7 @@ mod unit_tests {
             local_axis: [0.0, 0.0, 1.0],
             ss: SecondaryStructure::Sheet,
             hse_up: 4,
+            res,
             core_e: transfer_energy_kcal(res),
             aro_e: interface_transfer_energy_kcal(res),
             is_charged: matches!(res, Residue::D | Residue::E | Residue::K | Residue::R),
@@ -974,5 +979,105 @@ mod unit_tests {
         assert!(
             (scratch.samples[1].aro_e - interface_transfer_energy_kcal(Residue::E)).abs() <= 1e-6
         );
+    }
+
+    fn build_rim_test_barrel(rim_res: Residue) -> (PreparedSlabChain, Vec<SheetStrand>) {
+        let zs = [-11.2, -7.4, -3.7, 0.0, 3.7, 7.4, 11.2];
+        let mut atoms = Vec::with_capacity(8 * zs.len());
+        let mut exterior_indices = Vec::with_capacity(8 * zs.len());
+        let mut strands = Vec::with_capacity(8);
+        for s in 0..8usize {
+            let theta = (s as f64) * TAU / 8.0;
+            let dir_z = if s % 2 == 0 { 1.0 } else { -1.0 };
+            let rad = [theta.cos(), theta.sin(), 0.0];
+            let start0 = atoms.len();
+            for (k, &z_base) in zs.iter().enumerate() {
+                let is_outward = k % 2 == 0; // k=0,2,4,6 outward (rim at k=0,6; core L at k=2,4)
+                let res = if !is_outward {
+                    Residue::N
+                } else if k == 0 || k == 6 {
+                    rim_res
+                } else {
+                    Residue::L
+                };
+                exterior_indices.push(atoms.len());
+                atoms.push(SlabAtom {
+                    valid_structured: true,
+                    ca_rel: [10.0 * rad[0], 10.0 * rad[1], z_base * dir_z],
+                    sc_dir: if is_outward {
+                        rad
+                    } else {
+                        [-rad[0], -rad[1], 0.0]
+                    },
+                    local_axis: [0.0, 0.0, dir_z],
+                    ss: SecondaryStructure::Sheet,
+                    hse_up: 4,
+                    res,
+                    core_e: transfer_energy_kcal(res),
+                    aro_e: interface_transfer_energy_kcal(res),
+                    is_charged: false,
+                    cont_prev: k > 0,
+                });
+            }
+            let p0 = atoms[start0].ca_rel;
+            strands.push(SheetStrand {
+                start0,
+                end0: start0 + zs.len(),
+                axis: [0.0, 0.0, dir_z],
+                aabb_min: [p0[0], p0[1], -11.2],
+                aabb_max: [p0[0], p0[1], 11.2],
+            });
+        }
+        let n = atoms.len();
+        let chain = PreparedSlabChain {
+            n,
+            centroid: [0.0; 3],
+            sp_cleavage_end0: 0,
+            atoms,
+            exterior_indices,
+            helix_count: 0,
+            sheet_count: n,
+            alpha_possible: false,
+            beta_possible: true,
+        };
+        (chain, strands)
+    }
+
+    #[test]
+    fn d5_m1_beta_barrel_inner_rim_aromatic_bonus_restricts_to_wfy_not_cys() {
+        let win = SlabWindow1d {
+            z_center_rel: 0.0,
+            half_thickness_a: 12.0,
+            score: 10.0,
+        };
+        let comp: Vec<usize> = (0..8).collect();
+
+        // 1. Outward rim Cysteine (16 rim atoms + 16 core Leu): must use core_e = 0.02 (NOT aro_e = 0.24).
+        let (cys_chain, cys_strands) = build_rim_test_barrel(Residue::C);
+        let cys_res =
+            validate_beta_barrel_plane(&cys_chain, &cys_strands, &comp, [0.0, 0.0, 1.0], win)
+                .expect("Cys rim barrel validates");
+        let expected_cys_total =
+            16.0 * transfer_energy_kcal(Residue::L) + 16.0 * transfer_energy_kcal(Residue::C);
+        assert!(
+            (cys_res.slab_orientation_score - expected_cys_total).abs() < 1e-4,
+            "Cys at inner rim must use core_e=0.02 (total {expected_cys_total}), got {}",
+            cys_res.slab_orientation_score
+        );
+
+        // 2. Outward rim {W, F, Y} (16 rim atoms + 16 core Leu): must receive max(core_e, aro_e).
+        for aro_res in [Residue::W, Residue::F, Residue::Y] {
+            let (aro_chain, aro_strands) = build_rim_test_barrel(aro_res);
+            let res =
+                validate_beta_barrel_plane(&aro_chain, &aro_strands, &comp, [0.0, 0.0, 1.0], win)
+                    .expect("aromatic rim barrel validates");
+            let expected = 16.0 * transfer_energy_kcal(Residue::L)
+                + 16.0 * transfer_energy_kcal(aro_res).max(interface_transfer_energy_kcal(aro_res));
+            assert!(
+                (res.slab_orientation_score - expected).abs() < 1e-4,
+                "{aro_res:?} at inner rim must receive aromatic bonus (total {expected}), got {}",
+                res.slab_orientation_score
+            );
+        }
     }
 }

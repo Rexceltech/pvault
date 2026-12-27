@@ -167,6 +167,7 @@ fn make_pfam_eb_test_ctx<'a>(
         exp_pdb_authority,
         exp_pdb_cofactor_census,
         verified_3d_cofactors,
+        pdom_summary: crate::linkers_orthologs::PdomFamilySummary::default(),
         pdom_sea_spans: &[],
         pdom_znf_spans: &[],
         pdom_fad_oxidoreductase_spans: &[],

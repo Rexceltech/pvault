@@ -23,8 +23,9 @@ use pvault_core::biophysics::{
     ConstructCompartmentIntent, DetectedTerminalTagDto, ExtremeCTagPolicy, FusionTagTerminus,
     IonizableAmbiguousMask, IsoelectricBufferAuditDto, MIN_MATURE_CORE_LEN, MembraneNTermTopology,
     ResolvedCleavageBounds, TagTerminus, TopologySpanDto, TopologySpanKind,
-    evaluate_isoelectric_buffer_audit, evaluate_n_degron_audit, find_longest_poly_gln_tract,
-    materialize_cleavage_profile_from_bounds, resolve_cleavage_bounds_with_options,
+    evaluate_isoelectric_buffer_audit, evaluate_n_degron_audit_for_host,
+    find_longest_poly_gln_tract, materialize_cleavage_profile_from_bounds,
+    resolve_cleavage_bounds_with_options,
 };
 use pvault_core::types::{
     ConstructPos1, ConstructSpan0, ConstructSpan1, PolypeptideSlice, Residue,
@@ -273,10 +274,12 @@ fn resolve_cleaved_mature_slice<'a>(
 fn compute_chain_exact_mass_profile(
     expressed_residues: &[Residue],
     cleavage_profile: &CleavageMatureProfileDto,
+    effective_host: pvault_core::biophysics::EffectiveExpressionHost,
 ) -> Option<pvault_core::biophysics::ConstructExactMassProfileDto> {
     let mature_residues = resolve_cleaved_mature_slice(expressed_residues, cleavage_profile);
     let active_slice = mature_residues.unwrap_or(expressed_residues);
-    let map_outcome = Some(evaluate_n_degron_audit(active_slice).map_outcome);
+    let map_outcome =
+        Some(evaluate_n_degron_audit_for_host(active_slice, effective_host).map_outcome);
     pvault_core::biophysics::compute_construct_exact_mass_profile(
         pvault_core::biophysics::ConstructExactMassInput {
             expressed_residues,
@@ -419,7 +422,11 @@ fn build_initial_chain_viability_dto(
             cargo_span_opt,
             mature_bridge_span,
         );
-    let exact_mass = compute_chain_exact_mass_profile(&chain.residues, &parts.cleavage_profile);
+    let exact_mass = compute_chain_exact_mass_profile(
+        &chain.residues,
+        &parts.cleavage_profile,
+        input.query.policy().effective_host,
+    );
     let unmodeled_3d_spans = parts.stage3.structural_model.compute_unmodeled_3d_spans(
         chain.residues.len(),
         cargo_span_opt,

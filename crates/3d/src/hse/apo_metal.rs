@@ -16,9 +16,12 @@ use pvault_core::types::Residue;
 /// Maximum cross-knuckle $d(C_\beta, C_\beta)^2$ (`11.50^2 = 132.25 Å²`) bridging N- and C-knuckle
 /// ligands of an apo structural metal-binding motif (`INV-WAVE4-APO-METAL-CYS-MASK-2`).
 pub const APO_METAL_CROSS_KNUCKLE_MAX_CB_SQ: f32 = 11.50 * 11.50;
-/// Maximum pairwise $d(C_\beta, C_\beta)^2$ (`22.0^2 = 484.0 Å²`) across a 4- or 6-ligand apo
-/// metal cluster.
-pub const APO_METAL_TETRAD_MAX_PAIRWISE_CB_SQ: f32 = 22.0 * 22.0;
+/// Maximum pairwise $d(C_\beta, C_\beta)^2$ (`11.50^2 = 132.25 Å²`) across a 4-ligand mononuclear
+/// apo metal coordination site (Harding 2004 mononuclear diameter, matching `cys_metal_solver`).
+pub const APO_METAL_MONONUCLEAR4_MAX_PAIRWISE_CB_SQ: f32 = 11.50 * 11.50;
+/// Maximum pairwise $d(C_\beta, C_\beta)^2$ (`18.0^2 = 324.0 Å²`) across a binuclear 2-Zn
+/// cross-braced apo metal cluster (PHD / RING hexad/octad).
+pub const APO_METAL_BINUCLEAR_MAX_PAIRWISE_CB_SQ: f32 = 18.0 * 18.0;
 /// Maximum normalized 6-edge $C_\beta$ variance (`sum((d_k - mean)^2) / mean^2 <= 0.75`) for a
 /// tetrahedral apo metal coordination shell (`INV-WAVE4-APO-METAL-CYS-MASK-2`).
 pub const APO_METAL_TETRAD_MAX_CB_VARIANCE: f32 = 0.75;
@@ -53,9 +56,10 @@ fn resolve_finite_cb(atoms: &[BackboneResidueAtoms], idx: usize) -> Option<[f32;
     is_finite_xyz(cb).then_some(cb)
 }
 
-/// Evaluates normalized 6-edge $C_\beta$ variance for a candidate apo metal coordination tetrad,
-/// returning `None` (failing closed) if any index is out of bounds, any $C_\beta$ is non-finite,
-/// any edge exceeds [`APO_METAL_TETRAD_MAX_PAIRWISE_CB_SQ`], or the shell is collapsed/distorted.
+/// Evaluates normalized 6-edge $C_\beta$ variance for a candidate mononuclear 4-ligand apo metal
+/// coordination tetrad, returning `None` (failing closed) if any index is out of bounds, any
+/// $C_\beta$ is non-finite, any edge exceeds [`APO_METAL_MONONUCLEAR4_MAX_PAIRWISE_CB_SQ`], or
+/// the shell is collapsed/distorted.
 #[must_use]
 pub fn valid_apo_metal_tetrad_cb_variance(
     atoms: &[BackboneResidueAtoms],
@@ -72,7 +76,7 @@ pub fn valid_apo_metal_tetrad_cb_variance(
     for u in 0..4 {
         for v in (u + 1)..4 {
             let sq = dist_sq_finite(cbs[v], cbs[u])?;
-            if sq > APO_METAL_TETRAD_MAX_PAIRWISE_CB_SQ {
+            if sq > APO_METAL_MONONUCLEAR4_MAX_PAIRWISE_CB_SQ {
                 return None;
             }
             edges[k] = sq.sqrt();
@@ -272,8 +276,14 @@ fn select_phd_hexad_atoms(
                             else {
                                 continue;
                             };
+                            let hex = [n1.1, n2.1, c3.1, c4.1, h5.1, c6.1];
+                            if !max_pairwise_cb_dist_sq(atoms, &hex)
+                                .is_some_and(|sq| sq <= APO_METAL_BINUCLEAR_MAX_PAIRWISE_CB_SQ)
+                            {
+                                continue;
+                            }
                             if best.is_none_or(|(b_var, _)| var < b_var) {
-                                best = Some((var, [n1.1, n2.1, c3.1, c4.1, h5.1, c6.1]));
+                                best = Some((var, hex));
                             }
                         }
                     }
@@ -344,8 +354,10 @@ pub fn select_apo_metal_span_3d_atoms(cand: &ApoMetalSpanCandidates<'_>) -> ApoM
         let max_reach_sq = match cand.span.stoichiometry {
             MetalClusterStoichiometry::Mononuclear3 => APO_METAL_MONONUCLEAR3_MAX_CB_SQ,
             MetalClusterStoichiometry::Mononuclear4Symmetric
-            | MetalClusterStoichiometry::Mononuclear4Asymmetric3Plus1
-            | MetalClusterStoichiometry::Binuclear8 => APO_METAL_TETRAD_MAX_PAIRWISE_CB_SQ,
+            | MetalClusterStoichiometry::Mononuclear4Asymmetric3Plus1 => {
+                APO_METAL_MONONUCLEAR4_MAX_PAIRWISE_CB_SQ
+            }
+            MetalClusterStoichiometry::Binuclear8 => APO_METAL_BINUCLEAR_MAX_PAIRWISE_CB_SQ,
         };
         if min_cb_sq <= APO_METAL_CROSS_KNUCKLE_MAX_CB_SQ
             && max_pairwise_cb_dist_sq(cand.atoms, &combined)

@@ -4229,6 +4229,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 pdom_cofactors: &domains_and_linkers.pdom_cofactors,
                 has_cytochrome_c_pdom: domains_and_linkers.pdom_summary.has_cytochrome_c_domain(),
                 has_kinase_domain_pdom,
+                pdom_summary: domains_and_linkers.pdom_summary,
                 ig_class,
             },
         );

@@ -190,21 +190,26 @@ pub(super) fn build_hse_frames(atoms: &[BackboneResidueAtoms]) -> Vec<ResidueHse
 }
 
 #[inline]
-pub(super) fn accumulate_hse_span_with_hook<F>(
+pub(super) fn accumulate_hse_span_with_hook<
+    const HAS_MASK: bool,
+    F: FnMut(usize, usize, f32, f32, f32),
+>(
     i: usize,
     j_start: usize,
     frame_i: &mut ResidueHseFrame,
     tail_slice: &mut [ResidueHseFrame],
+    excised_mask: &[bool],
     on_8a_pair: &mut F,
-) where
-    F: FnMut(usize, usize, f32, f32, f32),
-{
+) {
     if !crate::math::is_finite_xyz(frame_i.ca) {
         return;
     }
     let (mut up_i, mut down_i, mut c8_i) = (frame_i.up, frame_i.down, frame_i.c8);
     for (offset, frame_j) in tail_slice.iter_mut().enumerate() {
         let j = j_start + offset;
+        if HAS_MASK && is_mask_set(Some(excised_mask), j) {
+            continue;
+        }
         let d = sub(frame_j.ca, frame_i.ca);
         let d_sq = dot(d, d);
         if !d_sq.is_finite() || d_sq > 100.0 || d_sq <= 1e-8 {
@@ -230,38 +235,61 @@ pub(super) fn accumulate_hse_span_with_hook<F>(
     frame_i.c8 = c8_i;
 }
 
-/// Evaluates $10.0\text{ \AA}$ `HSE-up`/`HSE-down` (`d_sq <= 100.0`, equatorial-inclusive `dot >= 0.0`)
-/// and $8.0\text{ \AA}$ coordination counts in a single `CaBlockAabb`-pruned upper-triangle pass.
 #[inline]
-pub(super) fn accumulate_hse_with_hook<F>(frames: &mut [ResidueHseFrame], mut on_8a_pair: F)
-where
-    F: FnMut(usize, usize, f32, f32, f32),
-{
+fn accumulate_hse_impl<const HAS_MASK: bool, F: FnMut(usize, usize, f32, f32, f32)>(
+    frames: &mut [ResidueHseFrame],
+    m: &[bool],
+    mut f: F,
+) {
     let n = frames.len();
-    if n < CA_BLOCK_MIN_CHAIN_LEN {
-        for i in 0..n {
-            let (head, tail) = frames.split_at_mut(i + 1);
-            accumulate_hse_span_with_hook(i, i + 1, &mut head[i], tail, &mut on_8a_pair);
-        }
-        return;
-    }
-
-    let blocks = CaBlockAabb::from_points_with(frames, |f| f.ca);
+    let blocks =
+        (n >= CA_BLOCK_MIN_CHAIN_LEN).then(|| CaBlockAabb::from_points_with(frames, |x| x.ca));
     for i in 0..n {
-        let (head, tail) = frames.split_at_mut(i + 1);
-        let frame_i = &mut head[i];
-        if !crate::math::is_finite_xyz(frame_i.ca) {
+        if HAS_MASK && is_mask_set(Some(m), i) {
             continue;
         }
-        for (b, blk) in blocks.iter().enumerate().skip((i + 1) / CA_BLOCK_LEN) {
-            if blk.min_dist_sq_to_point(frame_i.ca) > 100.0 {
+        let (head, tail) = frames.split_at_mut(i + 1);
+        let fi = &mut head[i];
+        let Some(blks) = blocks.as_deref() else {
+            accumulate_hse_span_with_hook::<HAS_MASK, _>(i, i + 1, fi, tail, m, &mut f);
+            continue;
+        };
+        if !crate::math::is_finite_xyz(fi.ca) {
+            continue;
+        }
+        for (b, blk) in blks.iter().enumerate().skip((i + 1) / CA_BLOCK_LEN) {
+            if blk.min_dist_sq_to_point(fi.ca) > 100.0 {
                 continue;
             }
-            let j_start = (b * CA_BLOCK_LEN).max(i + 1);
-            let j_end = ((b + 1) * CA_BLOCK_LEN).min(n);
-            let tail_sub = &mut tail[(j_start - (i + 1))..(j_end - (i + 1))];
-            accumulate_hse_span_with_hook(i, j_start, frame_i, tail_sub, &mut on_8a_pair);
+            let js = (b * CA_BLOCK_LEN).max(i + 1);
+            let je = ((b + 1) * CA_BLOCK_LEN).min(n);
+            let sub_tail = &mut tail[(js - (i + 1))..(je - (i + 1))];
+            accumulate_hse_span_with_hook::<HAS_MASK, _>(i, js, fi, sub_tail, m, &mut f);
         }
+    }
+}
+
+/// Evaluates $10.0\text{ \AA}$ `HSE-up`/`HSE-down` (`d_sq <= 100.0`, equatorial-inclusive `dot >= 0.0`)
+/// and $8.0\text{ \AA}$ coordination counts in a single `CaBlockAabb`-pruned upper-triangle pass
+/// (`HAS_MASK = false` is branch-free and 0.0 ULP bit-identical for `PVVEP08`/`PVTOPO05`).
+#[inline]
+pub(super) fn accumulate_hse_with_hook<F: FnMut(usize, usize, f32, f32, f32)>(
+    frames: &mut [ResidueHseFrame],
+    on_8a_pair: F,
+) {
+    accumulate_hse_impl::<false, _>(frames, &[], on_8a_pair);
+}
+
+#[inline]
+pub(super) fn accumulate_hse_with_hook_for_mask<F: FnMut(usize, usize, f32, f32, f32)>(
+    frames: &mut [ResidueHseFrame],
+    excised_mask: Option<&[bool]>,
+    on_8a_pair: F,
+) {
+    if let Some(m) = excised_mask.filter(|m| m.iter().take(frames.len()).any(|&b| b)) {
+        accumulate_hse_impl::<true, _>(frames, m, on_8a_pair);
+    } else {
+        accumulate_hse_impl::<false, _>(frames, &[], on_8a_pair);
     }
 }
 
@@ -280,15 +308,6 @@ pub(super) struct EntropyMappingBuffer {
     pub(super) mapped_count: usize,
     pub(super) mean_h: f64,
     pub(super) var_sum: f64,
-}
-
-#[cfg(test)]
-#[inline]
-pub(super) fn init_entropy_mapping(
-    n: usize,
-    col_entropies: Option<&[f32]>,
-) -> EntropyMappingBuffer {
-    init_entropy_mapping_with_mask(n, col_entropies, None)
 }
 
 #[expect(
@@ -313,23 +332,21 @@ pub(super) fn init_entropy_mapping_with_mask(
 
     for i in 0..n {
         let mask_ok = mapped_mask.is_none_or(|m| m.get(i).copied().unwrap_or(false));
-        if mask_ok && let Some(raw) = col_slice.get(i).copied().filter(|h| h.is_finite()) {
-            let h = raw.clamp(0.0, 4.321_928);
-            let h64 = f64::from(h);
-            entropies.push(h);
-            has_h.push(true);
-            weighted_h_sum.push(h64);
-            weight_sum.push(1.0);
-            weight_sq_sum.push(1.0);
-            mapped_count += 1;
-            sum_h += h64;
-        } else {
-            entropies.push(2.30);
-            has_h.push(false);
-            weighted_h_sum.push(0.0);
-            weight_sum.push(0.0);
-            weight_sq_sum.push(0.0);
-        }
+        let (h, ok, wh, w) =
+            if mask_ok && let Some(raw) = col_slice.get(i).copied().filter(|h| h.is_finite()) {
+                let h = raw.clamp(0.0, 4.321_928);
+                let h64 = f64::from(h);
+                mapped_count += 1;
+                sum_h += h64;
+                (h, true, h64, 1.0)
+            } else {
+                (2.30, false, 0.0, 0.0)
+            };
+        entropies.push(h);
+        has_h.push(ok);
+        weighted_h_sum.push(wh);
+        weight_sum.push(w);
+        weight_sq_sum.push(w);
     }
     let mean_h = if mapped_count > 0 {
         sum_h / (mapped_count as f64)
@@ -388,12 +405,13 @@ pub(super) fn accumulate_entropy_8a_pair(
 }
 
 #[inline]
-pub(super) fn accumulate_hse_and_coord_8a_mapped(
+pub(super) fn accumulate_hse_and_coord_8a_mapped_for_mask(
     frames: &mut [ResidueHseFrame],
     map_buf: &mut EntropyMappingBuffer,
+    excised_atom_mask: Option<&[bool]>,
 ) -> (f64, f64) {
     let mut moran_acc = (0.0f64, 0.0f64);
-    accumulate_hse_with_hook(frames, |i, j, d_sq, _, _| {
+    accumulate_hse_with_hook_for_mask(frames, excised_atom_mask, |i, j, d_sq, _, _| {
         accumulate_entropy_8a_pair(i, j, d_sq, map_buf, &mut moran_acc);
     });
     moran_acc
@@ -508,12 +526,12 @@ fn record_hotspot_quadrant_and_candidate(
     quadrant: HotspotQuadrant,
     is_mapped: bool,
     metrics: ResidueHotspotMetrics,
-    quadrant_counts: &mut HotspotQuadrantCounts,
+    qc: &mut HotspotQuadrantCounts,
     surface_hotspot_candidates: &mut Vec<(f32, HotspotResidueDto<ModelAtom>)>,
 ) {
     match quadrant {
         HotspotQuadrant::SurfaceHotspot => {
-            quadrant_counts.surface_hotspot = quadrant_counts.surface_hotspot.saturating_add(1);
+            qc.surface_hotspot = qc.surface_hotspot.saturating_add(1);
             if is_mapped {
                 surface_hotspot_candidates.push((
                     metrics.getis_ord_g_star_3d,
@@ -530,14 +548,12 @@ fn record_hotspot_quadrant_and_candidate(
                 ));
             }
         }
-        HotspotQuadrant::BuriedCore => {
-            quadrant_counts.buried_core = quadrant_counts.buried_core.saturating_add(1);
-        }
+        HotspotQuadrant::BuriedCore => qc.buried_core = qc.buried_core.saturating_add(1),
         HotspotQuadrant::SurfaceMutable => {
-            quadrant_counts.surface_mutable = quadrant_counts.surface_mutable.saturating_add(1);
+            qc.surface_mutable = qc.surface_mutable.saturating_add(1);
         }
         HotspotQuadrant::BuriedVariable => {
-            quadrant_counts.buried_variable = quadrant_counts.buried_variable.saturating_add(1);
+            qc.buried_variable = qc.buried_variable.saturating_add(1);
         }
     }
 }
@@ -579,6 +595,7 @@ fn update_max_sap_center(
     }
 }
 
+#[derive(Copy, Clone)]
 struct SpatialSummaryBuildCtx<'a> {
     frames: &'a [ResidueHseFrame],
     map_buf: &'a EntropyMappingBuffer,
@@ -596,16 +613,8 @@ fn build_spatial_summary_and_hotspots(
     Vec<ResidueSpatialHotspot>,
     SpatialConservationSummaryDto<ModelAtom>,
 ) {
-    let (frames, map_buf, morans_i_8a, input, sap_out, q_masks) = (
-        ctx.frames,
-        ctx.map_buf,
-        ctx.morans_i_8a,
-        ctx.input,
-        ctx.sap_out,
-        ctx.q_masks,
-    );
-    let n = frames.len();
-    let spatial_tier = SpatialConservationTier::from_morans_i(morans_i_8a);
+    let n = ctx.frames.len();
+    let spatial_tier = SpatialConservationTier::from_morans_i(ctx.morans_i_8a);
     let mut residues = Vec::with_capacity(n);
     let mut quadrant_counts = HotspotQuadrantCounts::default();
     let mut surface_hotspot_candidates = Vec::new();
@@ -614,17 +623,17 @@ fn build_spatial_summary_and_hotspots(
     let mut sum_hse_up = 0u32;
     let mut included_count = 0u32;
 
-    for (i, frame) in frames.iter().enumerate() {
+    let (input, sap_out) = (ctx.input, ctx.sap_out);
+    for (i, frame) in ctx.frames.iter().enumerate() {
         let residue_idx = u16::try_from(i).unwrap_or(u16::MAX);
         let (up, down, c8) = (frame.up, frame.down, frame.c8);
-        let exp = resolve_residue_entropies(map_buf, i);
+        let exp = resolve_residue_entropies(ctx.map_buf, i);
         let quadrant = HotspotQuadrant::classify_getis_ord_g_star(exp.getis_ord_g_star_3d, up);
         let sap_val = (sap_out.sap_scores.get(i).copied().unwrap_or(0.0) * 1000.0).round() / 1000.0;
 
         if let Some(residue_pos1) = input.atom_pos1_opt(i) {
-            let is_folded = q_masks.is_folded_core_atom(input, i);
-            if is_folded {
-                if map_buf.mapped_count == 0 || exp.is_mapped {
+            if ctx.q_masks.is_folded_core_atom(input, i) {
+                if ctx.map_buf.mapped_count == 0 || exp.is_mapped {
                     let centroid_col_1based = ctx
                         .atom_to_centroid_col
                         .and_then(|cols| cols.get(i).copied().flatten());
@@ -673,7 +682,7 @@ fn build_spatial_summary_and_hotspots(
     let top_surface_hotspots = finalize_sorted_hotspots(surface_hotspot_candidates);
     let summary = assemble_spatial_summary_dto(
         SpatialSummaryAssembleInput {
-            morans_i_8a,
+            morans_i_8a: ctx.morans_i_8a,
             spatial_tier,
             sum_coord_8a,
             sum_hse_up,
@@ -682,7 +691,7 @@ fn build_spatial_summary_and_hotspots(
             top_surface_hotspots,
             max_sap_8a,
         },
-        sap_out,
+        ctx.sap_out,
         cys_audit,
     );
     (residues, summary)
@@ -847,10 +856,14 @@ pub fn compute_spatial_conservation_hse_sap_in_with_centroid_cols<S>(
         init_entropy_mapping_with_mask(n, input.col_entropies, folded_core_mask.as_deref());
 
     let (moran_num, moran_w_sum) = if map_buf.mapped_count == 0 {
-        accumulate_hse_and_coord_8a_unmapped(&mut frames);
+        accumulate_hse_with_hook_for_mask(&mut frames, input.excised_atom_mask, |_, _, _, _, _| {});
         (0.0f64, 0.0f64)
     } else {
-        accumulate_hse_and_coord_8a_mapped(&mut frames, &mut map_buf)
+        accumulate_hse_and_coord_8a_mapped_for_mask(
+            &mut frames,
+            &mut map_buf,
+            input.excised_atom_mask,
+        )
     };
 
     let morans_i_8a = if map_buf.mapped_count >= 3 && moran_w_sum > 1e-6 && map_buf.var_sum > 1e-6 {

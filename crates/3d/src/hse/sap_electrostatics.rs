@@ -8,7 +8,7 @@ use super::backbone_geom::is_peptide_window_contiguous;
 use super::cys_metal::audit_3d_cysteines_with_mask;
 use super::dto::{CysRedoxState, HseSapInput, SURFACE_LIABILITY_HSE_UP_MAX, SapComputeMode};
 use super::exposure::{
-    HseQualityMasks, ResidueHseFrame, accumulate_hse_and_coord_8a_unmapped, build_hse_frames,
+    HseQualityMasks, ResidueHseFrame, accumulate_hse_with_hook_for_mask, build_hse_frames,
 };
 use super::is_mask_set;
 use super::shrake_rupley::AllAtomSapArena;
@@ -88,7 +88,11 @@ pub fn compute_cys_redox_profile(input: &HseSapInput<'_>) -> CysRedoxProfile {
         ..*input
     };
     let mut frames = build_hse_frames(canon_input.atoms);
-    accumulate_hse_and_coord_8a_unmapped(&mut frames);
+    accumulate_hse_with_hook_for_mask(
+        &mut frames,
+        canon_input.excised_atom_mask,
+        |_, _, _, _, _| {},
+    );
     let predicted_modeled_mask = canon_input.quality_track.build_predicted_modeled_mask(
         canon_input.atoms,
         canon_input.excised_atom_mask,
@@ -127,7 +131,11 @@ pub fn compute_surface_sap_profile(input: &HseSapInput<'_>) -> SurfaceSapProfile
         ..*input
     };
     let mut frames = build_hse_frames(canon_input.atoms);
-    accumulate_hse_and_coord_8a_unmapped(&mut frames);
+    accumulate_hse_with_hook_for_mask(
+        &mut frames,
+        canon_input.excised_atom_mask,
+        |_, _, _, _, _| {},
+    );
     let q_masks = HseQualityMasks::for_input(&canon_input, n);
     let cys_audit =
         audit_3d_cysteines_with_mask(&canon_input, &frames, q_masks.predicted_modeled_mask());

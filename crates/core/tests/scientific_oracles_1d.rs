@@ -1291,7 +1291,8 @@ fn n_degron_timms2019_dong2018_frottin2006_and_prose_invariants() {
         assert!(!audit.tev_3c_gly_ser_scar_rescues);
     }
 
-    // 3. Frottin (2006) P2'=Pro inhibition of MetAP on Met-Val-Pro / Met-Thr-Pro
+    // 3. Frottin (2006) P2'=Pro inhibition of MetAP on Met-Val-Pro / Met-Thr-Pro + Dong (2018)
+    //    human GID4 Pro1-only vs Yeast Chen (2017) P2'=Pro + Xiao (2010) eukaryotic MetAP2 vs E. coli MAP1
     for seq in [b"MVPAL", b"MTPAL"] {
         let audit = evaluate_n_degron_audit(&parse_seq(seq));
         assert_eq!(audit.map_outcome, MapExcisionOutcome::Retained);
@@ -1300,14 +1301,30 @@ fn n_degron_timms2019_dong2018_frottin2006_and_prose_invariants() {
             audit.eukaryotic_direct.tier,
             NDegronStabilityTier::ContextDependentAcOrGastc
         );
+        // Human Dong (2018) GID4 strictly requires exposed Pro1, NOT P2'=Pro (V-P / T-P).
         assert_eq!(
             audit.eukaryotic_post_sumo_flush.tier,
+            NDegronStabilityTier::ContextDependentAcOrGastc
+        );
+        // Yeast Chen (2017) Gid4 still recognizes P2'=Pro (V-P / T-P) after flush SUMO cleavage.
+        let yeast_audit = pvault_core::biophysics::evaluate_n_degron_audit_for_host(
+            &parse_seq(seq),
+            pvault_core::biophysics::EffectiveExpressionHost::Yeast,
+        );
+        assert_eq!(
+            yeast_audit.eukaryotic_post_sumo_flush.tier,
             NDegronStabilityTier::Gid4ProlineDegron
         );
     }
-    let mva = evaluate_n_degron_audit(&parse_seq(b"MVAAL"));
-    assert_eq!(mva.map_outcome, MapExcisionOutcome::Partial);
-    assert_eq!(mva.map_excision_probability_pct, 75);
+    let mva_euk = evaluate_n_degron_audit(&parse_seq(b"MVAAL"));
+    assert_eq!(mva_euk.map_outcome, MapExcisionOutcome::Cleaved);
+    assert_eq!(mva_euk.map_excision_probability_pct, 90);
+    let mva_ecoli = pvault_core::biophysics::evaluate_n_degron_audit_for_host(
+        &parse_seq(b"MVAAL"),
+        pvault_core::biophysics::EffectiveExpressionHost::EColi,
+    );
+    assert_eq!(mva_ecoli.map_outcome, MapExcisionOutcome::Partial);
+    assert_eq!(mva_ecoli.map_excision_probability_pct, 75);
 
     // 4. Retained Met-[R, K] (Timms 2019, non-Type-1 EukUnacetylatedMetBasic) vs NatB-stabilized Met-[D, E, N, Q] (Aksnes 2016)
     for seq in [b"MRALV", b"MKALV"] {

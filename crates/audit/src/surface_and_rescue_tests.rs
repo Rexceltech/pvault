@@ -815,3 +815,145 @@ fn lane_f_inv_f1_intact_curated_afdb_pdom_exemption_rejects_excised_gfp() {
         IntactAfdbPdomExemptionVerdict::NotEligible
     );
 }
+
+fn build_redox_switch_znf_afdb_p3d(seq: &[Residue]) -> Arc<PrecomputedCluster3d> {
+    use pvault_3d::nerf::{AnchoredTorsionFrame, BackboneResidueAtoms};
+    use pvault_3d::sidechain::try_reconstruct_cys_sg_from_frame;
+
+    let n = seq.len();
+    let mut atoms: Vec<BackboneResidueAtoms> = (0..n)
+        .map(|i| {
+            let x = 50.0 + (i as f32) * 3.8;
+            BackboneResidueAtoms {
+                n: [x - 1.2, 0.0, 0.0],
+                ca: [x, 0.0, 0.0],
+                c: [x + 1.2, 0.0, 0.0],
+                o: [x + 1.2, 1.2, 0.0],
+                cb: [x, 1.52, 0.0],
+            }
+        })
+        .collect();
+    let bb10 = BackboneResidueAtoms {
+        n: [-1.2, 0.0, 0.0],
+        ca: [0.0, 0.0, 0.0],
+        c: [1.2, 0.0, 0.0],
+        o: [1.2, 1.2, 0.0],
+        cb: [0.0, 1.52, 0.0],
+    };
+    let cys_chi = [-1.05_f32, f32::NAN, f32::NAN, f32::NAN];
+    let tf10 = AnchoredTorsionFrame::from_cartesian(&[Residue::C], &[bb10], Some(&[cys_chi]))
+        .expect("tf10");
+    let sg10 = try_reconstruct_cys_sg_from_frame(&bb10, &tf10, 1, 0).expect("sg10");
+    let bb13_base = BackboneResidueAtoms {
+        n: [1.2, 5.2, 0.0],
+        ca: [0.0, 5.2, 0.0],
+        c: [-1.2, 5.2, 0.0],
+        o: [-1.2, 4.0, 0.0],
+        cb: [0.0, 3.68, 0.0],
+    };
+    let tf13 = AnchoredTorsionFrame::from_cartesian(&[Residue::C], &[bb13_base], Some(&[cys_chi]))
+        .expect("tf13");
+    let sg13_raw = try_reconstruct_cys_sg_from_frame(&bb13_base, &tf13, 1, 0).expect("sg13");
+    let shift = [
+        sg10[0] - sg13_raw[0],
+        sg10[1] + 2.03 - sg13_raw[1],
+        sg10[2] - sg13_raw[2],
+    ];
+    let tr = |v: [f32; 3]| [v[0] + shift[0], v[1] + shift[1], v[2] + shift[2]];
+    atoms[10] = bb10;
+    atoms[13] = BackboneResidueAtoms {
+        n: tr(bb13_base.n),
+        ca: tr(bb13_base.ca),
+        c: tr(bb13_base.c),
+        o: tr(bb13_base.o),
+        cb: tr(bb13_base.cb),
+    };
+    atoms[25] = BackboneResidueAtoms {
+        n: [5.5, 1.0, 0.0],
+        ca: [6.7, 1.0, 0.0],
+        c: [7.9, 1.0, 0.0],
+        o: [7.9, 2.2, 0.0],
+        cb: [6.7, 2.52, 0.0],
+    };
+    atoms[28] = BackboneResidueAtoms {
+        n: [-7.9, 1.0, 0.0],
+        ca: [-6.7, 1.0, 0.0],
+        c: [-5.5, 1.0, 0.0],
+        o: [-5.5, 2.2, 0.0],
+        cb: [-6.7, 2.52, 0.0],
+    };
+
+    let chis = vec![cys_chi; n];
+    let frame = AnchoredTorsionFrame::from_cartesian(seq, &atoms, Some(&chis)).expect("frame");
+    let mut p3d = crate::tests::fixtures::build_synthetic_precomputed_3d(seq, atoms, None);
+    p3d.resolved_3d.structure_source = Some(StructureSource::AfdbSwissProt);
+    p3d.resolved_3d.ensemble.state0 = frame;
+    p3d.resolved_3d.ensemble.state0.quality_q = vec![95u8; n];
+    Arc::new(p3d)
+}
+
+#[test]
+fn d2_h2_redox_switch_znf_covalent_disulfide_never_overwritten_by_apo_znf_mask() {
+    let n = 45usize;
+    let n_u16 = u16::try_from(n).expect("n fits u16");
+    let mut seq = vec![Residue::A; n];
+    for &idx in &[10usize, 13, 25, 28] {
+        seq[idx] = Residue::C;
+    }
+    let p3d_arc = build_redox_switch_znf_afdb_p3d(&seq);
+    let dom = AdmittedDomainTemplate {
+        topology: crate::structural_model::DomainTopologySpan::Contiguous(
+            ConstructSpan1::from_raw_1based(1, n_u16).expect("dom span"),
+        ),
+        p3d: Arc::clone(&p3d_arc),
+        proj: AtomConstructProjection::identity(n),
+        residue_map: DomainResidueMap::identity(n),
+        modality: Domain3dModality::classify(p3d_arc.as_ref(), false),
+        from_primary_spine: true,
+        surface_eligible: true,
+        evo: None,
+        holo: None,
+        provenance_segments: Vec::new(),
+    };
+    assert_eq!(
+        dom.modality.disulfide_authority(),
+        DisulfideAuthority::ApoPredictedMaskZnfPfam
+    );
+
+    let spine = PrecomputedChainSpine::empty_short_circuit(n);
+    let excised = vec![false; n];
+    let membrane_tm = vec![false; n];
+    let znf_domain = crate::linkers_orthologs::LabeledDomainSpan {
+        span: ConstructSpan1::from_raw_1based(5, 35).expect("znf span"),
+        family_name: Some("zf-C2H2 (PF00096)".to_owned()),
+        canonical_len_bounds: Some((30, 30)),
+    };
+    let shared = UnifiedWindowEvalShared {
+        construct_residues: &seq,
+        spine: &spine,
+        full_excised_mask: &excised,
+        full_membrane_tm_mask: &membrane_tm,
+        labeled_domains: &[znf_domain],
+        pdom_bounds: PdomBoundsPresence::Absent,
+        pdom_missing_vs_canon_aa: None,
+        is_composite_windows: false,
+        is_parent_anchored: false,
+        explicit_parent_residues: None,
+    };
+    let mut znf_suppressed = Vec::new();
+    let out = run_domain_window_hse_sap(&dom, &seq, &shared, None, &mut znf_suppressed);
+    assert!(
+        znf_suppressed.is_empty(),
+        "covalent 2.03 A SG-SG disulfide Cys10/Cys13 must NOT be overwritten by apo ZnF mask: {znf_suppressed:?}"
+    );
+    assert_eq!(
+        out.per_res[10].cys_redox_state,
+        Some(pvault_3d::CysRedoxState::DisulfideBridged),
+        "Cys10 must be classified as DisulfideBridged"
+    );
+    assert_eq!(
+        out.per_res[13].cys_redox_state,
+        Some(pvault_3d::CysRedoxState::DisulfideBridged),
+        "Cys13 must be classified as DisulfideBridged"
+    );
+}

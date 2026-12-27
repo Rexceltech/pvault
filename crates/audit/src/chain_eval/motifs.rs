@@ -299,6 +299,7 @@ pub(crate) struct ContextualMotifContext<'a> {
     pub(crate) pdom_cofactors: &'a [&'static PfamObligateCofactor],
     pub(crate) has_cytochrome_c_pdom: bool,
     pub(crate) has_kinase_domain_pdom: bool,
+    pub(crate) pdom_summary: crate::linkers_orthologs::PdomFamilySummary,
     pub(crate) ig_class: super::biology::IgBiologyClass,
     pub(crate) domains: &'a [crate::structural_model::ProjectedDomain3d],
 }
@@ -449,6 +450,7 @@ pub(super) struct MotifMergePdomInputs<'a> {
     pub(super) pdom_cofactors: &'a [&'static PfamObligateCofactor],
     pub(super) has_cytochrome_c_pdom: bool,
     pub(super) has_kinase_domain_pdom: bool,
+    pub(super) pdom_summary: crate::linkers_orthologs::PdomFamilySummary,
     pub(super) ig_class: super::biology::IgBiologyClass,
 }
 
@@ -507,6 +509,7 @@ pub(super) fn partition_and_merge_chain_motifs(
         pdom_cofactors: pdom.pdom_cofactors,
         has_cytochrome_c_pdom: pdom.has_cytochrome_c_pdom,
         has_kinase_domain_pdom: pdom.has_kinase_domain_pdom,
+        pdom_summary: pdom.pdom_summary,
         ig_class: pdom.ig_class,
         domains: &model.domains,
     };
@@ -697,24 +700,66 @@ fn is_span_strictly_reducing_cytosolic(
         )
 }
 
+/// Returns `true` iff `residues` contains a conserved `IgG` Fc CH2 signature (`F-[LI]-F-P-P-K`
+/// covering human `IgG1`–4 `FLFPPK` and murine `IgG1`/2a/2b `FIFPPK` including aglycosylated
+/// `N297A/Q` Fc, or 7-aa Kabat/EU `Q-[YF]-N-S-T-[YF]-R` spanning `Q295–R301`), excluding generic
+/// 4-mer `N-S-T-[FY]` sequons on non-antibody Ig-CAMs/RTKs (`D6-M3`).
+#[inline]
+fn has_conserved_igg_ch2_fc_signature(residues: &[Residue]) -> bool {
+    let has_flfppk = residues.windows(6).any(|w| {
+        w[0] == Residue::F
+            && matches!(w[1], Residue::L | Residue::I)
+            && w[2] == Residue::F
+            && w[3] == Residue::P
+            && w[4] == Residue::P
+            && w[5] == Residue::K
+    });
+    if has_flfppk {
+        return true;
+    }
+    residues.windows(7).any(|w| {
+        w[0] == Residue::Q
+            && matches!(w[1], Residue::Y | Residue::F)
+            && w[2] == Residue::N
+            && w[3] == Residue::S
+            && w[4] == Residue::T
+            && matches!(w[5], Residue::Y | Residue::F)
+            && w[6] == Residue::R
+    })
+}
+
+/// Exempts canonical `IgG` inter-heavy-chain core hinge motifs (`CPPC` `IgG1`/`IgG2`/`IgG4`-S228P
+/// and `CPSC` `IgG4`) strictly on verified Ig/Fc domain contexts (`FullIgHeavy`, `FabHeavy`, or
+/// `OtherIgDomain` corroborated by dual-`C1-set` `PF07654` Fc architecture `c1_set_count >= 2`
+/// or a conserved `IgG` CH2 Fc signature), never exempting unrelated secreted non-Ig proteins or
+/// single-`C1-set` MHC/β2m/TCR/CD1 chains (`D6-M3`).
 #[inline]
 fn is_exempt_igg_hinge_cx2c(
     residues: &[Residue],
     span: ConstructSpan1,
-    intent: ConstructCompartmentIntent,
     ig_class: super::biology::IgBiologyClass,
+    pdom_summary: crate::linkers_orthologs::PdomFamilySummary,
 ) -> bool {
-    if intent == ConstructCompartmentIntent::Cytosolic
-        && ig_class == super::biology::IgBiologyClass::None
-    {
-        return false;
-    }
     let s0 = usize::from(span.start_1based().saturating_sub(1));
     let e0 = usize::from(span.end_1based());
-    matches!(
+    if !matches!(
         residues.get(s0..e0),
         Some([Residue::C, Residue::P, Residue::P | Residue::S, Residue::C])
-    )
+    ) {
+        return false;
+    }
+    match ig_class {
+        super::biology::IgBiologyClass::FullIgHeavy | super::biology::IgBiologyClass::FabHeavy => {
+            true
+        }
+        super::biology::IgBiologyClass::OtherIgDomain => {
+            pdom_summary.c1_set_count() >= 2 || has_conserved_igg_ch2_fc_signature(residues)
+        }
+        super::biology::IgBiologyClass::None
+        | super::biology::IgBiologyClass::Vhh
+        | super::biology::IgBiologyClass::FabLight
+        | super::biology::IgBiologyClass::ScFv => false,
+    }
 }
 
 #[inline]
@@ -799,14 +844,15 @@ fn append_curated_liability_motifs(
                 if both_cys_occupied {
                     continue;
                 }
-                // INV-W8-4: Exempt canonical IgG inter-heavy-chain core hinge motifs (`CPPC`
-                // IgG1/IgG2/IgG4-S228P and `CPSC` IgG4) under non-cytosolic or Ig biology
-                // context without suppressing catalytic/free dithiol `CXXC` (`CGPC`, `CAVC`).
+                // INV-W8-4 / D6-M3: Exempt canonical IgG inter-heavy-chain core hinge motifs
+                // (`CPPC` IgG1/IgG2/IgG4-S228P and `CPSC` IgG4) strictly under corroborated Ig/Fc
+                // domain context without suppressing catalytic/free dithiol `CXXC` (`CGPC`, `CAVC`)
+                // or unrelated secreted non-Ig proteins carrying `CPPC`/`CPSC`.
                 if is_exempt_igg_hinge_cx2c(
                     ctx.construct_slice.residues(),
                     sp,
-                    ctx.intent,
                     ctx.ig_class,
+                    ctx.pdom_summary,
                 ) {
                     continue;
                 }

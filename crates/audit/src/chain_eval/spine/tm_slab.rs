@@ -9,8 +9,9 @@ use crate::projection::AtomConstructProjection;
 use pvault_3d::math::dist_sq;
 use pvault_3d::{MembraneSlabClass, MembraneSlabInput, MembraneSlabResult, detect_membrane_slab};
 use pvault_core::biophysics::{
-    MembraneNTermTopology, SolubleCoreCropDto, TopologySpanDto, TopologySpanKind,
-    best_hessa_window_dg_kcal_overlapping, evaluate_membrane_n_term_topology_evidence,
+    MembraneNTermTopology, SignalPeptideOverride, SolubleCoreCropDto, TopologySpanDto,
+    TopologySpanKind, best_hessa_window_dg_kcal_overlapping,
+    evaluate_membrane_n_term_topology_evidence,
 };
 use pvault_core::types::{
     ConstructSpan1, Residue, SecondaryStructure, canonicalize_polymer_gap_runs,
@@ -257,9 +258,96 @@ fn project_slab_result(
     }
 }
 
+/// Guards an unmapped full-length precursor prefix (`0..first_mapped_atom0`) on a template whose
+/// canonical span starts at `1` (`span.start_1based() == 1`) when construct-level `PVTOPO05` or
+/// curated SP projection produced no construct-mapped SP atoms (e.g., mature Type-I receptor
+/// constructs or heterologous-leader constructs aligned onto a full-length AFDB precursor).
+///
+/// Monotonically clamps any template-native 1D `SignalP-HMM` cleavage end to `first_mapped_atom0`
+/// (`Some(end.min(first_a))`) so zero construct-mapped atoms (`>= first_a`) are ever masked while
+/// preventing an unmapped native precursor SP helix from hijacking `detect_membrane_slab` (`D5-H4`).
+fn resolve_unmapped_precursor_sp_end0(track: Tm3dTemplateTrack<'_>) -> Option<usize> {
+    if track
+        .p3d_ctx
+        .resolved_3d
+        .span
+        .is_none_or(|s| s.start_1based() != 1)
+    {
+        return None;
+    }
+    let first_mapped_atom0 = track
+        .proj
+        .atom_to_construct
+        .iter()
+        .position(Option::is_some)?;
+    if first_mapped_atom0 == 0 {
+        return None;
+    }
+    let active_res = track.p3d_ctx.active_3d_residues();
+    let end = pvault_core::biophysics::signal_peptide_cleavage_pos(
+        pvault_core::types::PolypeptideSlice::full_length(active_res),
+    )
+    .map(usize::from)?;
+    let clamped = end.min(first_mapped_atom0).min(track.p3d_ctx.atoms0.len());
+    (clamped > 0).then_some(clamped)
+}
+
+/// Resolves the 0-based exclusive signal-peptide cleavage end in `track`'s atom coordinates from
+/// authoritative `sp_override` (`PVTOPO05` `NeuralPredicted` / `Curated`, falling back to legacy
+/// 1D `SignalP-HMM` strictly under `SignalPeptideOverride::Predicted` [`--allow-no-topo`] or
+/// unlocalized `Curated { has_signal_peptide: true, cleavage_end: None }`, `D5-H4`).
+fn resolve_track_sp_cleavage_end0(
+    track: Tm3dTemplateTrack<'_>,
+    residues: &[Residue],
+    sp_override: SignalPeptideOverride,
+) -> Option<usize> {
+    let atoms_len = track.p3d_ctx.atoms0.len();
+    match sp_override {
+        SignalPeptideOverride::NeuralPredicted {
+            cleavage_end: Some(end1),
+        }
+        | SignalPeptideOverride::Curated {
+            has_signal_peptide: true,
+            cleavage_end: Some(end1),
+        } => {
+            let sp_end_q = usize::from(end1.get()).min(track.proj.construct_to_atom.len());
+            let max_mapped_atom0 = (0..sp_end_q)
+                .filter_map(|q0| track.proj.construct_to_atom_usize(q0))
+                .max();
+            if let Some(max_a0) = max_mapped_atom0 {
+                Some(max_a0.saturating_add(1).min(atoms_len))
+            } else {
+                resolve_unmapped_precursor_sp_end0(track)
+            }
+        }
+        SignalPeptideOverride::NeuralPredicted { cleavage_end: None }
+        | SignalPeptideOverride::Curated {
+            has_signal_peptide: false,
+            ..
+        } => resolve_unmapped_precursor_sp_end0(track),
+        SignalPeptideOverride::Predicted
+        | SignalPeptideOverride::Curated {
+            has_signal_peptide: true,
+            cleavage_end: None,
+        } => track
+            .p3d_ctx
+            .resolved_3d
+            .span
+            .is_some_and(|s| s.start_1based() == 1)
+            .then(|| {
+                pvault_core::biophysics::signal_peptide_cleavage_pos(
+                    pvault_core::types::PolypeptideSlice::full_length(residues),
+                )
+                .map(usize::from)
+            })
+            .flatten(),
+    }
+}
+
 fn detect_and_project_track_slab(
     track: Tm3dTemplateTrack<'_>,
     overlaid_residues: Option<&[Residue]>,
+    sp_override: SignalPeptideOverride,
 ) -> ProjectedMembraneSlab3d {
     let atoms0 = &track.p3d_ctx.atoms0;
     let active_res = track.p3d_ctx.active_3d_residues();
@@ -269,18 +357,7 @@ fn detect_and_project_track_slab(
         && residues.len() == atoms0.len()
         && (overlaid_residues.is_none() || residues == active_res))
         .then(|| track.p3d_ctx.dssp().states.as_slice());
-    let sp_cleavage_end0 = track
-        .p3d_ctx
-        .resolved_3d
-        .span
-        .is_some_and(|s| s.start_1based() == 1)
-        .then(|| {
-            pvault_core::biophysics::signal_peptide_cleavage_pos(
-                pvault_core::types::PolypeptideSlice::full_length(residues),
-            )
-            .map(usize::from)
-        })
-        .flatten();
+    let sp_cleavage_end0 = resolve_track_sp_cleavage_end0(track, residues, sp_override);
     let raw = detect_membrane_slab(&MembraneSlabInput {
         atoms: atoms0,
         residues,
@@ -405,9 +482,11 @@ impl DualTrackMembraneSlabs3d {
     pub(crate) fn build(
         primary: Option<(Tm3dTemplateTrack<'_>, Option<&[Residue]>)>,
         afdb: Option<(Tm3dTemplateTrack<'_>, Option<&[Residue]>)>,
+        sp_override: SignalPeptideOverride,
     ) -> Self {
-        let primary_slab = primary.map(|(t, seq)| detect_and_project_track_slab(t, seq));
-        let afdb_slab = afdb.map(|(t, seq)| detect_and_project_track_slab(t, seq));
+        let primary_slab =
+            primary.map(|(t, seq)| detect_and_project_track_slab(t, seq, sp_override));
+        let afdb_slab = afdb.map(|(t, seq)| detect_and_project_track_slab(t, seq, sp_override));
         let primary_is_beta = primary_slab
             .as_ref()
             .is_some_and(|s| s.class == MembraneSlabClass::BetaOmp);
@@ -851,6 +930,195 @@ mod tests {
         assert!(
             span_packs_against_track_spans(track_pack, cand_long, &bundles),
             ">64 aa span must pack via direct zero-alloc fallback without truncating residue 68"
+        );
+    }
+
+    fn build_protruding_nterm_helix_atoms(n: usize) -> Vec<pvault_3d::nerf::BackboneResidueAtoms> {
+        (0..n)
+            .map(|i| {
+                if i < 25 {
+                    let theta = (i as f32) * 100.0_f32.to_radians();
+                    let r = 2.3_f32;
+                    let ca = [r * theta.cos(), r * theta.sin(), (i as f32) * 1.5];
+                    let out = [theta.cos(), theta.sin(), 0.0];
+                    pvault_3d::nerf::BackboneResidueAtoms {
+                        n: [ca[0] - 0.5 * out[1], ca[1] + 0.5 * out[0], ca[2] - 0.7],
+                        ca,
+                        c: [ca[0] + 0.5 * out[1], ca[1] - 0.5 * out[0], ca[2] + 0.7],
+                        o: [ca[0] + 0.5 * out[1], ca[1] - 0.5 * out[0], ca[2] + 1.9],
+                        cb: [ca[0] + 1.5 * out[0], ca[1] + 1.5 * out[1], ca[2]],
+                    }
+                } else {
+                    let k = (i - 25) as f32;
+                    let ca = [40.0 + (k % 10.0) * 3.8, (k / 10.0).floor() * 4.5, 0.0];
+                    pvault_3d::nerf::BackboneResidueAtoms {
+                        n: [ca[0] - 1.2, ca[1], ca[2]],
+                        ca,
+                        c: [ca[0] + 1.2, ca[1], ca[2]],
+                        o: [ca[0] + 1.2, ca[1] + 1.2, ca[2]],
+                        cb: [ca[0], ca[1] + 1.5, ca[2]],
+                    }
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn d5_h4_pvtopo_sp_cleavage_masks_rm177_and_blocks_legacy_signalp_fallback() {
+        use core::num::NonZeroU16;
+
+        let n = 120usize;
+        let n_u16 = u16::try_from(n).expect("n fits u16");
+        let mut seq = vec![Residue::E; n];
+        seq[0] = Residue::M;
+        seq[1] = Residue::K;
+        seq[2..22].fill(Residue::L);
+        seq[22..25].fill(Residue::P);
+        assert!(
+            pvault_core::biophysics::signal_peptide_cleavage_pos(
+                pvault_core::types::PolypeptideSlice::full_length(&seq)
+            )
+            .is_none(),
+            "legacy SignalP-HMM must miss Pro-terminated SP fixture"
+        );
+
+        let atoms = build_protruding_nterm_helix_atoms(n);
+        let p3d = crate::tests::fixtures::build_synthetic_precomputed_3d(
+            &seq,
+            atoms.clone(),
+            pvault_core::types::CanonicalSpan0::from_raw(0, n_u16),
+        );
+        let proj = AtomConstructProjection::identity(n);
+        let track = Tm3dTemplateTrack {
+            p3d_ctx: &p3d,
+            proj: &proj,
+        };
+        let pvtopo_sp = SignalPeptideOverride::NeuralPredicted {
+            cleavage_end: NonZeroU16::new(25),
+        };
+        assert_eq!(
+            resolve_track_sp_cleavage_end0(track, &seq, pvtopo_sp),
+            Some(25)
+        );
+        let slab_with_pvtopo =
+            DualTrackMembraneSlabs3d::build(Some((track, Some(&seq))), None, pvtopo_sp);
+        assert!(
+            slab_with_pvtopo
+                .primary
+                .as_ref()
+                .is_none_or(|p| p.class == MembraneSlabClass::Soluble),
+            "PVTOPO05 SP cleavage end=25 must prevent RM-177 from promoting N-terminal SP to AlphaTm: {:?}",
+            slab_with_pvtopo.primary
+        );
+
+        // N-terminal signal-anchor (atom 0 mapped & PVTOPO05 says no SP): must NOT invoke legacy SignalP-HMM.
+        let mut sp_seq: Vec<Residue> = "MKLLLLLLLLLLLLLLVSAQA"
+            .bytes()
+            .map(|b| Residue::from_ascii(b).expect("ascii residue"))
+            .collect();
+        sp_seq.extend(std::iter::repeat_n(Residue::E, n - sp_seq.len()));
+        let p3d_sp = crate::tests::fixtures::build_synthetic_precomputed_3d(
+            &sp_seq,
+            atoms,
+            pvault_core::types::CanonicalSpan0::from_raw(0, n_u16),
+        );
+        let track_full = Tm3dTemplateTrack {
+            p3d_ctx: &p3d_sp,
+            proj: &proj,
+        };
+        assert_eq!(
+            resolve_track_sp_cleavage_end0(
+                track_full,
+                &sp_seq,
+                SignalPeptideOverride::NeuralPredicted { cleavage_end: None }
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn d5_h4_unmapped_precursor_sp_guard_clamps_monotonically_and_protects_mature_crystals() {
+        use core::num::NonZeroU16;
+        use pvault_core::types::{ModelAtomIdx0, Pos0};
+
+        let n = 120usize;
+        let n_u16 = u16::try_from(n).expect("n fits u16");
+        let mut sp_seq: Vec<Residue> = "MKLLLLLLLLLLLLLLVSAQA"
+            .bytes()
+            .map(|b| Residue::from_ascii(b).expect("ascii residue"))
+            .collect();
+        sp_seq.extend(std::iter::repeat_n(Residue::E, n - sp_seq.len()));
+        let sp_legacy_end = pvault_core::biophysics::signal_peptide_cleavage_pos(
+            pvault_core::types::PolypeptideSlice::full_length(&sp_seq),
+        )
+        .expect("canonical Sec/SPI must trigger legacy SignalP-HMM")
+            as usize;
+        assert!(sp_legacy_end >= 18);
+
+        let atoms = build_protruding_nterm_helix_atoms(n);
+        // 1. Mature crystal (`span.start_1based() == 30 > 1`) with unmapped construct SP 1..=24 -> None.
+        let p3d_mature = crate::tests::fixtures::build_synthetic_precomputed_3d(
+            &sp_seq,
+            atoms.clone(),
+            pvault_core::types::CanonicalSpan0::from_raw(29, n_u16),
+        );
+        let unmapped_sp_proj = AtomConstructProjection {
+            atom_to_construct: (0..n)
+                .map(|a| Some(Pos0::try_from_usize(a + 29).expect("q")))
+                .collect(),
+            construct_to_atom: (0..29)
+                .map(|_| None)
+                .chain((0..n).map(|a| Some(ModelAtomIdx0::try_from_usize(a).expect("a"))))
+                .collect(),
+            is_identity: false,
+            template_gap_runs: Vec::new(),
+        };
+        let track_mature = Tm3dTemplateTrack {
+            p3d_ctx: &p3d_mature,
+            proj: &unmapped_sp_proj,
+        };
+        assert_eq!(
+            resolve_track_sp_cleavage_end0(
+                track_mature,
+                &sp_seq,
+                SignalPeptideOverride::NeuralPredicted {
+                    cleavage_end: NonZeroU16::new(24)
+                }
+            ),
+            None
+        );
+
+        // 2. Mature construct (`first_a = sp_legacy_end - 2`) mapped onto full-length AFDB precursor
+        //    (`span.start_1based() == 1`): clamps monotonically to `Some(first_a)`.
+        let p3d_precursor = crate::tests::fixtures::build_synthetic_precomputed_3d(
+            &sp_seq,
+            atoms,
+            pvault_core::types::CanonicalSpan0::from_raw(0, n_u16),
+        );
+        let first_a = sp_legacy_end - 2;
+        let mature_on_afdb_proj = AtomConstructProjection {
+            atom_to_construct: (0..first_a)
+                .map(|_| None)
+                .chain((0..(n - first_a)).map(|q| Some(Pos0::try_from_usize(q).expect("q"))))
+                .collect(),
+            construct_to_atom: (first_a..n)
+                .map(|a| Some(ModelAtomIdx0::try_from_usize(a).expect("a")))
+                .collect(),
+            is_identity: false,
+            template_gap_runs: Vec::new(),
+        };
+        let track_afdb_precursor = Tm3dTemplateTrack {
+            p3d_ctx: &p3d_precursor,
+            proj: &mature_on_afdb_proj,
+        };
+        assert_eq!(
+            resolve_track_sp_cleavage_end0(
+                track_afdb_precursor,
+                &sp_seq,
+                SignalPeptideOverride::NeuralPredicted { cleavage_end: None }
+            ),
+            Some(first_a),
+            "unmapped full-length precursor SP with +2 aa SignalP-HMM overestimate must clamp to Some(first_a)"
         );
     }
 }

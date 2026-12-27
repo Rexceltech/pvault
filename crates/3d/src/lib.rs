@@ -43,10 +43,10 @@ pub use crate::dssp::{
     DsspAssignment, compute_dssp_secondary_structure, compute_dssp_secondary_structure_with_gaps,
 };
 pub use crate::hse::{
-    ALKALINE_EARTH_MIN_CA_NEIGHBORS_10A, APO_METAL_CROSS_KNUCKLE_MAX_CB_SQ,
-    APO_METAL_MONONUCLEAR3_MAX_CB_SQ, APO_METAL_TETRAD_MAX_CB_VARIANCE,
-    APO_METAL_TETRAD_MAX_PAIRWISE_CB_SQ, AllAtomChainInput, AllAtomComplexSap,
-    ApoMetalSpanCandidates, ApoMetalSpanSelection, BrokenDisulfideCause,
+    ALKALINE_EARTH_MIN_CA_NEIGHBORS_10A, APO_METAL_BINUCLEAR_MAX_PAIRWISE_CB_SQ,
+    APO_METAL_CROSS_KNUCKLE_MAX_CB_SQ, APO_METAL_MONONUCLEAR3_MAX_CB_SQ,
+    APO_METAL_MONONUCLEAR4_MAX_PAIRWISE_CB_SQ, APO_METAL_TETRAD_MAX_CB_VARIANCE, AllAtomChainInput,
+    AllAtomComplexSap, ApoMetalSpanCandidates, ApoMetalSpanSelection, BrokenDisulfideCause,
     BrokenNativeDisulfidePartner, CRYOEM_DISULFIDE_TWILIGHT_MIN_RES_A, ClusterOrganicSupport,
     CompactShellFlags, CryoEmTwilightPolicy, CysAuditListLimit, CysPairGeometryVerdict,
     CysPairSeparation, CysRedoxProfile, CysRedoxState, DISULFIDE_CB_CRYOEM_TWILIGHT_MAX_A,

@@ -8,9 +8,12 @@ use super::disulfide_geom::{
     evaluate_cys_pair_geometry,
 };
 use super::dto::HseSapInput;
+use super::is_mask_set;
 use crate::math::{dist_sq, is_finite_xyz};
 use crate::nerf::{AnchoredTorsionFrame, BackboneResidueAtoms};
-use crate::sidechain::{AtomElement, reconstruct_modeled_residue_heavy_atoms};
+use crate::sidechain::{
+    AtomElement, reconstruct_modeled_residue_heavy_atoms, reconstruct_residue_heavy_atoms,
+};
 use crate::state3di::{CA_BLOCK_LEN, CaBlockAabb, resolve_residue_cb};
 use core::f32::consts::PI;
 use pvault_core::types::{PolymerGapRun, Residue};
@@ -529,25 +532,29 @@ fn collect_neighbor_sg_occluders(
 ) {
     let n_atoms = input.atoms.len();
     for j in j_range {
-        if j == query.cys_idx {
+        if j == query.cys_idx || is_mask_set(input.excised_atom_mask, j) {
             continue;
         }
         let ca_j = input.atoms[j].ca;
         if !is_finite_xyz(ca_j) || dist_sq(query.ca_i, ca_j) > SG_SASA_NEIGHBOR_CA_CUTOFF_SQ {
             continue;
         }
-        let nbr_res = input
+        let nbr_res = seq[j];
+        let is_native = input
             .native_residues
-            .and_then(|native| native.get(j).copied())
-            .unwrap_or(seq[j]);
-        let all_atoms = reconstruct_modeled_residue_heavy_atoms(
-            nbr_res,
-            0,
-            &input.atoms[j],
-            chi_frame,
-            n_atoms,
-            j,
-        );
+            .is_none_or(|native| native.get(j).copied() == Some(nbr_res));
+        let all_atoms = if is_native {
+            reconstruct_modeled_residue_heavy_atoms(
+                nbr_res,
+                0,
+                &input.atoms[j],
+                chi_frame,
+                n_atoms,
+                j,
+            )
+        } else {
+            reconstruct_residue_heavy_atoms(nbr_res, 0, &input.atoms[j], None)
+        };
         for atom in all_atoms.atom_slice() {
             push_sg_occluder_if_reachable(query.sg, atom.pos, atom.vdw_radius, occluders);
         }
@@ -558,7 +565,9 @@ fn collect_neighbor_sg_occluders(
 /// of cysteine `cys_idx`'s reconstructed $S_\gamma$ atom using Bondi (1964) van der Waals radii,
 /// a $1.40\text{ \AA}$ water probe, 92 Fibonacci sphere quadrature points, explicit self-residue
 /// `N/CA/C/O/CB` occluders (excluding `SG` itself), and `CaBlockAabb`-pruned neighbor scanning
-/// within $16.50\text{ \AA}$ $C_\alpha$ distance (`native_residues`-keyed for mutated templates).
+/// within $16.50\text{ \AA}$ $C_\alpha$ distance (honoring `excised_atom_mask` and construct
+/// `seq[j]` so excised capping domains and mutated neighbors like `W -> A` never leave phantom
+/// occlusion; symmetric with `AllAtomSapArena`).
 #[must_use]
 #[expect(
     clippy::cast_precision_loss,
@@ -665,13 +674,15 @@ pub(crate) fn compute_cys_sg_sasa_a2(
     SG_TEST_SPHERE_AREA_A2 * (exposed_pts as f32) / (SHRAKE_RUPLEY_POINT_COUNT as f32)
 }
 
-/// Backbone-only fallback burial counter: counts non-self backbone heavy atoms (`N, CA, C, O, CB`)
-/// within $5.50\text{ \AA}$ of cysteine `cys_idx`'s $C_\beta$ position when `SG` is unavailable.
+/// Backbone-only fallback burial counter: counts non-self, non-excised backbone heavy atoms
+/// (`N, CA, C, O, CB`) within $5.50\text{ \AA}$ of cysteine `cys_idx`'s $C_\beta$ position when
+/// `SG` is unavailable.
 #[must_use]
 pub(super) fn count_backbone_cb_contacts_55a(
     atoms: &[BackboneResidueAtoms],
     seq: &[Residue],
     cys_idx: usize,
+    excised_atom_mask: Option<&[bool]>,
 ) -> u8 {
     let len = atoms.len().min(seq.len());
     if cys_idx >= len {
@@ -684,7 +695,7 @@ pub(super) fn count_backbone_cb_contacts_55a(
     }
     let mut contacts = 0u8;
     for j in 0..len {
-        if j.abs_diff(cys_idx) <= 1 {
+        if j.abs_diff(cys_idx) <= 1 || is_mask_set(excised_atom_mask, j) {
             continue;
         }
         let bb = &atoms[j];

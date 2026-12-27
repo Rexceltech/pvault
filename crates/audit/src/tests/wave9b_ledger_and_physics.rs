@@ -392,6 +392,7 @@ fn wave9b_a2_ps00107_active_kinase_atp_gating_and_controls() {
         exp_pdb_cofactor_census:
             crate::chain_eval::holo_propagate::ExpPdbCofactorCensusSummary::default(),
         verified_3d_cofactors: &[],
+        pdom_summary: crate::linkers_orthologs::PdomFamilySummary::default(),
         pdom_sea_spans: &[],
         pdom_znf_spans: &[],
         pdom_fad_oxidoreductase_spans: &[],

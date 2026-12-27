@@ -2,7 +2,7 @@
 //! (`pvault_3d::hse::holo_metal_sg`, `INV-HOLO-METAL-DONOR-SPLIT-4`).
 //!
 //! Reconstructs dimensionally homogeneous donor heavy atoms (`Cys SG`, `His ND1/NE2`, `Asp OD1/OD2`,
-//! `Glu OE1/OE2`), splits multi-ion and peripheral-orphan components via Harding (2004) / Beinert
+//! `Glu OE1/OE2`, `Tyr OH`, `Met SD`), splits multi-ion and peripheral-orphan components via Harding (2004) / Beinert
 //! (2000) donor–donor chord bounds (`5.20 Å` non-Fe-S heavy, `7.20 Å` Fe-S heavy, plus dimensionally
 //! homogeneous `CB`-fallback tiers), and iteratively peels non-coordinating spectator cysteines and
 //! orphaned non-Cys donors using permutation-invariant single-core (`k >= 4` pendant preemption)
@@ -226,6 +226,24 @@ fn build_holo_donor_atoms(
                 {
                     candidates[usize::from(cand_len)] = a.pos;
                     cand_len += 1;
+                }
+            }
+        }
+        Residue::Y | Residue::M => {
+            let donor_name = if res == Residue::Y { "OH" } else { "SD" };
+            let heavy = reconstruct_modeled_residue_heavy_atoms(
+                res,
+                0,
+                &atoms[idx],
+                frame,
+                atoms.len(),
+                idx,
+            );
+            for a in heavy.atom_slice() {
+                if a.cif_name == donor_name && is_finite_xyz(a.pos) {
+                    candidates[0] = a.pos;
+                    cand_len = 1;
+                    break;
                 }
             }
         }
@@ -601,7 +619,7 @@ fn peel_holo_metal_worklist(
 
 /// Validates, splits, and iteratively peels non-coordinating spectator cysteines and orphaned
 /// non-Cys donors from a holo transition-metal or Fe-S contact component using reconstructed donor
-/// heavy atoms (`Cys SG`, `His ND1/NE2`, `Asp OD1/OD2`, `Glu OE1/OE2`), Harding (2004) / Beinert
+/// heavy atoms (`Cys SG`, `His ND1/NE2`, `Asp OD1/OD2`, `Glu OE1/OE2`, `Tyr OH`, `Met SD`), Harding (2004) / Beinert
 /// (2000) donor–donor sub-sphere splitting (`5.20 Å` non-Fe-S / `7.20 Å` Fe-S with `CB`-fallback
 /// tiers), inward leave-one-out orientation, pendant-degree preemption, and shell/chord radius
 /// bounds (`INV-HOLO-METAL-DONOR-SPLIT-4`).
@@ -640,4 +658,122 @@ pub fn prune_holo_metal_component_by_sg_geometry(
         &members,
         HoloMetalGeometryClass::from_has_fe_s(has_fe_s),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_bb_at(ca: [f32; 3], cb: [f32; 3], n: [f32; 3], c: [f32; 3]) -> BackboneResidueAtoms {
+        BackboneResidueAtoms {
+            n,
+            ca,
+            c,
+            o: [c[0], c[1] + 1.2, c[2]],
+            cb,
+        }
+    }
+
+    #[test]
+    fn d2_m1_tyr_oh_and_met_sd_heavy_donors_keep_centroid_radius_check_active() {
+        for (donor_res, donor_chis) in [
+            (Residue::Y, [-1.05_f32, 1.57_f32, f32::NAN, f32::NAN]),
+            (Residue::M, [-1.05_f32, -1.05_f32, -1.05_f32, f32::NAN]),
+        ] {
+            // 1. Place donor_res (idx 2) and extract its exact reconstructed OH / SD position.
+            let anchor_bb = mk_bb_at(
+                [0.0, 0.0, 0.0],
+                [0.0, 1.52, 0.0],
+                [-1.2, 0.0, 0.0],
+                [1.2, 0.0, 0.0],
+            );
+            let probe_atoms = vec![anchor_bb];
+            let probe_frame = AnchoredTorsionFrame::from_cartesian(
+                &[donor_res],
+                &probe_atoms,
+                Some(&[donor_chis]),
+            )
+            .expect("probe frame");
+            let donor = build_holo_donor_atoms(&probe_atoms, &[donor_res], &probe_frame, 0);
+            assert!(
+                donor.is_heavy,
+                "{donor_res:?} with modeled chi1/chi2 must reconstruct heavy donor atom"
+            );
+            let p_donor = donor.candidates[0];
+
+            // 2. Build a 4-member mononuclear non-Fe-S component {Cys0, Cys1, donor_res(2), spectator Cys3}.
+            //    Core {Cys0, Cys1, donor_res} sits in a tight ~2.4 A triangle around p_donor;
+            //    spectator Cys3 has its SG inward-facing and within 5.0 A of BOTH Cys0 and Cys1
+            //    (so degree >= 2 and inward_ok == true), but > 3.9 A from the 4-atom centroid so
+            //    ONLY an active heavy-atom centroid-radius check (`<= 3.60 A`) peels Cys3!
+            let mk_cys_with_sg_near = |target_sg: [f32; 3], cb_dir: [f32; 3]| {
+                // Place CB offset by -1.80 A along cb_dir so Cys SG lands right at target_sg,
+                // then refine backbone offset by the actual reconstructed SG delta.
+                let base_cb = [
+                    target_sg[0] - 1.80 * cb_dir[0],
+                    target_sg[1] - 1.80 * cb_dir[1],
+                    target_sg[2] - 1.80 * cb_dir[2],
+                ];
+                let base_ca = [base_cb[0], base_cb[1] - 1.52, base_cb[2]];
+                let bb0 = mk_bb_at(
+                    base_ca,
+                    base_cb,
+                    [base_ca[0] - 1.2, base_ca[1], base_ca[2]],
+                    [base_ca[0] + 1.2, base_ca[1], base_ca[2]],
+                );
+                let tf = AnchoredTorsionFrame::from_cartesian(
+                    &[Residue::C],
+                    &[bb0],
+                    Some(&[[-1.05_f32, f32::NAN, f32::NAN, f32::NAN]]),
+                )
+                .expect("cys frame");
+                let sg_actual = try_reconstruct_cys_sg_from_frame(&bb0, &tf, 1, 0).expect("SG");
+                let shift = [
+                    target_sg[0] - sg_actual[0],
+                    target_sg[1] - sg_actual[1],
+                    target_sg[2] - sg_actual[2],
+                ];
+                let tr = |v: [f32; 3]| [v[0] + shift[0], v[1] + shift[1], v[2] + shift[2]];
+                BackboneResidueAtoms {
+                    n: tr(bb0.n),
+                    ca: tr(bb0.ca),
+                    c: tr(bb0.c),
+                    o: tr(bb0.o),
+                    cb: tr(bb0.cb),
+                }
+            };
+
+            let sg0_target = [p_donor[0] + 2.4, p_donor[1], p_donor[2]];
+            let sg1_target = [p_donor[0] + 1.2, p_donor[1] + 2.1, p_donor[2]];
+            // Spectator Cys3 SG sits 4.8 A from sg0 and sg1 along +X (still <= 5.20 A donor split
+            // edge to BOTH sg0 and sg1, so nbr_count == 2), ~6.5 A from p_donor, giving a
+            // 4-member centroid at p_donor + (2.3, 0.525, 0) and Cys3 radius ~3.95 A > 3.60 A!
+            // Choose cb_dir = [-1, 0, 0] so CB lies at +X behind SG -> dot(SG-CB, loo_cent-CB) > 0!
+            let sg3_target = [p_donor[0] + 6.2, p_donor[1] + 1.0, p_donor[2]];
+            let atoms = vec![
+                mk_cys_with_sg_near(sg0_target, [0.0, 1.0, 0.0]),
+                mk_cys_with_sg_near(sg1_target, [0.0, -1.0, 0.0]),
+                anchor_bb,
+                mk_cys_with_sg_near(sg3_target, [-1.0, 0.0, 0.0]),
+            ];
+            let seq = [Residue::C, Residue::C, donor_res, Residue::C];
+            let cys_chi = [-1.05_f32, f32::NAN, f32::NAN, f32::NAN];
+            let chis = [cys_chi, cys_chi, donor_chis, cys_chi];
+            let frame = AnchoredTorsionFrame::from_cartesian(&seq, &atoms, Some(&chis))
+                .expect("full frame");
+            let pruned = prune_holo_metal_component_by_sg_geometry(
+                &atoms,
+                &seq,
+                Some(&frame),
+                &[],
+                vec![0, 1, 2, 3],
+                false,
+            );
+            assert_eq!(
+                pruned,
+                vec![vec![0, 1, 2]],
+                "Mixed {donor_res:?}-ligated non-Fe-S site must retain centroid-radius check and peel outlying spectator Cys3"
+            );
+        }
+    }
 }

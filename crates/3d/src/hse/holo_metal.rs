@@ -97,14 +97,6 @@ const HOLO_FES_SHELL_MAX_CENTROID_DIST_SQ: f32 = 8.20 * 8.20;
 /// from neighboring organic cofactor (`NAD`/`ATP`/`SAM`) contacts in a shared active-site cleft.
 const HOLO_MONONUCLEAR_SUBCORE_MAX_CB_SQ: f32 = 8.50 * 8.50;
 
-#[inline]
-fn is_iron_sulfur_cluster(code: CofactorCode) -> bool {
-    matches!(
-        code.as_str(),
-        "SF4" | "F3S" | "FES" | "F4S" | "CLF" | "CNF" | "CFM" | "FS4" | "FS2"
-    )
-}
-
 #[expect(
     clippy::cast_precision_loss,
     reason = "Component ligand count k <= 65_535 (< 2^24), exact in IEEE-754 f32 mantissa"
@@ -525,8 +517,7 @@ pub fn build_holo_cofactor_metal_masks(
     let has_fe_s = input
         .bound_cofactors
         .iter()
-        .copied()
-        .any(is_iron_sulfur_cluster);
+        .any(CofactorCode::is_polynuclear_fe_s_cluster);
     let canon_gaps = canonicalize_polymer_gap_runs(input.polymer_gap_runs, len);
     let construct_seq = input
         .construct_atom_residues
@@ -847,6 +838,59 @@ mod tests {
             cyt_masks.verified_atom_indices,
             vec![17, 79],
             "Cytochrome c HEC His+Met axial ligands must both be recognized"
+        );
+    }
+
+    #[test]
+    fn d2_m1_fe_s_ccd_ssot_parity_and_rejects_cnf_typo() {
+        // 4 Cys forming an Fe-S cluster with radius ~7.3 A (passes Fe-S 8.20 A centroid gate,
+        // fails non-Fe-S 6.80 A mixed-cofactor gate when paired with organic FAD).
+        let mut seq = vec![Residue::A; 40];
+        for &idx in &[5usize, 8, 12, 16] {
+            seq[idx] = Residue::C;
+        }
+        let mut atoms = vec![make_atom([200.0, 0.0, 0.0], [200.0, 1.5, 0.0]); 40];
+        let pts = [
+            [7.3, 0.0, 0.0],
+            [-7.3, 0.0, 0.0],
+            [0.0, 7.3, 0.0],
+            [0.0, -7.3, 0.0],
+        ];
+        // Pairwise distances = 7.3*sqrt(2) = 10.32 A <= 10.50 A; centroid = (0,0,0), radius = 7.3 A.
+        for (&idx, pt) in [5usize, 8, 12, 16].iter().zip(pts) {
+            atoms[idx] = make_atom(pt, pt);
+        }
+        let fad = CofactorCode::from_ascii_trimmed("FAD").expect("FAD");
+        let canonical_fe_s = [
+            "SF4", "F4S", "FES", "F3S", "FS2", "FS3", "FS4", "CFM", "CFN", "CLF", "FEO", "ICS",
+            "NFU", "NFE", "FEC", "HC0", "HC1",
+        ];
+        for code_str in canonical_fe_s {
+            let code = CofactorCode::from_ascii_trimmed(code_str).expect("valid CCD");
+            assert!(
+                code.is_polynuclear_fe_s_cluster(),
+                "{code_str} must be recognized by canonical SSOT"
+            );
+            let masks = build_holo_cofactor_metal_masks(&HoloCofactorMetalMaskInput {
+                atoms: &atoms,
+                template_residues: &seq,
+                construct_atom_residues: None,
+                unmapped_atom_exclude_mask: None,
+                polymer_gap_runs: &[],
+                bound_cofactors: &[code, fad],
+                raw_cofactor_contacts_0based: &[5, 8, 12, 16],
+                chi_frame: None,
+            });
+            assert_eq!(
+                masks.verified_atom_indices,
+                vec![5, 8, 12, 16],
+                "Fe-S CCD {code_str} must use Fe-S 8.20 A shell radius via SSOT"
+            );
+        }
+        let typo_cnf = CofactorCode::from_ascii_trimmed("CNF").expect("CNF");
+        assert!(
+            !typo_cnf.is_polynuclear_fe_s_cluster(),
+            "Typo CCD 'CNF' must NOT be treated as an Fe-S cluster"
         );
     }
 }

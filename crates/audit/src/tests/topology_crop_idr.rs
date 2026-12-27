@@ -924,7 +924,8 @@ fn spine_with_primary_and_afdb(
             None,
         )
     });
-    spine.core.membrane_slabs_3d = DualTrackMembraneSlabs3d::build(prim_tm, afdb_tm);
+    spine.core.membrane_slabs_3d =
+        DualTrackMembraneSlabs3d::build(prim_tm, afdb_tm, spine.core.sp_override);
     spine
 }
 
@@ -2928,6 +2929,7 @@ fn rm177_novel_3d_beta_omp_topology_parity_and_dual_track_loop_gap_tolerance() {
             },
             None,
         )),
+        SignalPeptideOverride::Predicted,
     );
     assert!(
         dual_partial.has_omp_beta_barrel_3d,
@@ -2961,6 +2963,7 @@ fn rm177_novel_3d_beta_omp_topology_parity_and_dual_track_loop_gap_tolerance() {
             },
             None,
         )),
+        SignalPeptideOverride::Predicted,
     );
     assert!(
         !dual_full.has_omp_beta_barrel_3d,

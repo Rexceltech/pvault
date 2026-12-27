@@ -68,11 +68,12 @@ pub use self::cys_matching_and_sasa::{
     DISULFIDE_SG_CONVERGENT_FALLBACK_MIN_A, DISULFIDE_SG_IDEAL_A,
 };
 pub use self::cys_metal::{
-    APO_METAL_CROSS_KNUCKLE_MAX_CB_SQ, APO_METAL_MONONUCLEAR3_MAX_CB_SQ,
-    APO_METAL_TETRAD_MAX_CB_VARIANCE, APO_METAL_TETRAD_MAX_PAIRWISE_CB_SQ, ApoMetalSpanCandidates,
-    ApoMetalSpanSelection, DISULFIDE_SG_CONVERGENT_FALLBACK_MAX_A, DisulfideCandidateGeom,
-    DisulfideEvidenceKind, any_atom_is_covalent_sg_disulfide,
-    detect_3d_metal_and_disulfide_anchor_spans, detect_3d_metal_and_disulfide_anchor_spans_masked,
+    APO_METAL_BINUCLEAR_MAX_PAIRWISE_CB_SQ, APO_METAL_CROSS_KNUCKLE_MAX_CB_SQ,
+    APO_METAL_MONONUCLEAR3_MAX_CB_SQ, APO_METAL_MONONUCLEAR4_MAX_PAIRWISE_CB_SQ,
+    APO_METAL_TETRAD_MAX_CB_VARIANCE, ApoMetalSpanCandidates, ApoMetalSpanSelection,
+    DISULFIDE_SG_CONVERGENT_FALLBACK_MAX_A, DisulfideCandidateGeom, DisulfideEvidenceKind,
+    any_atom_is_covalent_sg_disulfide, detect_3d_metal_and_disulfide_anchor_spans,
+    detect_3d_metal_and_disulfide_anchor_spans_masked,
     detect_3d_metal_and_disulfide_anchor_spans_with_gaps,
     detect_3d_metal_and_disulfide_anchor_spans_with_input, detect_covalent_sg_disulfide_cys_mask,
     max_pairwise_cb_dist_sq, min_cross_knuckle_cb_dist_sq, select_apo_metal_span_3d_atoms,

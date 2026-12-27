@@ -1866,7 +1866,7 @@ fn wave3_cys_sg_sasa_burial_monotonicity_native_keying_and_backbone_fallback() {
     );
 
     // Backbone-only fallback contact counter returns > 22 when dense backbone atoms pack within 5.5 A of CB.
-    let bb_contacts = count_backbone_cb_contacts_55a(&atoms, &seq, 4);
+    let bb_contacts = count_backbone_cb_contacts_55a(&atoms, &seq, 4, None);
     assert!(
         bb_contacts >= 15,
         "Dense packing must yield high backbone CB contact count"
@@ -2789,4 +2789,281 @@ fn format_residue_site_context_covers_all_burial_dssp_and_quality_modalities() {
         ),
         "bnd,H"
     );
+}
+
+#[test]
+fn d2_h1_excised_capping_domain_exposes_buried_cys_and_cross_entrypoint_parity() {
+    use crate::hse::cys_matching_and_sasa::{
+        compute_cys_sg_sasa_a2, count_backbone_cb_contacts_55a,
+    };
+    use crate::hse::{
+        CysRedoxState, HseSapInput, compute_cys_redox_profile, compute_hse_up_counts,
+        compute_hse_up_down_counts, compute_spatial_conservation_hse_sap_with_input,
+        compute_surface_sap_profile,
+    };
+    use crate::nerf::AnchoredTorsionFrame;
+    use pvault_core::types::Residue;
+
+    let mk_bb = |ca: [f32; 3], cb: [f32; 3]| BackboneResidueAtoms {
+        n: [ca[0] - 1.2, ca[1], ca[2]],
+        ca,
+        c: [ca[0] + 1.2, ca[1], ca[2]],
+        o: [ca[0] + 1.2, ca[1] + 1.2, ca[2]],
+        cb,
+    };
+
+    // Atom 0: Cys pointing along +Y (`cb = [0, 1.52, 0]`).
+    // Atoms 1..=16: Capping shell placed in the +Y hemisphere within 4.5-6.5 A of atom 0,
+    // burying atom 0 (`HSE-up == 16 > 12`, low SG SASA, high backbone Cbeta contacts).
+    let mut atoms = Vec::with_capacity(17);
+    let mut seq = Vec::with_capacity(17);
+    atoms.push(mk_bb([0.0, 0.0, 0.0], [0.0, 1.52, 0.0]));
+    seq.push(Residue::C);
+    for k in 0..16usize {
+        let angle = (k as f32) * core::f32::consts::TAU / 16.0;
+        let r = if k % 2 == 0 { 3.6 } else { 4.4 };
+        let y = if k % 2 == 0 { 3.2 } else { 4.2 };
+        let ca = [r * angle.cos(), y, r * angle.sin()];
+        atoms.push(mk_bb(ca, [ca[0], ca[1] - 1.2, ca[2]]));
+        seq.push(Residue::L);
+    }
+    let chis = vec![[-1.05_f32, f32::NAN, f32::NAN, f32::NAN]; atoms.len()];
+    let frame = AnchoredTorsionFrame::from_cartesian(&seq, &atoms, Some(&chis))
+        .expect("build torsion frame");
+    let sg0 =
+        crate::sidechain::try_reconstruct_cys_sg_from_frame(&atoms[0], &frame, atoms.len(), 0)
+            .expect("reconstruct Cys SG");
+
+    // 1. Unmasked full-template HSE must be 100% invariant (PVVEP08 / PVTOPO05 0.0 ULP guarantee).
+    let full_hse_up = compute_hse_up_counts(&atoms);
+    let full_hse_ud = compute_hse_up_down_counts(&atoms);
+    assert_eq!(full_hse_up[0], 16);
+    assert_eq!(full_hse_ud[0], (16, 0));
+
+    // 2. Intact construct (no excised mask): Cys 0 is buried.
+    let intact_input = HseSapInput {
+        residues: Some(&seq),
+        chi_frame: Some(&frame),
+        ..HseSapInput::new(&atoms)
+    };
+    let sasa_intact = compute_cys_sg_sasa_a2(&intact_input, &seq, &frame, 0, sg0, None);
+    let bb_contacts_intact = count_backbone_cb_contacts_55a(&atoms, &seq, 0, None);
+    let (res_intact, _) = compute_spatial_conservation_hse_sap_with_input(&intact_input);
+    assert_eq!(res_intact[0].hse_up, 16);
+    assert_eq!(
+        res_intact[0].cys_redox_state,
+        Some(CysRedoxState::BuriedFreeThiol)
+    );
+
+    // 3. Excise the capping domain (atoms 1..=16): Cys 0 becomes solvent-exposed across all
+    //    construct-scoped HseSapInput entrypoints and all 3 burial metrics.
+    let mut excised = vec![true; atoms.len()];
+    excised[0] = false;
+    let excised_input = HseSapInput {
+        residues: Some(&seq),
+        chi_frame: Some(&frame),
+        excised_atom_mask: Some(&excised),
+        ..HseSapInput::new(&atoms)
+    };
+    let sasa_excised = compute_cys_sg_sasa_a2(&excised_input, &seq, &frame, 0, sg0, None);
+    let bb_contacts_excised = count_backbone_cb_contacts_55a(&atoms, &seq, 0, Some(&excised));
+    assert!(
+        sasa_excised > sasa_intact + 20.0 && sasa_excised >= CYS_EXPOSED_SG_SASA_MIN_A2,
+        "excising capping shell must increase SG SASA: intact={sasa_intact}, excised={sasa_excised}"
+    );
+    assert!(
+        bb_contacts_excised == 0 && bb_contacts_intact > 0,
+        "excising capping shell must zero backbone contacts: intact={bb_contacts_intact}, excised={bb_contacts_excised}"
+    );
+
+    let (res_excised, _) = compute_spatial_conservation_hse_sap_with_input(&excised_input);
+    let cys_prof = compute_cys_redox_profile(&excised_input);
+    let sap_prof = compute_surface_sap_profile(&excised_input);
+    assert_eq!(res_excised[0].hse_up, 0);
+    assert_eq!(
+        res_excised[0].cys_redox_state,
+        Some(CysRedoxState::ExposedFreeThiol)
+    );
+    // Cross-entrypoint parity across exposure.rs & sap_electrostatics.rs
+    assert_eq!(cys_prof.hse_up[0], res_excised[0].hse_up);
+    assert_eq!(cys_prof.cys_states[0], res_excised[0].cys_redox_state);
+    assert_eq!(sap_prof.hse_up[0], res_excised[0].hse_up);
+    assert_eq!(sap_prof.cys_states[0], res_excised[0].cys_redox_state);
+    // Unmasked full-template HSE remains bit-identical.
+    assert_eq!(compute_hse_up_counts(&atoms), full_hse_up);
+    assert_eq!(compute_hse_up_down_counts(&atoms), full_hse_ud);
+}
+
+#[test]
+fn d2_h1_mutated_neighbor_w_to_a_removes_phantom_sg_occlusion_and_engineered_cys_no_native_sg() {
+    use crate::hse::HseSapInput;
+    use crate::hse::cys_matching_and_sasa::compute_cys_sg_sasa_a2;
+    use crate::nerf::AnchoredTorsionFrame;
+    use pvault_core::types::Residue;
+
+    let atoms = vec![
+        BackboneResidueAtoms {
+            n: [-1.2, 0.0, 0.0],
+            ca: [0.0, 0.0, 0.0],
+            c: [1.2, 0.0, 0.0],
+            o: [1.2, 1.2, 0.0],
+            cb: [0.0, 1.52, 0.0],
+        },
+        // Neighbor positioned so a Trp indole ring extends directly toward Cys0's SG,
+        // whereas an Ala CB sits safely away from SG.
+        BackboneResidueAtoms {
+            n: [6.0, 3.8, 0.0],
+            ca: [4.8, 3.8, 0.0],
+            c: [4.8, 5.0, 0.0],
+            o: [6.0, 5.0, 0.0],
+            cb: [3.6, 3.2, 0.0],
+        },
+    ];
+    let native_seq = [Residue::C, Residue::W];
+    let mut_seq = [Residue::C, Residue::A];
+    let chis = [
+        [-1.05_f32, f32::NAN, f32::NAN, f32::NAN],
+        [-1.05_f32, 1.57_f32, f32::NAN, f32::NAN],
+    ];
+    let frame = AnchoredTorsionFrame::from_cartesian(&native_seq, &atoms, Some(&chis))
+        .expect("build torsion frame");
+    let sg0 =
+        crate::sidechain::try_reconstruct_cys_sg_from_frame(&atoms[0], &frame, atoms.len(), 0)
+            .expect("reconstruct Cys0 SG");
+    let wt_input = HseSapInput {
+        residues: Some(&native_seq),
+        native_residues: Some(&native_seq),
+        chi_frame: Some(&frame),
+        ..HseSapInput::new(&atoms)
+    };
+    let w_to_a_input = HseSapInput {
+        residues: Some(&mut_seq),
+        native_residues: Some(&native_seq),
+        chi_frame: Some(&frame),
+        ..HseSapInput::new(&atoms)
+    };
+    let sasa_wt = compute_cys_sg_sasa_a2(&wt_input, &native_seq, &frame, 0, sg0, None);
+    let sasa_w_to_a = compute_cys_sg_sasa_a2(&w_to_a_input, &mut_seq, &frame, 0, sg0, None);
+    assert!(
+        sasa_w_to_a > sasa_wt + 5.0,
+        "mutating bulky Trp -> Ala must eliminate phantom WT indole occlusion: wt={sasa_wt}, w_to_a={sasa_w_to_a}"
+    );
+
+    // Engineered Cys (`seq[0] == C`, `native_residues[0] == S`) must NEVER reuse native SG torsions.
+    let eng_native = [Residue::S, Residue::A];
+    let eng_input = HseSapInput {
+        residues: Some(&mut_seq),
+        native_residues: Some(&eng_native),
+        chi_frame: Some(&frame),
+        ..HseSapInput::new(&atoms)
+    };
+    assert!(
+        resolve_cys_sg_at(&eng_input, Some(&frame), 0).is_none(),
+        "engineered Cys must never inherit native template SG chi torsion"
+    );
+}
+
+#[test]
+fn d2_h2_mononuclear_115a_vs_binuclear_18a_apo_metal_bounds() {
+    use crate::hse::apo_metal::{
+        APO_METAL_BINUCLEAR_MAX_PAIRWISE_CB_SQ, APO_METAL_MONONUCLEAR4_MAX_PAIRWISE_CB_SQ,
+        ApoMetalSpanCandidates, ApoMetalSpanSelection, select_apo_metal_span_3d_atoms,
+        valid_apo_metal_tetrad_cb_variance,
+    };
+    use pvault_core::prosite::{MetalClusterStoichiometry, StructuralMetalMotifSpan};
+    use pvault_core::types::Residue;
+
+    let mk = |cb: [f32; 3]| BackboneResidueAtoms {
+        n: [cb[0] - 1.2, cb[1] - 1.5, cb[2]],
+        ca: [cb[0], cb[1] - 1.5, cb[2]],
+        c: [cb[0] + 1.2, cb[1] - 1.5, cb[2]],
+        o: [cb[0] + 1.2, cb[1] - 0.3, cb[2]],
+        cb,
+    };
+    assert!((APO_METAL_MONONUCLEAR4_MAX_PAIRWISE_CB_SQ - 132.25).abs() < 1e-4);
+    assert!((APO_METAL_BINUCLEAR_MAX_PAIRWISE_CB_SQ - 324.0).abs() < 1e-4);
+
+    // 1. Mononuclear 4-ligand site: 15.0 A pairwise Cbeta MUST be refuted; <= 11.50 A passes.
+    let wide_atoms = vec![
+        mk([0.0, 0.0, 0.0]),
+        mk([15.0, 0.0, 0.0]),
+        mk([7.5, 5.0, 0.0]),
+        mk([7.5, -5.0, 0.0]),
+    ];
+    assert!(valid_apo_metal_tetrad_cb_variance(&wide_atoms, [0, 1, 2, 3]).is_none());
+    let mono_span = StructuralMetalMotifSpan {
+        motif_id: "zinc_finger_c2h2",
+        start_pos: 1,
+        end_pos: 20,
+        stoichiometry: MetalClusterStoichiometry::Mononuclear4Symmetric,
+        n_knuckle_ligands: vec![1, 4],
+        c_knuckle_ligands: vec![15, 19],
+        n_knuckle_candidates: vec![1, 4],
+        c_knuckle_candidates: vec![15, 19],
+    };
+    let seq20 = vec![Residue::C; 20];
+    let eval_mono = |atoms: &[BackboneResidueAtoms]| {
+        select_apo_metal_span_3d_atoms(&ApoMetalSpanCandidates {
+            construct_residues: &seq20,
+            span: &mono_span,
+            n_candidates: &[(1, 0), (4, 1)],
+            c_candidates: &[(15, 2), (19, 3)],
+            default_n_atoms: &[0, 1],
+            default_c_atoms: &[2, 3],
+            atoms,
+        })
+    };
+    assert_eq!(eval_mono(&wide_atoms), ApoMetalSpanSelection::Refuted);
+    let compact_atoms = vec![
+        mk([0.0, 0.0, 0.0]),
+        mk([6.0, 0.0, 0.0]),
+        mk([3.0, 5.2, 0.0]),
+        mk([3.0, 1.7, 4.9]),
+    ];
+    assert_eq!(
+        eval_mono(&compact_atoms),
+        ApoMetalSpanSelection::Corroborated(vec![0, 1, 2, 3])
+    );
+
+    // 2. Binuclear PHD hexad: Site-1 <= 11.5 A & full hexad <= 18.0 A passes; 20.5 A fails.
+    let mut phd_seq = vec![Residue::A; 45];
+    for &p1 in &[1usize, 4, 18, 21, 30] {
+        phd_seq[p1 - 1] = Residue::C;
+    }
+    phd_seq[27 - 1] = Residue::H;
+    let phd_span = StructuralMetalMotifSpan {
+        motif_id: "phd_zinc_finger",
+        start_pos: 1,
+        end_pos: 30,
+        stoichiometry: MetalClusterStoichiometry::Binuclear8,
+        n_knuckle_ligands: vec![1, 4],
+        c_knuckle_ligands: vec![18, 21, 27, 30],
+        n_knuckle_candidates: vec![1, 4],
+        c_knuckle_candidates: vec![18, 21, 27, 30],
+    };
+    let eval_phd = |atoms: &[BackboneResidueAtoms]| {
+        select_apo_metal_span_3d_atoms(&ApoMetalSpanCandidates {
+            construct_residues: &phd_seq,
+            span: &phd_span,
+            n_candidates: &[(1, 0), (4, 1)],
+            c_candidates: &[(18, 2), (21, 3), (27, 4), (30, 5)],
+            default_n_atoms: &[0, 1],
+            default_c_atoms: &[2, 3, 4, 5],
+            atoms,
+        })
+    };
+    let mut phd_atoms = vec![
+        mk([0.0, 0.0, 0.0]),
+        mk([5.8, 0.0, 0.0]),
+        mk([14.5, 2.0, 0.0]),
+        mk([15.0, -2.0, 0.0]),
+        mk([3.0, 5.0, 0.0]),
+        mk([3.0, 1.8, 4.8]),
+    ];
+    assert_eq!(
+        eval_phd(&phd_atoms),
+        ApoMetalSpanSelection::Corroborated(vec![0, 1, 2, 3, 4, 5])
+    );
+    phd_atoms[3] = mk([20.5, 0.0, 0.0]);
+    assert_eq!(eval_phd(&phd_atoms), ApoMetalSpanSelection::Refuted);
 }

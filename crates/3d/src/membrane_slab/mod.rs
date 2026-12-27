@@ -365,11 +365,14 @@ pub(crate) struct SlabAtom {
     pub(crate) local_axis: [f64; 3],
     pub(crate) ss: SecondaryStructure,
     pub(crate) hse_up: u8,
+    pub(crate) res: Residue,
     pub(crate) core_e: f32,
     pub(crate) aro_e: f32,
     pub(crate) is_charged: bool,
     pub(crate) cont_prev: bool,
 }
+
+const _: () = assert!(core::mem::size_of::<SlabAtom>() == 88);
 
 pub(crate) struct PreparedSlabChain {
     pub(crate) n: usize,
@@ -629,6 +632,7 @@ fn build_slab_atoms_and_exterior(ctx: &SlabAtomBuildCtx<'_>) -> (Vec<SlabAtom>, 
             local_axis: [0.0; 3],
             ss: ctx.dssp[i],
             hse_up,
+            res,
             core_e: transfer_energy_kcal(res),
             aro_e: interface_transfer_energy_kcal(res),
             is_charged: is_charged_residue(res),

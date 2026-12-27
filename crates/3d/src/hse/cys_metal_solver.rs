@@ -858,7 +858,7 @@ pub(super) fn classify_remaining_free_cysteines(
                 compute_cys_sg_sasa_a2(input, ctx.seq, frame, i, sg, ca_blocks.as_deref())
                     >= CYS_EXPOSED_SG_SASA_MIN_A2
             } else {
-                count_backbone_cb_contacts_55a(input.atoms, ctx.seq, i)
+                count_backbone_cb_contacts_55a(input.atoms, ctx.seq, i, input.excised_atom_mask)
                     <= CYS_EXPOSED_BACKBONE_CB_CONTACTS_55A_MAX
             };
         if is_exposed {

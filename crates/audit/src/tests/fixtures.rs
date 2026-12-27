@@ -1833,6 +1833,7 @@ impl Default for crate::chain_eval::ContextualMotifContext<'_> {
             disulfide_bonded_residues: &[],
             redox_occupied_cys_1based: &[],
             exp_pdb_authority: crate::chain_eval::ExpPdbCoverageAuthority::None,
+            pdom_summary: crate::linkers_orthologs::PdomFamilySummary::default(),
             exp_pdb_cofactor_census:
                 crate::chain_eval::holo_propagate::ExpPdbCofactorCensusSummary::default(),
             verified_3d_cofactors: &[],
@@ -2120,6 +2121,7 @@ pub(crate) fn corroborate_tm_spans_with_3d(
     let slabs = crate::chain_eval::spine::DualTrackMembraneSlabs3d::build(
         primary.map(|t| (t, None)),
         afdb_fallback.map(|t| (t, None)),
+        pvault_core::SignalPeptideOverride::Predicted,
     );
     crate::chain_eval::spine::corroborate_tm_spans_with_cached_slabs(
         residues,

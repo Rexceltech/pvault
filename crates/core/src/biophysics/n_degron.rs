@@ -46,14 +46,49 @@ pub struct MapCleavageContext {
     pub p2_prime: Option<Residue>,
 }
 
+/// Host Methionine Aminopeptidase (`MetAP`) enzyme complement governing co-translational `Met1`
+/// excision (`size_of::<Option<MapEnzymeSystem>>() == 1`, `INV-DOMAIN-ADT-NICHE-0`).
+///
+/// Eukaryotes express both `MetAP1` and `MetAP2` (where `MetAP2`'s wider active-site pocket
+/// efficiently cleaves `Met-Val` and `Met-Thr` at `>= 90%` when `P2' != Pro`; Frottin et al.,
+/// *Mol. Cell. Proteomics* 2006; Xiao et al., *Biochemistry* 2010), whereas prokaryotic *E. coli*
+/// expresses only bacterial `MAP1` (`Met-Thr` 80% / `Met-Val` 75% partial excision; Hirel et al.,
+/// *PNAS* 1989).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum MapEnzymeSystem {
+    /// Eukaryotic `MetAP1 + MetAP2` (`Mammalian`, `Insect`, `Yeast`, and eukaryotic default).
+    EukaryoticMetAp1And2 = 1,
+    /// Prokaryotic *E. coli* `MAP1` only (`EffectiveExpressionHost::EColi`).
+    ProkaryoticEcoliMap1 = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<MapEnzymeSystem>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<MapEnzymeSystem>>() == 1);
+
+impl MapEnzymeSystem {
+    /// Resolves the active `MetAP` enzyme complement for `host`.
+    #[inline]
+    #[must_use]
+    pub const fn from_host(host: EffectiveExpressionHost) -> Self {
+        match host {
+            EffectiveExpressionHost::EColi => Self::ProkaryoticEcoliMap1,
+            EffectiveExpressionHost::Mammalian
+            | EffectiveExpressionHost::Insect
+            | EffectiveExpressionHost::Yeast
+            | EffectiveExpressionHost::Unspecified => Self::EukaryoticMetAp1And2,
+        }
+    }
+}
+
 /// Evaluation regime governing eukaryotic `GID4` `Pro/N-degron` pocket specificity
 /// (`size_of::<Option<Gid4ContextMode>>() == 1`, `INV-DOMAIN-ADT-NICHE-0`).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Gid4ContextMode {
     /// Co-translational `Met1`-initiated expression (and full-context `len >= 4` post-SUMO flush
-    /// of `Met1`-initiated constructs): human `GID4` S2/S3 pocket per Dong et al. (*Nat. Chem.
-    /// Biol.* 2018, `PMC5910212`) + Chen et al. (2017) `P2' = Pro`.
+    /// of `Met1`-initiated constructs): human `GID4` strict `Pro1` S2/S3 pocket per Dong et al.
+    /// (*Nat. Chem. Biol.* 2018, `PMC5910212`; does not recognize `P2' = Pro`).
     NativeMetInitiatedHumanDong2018 = 1,
     /// Engineered post-cleavage or uninitiated neo-N-terminus (`r0 != M`, truncated `len < 4`
     /// flush cleavage, or single-residue uncontextualized query): conservative broad eukaryotic
@@ -767,13 +802,16 @@ impl Default for NDegronAuditDto {
     }
 }
 
-/// Returns `(map_probability_pct, MapExcisionOutcome)` for initiator `Met1` given both `P1'`
-/// (Hirel et al., *PNAS* 1989) and optional `P2'` steric context (Frottin et al., *Mol. Cell.
-/// Proteomics* 2006 `P2' = Pro` `MetAP` inhibition of `Met-Val-Pro` / `Met-Thr-Pro` and dampening
-/// of `Met-[G, A, S, C, P]-Pro`).
+/// Returns `(map_probability_pct, MapExcisionOutcome)` for initiator `Met1` given `P1'`, optional
+/// `P2'` steric context, and host [`MapEnzymeSystem`] (`EukaryoticMetAp1And2` per Frottin et al.,
+/// *Mol. Cell. Proteomics* 2006 & Xiao et al., *Biochemistry* 2010 vs. `ProkaryoticEcoliMap1` per
+/// Hirel et al., *PNAS* 1989 & Frottin et al., 2006).
 #[inline]
 #[must_use]
-pub const fn map_excision_for_context(ctx: MapCleavageContext) -> (u8, MapExcisionOutcome) {
+pub const fn map_excision_for_host_context(
+    ctx: MapCleavageContext,
+    enzyme: MapEnzymeSystem,
+) -> (u8, MapExcisionOutcome) {
     if matches!(ctx.p2_prime, Some(Residue::P)) {
         return match ctx.p1_prime {
             Residue::G => (75, MapExcisionOutcome::Partial),
@@ -793,8 +831,14 @@ pub const fn map_excision_for_context(ctx: MapCleavageContext) -> (u8, MapExcisi
         Residue::A => (96, MapExcisionOutcome::Cleaved),
         Residue::S => (88, MapExcisionOutcome::Cleaved),
         Residue::C | Residue::P => (85, MapExcisionOutcome::Cleaved),
-        Residue::T => (80, MapExcisionOutcome::Partial),
-        Residue::V => (75, MapExcisionOutcome::Partial),
+        Residue::T => match enzyme {
+            MapEnzymeSystem::EukaryoticMetAp1And2 => (92, MapExcisionOutcome::Cleaved),
+            MapEnzymeSystem::ProkaryoticEcoliMap1 => (80, MapExcisionOutcome::Partial),
+        },
+        Residue::V => match enzyme {
+            MapEnzymeSystem::EukaryoticMetAp1And2 => (90, MapExcisionOutcome::Cleaved),
+            MapEnzymeSystem::ProkaryoticEcoliMap1 => (75, MapExcisionOutcome::Partial),
+        },
         Residue::D => (12, MapExcisionOutcome::Retained),
         Residue::N => (10, MapExcisionOutcome::Retained),
         Residue::L => (8, MapExcisionOutcome::Retained),
@@ -802,6 +846,14 @@ pub const fn map_excision_for_context(ctx: MapCleavageContext) -> (u8, MapExcisi
         Residue::M => (2, MapExcisionOutcome::Retained),
         _ => (0, MapExcisionOutcome::Retained),
     }
+}
+
+/// Returns `(map_probability_pct, MapExcisionOutcome)` for initiator `Met1` under the eukaryotic
+/// `MetAP1 + MetAP2` default ([`MapEnzymeSystem::EukaryoticMetAp1And2`]).
+#[inline]
+#[must_use]
+pub const fn map_excision_for_context(ctx: MapCleavageContext) -> (u8, MapExcisionOutcome) {
+    map_excision_for_host_context(ctx, MapEnzymeSystem::EukaryoticMetAp1And2)
 }
 
 /// Evaluates whether an exposed mature N-terminal `(exposed, mature_p2, mature_p3)` triplet
@@ -880,15 +932,12 @@ pub const fn match_gid4_proline_motif(
                 }
                 return Gid4ProlineMotifMatch::None;
             }
-            // Human `Met-[A, S, G]-Pro` destabilizes via NatA X-P acetylation blockade /
-            // `CRL2^{ZER1/ZYG11B}` GASTC/N-degron (handled directly in `classify_eukaryotic_exposed_rule_for_host`,
-            // NOT human GID4). Flush-exposed `T-P` / `V-P` (Frottin-inhibited on direct expression)
-            // retain conservative broad `P2'=Pro` GID4 classification.
-            if matches!(mature_p2, Some(Residue::P))
-                && !matches!(exposed, Residue::A | Residue::S | Residue::G)
-            {
-                return Gid4ProlineMotifMatch::P2PrimePro;
-            }
+            // Dong et al. (2018) *Nat. Chem. Biol.* 14:466–473 (`PMC5910212`): human GID4 strictly
+            // requires N-terminal `Pro1` (`exposed == Residue::P`) buried in its deep β-barrel
+            // pocket and does NOT recognize `P2' = Pro` (`T-P`, `V-P`, etc.; yeast Gid4 allows
+            // `P2' = Pro` under `EngineeredNeoNTermBroadChen2017`). Human `Met-[A, S, G]-Pro`
+            // destabilization routes via `NatA` X-P blockade / `CRL2^{ZER1/ZYG11B}` in
+            // `classify_eukaryotic_exposed_rule_for_host`.
             Gid4ProlineMotifMatch::None
         }
         Gid4ContextMode::EngineeredNeoNTermBroadChen2017 => {
@@ -1199,10 +1248,13 @@ fn evaluate_met_initiated_n_degron(
 ) -> NDegronAuditDto {
     let mature_p2 = residues.get(2).copied();
     let mature_p3 = residues.get(3).copied();
-    let (map_prob, map_outcome) = map_excision_for_context(MapCleavageContext {
-        p1_prime: r1,
-        p2_prime: mature_p2,
-    });
+    let (map_prob, map_outcome) = map_excision_for_host_context(
+        MapCleavageContext {
+            p1_prime: r1,
+            p2_prime: mature_p2,
+        },
+        MapEnzymeSystem::from_host(host),
+    );
     let is_yeast = matches!(host, EffectiveExpressionHost::Yeast);
     let direct_gid4_mode = if is_yeast {
         // S. cerevisiae Gid4 recognizes broad P1'=Pro / P2'=Pro N-degrons (Chen et al., 2017)
@@ -1660,7 +1712,10 @@ mod tests {
         );
 
         // Frottin (2006) P2'=Pro inhibition of MetAP on Met-Val-Pro / Met-Thr-Pro:
-        // Direct expression retains Met1 (ContextDependentAcOrGastc); flush SUMO exposes V-P/T-P (GID4).
+        // Direct expression retains Met1 (ContextDependentAcOrGastc) across all hosts.
+        // Under human Dong (2018) `NativeMetInitiatedHumanDong2018`, flush-exposed `T-P`/`V-P`
+        // (P2'=Pro, NOT Pro1) MUST NOT fire human GID4 (`ContextDependentAcOrGastc`), whereas
+        // *S. cerevisiae* (`Yeast`) retains Chen (2017) broad yeast Gid4 `P2'=Pro` recognition.
         for p1 in [Residue::T, Residue::V] {
             let m_tv_p = evaluate_n_degron_audit(&[Residue::M, p1, Residue::P, Residue::A]);
             assert_eq!(m_tv_p.map_outcome, MapExcisionOutcome::Retained);
@@ -1671,9 +1726,20 @@ mod tests {
             );
             assert_eq!(
                 m_tv_p.eukaryotic_post_sumo_flush.tier,
+                NDegronStabilityTier::ContextDependentAcOrGastc
+            );
+            assert!(!m_tv_p.tev_3c_gly_ser_scar_rescues);
+
+            let m_tv_p_yeast = evaluate_n_degron_audit_for_host(
+                &[Residue::M, p1, Residue::P, Residue::A],
+                EffectiveExpressionHost::Yeast,
+            );
+            assert_eq!(m_tv_p_yeast.map_outcome, MapExcisionOutcome::Retained);
+            assert_eq!(
+                m_tv_p_yeast.eukaryotic_post_sumo_flush.tier,
                 NDegronStabilityTier::Gid4ProlineDegron
             );
-            assert!(m_tv_p.tev_3c_gly_ser_scar_rescues);
+            assert!(m_tv_p_yeast.tev_3c_gly_ser_scar_rescues);
         }
 
         // Post-HRV-3C neo-N-terminus (LEVLFQ↓GP -> Gly-Pro-Ala) is itself a GID4 Pro/N-degron!
@@ -2189,6 +2255,77 @@ mod tests {
             assert_eq!(
                 exposed_phi.eukaryotic_direct.estimated_half_life,
                 "2-30 min"
+            );
+        }
+    }
+
+    #[test]
+    fn d6_m1_eukaryotic_metap2_vs_ecoli_map1_and_human_gid4_pro1_strictness() {
+        // 1. Eukaryotic MetAP1+MetAP2 cleaves Met-Val and Met-Thr efficiently (>= 90% Cleaved)
+        //    when P2' != Pro, while E. coli MAP1 preserves Hirel (1989) Partial excision (75/80%).
+        for (p1, expected_euk_pct, expected_ecoli_pct) in
+            [(Residue::T, 92u8, 80u8), (Residue::V, 90u8, 75u8)]
+        {
+            let seq = [Residue::M, p1, Residue::A, Residue::L];
+            for euk_host in [
+                EffectiveExpressionHost::Mammalian,
+                EffectiveExpressionHost::Insect,
+                EffectiveExpressionHost::Yeast,
+                EffectiveExpressionHost::Unspecified,
+            ] {
+                let audit = evaluate_n_degron_audit_for_host(&seq, euk_host);
+                assert_eq!(audit.map_outcome, MapExcisionOutcome::Cleaved);
+                assert_eq!(audit.map_excision_probability_pct, expected_euk_pct);
+            }
+            let ecoli = evaluate_n_degron_audit_for_host(&seq, EffectiveExpressionHost::EColi);
+            assert_eq!(ecoli.map_outcome, MapExcisionOutcome::Partial);
+            assert_eq!(ecoli.map_excision_probability_pct, expected_ecoli_pct);
+
+            // P2' = Pro still inhibits both MetAP1 and MetAP2 (Frottin 2006).
+            let pro_seq = [Residue::M, p1, Residue::P, Residue::A];
+            for host in [
+                EffectiveExpressionHost::Mammalian,
+                EffectiveExpressionHost::Yeast,
+                EffectiveExpressionHost::EColi,
+            ] {
+                let audit = evaluate_n_degron_audit_for_host(&pro_seq, host);
+                assert_eq!(audit.map_outcome, MapExcisionOutcome::Retained);
+                assert_eq!(audit.map_excision_probability_pct, 10);
+            }
+        }
+
+        // 2. Human GID4 (Dong et al. 2018) strictly requires Pro1 (exposed == P); P2' = Pro
+        //    (T-P, V-P, A-P, S-P, G-P) must NEVER fire human GID4, whereas yeast Gid4
+        //    (EngineeredNeoNTermBroadChen2017) still recognizes P2' = Pro.
+        assert_eq!(
+            match_gid4_proline_motif(
+                Residue::P,
+                Some(Residue::G),
+                Some(Residue::L),
+                Gid4ContextMode::NativeMetInitiatedHumanDong2018,
+            ),
+            Gid4ProlineMotifMatch::P1PrimePro
+        );
+        for exposed in [Residue::T, Residue::V, Residue::A, Residue::S, Residue::G] {
+            assert_eq!(
+                match_gid4_proline_motif(
+                    exposed,
+                    Some(Residue::P),
+                    Some(Residue::A),
+                    Gid4ContextMode::NativeMetInitiatedHumanDong2018,
+                ),
+                Gid4ProlineMotifMatch::None,
+                "Human GID4 (Dong 2018) must NOT fire on P2'=Pro ({exposed:?}-P)"
+            );
+            assert_eq!(
+                match_gid4_proline_motif(
+                    exposed,
+                    Some(Residue::P),
+                    Some(Residue::A),
+                    Gid4ContextMode::EngineeredNeoNTermBroadChen2017,
+                ),
+                Gid4ProlineMotifMatch::P2PrimePro,
+                "Yeast/broad GID4 (Chen 2017) retains P2'=Pro ({exposed:?}-P)"
             );
         }
     }

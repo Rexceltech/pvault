@@ -1,6 +1,7 @@
 use super::exposure::{
-    ResidueHseFrame, accumulate_entropy_8a_pair, accumulate_hse_and_coord_8a_mapped,
-    accumulate_hse_and_coord_8a_unmapped, accumulate_hse_span_with_hook, init_entropy_mapping,
+    ResidueHseFrame, accumulate_entropy_8a_pair, accumulate_hse_and_coord_8a_mapped_for_mask,
+    accumulate_hse_and_coord_8a_unmapped, accumulate_hse_span_with_hook,
+    init_entropy_mapping_with_mask,
 };
 use super::*;
 use crate::nerf::{BackboneResidueAtoms, synthesize_ideal_backbone};
@@ -131,7 +132,14 @@ fn test_hse_block_aabb_bit_exact_equivalence_across_lengths() {
         accumulate_hse_and_coord_8a_unmapped(&mut frames_pruned);
         for i in 0..len {
             let (head, tail) = frames_ref.split_at_mut(i + 1);
-            accumulate_hse_span_with_hook(i, i + 1, &mut head[i], tail, &mut |_, _, _, _, _| {});
+            accumulate_hse_span_with_hook::<false, _>(
+                i,
+                i + 1,
+                &mut head[i],
+                tail,
+                &[],
+                &mut |_, _, _, _, _| {},
+            );
         }
         for i in 0..len {
             assert_eq!(frames_pruned[i].up, frames_ref[i].up);
@@ -150,18 +158,22 @@ fn test_hse_block_aabb_bit_exact_equivalence_across_lengths() {
             })
             .collect();
         let mut frames_mapped_ref = frames_mapped_pruned.clone();
-        let mut map_pruned = init_entropy_mapping(len, Some(&entropies));
-        let mut map_ref = init_entropy_mapping(len, Some(&entropies));
-        let (m_num_p, m_w_p) =
-            accumulate_hse_and_coord_8a_mapped(&mut frames_mapped_pruned, &mut map_pruned);
+        let mut map_pruned = init_entropy_mapping_with_mask(len, Some(&entropies), None);
+        let mut map_ref = init_entropy_mapping_with_mask(len, Some(&entropies), None);
+        let (m_num_p, m_w_p) = accumulate_hse_and_coord_8a_mapped_for_mask(
+            &mut frames_mapped_pruned,
+            &mut map_pruned,
+            None,
+        );
         let mut moran_ref = (0.0f64, 0.0f64);
         for i in 0..len {
             let (head, tail) = frames_mapped_ref.split_at_mut(i + 1);
-            accumulate_hse_span_with_hook(
+            accumulate_hse_span_with_hook::<false, _>(
                 i,
                 i + 1,
                 &mut head[i],
                 tail,
+                &[],
                 &mut |idx_i, idx_j, d_sq, _, _| {
                     accumulate_entropy_8a_pair(idx_i, idx_j, d_sq, &mut map_ref, &mut moran_ref);
                 },
@@ -3007,8 +3019,8 @@ fn getis_ord_g_star_deep_superfamily_recovery_and_cross_surface_flank_parity() {
 #[test]
 fn getis_ord_g_star_textbook_oracle_affine_invariance_and_monomorphic_degeneracy() {
     use super::exposure::{
-        accumulate_hse_and_coord_8a_mapped, build_hse_frames, compute_getis_ord_g_star_3d,
-        init_entropy_mapping,
+        accumulate_hse_and_coord_8a_mapped_for_mask, build_hse_frames, compute_getis_ord_g_star_3d,
+        init_entropy_mapping_with_mask,
     };
 
     let (seq, atoms, entropies) = build_deep_superfamily_hotspot_fixture();
@@ -3017,8 +3029,8 @@ fn getis_ord_g_star_textbook_oracle_affine_invariance_and_monomorphic_degeneracy
         compute_spatial_conservation_hse_and_sap(&atoms, Some(&seq), Some(&entropies));
 
     let mut frames_oracle = build_hse_frames(&atoms);
-    let mut map_oracle = init_entropy_mapping(n, Some(&entropies));
-    let _ = accumulate_hse_and_coord_8a_mapped(&mut frames_oracle, &mut map_oracle);
+    let mut map_oracle = init_entropy_mapping_with_mask(n, Some(&entropies), None);
+    let _ = accumulate_hse_and_coord_8a_mapped_for_mask(&mut frames_oracle, &mut map_oracle, None);
     let x_info: Vec<f64> = entropies
         .iter()
         .map(|&h| 4.321_928_f64 - f64::from(h))

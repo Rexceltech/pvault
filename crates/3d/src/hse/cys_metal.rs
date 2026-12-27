@@ -870,11 +870,11 @@ pub(super) fn audit_3d_cysteines_with_mask(
 }
 
 pub use super::apo_metal::{
-    APO_METAL_CROSS_KNUCKLE_MAX_CB_SQ, APO_METAL_MONONUCLEAR3_MAX_CB_SQ,
-    APO_METAL_TETRAD_MAX_CB_VARIANCE, APO_METAL_TETRAD_MAX_PAIRWISE_CB_SQ, ApoMetalSpanCandidates,
-    ApoMetalSpanSelection, any_atom_is_covalent_sg_disulfide, max_pairwise_cb_dist_sq,
-    min_cross_knuckle_cb_dist_sq, select_apo_metal_span_3d_atoms,
-    valid_apo_metal_tetrad_cb_variance,
+    APO_METAL_BINUCLEAR_MAX_PAIRWISE_CB_SQ, APO_METAL_CROSS_KNUCKLE_MAX_CB_SQ,
+    APO_METAL_MONONUCLEAR3_MAX_CB_SQ, APO_METAL_MONONUCLEAR4_MAX_PAIRWISE_CB_SQ,
+    APO_METAL_TETRAD_MAX_CB_VARIANCE, ApoMetalSpanCandidates, ApoMetalSpanSelection,
+    any_atom_is_covalent_sg_disulfide, max_pairwise_cb_dist_sq, min_cross_knuckle_cb_dist_sq,
+    select_apo_metal_span_3d_atoms, valid_apo_metal_tetrad_cb_variance,
 };
 
 #[cfg(test)]
