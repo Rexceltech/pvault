@@ -1456,11 +1456,27 @@ pub(crate) enum SurfaceCysEval {
     },
 }
 
-/// Single-authority per-chain disulfide redox and counting state (`INV-W1-REDOX-SSOT-1`).
+/// Closed 4-byte 3D disulfide redox authority for redox-honest `ISOELECTRIC_CRASH_PH74` gating
+/// (`INV-CRIT6-REDOX-ISOELECTRIC-1`): makes `!has_3d_surface` with non-zero verified structural
+/// disulfide cysteines unrepresentable at compile time.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum DisulfideRedoxAuthority {
+    /// No 3D surface authority (`!has_3d_surface`): never suppresses `ISOELECTRIC_CRASH_PH74`.
+    #[default]
+    No3dSurface,
+    /// 3D surface authority present with exact mature non-catalytic structural disulfide cysteine
+    /// count (`min(2 * structural_intra_pairs + interchain_cys, mature_cys_count)`).
+    Verified3d { structural_disulfide_cys: u16 },
+}
+
+const _: () = assert!(core::mem::size_of::<DisulfideRedoxAuthority>() == 4);
+
+/// Single-authority per-chain disulfide redox and counting state (`INV-W1-REDOX-SSOT-1`,
+/// `INV-CRIT6-REDOX-ISOELECTRIC-1`).
 ///
-/// Factual 3D disulfide telemetry state resolved from `surface_audit` for structural and
-/// compartment diagnostics (`DISULFIDE_IN_CYTOSOLIC`, `EXCISED_DISULFIDE_PARTNER`,
-/// `INV-W15A-REDUCED-TIER1-PHYSICS-1`).
+/// Factual 3D disulfide telemetry state resolved from `surface_audit` for structural, compartment,
+/// and redox-honest `ISOELECTRIC_CRASH_PH74` diagnostics (`DISULFIDE_IN_CYTOSOLIC`,
+/// `EXCISED_DISULFIDE_PARTNER`, `INV-W15A-REDUCED-TIER1-PHYSICS-1`).
 ///
 /// Tier-1 exact physics (`exact_mass`, `mature_a280_molar`, `mature_mw_da`, `buffer_audit`) is
 /// strictly reduced sequence physics and never reads disulfide counts from this struct.
@@ -1468,6 +1484,10 @@ pub(crate) enum SurfaceCysEval {
 pub(crate) struct ResolvedDisulfideState {
     pub(crate) has_3d_surface: bool,
     pub(crate) disulfide_pairs_total_count: u16,
+    /// Exact non-catalytic mature intra-chain structural disulfide pair count
+    /// (`total_mature_pairs - catalytic_cxxc_pairs_count`), preserving `unshown_overflow` (`> 32`)
+    /// while excluding catalytic `CxxC`/`CxxxxC` pairs and any shown pair outside `mature_span`.
+    pub(crate) structural_intra_pairs_count: u16,
     pub(crate) unshown_overflow: u16,
     /// Raw 3D inter-chain disulfide cysteine count for structural/compartment diagnostics.
     pub(crate) raw_interchain_disulfide_cys_count: u16,
@@ -1493,24 +1513,96 @@ impl ResolvedDisulfideState {
         Some(structural_total.saturating_add(surf.interchain_disulfide_cysteines_count))
     }
 
-    /// Resolves factual 3D disulfide structural telemetry from `surface_audit`
-    /// (`INV-W15A-REDUCED-TIER1-PHYSICS-1`).
+    /// Resolves factual 3D disulfide structural telemetry from `surface_audit`, excluding any
+    /// shown intra-chain pair whose endpoint lies outside `mature_span` (e.g., cleaved signal
+    /// peptide or cleaved terminal tag) while preserving `unshown_overflow` (`> 32`) from
+    /// mature-scoped `Cysteine3dPartition` (`INV-W15A-REDUCED-TIER1-PHYSICS-1`,
+    /// `INV-CRIT6-REDOX-ISOELECTRIC-1`).
     #[must_use]
-    pub(crate) fn from_surface(surface_audit: Option<&ChainSurfaceAuditDto>) -> Self {
+    pub(crate) fn from_surface_in_mature_span(
+        surface_audit: Option<&ChainSurfaceAuditDto>,
+        mature_span: Option<ConstructSpan1>,
+    ) -> Self {
         let Some(surf) = surface_audit else {
             return Self::default();
         };
         let shown_len_u16 = u16::try_from(surf.disulfide_pairs.len()).unwrap_or(u16::MAX);
         let disulfide_pairs_total_count = surf.disulfide_pairs_total_count.max(shown_len_u16);
         let unshown_overflow = disulfide_pairs_total_count.saturating_sub(shown_len_u16);
+        let outside_mature_shown = mature_span.map_or(0u16, |ms| {
+            let s = ms.start_1based();
+            let e = ms.end_1based();
+            let outside = surf
+                .disulfide_pairs
+                .iter()
+                .filter(|p| {
+                    let i = p.res_i_1based.get();
+                    let j = p.res_j_1based.get();
+                    i < s || i > e || j < s || j > e
+                })
+                .count();
+            u16::try_from(outside).unwrap_or(u16::MAX)
+        });
+        let total_mature = disulfide_pairs_total_count.saturating_sub(outside_mature_shown);
+        let catalytic = surf.catalytic_cxxc_pairs_count.min(total_mature);
+        let structural_intra_pairs_count = total_mature.saturating_sub(catalytic);
         let raw_interchain_disulfide_cys_count = surf.interchain_disulfide_cysteines_count;
         let oxidizing_3d_disulfides = Self::oxidizing_3d_disulfides_from_surface(Some(surf));
         Self {
             has_3d_surface: true,
             disulfide_pairs_total_count,
+            structural_intra_pairs_count,
             unshown_overflow,
             raw_interchain_disulfide_cys_count,
             oxidizing_3d_disulfides,
+        }
+    }
+
+    /// Resolves factual 3D disulfide structural telemetry from `surface_audit` without extra
+    /// mature-span filtering (`INV-W15A-REDUCED-TIER1-PHYSICS-1`).
+    #[must_use]
+    pub(crate) fn from_surface(surface_audit: Option<&ChainSurfaceAuditDto>) -> Self {
+        Self::from_surface_in_mature_span(surface_audit, None)
+    }
+
+    /// Returns the exact count of verified mature non-catalytic structural disulfide-bonded
+    /// cysteines (`min(2 * structural_intra_pairs_count + raw_interchain_disulfide_cys_count,
+    /// mature_cys_count)`, strictly `0` when `!has_3d_surface`; `INV-CRIT6-REDOX-ISOELECTRIC-1`).
+    #[inline]
+    #[must_use]
+    pub(crate) const fn verified_structural_disulfide_cys_count(
+        self,
+        mature_cys_count: u16,
+    ) -> u16 {
+        if !self.has_3d_surface {
+            return 0;
+        }
+        let raw = self
+            .structural_intra_pairs_count
+            .saturating_mul(2)
+            .saturating_add(self.raw_interchain_disulfide_cys_count);
+        if raw < mature_cys_count {
+            raw
+        } else {
+            mature_cys_count
+        }
+    }
+
+    /// Projects this state into the closed [`DisulfideRedoxAuthority`] ADT for
+    /// `ISOELECTRIC_CRASH_PH74` evaluation (`INV-CRIT6-REDOX-ISOELECTRIC-1`).
+    #[inline]
+    #[must_use]
+    pub(crate) const fn disulfide_redox_authority(
+        self,
+        mature_cys_count: u16,
+    ) -> DisulfideRedoxAuthority {
+        if self.has_3d_surface {
+            DisulfideRedoxAuthority::Verified3d {
+                structural_disulfide_cys: self
+                    .verified_structural_disulfide_cys_count(mature_cys_count),
+            }
+        } else {
+            DisulfideRedoxAuthority::No3dSurface
         }
     }
 

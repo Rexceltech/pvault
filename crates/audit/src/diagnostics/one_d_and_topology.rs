@@ -1138,41 +1138,154 @@ pub(crate) fn append_signal_peptide_diagnostics(
     }
 }
 
-/// Emits factual `ISOELECTRIC_CRASH_PH74` observation for a single chain from its finalized
-/// `IsoelectricBufferAuditDto` whenever `active_pi` falls within `±0.50 pH` of physiological
-/// `pH 7.40` (`INV-7`, `INV-W3B-BUFFER-SSOT-1`).
+/// Closed outcome of redox-honest `ISOELECTRIC_CRASH_PH74` evaluation for an oxidizing monomer or
+/// covalent multi-chain complex (`INV-CRIT6-REDOX-ISOELECTRIC-1`).
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub(super) enum IsoelectricRedoxOutcome {
+    /// Verified 3D structural disulfides shift `pI` strictly outside `[6.90, 7.90]`: suppress the
+    /// false reduced-state `ISOELECTRIC_CRASH_PH74` observation.
+    SuppressVerifiedOxidizedSafe,
+    /// Emit `ISOELECTRIC_CRASH_PH74` with standard reduced-state wording (reducing cytosol,
+    /// 3D-verified `0` structural disulfides, `< 2` sequence-only Cys, or oxidation still in band).
+    EmitReducedStandard,
+    /// Verified 3D structural disulfides are present, and BOTH reduced and oxidized `pI` lie inside
+    /// `[6.90, 7.90]`: emit `ISOELECTRIC_CRASH_PH74` disclosing both states.
+    EmitBothReducedAndOxidizedInBand { ox_pi: f32, ox_z74: f32 },
+    /// Sequence-only (`No3dSurface`) oxidizing construct with `>= 2` mature cysteines where full
+    /// disulfide oxidation would shift `pI` outside `[6.90, 7.90]`: keep emitting
+    /// `ISOELECTRIC_CRASH_PH74` and append a factual redox-uncertainty note.
+    EmitSequenceOnlyRedoxUncertain { max_ox_pi: f32 },
+}
+
+/// Evaluates [`IsoelectricRedoxOutcome`] for a single chain (`chains = &[ci]`) or a covalent
+/// multi-chain complex (`chains.len() >= 2`) after confirming `buf.crashes_1d_at_ph74()`
+/// (`INV-CRIT6-REDOX-ISOELECTRIC-1`, `INV-W15A-REDUCED-TIER1-PHYSICS-1`).
+#[must_use]
+pub(super) fn evaluate_isoelectric_redox_outcome(
+    intent: ConstructCompartmentIntent,
+    chains: &[pvault_core::biophysics::CovalentChainChargeInput],
+    any_verified_3d: bool,
+    aggregate_verified_disulfide_cys: u32,
+    aggregate_total_cys: u32,
+) -> IsoelectricRedoxOutcome {
+    if intent == ConstructCompartmentIntent::Cytosolic || chains.is_empty() {
+        return IsoelectricRedoxOutcome::EmitReducedStandard;
+    }
+    if any_verified_3d {
+        if aggregate_verified_disulfide_cys == 0 {
+            return IsoelectricRedoxOutcome::EmitReducedStandard;
+        }
+        let Some((ox_pi, ox_z74)) =
+            pvault_core::biophysics::evaluate_covalent_complex_masked_pi_and_charge_ph74(
+                chains,
+                aggregate_verified_disulfide_cys,
+            )
+        else {
+            return IsoelectricRedoxOutcome::EmitReducedStandard;
+        };
+        if !pvault_core::biophysics::is_in_ph74_isoelectric_zone(ox_pi) {
+            return IsoelectricRedoxOutcome::SuppressVerifiedOxidizedSafe;
+        }
+        return IsoelectricRedoxOutcome::EmitBothReducedAndOxidizedInBand { ox_pi, ox_z74 };
+    }
+    if aggregate_total_cys < 2 {
+        return IsoelectricRedoxOutcome::EmitReducedStandard;
+    }
+    let max_masked = (aggregate_total_cys / 2).saturating_mul(2);
+    let Some((max_ox_pi, _)) =
+        pvault_core::biophysics::evaluate_covalent_complex_masked_pi_and_charge_ph74(
+            chains, max_masked,
+        )
+    else {
+        return IsoelectricRedoxOutcome::EmitReducedStandard;
+    };
+    if pvault_core::biophysics::is_in_ph74_isoelectric_zone(max_ox_pi) {
+        IsoelectricRedoxOutcome::EmitReducedStandard
+    } else {
+        IsoelectricRedoxOutcome::EmitSequenceOnlyRedoxUncertain { max_ox_pi }
+    }
+}
+
+/// Emits redox-honest factual `ISOELECTRIC_CRASH_PH74` observation for a single chain from its
+/// finalized strictly reduced `IsoelectricBufferAuditDto` (`INV-7`, `INV-W3B-BUFFER-SSOT-1`,
+/// `INV-W15A-REDUCED-TIER1-PHYSICS-1`, `INV-CRIT6-REDOX-ISOELECTRIC-1`).
 pub(super) fn append_isoelectric_crash_diagnostic_for_audit(
     chain_id: u32,
     buf: &pvault_core::biophysics::IsoelectricBufferAuditDto,
+    intent: ConstructCompartmentIntent,
+    mature_charge_input: Option<pvault_core::biophysics::CovalentChainChargeInput>,
+    disulfide_redox: crate::chain_eval::outcomes::DisulfideRedoxAuthority,
     out: &mut DiagnosticSink,
 ) {
     if !buf.crashes_1d_at_ph74() {
         return;
     }
+    let outcome = match mature_charge_input {
+        Some(ci) => {
+            let (any_verified_3d, verified_cys) = match disulfide_redox {
+                crate::chain_eval::outcomes::DisulfideRedoxAuthority::No3dSurface => (false, 0u32),
+                crate::chain_eval::outcomes::DisulfideRedoxAuthority::Verified3d {
+                    structural_disulfide_cys,
+                } => (
+                    true,
+                    u32::from(structural_disulfide_cys).min(ci.free_cys_count),
+                ),
+            };
+            evaluate_isoelectric_redox_outcome(
+                intent,
+                core::slice::from_ref(&ci),
+                any_verified_3d,
+                verified_cys,
+                ci.free_cys_count,
+            )
+        }
+        None => IsoelectricRedoxOutcome::EmitReducedStandard,
+    };
     let pi = buf.active_pi;
+    let z74 = buf.net_charge_ph74;
+    let detail = match outcome {
+        IsoelectricRedoxOutcome::SuppressVerifiedOxidizedSafe => return,
+        IsoelectricRedoxOutcome::EmitReducedStandard => format!(
+            "Calculated mature isoelectric point (pI {pi:.2}) lies within +/-0.50 pH units of physiological pH 7.40 (net charge {z74:+.1}); neutral PBS/Tris buffers carry elevated isoelectric precipitation risk.",
+        ),
+        IsoelectricRedoxOutcome::EmitBothReducedAndOxidizedInBand { ox_pi, ox_z74 } => format!(
+            "Calculated mature isoelectric point (reduced pI {pi:.2}, net charge {z74:+.1}; disulfide-oxidized pI {ox_pi:.2}, net charge {ox_z74:+.1}) lies within +/-0.50 pH units of physiological pH 7.40; neutral PBS/Tris buffers carry elevated isoelectric precipitation risk.",
+        ),
+        IsoelectricRedoxOutcome::EmitSequenceOnlyRedoxUncertain { max_ox_pi } => format!(
+            "Calculated mature isoelectric point (pI {pi:.2}) lies within +/-0.50 pH units of physiological pH 7.40 (net charge {z74:+.1}); neutral PBS/Tris buffers carry elevated isoelectric precipitation risk (reduced sequence state; full disulfide oxidation shifts pI to ~{max_ox_pi:.2}, outside the pH 7.40 +/-0.50 band).",
+        ),
+    };
     out.emit_observation(AuditObservationDto::for_chain(
         chain_id,
         Vec::new(),
         AuditObservationCode::IsoelectricCrashPh74,
-        format!(
-            "Calculated mature isoelectric point (pI {pi:.2}) lies within +/-0.50 pH units of physiological pH 7.40 (net charge {:+.1}); neutral PBS/Tris buffers carry elevated isoelectric precipitation risk.",
-            buf.net_charge_ph74,
-        ),
+        detail,
     ));
 }
 
 /// Emits factual `ISOELECTRIC_CRASH_PH74` observation whenever a monomer chain's mature Bjellqvist
 /// isoelectric point falls within `±0.50 pH` of physiological `pH 7.40` (`INV-7`,
-/// `INV-W3B-BUFFER-SSOT-1`). Multimer chains are emitted post-Stage-3 in `diagnostics::multimer`
-/// after covalent disulfide-linked connected-component partitioning.
+/// `INV-W3B-BUFFER-SSOT-1`, `INV-CRIT6-REDOX-ISOELECTRIC-1`). Multimer chains are emitted
+/// post-Stage-3 in `diagnostics::multimer` after covalent disulfide-linked connected-component
+/// partitioning.
 pub(super) fn append_chain_isoelectric_crash_diagnostic(
     chain: &ChainViabilityDto,
+    intent: ConstructCompartmentIntent,
+    mature_charge_input: Option<pvault_core::biophysics::CovalentChainChargeInput>,
+    disulfide_redox: crate::chain_eval::outcomes::DisulfideRedoxAuthority,
     out: &mut DiagnosticSink,
 ) {
     let Some(buf) = chain.buffer_audit.as_ref() else {
         return;
     };
-    append_isoelectric_crash_diagnostic_for_audit(chain.chain_id, buf, out);
+    append_isoelectric_crash_diagnostic_for_audit(
+        chain.chain_id,
+        buf,
+        intent,
+        mature_charge_input,
+        disulfide_redox,
+        out,
+    );
 }
 
 pub(super) fn append_chain_signal_and_tm_diagnostics(

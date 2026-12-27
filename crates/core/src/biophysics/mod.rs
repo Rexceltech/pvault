@@ -653,10 +653,20 @@ const _: () = assert!(core::mem::size_of::<BiophysicsMetric>() == 1);
 const _: () = assert!(core::mem::size_of::<Option<BiophysicsMetric>>() == 1);
 
 /// Serializable summary of 19 1D biophysical and construct topology metrics for a sequence record.
+///
+/// **Redox convention**: `pi` and `net_charge_ph74` use the strictly reduced all-free-thiol
+/// Bjellqvist convention (all cysteines titratable at `pKa = 9.00`), whereas `a280_01pct` uses the
+/// `ExPASy` `ProtParam` / Pace et al. (1995) oxidized-cystine convention
+/// (`(5500*n_W + 1490*n_Y + 125*floor(n_C / 2)) / MW_ox`), matching `.pvault` Section 6
+/// `BiophysIndex`. By contrast, Construct Audit `cleavage_profile.{expressed,mature}_a280_molar`
+/// and `buffer_audit` are strictly reduced (`INV-W15A-REDUCED-TIER1-PHYSICS-1`).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct BiophysicsSummaryDto {
+    /// Theoretical 1D isoelectric point (Bjellqvist 1993/1994 + Huber–Criddle Sec `U` `pKa = 5.20`),
+    /// strictly reduced all-free-thiol state (all cysteines titratable).
     pub pi: f32,
+    /// Net electrostatic charge at physiological pH 7.40 (strictly reduced all-free-thiol state).
     pub net_charge_ph74: f32,
     pub gravy: f32,
     pub cys_count: u16,
@@ -669,6 +679,9 @@ pub struct BiophysicsSummaryDto {
     pub pro_count: u16,
     #[serde(default)]
     pub pro_pct: f32,
+    /// Specific UV280 extinction coefficient $A_{280}^{0.1\%}$ ($\text{L}\,\text{g}^{-1}\,\text{cm}^{-1}$)
+    /// under the `ExPASy` `ProtParam` / Pace et al. (1995) oxidized-cystine convention
+    /// (`(5500*n_W + 1490*n_Y + 125*floor(n_C / 2)) / MW_ox`).
     pub a280_01pct: f32,
     pub fcr: f32,
     pub max_hydro_19: f32,

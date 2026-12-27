@@ -614,12 +614,26 @@ pub(crate) struct ComplexBufferEvalOutcome {
     pub(crate) clear_precipitation_flag_rep_indices: Vec<usize>,
 }
 
+/// Aggregated redox cysteine inputs for a covalently linked multi-chain component
+/// (`INV-CRIT6-REDOX-ISOELECTRIC-1`).
+struct CovalentComponentRedoxEval {
+    charge_inputs: Vec<pvault_core::biophysics::CovalentChainChargeInput>,
+    any_verified_3d: bool,
+    aggregate_verified_disulfide_cys: u32,
+    aggregate_total_cys: u32,
+}
+
 /// Closed buffer evaluation state of one connected component across `active_classes`
-/// (`INV-W8-9`, `INV-W2-BUFFER-FAIL-CLOSED-4`).
+/// (`INV-W8-9`, `INV-W2-BUFFER-FAIL-CLOSED-4`, `INV-CRIT6-REDOX-ISOELECTRIC-1`).
 enum ComponentBufferState {
-    Evaluated {
+    EvaluatedCovalent {
         buffer_audit: pvault_core::biophysics::IsoelectricBufferAuditDto,
-        is_covalent_multichain: bool,
+        redox: CovalentComponentRedoxEval,
+    },
+    EvaluatedSingle {
+        buffer_audit: pvault_core::biophysics::IsoelectricBufferAuditDto,
+        charge_input: Option<pvault_core::biophysics::CovalentChainChargeInput>,
+        disulfide_redox: crate::chain_eval::outcomes::DisulfideRedoxAuthority,
     },
     AbstainedCovalent {
         ambiguous_chain_ids: Vec<u32>,
@@ -806,6 +820,9 @@ fn build_covalent_complex_component(
     let buffer_state = if comp_es.len() >= 2 {
         let mut inputs: Vec<pvault_core::biophysics::CovalentChainChargeInput> =
             Vec::with_capacity(comp_es.len());
+        let mut any_verified_3d = false;
+        let mut aggregate_verified_disulfide_cys = 0u32;
+        let mut aggregate_total_cys = 0u32;
         let mut ambiguous_chain_ids: Vec<u32> = Vec::new();
         let mut ambiguous_mask = pvault_core::biophysics::IonizableAmbiguousMask::EMPTY;
         for (&e, w) in comp_es.iter().zip(reduced_copy_weights.iter().copied()) {
@@ -814,6 +831,18 @@ fn build_covalent_complex_component(
                 && !buf.is_empty_slice()
             {
                 inputs.push(ci.with_copy_weight(w));
+                aggregate_total_cys =
+                    aggregate_total_cys.saturating_add(w.saturating_mul(ci.free_cys_count));
+                if let crate::chain_eval::outcomes::DisulfideRedoxAuthority::Verified3d {
+                    structural_disulfide_cys,
+                } = s.disulfide_redox
+                {
+                    any_verified_3d = true;
+                    let per_chain_masked =
+                        u32::from(structural_disulfide_cys).min(ci.free_cys_count);
+                    aggregate_verified_disulfide_cys = aggregate_verified_disulfide_cys
+                        .saturating_add(w.saturating_mul(per_chain_masked));
+                }
             } else {
                 extend_unique_sorted_chain_ids(
                     &mut ambiguous_chain_ids,
@@ -823,11 +852,16 @@ fn build_covalent_complex_component(
             }
         }
         if inputs.len() == comp_es.len() {
-            ComponentBufferState::Evaluated {
-                buffer_audit: pvault_core::biophysics::evaluate_covalent_complex_buffer_audit(
-                    &inputs,
-                ),
-                is_covalent_multichain: true,
+            let buffer_audit =
+                pvault_core::biophysics::evaluate_covalent_complex_buffer_audit(&inputs);
+            ComponentBufferState::EvaluatedCovalent {
+                buffer_audit,
+                redox: CovalentComponentRedoxEval {
+                    charge_inputs: inputs,
+                    any_verified_3d,
+                    aggregate_verified_disulfide_cys,
+                    aggregate_total_cys,
+                },
             }
         } else {
             ComponentBufferState::AbstainedCovalent {
@@ -837,10 +871,12 @@ fn build_covalent_complex_component(
         }
     } else {
         let rep_idx = active_classes[comp_es[0]].rep_idx;
-        match summaries[rep_idx].buffer_audit {
-            Some(buf) if !buf.is_empty_slice() => ComponentBufferState::Evaluated {
+        let s = &summaries[rep_idx];
+        match s.buffer_audit {
+            Some(buf) if !buf.is_empty_slice() => ComponentBufferState::EvaluatedSingle {
                 buffer_audit: buf,
-                is_covalent_multichain: false,
+                charge_input: s.covalent_charge_input,
+                disulfide_redox: s.disulfide_redox,
             },
             _ => ComponentBufferState::SkippedSingle,
         }
@@ -938,10 +974,51 @@ fn emit_colysis_band_conflict_for_components(
     }
 }
 
+fn emit_covalent_complex_isoelectric_crash_diagnostic(
+    comp: &CovalentComplexComponent,
+    buffer_audit: &pvault_core::biophysics::IsoelectricBufferAuditDto,
+    redox: &CovalentComponentRedoxEval,
+    intent: pvault_core::biophysics::ConstructCompartmentIntent,
+    raw_sink: &mut DiagnosticSink,
+) {
+    use super::one_d_and_topology::{IsoelectricRedoxOutcome, evaluate_isoelectric_redox_outcome};
+
+    if !buffer_audit.crashes_1d_at_ph74() {
+        return;
+    }
+    let outcome = evaluate_isoelectric_redox_outcome(
+        intent,
+        &redox.charge_inputs,
+        redox.any_verified_3d,
+        redox.aggregate_verified_disulfide_cys,
+        redox.aggregate_total_cys,
+    );
+    let pi = buffer_audit.active_pi;
+    let z74 = buffer_audit.net_charge_ph74;
+    let n_subunits = comp.class_indices.len();
+    let detail = match outcome {
+        IsoelectricRedoxOutcome::SuppressVerifiedOxidizedSafe => return,
+        IsoelectricRedoxOutcome::EmitReducedStandard => format!(
+            "Calculated covalent disulfide-linked complex isoelectric point (pI {pi:.2}, {n_subunits} covalently linked subunits) lies within +/-0.50 pH units of physiological pH 7.40 (net charge {z74:+.1}); neutral PBS/Tris buffers carry elevated isoelectric precipitation risk.",
+        ),
+        IsoelectricRedoxOutcome::EmitBothReducedAndOxidizedInBand { ox_pi, ox_z74 } => format!(
+            "Calculated covalent disulfide-linked complex isoelectric point (reduced pI {pi:.2}, net charge {z74:+.1}; disulfide-oxidized pI {ox_pi:.2}, net charge {ox_z74:+.1}; {n_subunits} covalently linked subunits) lies within +/-0.50 pH units of physiological pH 7.40; neutral PBS/Tris buffers carry elevated isoelectric precipitation risk.",
+        ),
+        IsoelectricRedoxOutcome::EmitSequenceOnlyRedoxUncertain { max_ox_pi } => format!(
+            "Calculated covalent disulfide-linked complex isoelectric point (pI {pi:.2}, {n_subunits} covalently linked subunits) lies within +/-0.50 pH units of physiological pH 7.40 (net charge {z74:+.1}); neutral PBS/Tris buffers carry elevated isoelectric precipitation risk (reduced sequence state; full disulfide oxidation shifts pI to ~{max_ox_pi:.2}, outside the pH 7.40 +/-0.50 band).",
+        ),
+    };
+    raw_sink.emit_observation(
+        AuditObservationDto::for_complex(AuditObservationCode::IsoelectricCrashPh74, detail)
+            .with_chain_ids(comp.member_chain_ids.clone()),
+    );
+}
+
 /// Emits deferred multimer `ISOELECTRIC_CRASH_PH74` (after oxidizing-intent covalent
 /// disulfide-linked connected-component partitioning) and complex-level `COMPLEX_BUFFER_PH_MISMATCH`
 /// (`INV-7`, `INV-SEAM-5`, `INV-W1-REDOX-SSOT-1`, `INV-W3B-COMPLEX-BUFFER-BANDS-2`, `INV-W8-9`,
-/// `INV-W2-BUFFER-FAIL-CLOSED-4`, bit-identical to `web/src/views/multimer/ph_window.ts`).
+/// `INV-W2-BUFFER-FAIL-CLOSED-4`, `INV-CRIT6-REDOX-ISOELECTRIC-1`, bit-identical to
+/// `web/src/views/multimer/ph_window.ts`).
 ///
 /// Returns [`ComplexBufferEvalOutcome`] carrying top-level `complex_buffer_audit`, all disjoint
 /// `covalent_complex_components`, and `clear_precipitation_flag_rep_indices` so per-chain
@@ -975,9 +1052,9 @@ pub(crate) fn emit_complex_isoelectric_and_buffer_diagnostics(
 
     for comp in &components {
         match &comp.buffer_state {
-            ComponentBufferState::Evaluated {
+            ComponentBufferState::EvaluatedCovalent {
                 buffer_audit,
-                is_covalent_multichain: true,
+                redox,
             } => {
                 if outcome.complex_buffer_audit.is_none() {
                     outcome.complex_buffer_audit = Some(*buffer_audit);
@@ -995,20 +1072,13 @@ pub(crate) fn emit_complex_isoelectric_and_buffer_diagnostics(
                             .push(active_classes[e].rep_idx);
                     }
                 }
-                if buffer_audit.crashes_1d_at_ph74() {
-                    raw_sink.emit_observation(
-                        AuditObservationDto::for_complex(
-                            AuditObservationCode::IsoelectricCrashPh74,
-                            format!(
-                                "Calculated covalent disulfide-linked complex isoelectric point (pI {:.2}, {} covalently linked subunits) lies within +/-0.50 pH units of physiological pH 7.40 (net charge {:+.1}); neutral PBS/Tris buffers carry elevated isoelectric precipitation risk.",
-                                buffer_audit.active_pi,
-                                comp.class_indices.len(),
-                                buffer_audit.net_charge_ph74,
-                            ),
-                        )
-                        .with_chain_ids(comp.member_chain_ids.clone()),
-                    );
-                }
+                emit_covalent_complex_isoelectric_crash_diagnostic(
+                    comp,
+                    buffer_audit,
+                    redox,
+                    spec.intent,
+                    raw_sink,
+                );
                 rep_to_members.insert(comp.rep_chain_id, comp.member_chain_ids.clone());
                 subunits.push(
                     pvault_core::biophysics::ComplexSubunitPiInput::from_buffer_audit(
@@ -1017,13 +1087,17 @@ pub(crate) fn emit_complex_isoelectric_and_buffer_diagnostics(
                     ),
                 );
             }
-            ComponentBufferState::Evaluated {
+            ComponentBufferState::EvaluatedSingle {
                 buffer_audit,
-                is_covalent_multichain: false,
+                charge_input,
+                disulfide_redox,
             } => {
                 super::one_d_and_topology::append_isoelectric_crash_diagnostic_for_audit(
                     comp.rep_chain_id,
                     buffer_audit,
+                    spec.intent,
+                    *charge_input,
+                    *disulfide_redox,
                     raw_sink,
                 );
                 subunits.push(

@@ -373,7 +373,10 @@ proptest! {
         let spans = partition_chain_motifs(&[], &ctx).nglyc_sequon_spans;
         match n_topo {
             MembraneNTermTopology::Indeterminate => {
-                prop_assert_eq!(spans.len(), n_tm + 2);
+                // INV-CRIT5-TM-NGLYC-CLEARANCE-1: intramembrane `in_tm0` is physically excluded
+                // even when orientation is Indeterminate; all `n_tm + 1` loop sequons (>= 15 aa
+                // C-flank and >= 16 aa N-flank clearance) remain retained.
+                prop_assert_eq!(spans.len(), n_tm + 1);
             }
             MembraneNTermTopology::LumenalOrPeriplasmicOutside
             | MembraneNTermTopology::CytosolicInside => {

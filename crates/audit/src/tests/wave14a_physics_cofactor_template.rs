@@ -779,6 +779,8 @@ fn run_kdel_loc10_slice_emissions(
         policy: crate::AuditPolicyContext::new(ConstructCompartmentIntent::Secreted, None, false),
         stoichiometry: ComplexStoichiometryKind::Monomer,
         buffer_ionizable_ambiguous: pvault_core::biophysics::IonizableAmbiguousMask::EMPTY,
+        mature_charge_input: None,
+        disulfide_redox: crate::chain_eval::outcomes::DisulfideRedoxAuthority::No3dSurface,
         suite: AuditSuiteRequest::default(),
         biology: ChainBiologyClass::default(),
         one_d_ctx: OneDDiagnosticsContext::default(),
@@ -915,4 +917,283 @@ fn w2b_kdel_ps00014_parity_and_localization_motif_discordance_observation() {
             .any(|o| o.code == AuditObservationCode::LocalizationMotifDiscordance),
         "concordant @kdel + LOC10 er must NOT emit LOCALIZATION_MOTIF_DISCORDANCE"
     );
+}
+
+#[test]
+fn crit6_disulfide_cys_counting_no_double_count_catalytic_and_cleaved_sp() {
+    use crate::chain_eval::outcomes::DisulfideRedoxAuthority;
+
+    // 1. Mixed intra-chain (3 shown + 2 overflow = 5 total, 1 catalytic CxxC -> 4 structural
+    //    intra pairs = 8 Cys) + 1 inter-chain Cys = 9 verified disulfide Cys (NOT 2 * 5 = 10!).
+    let mut surf = default_surface_audit();
+    surf.disulfide_pairs = vec![
+        DisulfideCysPairDto {
+            res_i_1based: pos1(30),
+            res_j_1based: pos1(90),
+            ca_distance_a: 5.4,
+            cb_distance_a: 3.8,
+        },
+        DisulfideCysPairDto {
+            res_i_1based: pos1(110),
+            res_j_1based: pos1(170),
+            ca_distance_a: 5.3,
+            cb_distance_a: 3.8,
+        },
+        DisulfideCysPairDto {
+            res_i_1based: pos1(40),
+            res_j_1based: pos1(43),
+            ca_distance_a: 5.2,
+            cb_distance_a: 3.8,
+        },
+    ];
+    surf.disulfide_pairs_total_count = 5;
+    surf.catalytic_cxxc_pairs_count = 1;
+    surf.interchain_disulfide_cysteines_count = 1;
+
+    let ds = ResolvedDisulfideState::from_surface_in_mature_span(Some(&surf), Some(cspan(21, 220)));
+    assert_eq!(ds.structural_intra_pairs_count, 4);
+    assert_eq!(ds.oxidizing_3d_disulfides, Some(5)); // 4 intra pairs + 1 inter-chain Cys
+    assert_eq!(ds.verified_structural_disulfide_cys_count(20), 9); // 2 * 4 + 1 = 9
+    assert_eq!(ds.verified_structural_disulfide_cys_count(7), 7); // clamped to mature Cys
+    assert_eq!(
+        ds.disulfide_redox_authority(20),
+        DisulfideRedoxAuthority::Verified3d {
+            structural_disulfide_cys: 9
+        }
+    );
+
+    // 2. Cleaved SP disulfide pair (Cys5-Cys15 outside mature_span 21..=220) is excluded!
+    let mut sp_surf = default_surface_audit();
+    sp_surf.disulfide_pairs = vec![
+        DisulfideCysPairDto {
+            res_i_1based: pos1(5),
+            res_j_1based: pos1(15),
+            ca_distance_a: 5.4,
+            cb_distance_a: 3.8,
+        },
+        DisulfideCysPairDto {
+            res_i_1based: pos1(45),
+            res_j_1based: pos1(110),
+            ca_distance_a: 5.4,
+            cb_distance_a: 3.8,
+        },
+    ];
+    sp_surf.disulfide_pairs_total_count = 2;
+    let ds_sp =
+        ResolvedDisulfideState::from_surface_in_mature_span(Some(&sp_surf), Some(cspan(21, 220)));
+    assert_eq!(ds_sp.structural_intra_pairs_count, 1);
+    assert_eq!(ds_sp.verified_structural_disulfide_cys_count(10), 2);
+
+    // 3. No 3D surface -> No3dSurface and 0 verified Cys.
+    let no3d = ResolvedDisulfideState::from_surface_in_mature_span(None, Some(cspan(1, 200)));
+    assert_eq!(no3d.verified_structural_disulfide_cys_count(10), 0);
+    assert_eq!(
+        no3d.disulfide_redox_authority(10),
+        DisulfideRedoxAuthority::No3dSurface
+    );
+}
+
+fn eval_crit6_monomer_redox_slice(
+    seq_str: &str,
+    intent: ConstructCompartmentIntent,
+    disulfide_redox: crate::chain_eval::outcomes::DisulfideRedoxAuthority,
+) -> (
+    crate::dto::ChainViabilityDto,
+    Vec<crate::dto::AuditObservationDto>,
+    crate::AuditCheckStatus,
+) {
+    use crate::audit_ledger::{
+        ApoPredictedCofactorAuthority, AuditScope, EpistemicLedgerContext,
+        finalize_epistemic_ledger,
+    };
+    use crate::chain_eval::outcomes::DisulfideRedoxAuthority;
+    use crate::chain_eval::{
+        AuditSuiteRequest, ChainBiologyClass, CladeEvalOutcome, ComplexStoichiometryKind,
+        DomainCompleteness, EvaluatedChainKind, FitnessEvalOutcome, MembraneZeroTmPolicy,
+        OneDDiagnosticsContext, SurfaceCysEval, VaultDepthClass,
+    };
+    use crate::diagnostics::{
+        AuditedSlice, PvTopoLeaderEvidence, TopoAuditSkipState, VepAuditSkipState,
+        emit_slice_diagnostics,
+    };
+    use crate::dto::ConstructAuditReportDto;
+    use crate::tests::fixtures::make_minimal_chain_dto;
+    use pvault_core::biophysics::{CovalentChainChargeInput, evaluate_isoelectric_buffer_audit};
+
+    let res: Vec<Residue> = seq_str
+        .bytes()
+        .map(|b| Residue::from_ascii(b).expect("valid aa"))
+        .collect();
+    let mut chain = make_minimal_chain_dto(&res);
+    chain.buffer_audit = evaluate_isoelectric_buffer_audit(&res);
+    let mature_charge_input = CovalentChainChargeInput::from_mature_residues(&res);
+    let coord_map = crate::fasta_input::RawToExpressedCoordMap::identity(chain.seq_len);
+    let clade = CladeEvalOutcome::default();
+    let fitness = FitnessEvalOutcome::default();
+    let surf = SurfaceCysEval::default();
+    let emissions = emit_slice_diagnostics(&AuditedSlice {
+        chain: &chain,
+        vault_depth: VaultDepthClass::CuratedReference,
+        chain_kind: EvaluatedChainKind::FullProtein,
+        policy: crate::AuditPolicyContext::new(intent, None, false),
+        stoichiometry: ComplexStoichiometryKind::Monomer,
+        buffer_ionizable_ambiguous: pvault_core::biophysics::IonizableAmbiguousMask::EMPTY,
+        mature_charge_input,
+        disulfide_redox,
+        suite: AuditSuiteRequest::default(),
+        biology: ChainBiologyClass::default(),
+        one_d_ctx: OneDDiagnosticsContext::default(),
+        tm_spans: &[],
+        liability_motifs: &[],
+        selenocysteine_positions: &[],
+        pyrrolysine_positions: &[],
+        coord_map: &coord_map,
+        parent_domain_slice_span: None,
+        bayesian_evidence: crate::chain_eval::ChainBayesianEvidence::default(),
+        clade_outcome: &clade,
+        fitness_outcome: &fitness,
+        surface_cys_eval: &surf,
+        excised_active_sites: &[],
+        domain_completeness: DomainCompleteness::NotApplicable,
+        severed_pfam_domain_label: None,
+        membrane_zero_tm_policy: MembraneZeroTmPolicy::ConflictSwitchToCytosolic,
+        has_resolved_3d_template: matches!(
+            disulfide_redox,
+            DisulfideRedoxAuthority::Verified3d { .. }
+        ),
+        vep_skip: VepAuditSkipState::ActiveOrNotApplicable,
+        topo_skip: TopoAuditSkipState::ActiveOrNotApplicable,
+        pvtopo_leader_evidence: PvTopoLeaderEvidence::Unavailable,
+        effective_vep_len: u16::try_from(chain.seq_len).expect("len"),
+        vep_model_label: None,
+        nmr_afdb_idp_summary: None,
+        c_term_kdel_motif: None,
+    })
+    .into_emissions();
+    let obs: Vec<_> = emissions
+        .iter()
+        .filter_map(crate::diagnostics::CheckEmission::as_observation)
+        .cloned()
+        .collect();
+    let mut rep = ConstructAuditReportDto {
+        chains: vec![chain.clone()],
+        observations: obs.clone(),
+        ..ConstructAuditReportDto::default()
+    };
+    finalize_epistemic_ledger(
+        &mut rep,
+        Vec::new(),
+        EpistemicLedgerContext {
+            scope: AuditScope::SingleConstructFull,
+            valid_1d_chain_count: 1,
+            any_experimental_cofactor_authority: false,
+            apo_predicted_cofactor_authority: ApoPredictedCofactorAuthority::UnverifiedApoTemplate,
+        },
+    );
+    (chain, obs, rep.audit_checks.buffer_and_pi)
+}
+
+#[test]
+fn crit6_trastuzumab_lc_lysozyme_bpti_and_both_in_band_redox_isoelectric() {
+    use crate::chain_eval::outcomes::DisulfideRedoxAuthority;
+    use crate::{AuditCheckStatus, AuditObservationCode};
+    use pvault_core::biophysics::is_in_ph74_isoelectric_zone;
+
+    const TRASTUZUMAB_LC: &str = "DIQMTQSPSSLSASVGDRVTITCRASQDVNTAVAWYQQKPGKAPKLLIYSASFLYSGVPSRFSGSRSGTDFTLTISSLQPEDFATYYCQQHYTTPPTFGQGTKVEIKRTVAAPSVFIFPPSDEQLKSGTASVVCLLNNFYPREAKVQWKVDNALQSGNSQESVTEQDSKDSTYSLSSTLTLSKADYEKHKVYACEVTHQGLSSPVTKSFNRGEC";
+    const HUMAN_LYSOZYME: &str = "KVFERCELARTLKRLGMDGYRGISLANWMCLAKWESGYNTRATNYNAGDRSTDYGIFQINSRYWCNDGKTPGAVNACHLSCSALLQDNIADAVACAKRVVRDPQGIRAWVAWRNRCQNRDVRQYVQGCGV";
+    const BPTI: &str = "RPDFCLEPPYTGPCKARIIRYFYNAKAGLCQTFVYGGCRAKRNNFKSAEDCMRTCGGA";
+    const BOTH_IN_BAND: &str =
+        "MCALHVGAALHVGAALHVGAALHVGAALHVGCALHVGAALHVGAALHVGAALHVGAALHVGEEEDDDKKKRRR";
+
+    // 1a. Trastuzumab LC Secreted + 3D verified disulfides -> suppressed, ledger == NoModeledFlags, active_pi strictly reduced!
+    let (lc_sec_chain, lc_sec_obs, lc_sec_status) = eval_crit6_monomer_redox_slice(
+        TRASTUZUMAB_LC,
+        ConstructCompartmentIntent::Secreted,
+        DisulfideRedoxAuthority::Verified3d {
+            structural_disulfide_cys: 4,
+        },
+    );
+    let lc_red_pi = lc_sec_chain.buffer_audit.expect("buf").active_pi;
+    assert!(
+        is_in_ph74_isoelectric_zone(lc_red_pi),
+        "INV-W15A: buffer_audit.active_pi must stay strictly reduced ({lc_red_pi})"
+    );
+    assert!(
+        !lc_sec_obs
+            .iter()
+            .any(|o| o.code == AuditObservationCode::IsoelectricCrashPh74),
+        "Secreted Trastuzumab LC with 2 verified 3D disulfides must suppress false ISOELECTRIC_CRASH_PH74"
+    );
+    assert_eq!(lc_sec_status, AuditCheckStatus::NoModeledFlags);
+
+    // 1b. Cytosolic + same 3D template -> ISOELECTRIC_CRASH_PH74 IS emitted (reducing cytosol).
+    let (_, lc_cyto_obs, lc_cyto_status) = eval_crit6_monomer_redox_slice(
+        TRASTUZUMAB_LC,
+        ConstructCompartmentIntent::Cytosolic,
+        DisulfideRedoxAuthority::Verified3d {
+            structural_disulfide_cys: 4,
+        },
+    );
+    assert!(
+        lc_cyto_obs
+            .iter()
+            .any(|o| o.code == AuditObservationCode::IsoelectricCrashPh74),
+        "Cytosolic Trastuzumab LC must emit ISOELECTRIC_CRASH_PH74"
+    );
+    assert_eq!(lc_cyto_status, AuditCheckStatus::Observation);
+
+    // 1c. Secreted + No3dSurface -> ISOELECTRIC_CRASH_PH74 IS emitted with reduced-vs-max-oxidized note.
+    let (_, lc_no3d_obs, lc_no3d_status) = eval_crit6_monomer_redox_slice(
+        TRASTUZUMAB_LC,
+        ConstructCompartmentIntent::Secreted,
+        DisulfideRedoxAuthority::No3dSurface,
+    );
+    let no3d_msg = &lc_no3d_obs
+        .iter()
+        .find(|o| o.code == AuditObservationCode::IsoelectricCrashPh74)
+        .expect("No3dSurface Trastuzumab LC must keep emitting ISOELECTRIC_CRASH_PH74")
+        .message;
+    assert!(
+        no3d_msg.contains("reduced sequence state; full disulfide oxidation shifts pI to ~")
+            && no3d_msg.contains("outside the pH 7.40 +/-0.50 band"),
+        "expected factual redox-uncertainty note, got: {no3d_msg}"
+    );
+    assert_eq!(lc_no3d_status, AuditCheckStatus::Observation);
+
+    // 2. Both-in-band secreted construct (reduced & oxidized both inside [6.90, 7.90]).
+    let (_, both_obs, both_status) = eval_crit6_monomer_redox_slice(
+        BOTH_IN_BAND,
+        ConstructCompartmentIntent::Secreted,
+        DisulfideRedoxAuthority::Verified3d {
+            structural_disulfide_cys: 2,
+        },
+    );
+    let both_msg = &both_obs
+        .iter()
+        .find(|o| o.code == AuditObservationCode::IsoelectricCrashPh74)
+        .expect("Both-in-band secreted construct must emit ISOELECTRIC_CRASH_PH74")
+        .message;
+    assert!(
+        both_msg.contains("reduced pI") && both_msg.contains("disulfide-oxidized pI"),
+        "expected both reduced and disulfide-oxidized pI in observation text, got: {both_msg}"
+    );
+    assert_eq!(both_status, AuditCheckStatus::Observation);
+
+    // 3. Human Lysozyme (P61626, 8 Cys) & BPTI (P00974, 6 Cys): zero ISOELECTRIC_CRASH_PH74.
+    for (name, seq, ss_cys) in [("Lysozyme", HUMAN_LYSOZYME, 8u16), ("BPTI", BPTI, 6u16)] {
+        let (ch, obs, status) = eval_crit6_monomer_redox_slice(
+            seq,
+            ConstructCompartmentIntent::Secreted,
+            DisulfideRedoxAuthority::Verified3d {
+                structural_disulfide_cys: ss_cys,
+            },
+        );
+        assert!(
+            !obs.iter()
+                .any(|o| o.code == AuditObservationCode::IsoelectricCrashPh74),
+            "{name} must not emit ISOELECTRIC_CRASH_PH74"
+        );
+        assert_eq!(status, AuditCheckStatus::NoModeledFlags);
+        assert!(ch.buffer_audit.expect("buf").active_pi > 8.5);
+    }
 }

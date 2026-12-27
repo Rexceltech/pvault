@@ -759,6 +759,35 @@ pub fn evaluate_covalent_complex_buffer_audit(
     dto
 }
 
+/// Evaluates the 2-decimal-place rounded Bjellqvist (1993, 1994) + Huber–Criddle (`U`, `pKa = 5.20`)
+/// isoelectric point and physiological `pH 7.40` net charge for one or more covalently linked chains
+/// after masking `aggregate_masked_cys` non-titratable disulfide cysteines directly on the
+/// post-stoichiometry integer cysteine tally (`INV-CRIT6-REDOX-ISOELECTRIC-1`).
+///
+/// Returns `None` when `chains` contains no active chain (`copy_weight > 0`).
+/// Guarantees `0.0 ULP` bit-identity with [`AaComposition::masked_ph74_pi_and_charge`] for any
+/// single unit-weight chain (`chains.len() == 1 && copy_weight == 1`) and `0.0 ULP` permutation
+/// invariance across all `n!` chain orderings and coprime stoichiometries (`A2B`, `A2B3`, etc.).
+#[must_use]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "Bounded polypeptide complex net charge at pH 7.40 fits finite IEEE-754 f32 with exact 2dp display rounding"
+)]
+pub fn evaluate_covalent_complex_masked_pi_and_charge_ph74(
+    chains: &[CovalentChainChargeInput],
+    aggregate_masked_cys: u32,
+) -> Option<(f32, f32)> {
+    const CYS_SLOT: usize = 6;
+    let mut agg = CovalentComplexIonizableCounts::from_chains(chains);
+    if !agg.any_chain {
+        return None;
+    }
+    agg.sidechain[CYS_SLOT] = agg.sidechain[CYS_SLOT].saturating_sub(aggregate_masked_cys);
+    let pi = round_2dp(agg.isoelectric_point());
+    let z74 = round_2dp(agg.net_charge_at_ph_f64(7.40) as f32);
+    Some((pi, z74))
+}
+
 /// Maps a target lysis/IMAC buffer pH in exact integer centi-pH units strictly to non-chelating
 /// zwitterionic Good's alkanesulfonate buffers (`MES`, `MOPS`, `HEPES`, `EPPS`), avoiding
 /// divalent-metal chelation (`Bicine`, `Tricine`, `Bis-Tris`, `Tris`) on $\text{Zn}^{2+}$,

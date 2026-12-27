@@ -2555,3 +2555,99 @@ fn wave5b_mass_honesty_abstains_on_ambiguous_bzjx_and_keeps_sec_pyl() {
     assert!(prof_uo.expressed_mw_da.is_some_and(f32::is_finite));
     assert!(prof_uo.mature_mw_da.is_some_and(f32::is_finite));
 }
+
+#[test]
+fn crit6_masked_covalent_complex_pi_bit_exact_monomer_and_coprime_stoichiometry_permutation_invariance()
+ {
+    // 1. 0.0 ULP bit-identity between AaComposition::masked_ph74_pi_and_charge and
+    //    evaluate_covalent_complex_masked_pi_and_charge_ph74 across Trastuzumab LC, Human
+    //    Lysozyme, and BPTI (including k > cys_count clamping).
+    const TRASTUZUMAB_LC: &str = "DIQMTQSPSSLSASVGDRVTITCRASQDVNTAVAWYQQKPGKAPKLLIYSASFLYSGVPSRFSGSRSGTDFTLTISSLQPEDFATYYCQQHYTTPPTFGQGTKVEIKRTVAAPSVFIFPPSDEQLKSGTASVVCLLNNFYPREAKVQWKVDNALQSGNSQESVTEQDSKDSTYSLSSTLTLSKADYEKHKVYACEVTHQGLSSPVTKSFNRGEC";
+    const HUMAN_LYSOZYME: &str = "KVFERCELARTLKRLGMDGYRGISLANWMCLAKWESGYNTRATNYNAGDRSTDYGIFQINSRYWCNDGKTPGAVNACHLSCSALLQDNIADAVACAKRVVRDPQGIRAWVAWRNRCQNRDVRQYVQGCGV";
+    const BPTI: &str = "RPDFCLEPPYTGPCKARIIRYFYNAKAGLCQTFVYGGCRAKRNNFKSAEDCMRTCGGA";
+
+    for seq_str in [TRASTUZUMAB_LC, HUMAN_LYSOZYME, BPTI] {
+        let res = parse_seq(seq_str);
+        let comp = AaComposition::from_residues(&res);
+        let ci = CovalentChainChargeInput::from_mature_residues(&res).expect("valid charge input");
+        for k in 0..=comp.cys_count().saturating_add(2) {
+            let (pi_a, z_a) = comp.masked_ph74_pi_and_charge(k);
+            let (pi_b, z_b) =
+                evaluate_covalent_complex_masked_pi_and_charge_ph74(&[ci], u32::from(k))
+                    .expect("single-chain masked result");
+            assert_eq!(pi_a.to_bits(), pi_b.to_bits(), "pI ULP mismatch for k={k}");
+            assert_eq!(z_a.to_bits(), z_b.to_bits(), "Z74 ULP mismatch for k={k}");
+        }
+    }
+
+    // Trastuzumab LC reduced pI lies inside [6.90, 7.90], while masking its 2 verified
+    // intra-chain disulfides (4 Cys) shifts pI strictly outside [6.90, 7.90].
+    let lc_res = parse_seq(TRASTUZUMAB_LC);
+    let lc_comp = AaComposition::from_residues(&lc_res);
+    let (lc_red_pi, _) = lc_comp.masked_ph74_pi_and_charge(0);
+    let (lc_ox_pi, _) = lc_comp.masked_ph74_pi_and_charge(4);
+    assert!(
+        is_in_ph74_isoelectric_zone(lc_red_pi),
+        "Trastuzumab LC reduced pI ({lc_red_pi}) must lie in [6.90, 7.90]"
+    );
+    assert!(
+        !is_in_ph74_isoelectric_zone(lc_ox_pi) && lc_ox_pi > lc_red_pi,
+        "Trastuzumab LC oxidized pI ({lc_ox_pi}) must exit [6.90, 7.90] above reduced pI ({lc_red_pi})"
+    );
+
+    // 2. Coprime stoichiometry exactness & 0.0 ULP permutation invariance on A2B (w=[2,1],
+    //    total_cys=3 -> mask 2 -> 1 free Cys) and A2B3 (w=[2,3], total_cys=5 -> mask 4 -> 1 free Cys).
+    let seq_a = parse_seq("MAAAAACDDDDDKKKKKHHHHH");
+    let seq_b = parse_seq("GAAAAACEEEEEKKKKKRRRRR");
+    let ci_a = CovalentChainChargeInput::from_mature_residues(&seq_a).expect("ci_a");
+    let ci_b = CovalentChainChargeInput::from_mature_residues(&seq_b).expect("ci_b");
+    assert_eq!((ci_a.free_cys_count, ci_b.free_cys_count), (1, 1));
+
+    // A2B: mask 2 -> exact 1 free Cys remaining, bit-identical across [A2, B1], [B1, A2], and [A, A, B].
+    let a2b_ab = evaluate_covalent_complex_masked_pi_and_charge_ph74(
+        &[ci_a.with_copy_weight(2), ci_b.with_copy_weight(1)],
+        2,
+    )
+    .expect("A2B [A,B]");
+    let a2b_ba = evaluate_covalent_complex_masked_pi_and_charge_ph74(
+        &[ci_b.with_copy_weight(1), ci_a.with_copy_weight(2)],
+        2,
+    )
+    .expect("A2B [B,A]");
+    let a2b_flat =
+        evaluate_covalent_complex_masked_pi_and_charge_ph74(&[ci_a, ci_a, ci_b], 2).expect("flat");
+    assert_eq!(a2b_ab.0.to_bits(), a2b_ba.0.to_bits());
+    assert_eq!(a2b_ab.1.to_bits(), a2b_ba.1.to_bits());
+    assert_eq!(a2b_ab.0.to_bits(), a2b_flat.0.to_bits());
+    assert_eq!(a2b_ab.1.to_bits(), a2b_flat.1.to_bits());
+
+    // A2B3: total_cys = 5, mask 4 -> exact 1 free Cys remaining (impossible via per-chain masking
+    // before copy_weight multiplication!).
+    let a2b3_ab = evaluate_covalent_complex_masked_pi_and_charge_ph74(
+        &[ci_a.with_copy_weight(2), ci_b.with_copy_weight(3)],
+        4,
+    )
+    .expect("A2B3 [A,B]");
+    let a2b3_ba = evaluate_covalent_complex_masked_pi_and_charge_ph74(
+        &[ci_b.with_copy_weight(3), ci_a.with_copy_weight(2)],
+        4,
+    )
+    .expect("A2B3 [B,A]");
+    let a2b3_flat =
+        evaluate_covalent_complex_masked_pi_and_charge_ph74(&[ci_a, ci_a, ci_b, ci_b, ci_b], 4)
+            .expect("A2B3 flat");
+    assert_eq!(a2b3_ab.0.to_bits(), a2b3_ba.0.to_bits());
+    assert_eq!(a2b3_ab.1.to_bits(), a2b3_ba.1.to_bits());
+    assert_eq!(a2b3_ab.0.to_bits(), a2b3_flat.0.to_bits());
+    assert_eq!(a2b3_ab.1.to_bits(), a2b3_flat.1.to_bits());
+
+    // 3. Empty and zero-weight inputs return None (fail-safe).
+    assert_eq!(
+        evaluate_covalent_complex_masked_pi_and_charge_ph74(&[], 0),
+        None
+    );
+    assert_eq!(
+        evaluate_covalent_complex_masked_pi_and_charge_ph74(&[ci_a.with_copy_weight(0)], 1),
+        None
+    );
+}

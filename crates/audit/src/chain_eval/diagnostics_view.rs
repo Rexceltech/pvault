@@ -718,6 +718,32 @@ fn resolve_primary_template_p3d_chain_id(
         })
 }
 
+/// Builds the reduced [`pvault_core::biophysics::CovalentChainChargeInput`] and closed
+/// [`super::outcomes::DisulfideRedoxAuthority`] from a finalized mature residue slice and
+/// [`ResolvedDisulfideState`] (`INV-CRIT6-REDOX-ISOELECTRIC-1`).
+fn resolve_mature_charge_and_disulfide_redox(
+    mature_residues: Option<&[Residue]>,
+    disulfide_state: ResolvedDisulfideState,
+) -> (
+    Option<pvault_core::biophysics::CovalentChainChargeInput>,
+    super::outcomes::DisulfideRedoxAuthority,
+) {
+    let charge_input = mature_residues
+        .and_then(pvault_core::biophysics::CovalentChainChargeInput::from_mature_residues);
+    let mature_cys_count = charge_input.map_or_else(
+        || {
+            mature_residues.map_or(0u16, |rs| {
+                u16::try_from(rs.iter().filter(|&&r| r == Residue::C).count()).unwrap_or(u16::MAX)
+            })
+        },
+        |ci| u16::try_from(ci.free_cys_count).unwrap_or(u16::MAX),
+    );
+    (
+        charge_input,
+        disulfide_state.disulfide_redox_authority(mature_cys_count),
+    )
+}
+
 fn build_chain_evaluated_summary(
     parts: &ChainViabilityBuildParts<'_>,
     mature_residues: Option<&[Residue]>,
@@ -736,8 +762,8 @@ fn build_chain_evaluated_summary(
     let (composite_pdb_domain_count, composite_pdb_coverage_pct) =
         compute_composite_high_id_exp_pdb_coverage(surf, seq_len, cargo_span_opt);
     let truncated_pfam_label = resolve_truncated_pfam_label(parts);
-    let covalent_charge_input = mature_residues
-        .and_then(pvault_core::biophysics::CovalentChainChargeInput::from_mature_residues);
+    let (covalent_charge_input, disulfide_redox) =
+        resolve_mature_charge_and_disulfide_redox(mature_residues, parts.disulfide_state);
     let has_verified_3d_disulfides = surf.is_some_and(|s| {
         s.disulfide_pairs_total_count > 0
             || !s.disulfide_pairs.is_empty()
@@ -800,6 +826,7 @@ fn build_chain_evaluated_summary(
         composite_pdb_coverage_pct,
         compartment_hints: parts.annotations.compartment_hints.clone(),
         oxidizing_3d_disulfides: parts.disulfide_state.oxidizing_3d_disulfides,
+        disulfide_redox,
         cofactors: parts.cofactors.clone(),
         buffer_audit: parts.buffer_audit,
         buffer_ionizable_ambiguous: parts.buffer_ionizable_ambiguous,
@@ -1025,11 +1052,11 @@ pub(super) fn evaluate_chain_mature_buffer_and_cleavage(
     IonizableAmbiguousMask,
     ResolvedDisulfideState,
 ) {
-    let disulfide_state =
-        ResolvedDisulfideState::from_surface(structural_model.surface_audit.as_ref());
     let Some(mut bounds) =
         resolve_cleavage_bounds_with_options(construct_slice, intent, cleavage_opts)
     else {
+        let disulfide_state =
+            ResolvedDisulfideState::from_surface(structural_model.surface_audit.as_ref());
         let cp = CleavageMatureProfileDto {
             neo_n_terminus: '-',
             ..CleavageMatureProfileDto::default()
@@ -1051,6 +1078,10 @@ pub(super) fn evaluate_chain_mature_buffer_and_cleavage(
     // `INV-W2-BUFFER-FAIL-CLOSED-4`): `cleavage_profile`, `exact_mass`, and `buffer_audit` reflect
     // reduced sequence physics only and fail closed on ionizable-ambiguous `B/Z/X/O`.
     let cleavage_profile = materialize_cleavage_profile_from_bounds(construct_slice, bounds);
+    let disulfide_state = ResolvedDisulfideState::from_surface_in_mature_span(
+        structural_model.surface_audit.as_ref(),
+        cleavage_profile.mature_span,
+    );
     let mature_slice = MatureCargoView::from_cleavage_profile(
         ExpressedPolypeptide::new(construct_slice),
         &cleavage_profile,
@@ -1182,6 +1213,10 @@ fn emit_slice_for_parts(
     };
     let c_term_kdel_motif =
         crate::diagnostics::CTermKdelMotif::detect_expressed(&parts.input.expressed_chain.residues);
+    let (mature_charge_input, disulfide_redox) = resolve_mature_charge_and_disulfide_redox(
+        spec.mature_view.map(MatureCargoView::residues),
+        parts.disulfide_state,
+    );
     emit_slice_diagnostics(&AuditedSlice {
         chain: spec.chain,
         vault_depth: parts.input.vault_depth,
@@ -1189,6 +1224,8 @@ fn emit_slice_for_parts(
         policy,
         stoichiometry: parts.input.stoichiometry,
         buffer_ionizable_ambiguous: parts.buffer_ionizable_ambiguous,
+        mature_charge_input,
+        disulfide_redox,
         suite: AuditSuiteRequest::from_flags(
             query.batch_construct_seqs.is_some(),
             query.dms_span.is_some(),

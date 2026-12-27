@@ -222,6 +222,8 @@ pub(crate) struct AuditedSlice<'a> {
     pub(crate) policy: AuditPolicyContext,
     pub(crate) stoichiometry: ComplexStoichiometryKind,
     pub(crate) buffer_ionizable_ambiguous: pvault_core::biophysics::IonizableAmbiguousMask,
+    pub(crate) mature_charge_input: Option<pvault_core::biophysics::CovalentChainChargeInput>,
+    pub(crate) disulfide_redox: crate::chain_eval::outcomes::DisulfideRedoxAuthority,
     pub(crate) suite: AuditSuiteRequest,
     pub(crate) biology: ChainBiologyClass,
     pub(crate) one_d_ctx: OneDDiagnosticsContext,
@@ -303,7 +305,13 @@ pub(crate) fn emit_slice_diagnostics(slice: &AuditedSlice<'_>) -> DiagnosticSink
             ),
         );
     } else if !slice.stoichiometry.is_multimer() {
-        append_chain_isoelectric_crash_diagnostic(slice.chain, &mut sink);
+        append_chain_isoelectric_crash_diagnostic(
+            slice.chain,
+            slice.policy.intent,
+            slice.mature_charge_input,
+            slice.disulfide_redox,
+            &mut sink,
+        );
     }
     append_low_complexity_homopolymer_diagnostic(
         slice.chain,

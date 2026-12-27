@@ -2450,9 +2450,89 @@ fn d2_8_membrane_nglyc_lumenal_side_and_nilsson_12aa_clearance() {
         )
     };
     let spans = partition_chain_motifs(&[], &ctx).nglyc_sequon_spans;
-    // INV-W11-TM-NGLYC-TOPOLOGY-7: N-term is Outside and TM1 is 100..=120, so sequons 40..42 and
-    // 92..94 are extracellular/lumenal while cytoplasmic 160..162 is excluded.
-    assert_eq!(spans, vec![cspan(40, 42), cspan(92, 94)]);
+    // INV-W11-TM-NGLYC-TOPOLOGY-7 + INV-CRIT5-TM-NGLYC-CLEARANCE-1: N-term is Outside and TM1 is
+    // 100..=120, so lumenal 40..42 (60 aa N-flank >= 14 aa) is retained, while 92..94 (8 aa
+    // N-flank < 14 aa Nilsson clearance) and cytoplasmic 160..162 are both excluded.
+    assert_eq!(spans, vec![cspan(40, 42)]);
+}
+
+#[test]
+fn crit5_nilsson_tm_clearance_exact_boundaries_indeterminate_and_known_topology() {
+    // TM span at 100..=120:
+    //   N-flank: pos 86 (tm_start - 14) retained, pos 87 (tm_start - 13) excluded
+    //   Intramembrane: pos 105 excluded
+    //   C-flank: pos 131 (tm_end + 11) excluded, pos 132 (tm_end + 12) retained
+    //   Spike-like distal ectodomain: pos 80 (tm_start - 20) retained
+    let tm_spans = [mk_tm(100, 120, 2.6)];
+    let mut seq = vec![Residue::A; 200];
+    let place_nat = |s: &mut [Residue], pos1: usize| {
+        s[pos1 - 1..pos1 + 2].copy_from_slice(&[Residue::N, Residue::A, Residue::T]);
+    };
+    // Test N-flank boundary (86 vs 87) in separate sequences so adjacent NAT triplets do not collide.
+    let mut seq_retained_bounds = seq.clone();
+    place_nat(&mut seq_retained_bounds, 80); // Spike-like -20 aa
+    place_nat(&mut seq_retained_bounds, 86); // exact N-flank -14 aa (retained)
+    place_nat(&mut seq_retained_bounds, 105); // inside TM (excluded)
+    place_nat(&mut seq_retained_bounds, 132); // exact C-flank +12 aa (retained)
+
+    place_nat(&mut seq, 87); // N-flank -13 aa (excluded)
+    place_nat(&mut seq, 105); // inside TM (excluded)
+    place_nat(&mut seq, 131); // C-flank +11 aa (excluded)
+
+    for intent in [
+        ConstructCompartmentIntent::Membrane,
+        ConstructCompartmentIntent::Secreted,
+    ] {
+        // 1. Indeterminate orientation: Nilsson clearance + TM exclusion STILL apply!
+        let ctx_ret_indet = ContextualMotifContext {
+            tm_helices: 1,
+            raw_membrane_n_term_topology: MembraneNTermTopology::Indeterminate,
+            topology_spans: &tm_spans,
+            ..default_motif_ctx(PolypeptideSlice::full_length(&seq_retained_bounds), intent)
+        };
+        assert_eq!(
+            partition_chain_motifs(&[], &ctx_ret_indet).nglyc_sequon_spans,
+            vec![cspan(80, 82), cspan(86, 88), cspan(132, 134)],
+            "Indeterminate intent={intent:?} must retain -20, -14, +12 and exclude intramembrane 105"
+        );
+
+        let ctx_exc_indet = ContextualMotifContext {
+            tm_helices: 1,
+            raw_membrane_n_term_topology: MembraneNTermTopology::Indeterminate,
+            topology_spans: &tm_spans,
+            ..default_motif_ctx(PolypeptideSlice::full_length(&seq), intent)
+        };
+        assert!(
+            partition_chain_motifs(&[], &ctx_exc_indet)
+                .nglyc_sequon_spans
+                .is_empty(),
+            "Indeterminate intent={intent:?} must exclude -13 (87), intramembrane (105), and +11 (131)"
+        );
+
+        // 2. Known N_out: retains lumenal N-flank (-20, -14), excludes cytosolic C-flank (+12) & -13.
+        let ctx_ret_nout = ContextualMotifContext {
+            tm_helices: 1,
+            raw_membrane_n_term_topology: MembraneNTermTopology::LumenalOrPeriplasmicOutside,
+            topology_spans: &tm_spans,
+            ..default_motif_ctx(PolypeptideSlice::full_length(&seq_retained_bounds), intent)
+        };
+        assert_eq!(
+            partition_chain_motifs(&[], &ctx_ret_nout).nglyc_sequon_spans,
+            vec![cspan(80, 82), cspan(86, 88)],
+        );
+
+        // 3. Known N_in: retains lumenal C-flank (+12), excludes cytosolic N-flank (-20, -14) & +11.
+        let ctx_ret_nin = ContextualMotifContext {
+            tm_helices: 1,
+            raw_membrane_n_term_topology: MembraneNTermTopology::CytosolicInside,
+            topology_spans: &tm_spans,
+            ..default_motif_ctx(PolypeptideSlice::full_length(&seq_retained_bounds), intent)
+        };
+        assert_eq!(
+            partition_chain_motifs(&[], &ctx_ret_nin).nglyc_sequon_spans,
+            vec![cspan(132, 134)],
+        );
+    }
 }
 
 #[test]

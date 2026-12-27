@@ -231,6 +231,8 @@ pub(super) fn build_test_chain_diagnostics_with_motifs_and_host(
             policy,
             stoichiometry: crate::chain_eval::ComplexStoichiometryKind::Monomer,
             buffer_ionizable_ambiguous: pvault_core::biophysics::IonizableAmbiguousMask::EMPTY,
+            mature_charge_input: None,
+            disulfide_redox: crate::chain_eval::outcomes::DisulfideRedoxAuthority::No3dSurface,
             suite: AuditSuiteRequest::default(),
             biology,
             one_d_ctx: OneDDiagnosticsContext::default(),
@@ -299,6 +301,10 @@ pub(super) fn summary_from_test_chain(chain: &ChainViabilityDto) -> crate::Chain
             crate::chain_eval::outcomes::ResolvedDisulfideState::oxidizing_3d_disulfides_from_surface(
                 chain.surface_audit.as_ref(),
             ),
+        disulfide_redox: crate::chain_eval::outcomes::ResolvedDisulfideState::from_surface(
+            chain.surface_audit.as_ref(),
+        )
+        .disulfide_redox_authority(chain.cys_count),
         cofactors: chain.cofactors.clone(),
         buffer_audit: chain.buffer_audit,
         buffer_ionizable_ambiguous: pvault_core::biophysics::IonizableAmbiguousMask::EMPTY,
@@ -1528,6 +1534,8 @@ impl<'a> TestDiagFixtureSpec<'a> {
             policy,
             stoichiometry: self.stoichiometry,
             buffer_ionizable_ambiguous: self.buffer_ionizable_ambiguous,
+            mature_charge_input: None,
+            disulfide_redox: crate::chain_eval::outcomes::DisulfideRedoxAuthority::No3dSurface,
             suite: self.suite,
             biology,
             one_d_ctx: self.one_d_ctx,

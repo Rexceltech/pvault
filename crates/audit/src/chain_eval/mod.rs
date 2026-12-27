@@ -3128,8 +3128,9 @@ fn reconcile_chain_cys_partition_and_buffer(
     stage3.structural_model.disulfide_bonded_cys_1based = partition.disulfide_bonded_cys_1based;
     // INV-W15A-REDUCED-TIER1-PHYSICS-1: Tier-1 cleavage/buffer/mass stay strictly reduced
     // (zero redundant Stage-4B buffer recompute pass); refresh structural disulfide telemetry only.
-    buf_state.disulfide_state = outcomes::ResolvedDisulfideState::from_surface(
+    buf_state.disulfide_state = outcomes::ResolvedDisulfideState::from_surface_in_mature_span(
         stage3.structural_model.surface_audit.as_ref(),
+        buf_state.cleavage_profile.mature_span,
     );
     redox_scope
 }

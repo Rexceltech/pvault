@@ -1089,6 +1089,46 @@ fn append_active_kinase_atp_cofactor_if_eligible(
     );
 }
 
+/// Scans mature `N-{P}-[ST]-{P}` sequons for non-cytosolic, non-*E. coli* constructs,
+/// unconditionally enforcing Nilsson & von Heijne (1993) / Popov et al. (1997) ER OST TM
+/// clearance (`< 14 aa` N-flank, `< 12 aa` C-flank, and intramembrane exclusion) across all
+/// TM-bearing chains regardless of orientation indeterminacy (`INV-CRIT5-TM-NGLYC-CLEARANCE-1`)
+/// while preserving lumenal/extracellular sidedness filtering when orientation is resolved
+/// (`INV-W11-TM-NGLYC-TOPOLOGY-7`).
+fn collect_filtered_nglyc_sequon_spans(
+    ctx: &ContextualMotifContext<'_>,
+    sorted_tm_spans: &[ConstructSpan1],
+) -> Vec<ConstructSpan1> {
+    if ctx.intent == ConstructCompartmentIntent::Cytosolic || ctx.effective_host.is_ecoli() {
+        return Vec::new();
+    }
+    let mut spans = scan_mature_nglyc_sequon_spans(
+        ctx.construct_slice.residues(),
+        ctx.sp_cleavage_pos,
+        ctx.mature_span,
+    );
+    if !sorted_tm_spans.is_empty() {
+        let filter_lumenal_sidedness =
+            ctx.raw_membrane_n_term_topology != MembraneNTermTopology::Indeterminate;
+        spans.retain(|sp| {
+            let overlaps_tm = sorted_tm_spans.iter().any(|tm| tm.overlaps(*sp));
+            let within_ost_clearance = pvault_core::biophysics::is_within_tm_clearance_1based(
+                sp.start_1based(),
+                ctx.topology_spans,
+            );
+            !overlaps_tm
+                && !within_ost_clearance
+                && (!filter_lumenal_sidedness
+                    || is_position_lumenal_extracellular(
+                        sp.start_1based(),
+                        sorted_tm_spans,
+                        ctx.raw_membrane_n_term_topology,
+                    ))
+        });
+    }
+    spans
+}
+
 pub(crate) fn partition_chain_motifs(
     matched_motifs: &[pvault_query::prosite::MatchedCatalogMotifDto],
     ctx: &ContextualMotifContext<'_>,
@@ -1099,30 +1139,7 @@ pub(crate) fn partition_chain_motifs(
     let seg_low_complexity_cargo =
         is_extreme_low_complexity_homopolymer(resolve_seg_cargo_slice(ctx));
     let sorted_tm_spans = sorted_tm_spans_from_topology(ctx.topology_spans);
-    let nglyc_sequon_spans =
-        if ctx.intent == ConstructCompartmentIntent::Cytosolic || ctx.effective_host.is_ecoli() {
-            Vec::new()
-        } else {
-            let mut spans =
-                scan_mature_nglyc_sequon_spans(residues, ctx.sp_cleavage_pos, ctx.mature_span);
-            if !sorted_tm_spans.is_empty()
-                && ctx.raw_membrane_n_term_topology != MembraneNTermTopology::Indeterminate
-            {
-                // INV-W11-TM-NGLYC-TOPOLOGY-7: restrict N-glycosylation sequons on TM proteins with
-                // known orientation strictly to extracellular/lumenal (`Outside`) segments,
-                // excluding cytosolic loops/tails and TM-embedded sequons (`P02786`, `P07550`).
-                spans.retain(|sp| {
-                    let overlaps_tm = sorted_tm_spans.iter().any(|tm| tm.overlaps(*sp));
-                    !overlaps_tm
-                        && is_position_lumenal_extracellular(
-                            sp.start_1based(),
-                            &sorted_tm_spans,
-                            ctx.raw_membrane_n_term_topology,
-                        )
-                });
-            }
-            spans
-        };
+    let nglyc_sequon_spans = collect_filtered_nglyc_sequon_spans(ctx, &sorted_tm_spans);
     let mut ploop_spans: Vec<ConstructSpan1> = Vec::new();
 
     let active_metal_spans: Vec<pvault_core::prosite::StructuralMetalMotifSpan> =

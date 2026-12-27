@@ -5395,6 +5395,7 @@ fn make_req5_summary(
         composite_pdb_coverage_pct: 0,
         compartment_hints: Vec::new(),
         oxidizing_3d_disulfides: None,
+        disulfide_redox: crate::chain_eval::outcomes::DisulfideRedoxAuthority::No3dSurface,
         cofactors: Vec::new(),
         buffer_audit,
         buffer_ionizable_ambiguous: pvault_core::biophysics::IonizableAmbiguousMask::from_residues(
@@ -5561,4 +5562,151 @@ fn wave5a_req5_covalent_disulfide_complex_pi_insulin_and_multimer_edge_cases() {
         (fab_crash.chain_id, fab_crash.chain_ids.as_slice()),
         (None, &[1, 2][..])
     );
+}
+
+fn eval_crit6_covalent_dimer(
+    seq_a: &str,
+    seq_b: &str,
+    disulfide_redox: crate::chain_eval::outcomes::DisulfideRedoxAuthority,
+    intent: ConstructCompartmentIntent,
+) -> (
+    crate::diagnostics::multimer::ComplexBufferEvalOutcome,
+    Vec<crate::dto::AuditObservationDto>,
+    crate::AuditCheckStatus,
+) {
+    use crate::audit_ledger::{
+        ApoPredictedCofactorAuthority, AuditScope, EpistemicLedgerContext,
+        finalize_epistemic_ledger,
+    };
+    use crate::chain_eval::ComplexStoichiometryKind;
+    use crate::diagnostics::DiagnosticSink;
+    use crate::diagnostics::multimer::{
+        ComplexBufferEvalInput, emit_complex_isoelectric_and_buffer_diagnostics,
+    };
+    use crate::dto::ConstructAuditReportDto;
+
+    let parsed: Vec<ParsedFastaChain> = [seq_a, seq_b]
+        .iter()
+        .enumerate()
+        .map(|(i, s)| ParsedFastaChain {
+            chain_id: u16::try_from(i + 1).expect("chain_id"),
+            header: format!("C{}", i + 1),
+            raw_header: format!("C{}", i + 1),
+            residues: parse_res(s),
+            termini: pvault_core::types::SequenceTermini::default(),
+        })
+        .collect();
+    let part = crate::sibling_assembly::SequenceEquivalencePartition::from_parsed_chains(&parsed);
+    let mut s1 = make_req5_summary(1, seq_a, 0, None);
+    let mut s2 = make_req5_summary(2, seq_b, 0, None);
+    s1.disulfide_redox = disulfide_redox;
+    s2.disulfide_redox = disulfide_redox;
+    let mut sink = DiagnosticSink::new();
+    let out = emit_complex_isoelectric_and_buffer_diagnostics(
+        &ComplexBufferEvalInput {
+            chain_summaries: &[s1, s2],
+            valid_indices: &[0, 1],
+            stoichiometry: ComplexStoichiometryKind::Heteromer,
+            cargo_core_classes: &part,
+            expressed_identity_classes: &part,
+            covalent_disulfide_edges: &[(0, 1)],
+            intent,
+        },
+        &mut sink,
+    );
+    let obs: Vec<_> = sink
+        .into_emissions()
+        .into_iter()
+        .filter_map(|e| e.as_observation().cloned())
+        .collect();
+    let mut rep = ConstructAuditReportDto {
+        chains: vec![
+            make_minimal_chain_dto(&parse_res(seq_a)),
+            make_minimal_chain_dto(&parse_res(seq_b)),
+        ],
+        observations: obs.clone(),
+        ..ConstructAuditReportDto::default()
+    };
+    rep.chains[1].chain_id = 2;
+    finalize_epistemic_ledger(
+        &mut rep,
+        Vec::new(),
+        EpistemicLedgerContext {
+            scope: AuditScope::MultimerConstructFull,
+            valid_1d_chain_count: 2,
+            any_experimental_cofactor_authority: false,
+            apo_predicted_cofactor_authority: ApoPredictedCofactorAuthority::UnverifiedApoTemplate,
+        },
+    );
+    (out, obs, rep.audit_checks.buffer_and_pi)
+}
+
+#[test]
+fn crit6_covalent_multimer_disulfide_redox_suppression_cytosolic_and_no3d_note() {
+    use crate::AuditCheckStatus;
+    use crate::chain_eval::outcomes::DisulfideRedoxAuthority;
+
+    const LC_A: &str = "DIQMTQSPSSLSASVGDRVTITCRASQDVNTAVAWYQQKPGKAPKLLIYSASFLYSGVPSRFSGSRSGTDFTLTISSLQPEDFATYYCQQHYTTPPTFGQGTKVEIKRTVAAPSVFIFPPSDEQLKSGTASVVCLLNNFYPREAKVQWKVDNALQSGNSQESVTEQDSKDSTYSLSSTLTLSKADYEKHKVYACEVTHQGLSSPVTKSFNRGEC";
+    const LC_B: &str = "DIQMTQSPSSLSASVGDRVTITCRASQDVNTAVAWYQQKPGKAPKLLIYSASFLYSGVPSRFSGSRSGTDFTLTISSLQPEDFATYYCQQHYTTPPTFGQGTKVEIKRTVAAPSVFIFPPSDEQLKSGTASVVCLLNNFYPREAKVQWKVDNALQSGNSQESVTEQDSKDSTYSLSSTLTLSKADYEKHKVYACEVTHQGLSSPVTKSFNRAEC";
+
+    // 1. Secreted + Verified3d (2 intra pairs = 4 Cys + 1 inter-chain Cys = 5 Cys per chain):
+    //    suppressed, ledger == NoModeledFlags, complex_buffer_audit.active_pi strictly reduced.
+    let (out_sec, obs_sec, status_sec) = eval_crit6_covalent_dimer(
+        LC_A,
+        LC_B,
+        DisulfideRedoxAuthority::Verified3d {
+            structural_disulfide_cys: 5,
+        },
+        ConstructCompartmentIntent::Secreted,
+    );
+    let cba = out_sec
+        .complex_buffer_audit
+        .expect("covalent complex buffer audit");
+    assert!(
+        pvault_core::biophysics::is_in_ph74_isoelectric_zone(cba.active_pi),
+        "INV-W15A: complex_buffer_audit.active_pi must stay strictly reduced ({})",
+        cba.active_pi
+    );
+    assert!(
+        !obs_sec
+            .iter()
+            .any(|o| o.code == AuditObservationCode::IsoelectricCrashPh74),
+        "Secreted covalent dimer with verified 3D disulfides must suppress ISOELECTRIC_CRASH_PH74"
+    );
+    assert_eq!(status_sec, AuditCheckStatus::NoModeledFlags);
+
+    // 2. Cytosolic intent: covalent edges ignored and reducing cytosol emits ISOELECTRIC_CRASH_PH74.
+    let (_, obs_cyto, status_cyto) = eval_crit6_covalent_dimer(
+        LC_A,
+        LC_B,
+        DisulfideRedoxAuthority::Verified3d {
+            structural_disulfide_cys: 5,
+        },
+        ConstructCompartmentIntent::Cytosolic,
+    );
+    let cyto_crashes = obs_cyto
+        .iter()
+        .filter(|o| o.code == AuditObservationCode::IsoelectricCrashPh74)
+        .count();
+    assert_eq!(cyto_crashes, 2, "Cytosolic dimer must emit crash per chain");
+    assert_eq!(status_cyto, AuditCheckStatus::Observation);
+
+    // 3. Secreted + No3dSurface: keeps emitting ISOELECTRIC_CRASH_PH74 with factual redox note.
+    let (_, obs_no3d, status_no3d) = eval_crit6_covalent_dimer(
+        LC_A,
+        LC_B,
+        DisulfideRedoxAuthority::No3dSurface,
+        ConstructCompartmentIntent::Secreted,
+    );
+    let no3d_msg = &obs_no3d
+        .iter()
+        .find(|o| o.code == AuditObservationCode::IsoelectricCrashPh74)
+        .expect("No3dSurface covalent dimer must emit ISOELECTRIC_CRASH_PH74")
+        .message;
+    assert!(
+        no3d_msg.contains("reduced sequence state; full disulfide oxidation shifts pI to ~")
+            && no3d_msg.contains("outside the pH 7.40 +/-0.50 band"),
+        "expected sequence-only covalent redox uncertainty note, got: {no3d_msg}"
+    );
+    assert_eq!(status_no3d, AuditCheckStatus::Observation);
 }

@@ -116,6 +116,8 @@ fn wave8_a1_a6_a10_b3_surface_diagnostics_wording_truncation_and_coverage() {
         policy: AuditPolicyContext::for_intent(ConstructCompartmentIntent::Secreted),
         stoichiometry: ComplexStoichiometryKind::Monomer,
         buffer_ionizable_ambiguous: pvault_core::biophysics::IonizableAmbiguousMask::EMPTY,
+        mature_charge_input: None,
+        disulfide_redox: crate::chain_eval::outcomes::DisulfideRedoxAuthority::No3dSurface,
         suite: AuditSuiteRequest::default(),
         biology: derive_test_biology_class(&chain),
         one_d_ctx: OneDDiagnosticsContext::default(),
