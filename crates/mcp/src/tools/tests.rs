@@ -6104,3 +6104,74 @@ fn test_e63_mcp_ml_nni_outgroup_and_convergence_wire_budget_and_fail_closed() ->
     );
     Ok(())
 }
+
+#[test]
+fn test_e63_mcp_single_cluster_where_cross_cluster_outgroup_scoping() -> anyhow::Result<()> {
+    use pvault_core::types::TopologyMode;
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::reader::VaultReader;
+    use pvault_storage::writer::VaultWriter;
+    use pvault_test_utils::parse_stockholm_stream;
+    use serde_json::json;
+    use std::io::Cursor;
+
+    let sto = "\
+# STOCKHOLM 1.0
+#=GF ID E63TargetC0
+#=GF AC PF83010.1
+C0_A1        WWWWWWWWAAAACDEFGHIKLMNPQRSTVWYACDEFGHIK
+C0_A2        WWWWWWWWAAATCDEFGHIKLMNPQRSTVWYACDEFGHIK
+C0_B1        FFFFFFFFVVVVCDEFGHIKLMNPQRSTVWYACDEFGHIK
+C0_B2        FFFFFFFFVVVICDEFGHIKLMNPQRSTVWYACDEFGHIK
+//
+# STOCKHOLM 1.0
+#=GF ID E63OutgroupC1
+#=GF AC PF83011.1
+OG_C1_1      YYYYYYYYDDDDCDEFGHIKLMNPQRSTVWYACDEFGHIK
+OG_C1_2      YYYYYYYYDDDECDEFGHIKLMNPQRSTVWYACDEFGHIK
+//
+# STOCKHOLM 1.0
+#=GF ID E63UnrelatedC2
+#=GF AC PF83012.1
+C2_LEAK1     MMMMMMMMGGGGCDEFGHIKLMNPQRSTVWYACDEFGHIK
+C2_LEAK2     MMMMMMMMGGGACDEFGHIKLMNPQRSTVWYACDEFGHIK
+//
+";
+    let dir = tempfile::tempdir()?;
+    let vault_path = dir.path().join("e63_mcp_cross_og.pvault");
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))?;
+    writer.finish(&vault_path)?;
+    let reader = VaultReader::open(LocalMmapStorage::open(&vault_path)?)?;
+    let mut mcp = crate::McpServer::new(reader);
+
+    // Mint an @h_xxxx handle for cluster 1 (the cross-cluster outgroup)
+    let og_q = mcp.call_tool(
+        "pvault_query",
+        &json!({ "query": "FROM default WHERE cluster_id = 1" }),
+    )?;
+    let og_handle = og_q["handle_id"]
+        .as_str()
+        .expect("outgroup handle")
+        .to_owned();
+
+    // Inspect single cluster 0 with vault-wide where='len >= 10' + cross-cluster outgroup handle.
+    // Must promote to union of (cluster 0 & where) | og_handle = 6 sequences, NEVER leaking cluster 2!
+    let res = mcp.call_tool(
+        "pvault_inspect_cluster",
+        &json!({
+            "target": 0,
+            "where": "len >= 10",
+            "slice_subclade": true,
+            "outgroup": og_handle
+        }),
+    )?;
+    assert_eq!(res["outgroup_rooted"].as_bool(), Some(true));
+    assert_eq!(res["outgroup_leaf_count"].as_u64(), Some(2));
+    assert_eq!(
+        res["subclade_seq_count"].as_u64(),
+        Some(6),
+        "Single-cluster target=0 + where + cross-cluster outgroup must NOT leak cluster 2 sequences: {res}"
+    );
+    Ok(())
+}

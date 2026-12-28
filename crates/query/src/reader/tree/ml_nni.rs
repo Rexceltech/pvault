@@ -347,6 +347,9 @@ impl PatternClvBlock {
 
 /// Reusable flat workspace for exact `f64` `LG+Γ4+F` Felsenstein pruning, eigenbasis edge
 /// optimization, ML-NNI sweeps, and 5-branch `aBayes`/`aLRT` support.
+///
+/// Both upward and downward CLVs are stored as flat 1D internal-node-only `f64` slabs
+/// (`(M - 2) * 4 * U * 20`, zero leaf slots, zero jagged `Vec<Vec<T>>`, zero per-pass heap churn).
 struct MlNniWorkspace<'a> {
     patterns: &'a UniqueSitePatterns,
     spectral: &'a ReversibleSpectralModel,
@@ -355,6 +358,10 @@ struct MlNniWorkspace<'a> {
     /// index `((node - total_leaves) * 4 + cat) * U + pat` * 20.
     up_vals: Vec<f64>,
     up_scales: Vec<f64>,
+    /// Flat downward CLV slab for internal nodes `total_leaves..node_count` (same layout as `up_vals`),
+    /// reused across all branch-optimization, ML-NNI, and `aBayes`/`aLRT` passes (0 B per-pass churn).
+    down_vals: Vec<f64>,
+    down_scales: Vec<f64>,
     /// Pre-projected eigenbasis products `c_{k,u,m}` for 1D edge optimization (`4 * U * 20`).
     edge_proj_c: Vec<f64>,
     /// Per-pattern category scale weights `w_{u,k} = exp(s_{u,k} - m_u)` (`U * 4`).
@@ -377,9 +384,115 @@ impl<'a> MlNniWorkspace<'a> {
             rates,
             up_vals: vec![0.0_f64; internal_count * 4 * u_count * 20],
             up_scales: vec![0.0_f64; internal_count * 4 * u_count],
+            down_vals: vec![0.0_f64; internal_count * 4 * u_count * 20],
+            down_scales: vec![0.0_f64; internal_count * 4 * u_count],
             edge_proj_c: vec![0.0_f64; 4 * u_count * 20],
             edge_cat_weights: vec![0.0_f64; u_count * 4],
             edge_max_scales: vec![0.0_f64; u_count],
+        }
+    }
+
+    #[inline]
+    fn down_block_bounds(&self, internal_node: usize) -> (usize, usize, usize, usize) {
+        let idx = internal_node - self.patterns.total_leaves;
+        let block_scales = 4 * self.patterns.pattern_count;
+        let block_vals = block_scales * 20;
+        let v_start = idx * block_vals;
+        let s_start = idx * block_scales;
+        (
+            v_start,
+            v_start + block_vals,
+            s_start,
+            s_start + block_scales,
+        )
+    }
+
+    #[inline]
+    fn copy_down_internal(&self, internal_node: usize, dst: &mut PatternClvBlock) {
+        let (vs, ve, ss, se) = self.down_block_bounds(internal_node);
+        dst.vals.copy_from_slice(&self.down_vals[vs..ve]);
+        dst.scales.copy_from_slice(&self.down_scales[ss..se]);
+    }
+
+    #[inline]
+    fn store_down_internal(&mut self, internal_node: usize, src: &PatternClvBlock) {
+        let (vs, ve, ss, se) = self.down_block_bounds(internal_node);
+        self.down_vals[vs..ve].copy_from_slice(&src.vals);
+        self.down_scales[ss..se].copy_from_slice(&src.scales);
+    }
+
+    /// Populates the reusable flat 1D internal-node downward CLV slab (`down_vals`/`down_scales`)
+    /// in one preorder pass with zero heap allocations.
+    fn compute_all_internal_down_clvs(
+        &mut self,
+        graph: &UnrootedMlGraph,
+        anchor_root: usize,
+        parent: &[usize],
+        postorder: &[usize],
+        scratch: &mut QuartetScratch,
+    ) {
+        let u_count = self.patterns.pattern_count;
+        let pi = self.spectral.stationary_probs_f64;
+        let r_nbrs = graph.nbrs[anchor_root];
+        self.propagate_child_upward(r_nbrs[0].0, r_nbrs[0].1, &mut scratch.m_a);
+        self.propagate_child_upward(r_nbrs[1].0, r_nbrs[1].1, &mut scratch.m_b);
+        self.propagate_child_upward(r_nbrs[2].0, r_nbrs[2].1, &mut scratch.m_c);
+
+        if !graph.is_leaf(r_nbrs[0].0) {
+            multiply_clv_blocks_with_pi(
+                &scratch.m_b,
+                &scratch.m_c,
+                &pi,
+                u_count,
+                &mut scratch.side_u,
+            );
+            self.propagate_block(&scratch.side_u, r_nbrs[0].1, true, &mut scratch.side_v);
+            self.store_down_internal(r_nbrs[0].0, &scratch.side_v);
+        }
+        if !graph.is_leaf(r_nbrs[1].0) {
+            multiply_clv_blocks_with_pi(
+                &scratch.m_a,
+                &scratch.m_c,
+                &pi,
+                u_count,
+                &mut scratch.side_u,
+            );
+            self.propagate_block(&scratch.side_u, r_nbrs[1].1, true, &mut scratch.side_v);
+            self.store_down_internal(r_nbrs[1].0, &scratch.side_v);
+        }
+        if !graph.is_leaf(r_nbrs[2].0) {
+            multiply_clv_blocks_with_pi(
+                &scratch.m_a,
+                &scratch.m_b,
+                &pi,
+                u_count,
+                &mut scratch.side_u,
+            );
+            self.propagate_block(&scratch.side_u, r_nbrs[2].1, true, &mut scratch.side_v);
+            self.store_down_internal(r_nbrs[2].0, &scratch.side_v);
+        }
+
+        for &u in postorder.iter().rev() {
+            if u == anchor_root || graph.is_leaf(u) {
+                continue;
+            }
+            let ch = graph.other_two_neighbors(u, parent[u]);
+            if graph.is_leaf(ch[0].0) && graph.is_leaf(ch[1].0) {
+                continue;
+            }
+            self.copy_down_internal(u, &mut scratch.m_d);
+            if !graph.is_leaf(ch[0].0) {
+                self.propagate_child_upward(ch[1].0, ch[1].1, &mut scratch.m_b);
+                multiply_clv_blocks(&scratch.m_d, &scratch.m_b, u_count, &mut scratch.side_u);
+                self.propagate_block(&scratch.side_u, ch[0].1, true, &mut scratch.side_v);
+                self.store_down_internal(ch[0].0, &scratch.side_v);
+            }
+            if !graph.is_leaf(ch[1].0) {
+                self.propagate_child_upward(ch[0].0, ch[0].1, &mut scratch.m_a);
+                multiply_clv_blocks(&scratch.m_d, &scratch.m_a, u_count, &mut scratch.side_u);
+                self.propagate_block(&scratch.side_u, ch[1].1, true, &mut scratch.side_v);
+                self.store_down_internal(ch[1].0, &scratch.side_v);
+            }
         }
     }
 
@@ -699,11 +812,13 @@ impl<'a> MlNniWorkspace<'a> {
                 let nr = t - d1 / d2;
                 if nr > lo && nr < hi {
                     nr
+                } else if d1 > 0.0 && hi >= ML_BRANCH_MAX * 0.99 {
+                    (t * 2.5).max(0.02).min(f64::midpoint(t, hi))
                 } else {
                     f64::midpoint(lo, hi)
                 }
             } else if d1 > 0.0 {
-                (t * 2.0).min(f64::midpoint(t, hi))
+                (t * 2.5).max(0.02).min(f64::midpoint(t, hi))
             } else {
                 (t * 0.5).max(f64::midpoint(lo, t))
             };
@@ -919,7 +1034,11 @@ fn evaluate_quartet_topology(
     ws: &mut MlNniWorkspace<'_>,
     arms: &mut QuartetArms<'_>,
     init_e: f64,
-    polish: Option<FiveBranchPolishSpec<'_>>,
+    polish: Option<(
+        FiveBranchPolishSpec<'_>,
+        &mut PatternClvBlock,
+        &mut PatternClvBlock,
+    )>,
 ) -> (f64, f64) {
     let u_count = ws.patterns.pattern_count;
     multiply_clv_blocks(arms.m_x, arms.m_y, u_count, arms.side_u);
@@ -927,8 +1046,8 @@ fn evaluate_quartet_topology(
     ws.prepare_edge_eigen_projection(arms.side_v, arms.side_u);
     let (mut t_e, mut best_ll) = ws.optimize_prepared_edge(init_e, 10);
 
-    if let Some(spec) = polish {
-        polish_quartet_five_branches(ws, arms, &spec, &mut t_e, &mut best_ll);
+    if let Some((spec, msg_e, outside_arm)) = polish {
+        polish_quartet_five_branches(ws, arms, &spec, msg_e, outside_arm, &mut t_e, &mut best_ll);
     }
     (best_ll, t_e)
 }
@@ -937,68 +1056,93 @@ fn polish_quartet_five_branches(
     ws: &mut MlNniWorkspace<'_>,
     arms: &mut QuartetArms<'_>,
     spec: &FiveBranchPolishSpec<'_>,
+    msg_e: &mut PatternClvBlock,
+    outside_arm: &mut PatternClvBlock,
     t_e: &mut f64,
     best_ll: &mut f64,
 ) {
     let u_count = ws.patterns.pattern_count;
-    let mut msg_e = PatternClvBlock::new(u_count);
-    let mut outside_arm = PatternClvBlock::new(u_count);
+    let mut t_arms = spec.adj_t;
 
-    // Optimize X & Y arms on the u-side of central edge
-    ws.propagate_block(arms.side_v, *t_e, true, &mut msg_e);
-    multiply_clv_blocks(&msg_e, arms.m_y, u_count, &mut outside_arm);
-    ws.prepare_edge_eigen_projection(&outside_arm, spec.raw_x);
-    let (tx, llx) = ws.optimize_prepared_edge(spec.adj_t[0], 6);
-    if llx > *best_ll {
-        *best_ll = llx;
-        ws.propagate_block(spec.raw_x, tx, false, arms.m_x);
-    }
+    for _ in 0..12 {
+        let prev_ll = *best_ll;
 
-    multiply_clv_blocks(&msg_e, arms.m_x, u_count, &mut outside_arm);
-    ws.prepare_edge_eigen_projection(&outside_arm, spec.raw_y);
-    let (ty, lly) = ws.optimize_prepared_edge(spec.adj_t[1], 6);
-    if lly > *best_ll {
-        *best_ll = lly;
-        ws.propagate_block(spec.raw_y, ty, false, arms.m_y);
-    }
-
-    // Propagate refreshed side_u across central edge to optimize Z & W arms
-    multiply_clv_blocks(arms.m_x, arms.m_y, u_count, arms.side_u);
-    ws.propagate_block(arms.side_u, *t_e, false, &mut msg_e);
-
-    multiply_clv_blocks(&msg_e, arms.m_w_with_pi, u_count, &mut outside_arm);
-    ws.prepare_edge_eigen_projection(&outside_arm, spec.raw_z);
-    let (tz, llz) = ws.optimize_prepared_edge(spec.adj_t[2], 6);
-    if llz > *best_ll {
-        *best_ll = llz;
-        ws.propagate_block(spec.raw_z, tz, false, arms.m_z);
-    }
-
-    if spec.w_needs_pi_after_prop {
-        multiply_clv_blocks_with_pi(
-            &msg_e,
-            arms.m_z,
-            &ws.spectral.stationary_probs_f64,
-            u_count,
-            &mut outside_arm,
-        );
-        ws.prepare_edge_eigen_projection(&outside_arm, spec.raw_w);
-        let (tw, llw) = ws.optimize_prepared_edge(spec.adj_t[3], 6);
-        if llw > *best_ll {
-            *best_ll = llw;
-            ws.propagate_block(spec.raw_w, tw, false, arms.m_w_with_pi);
-            multiply_pi_in_place(arms.m_w_with_pi, &ws.spectral.stationary_probs_f64, u_count);
+        // Optimize X & Y arms on the u-side of central edge
+        ws.propagate_block(arms.side_v, *t_e, true, msg_e);
+        multiply_clv_blocks(msg_e, arms.m_y, u_count, outside_arm);
+        ws.prepare_edge_eigen_projection(outside_arm, spec.raw_x);
+        let (tx, llx) = ws.optimize_prepared_edge(t_arms[0].max(1e-3), 8);
+        if llx > *best_ll {
+            *best_ll = llx;
+            t_arms[0] = tx;
+            ws.propagate_block(spec.raw_x, tx, false, arms.m_x);
         }
-    }
 
-    // Final central-edge polish with updated arms
-    multiply_clv_blocks(arms.m_x, arms.m_y, u_count, arms.side_u);
-    multiply_clv_blocks(arms.m_z, arms.m_w_with_pi, u_count, arms.side_v);
-    ws.prepare_edge_eigen_projection(arms.side_v, arms.side_u);
-    let (te2, lle2) = ws.optimize_prepared_edge(*t_e, 8);
-    if lle2 > *best_ll {
-        *t_e = te2;
-        *best_ll = lle2;
+        multiply_clv_blocks(msg_e, arms.m_x, u_count, outside_arm);
+        ws.prepare_edge_eigen_projection(outside_arm, spec.raw_y);
+        let (ty, lly) = ws.optimize_prepared_edge(t_arms[1].max(1e-3), 8);
+        if lly > *best_ll {
+            *best_ll = lly;
+            t_arms[1] = ty;
+            ws.propagate_block(spec.raw_y, ty, false, arms.m_y);
+        }
+
+        // Propagate refreshed side_u across central edge to optimize Z & W arms
+        multiply_clv_blocks(arms.m_x, arms.m_y, u_count, arms.side_u);
+        ws.propagate_block(arms.side_u, *t_e, false, msg_e);
+
+        multiply_clv_blocks(msg_e, arms.m_w_with_pi, u_count, outside_arm);
+        ws.prepare_edge_eigen_projection(outside_arm, spec.raw_z);
+        let (tz, llz) = ws.optimize_prepared_edge(t_arms[2].max(1e-3), 8);
+        if llz > *best_ll {
+            *best_ll = llz;
+            t_arms[2] = tz;
+            ws.propagate_block(spec.raw_z, tz, false, arms.m_z);
+        }
+
+        // Unconditionally optimize the 5th branch W on EVERY internal edge (`INV-E63-EXACT-GAMMA4-ABAYES-4`),
+        // preserving exact unrooted Pulley/anchor invariance for aBayes & aLRT.
+        if spec.w_needs_pi_after_prop {
+            multiply_clv_blocks_with_pi(
+                msg_e,
+                arms.m_z,
+                &ws.spectral.stationary_probs_f64,
+                u_count,
+                outside_arm,
+            );
+            ws.prepare_edge_eigen_projection(outside_arm, spec.raw_w);
+            let (tw, llw) = ws.optimize_prepared_edge(t_arms[3].max(1e-3), 8);
+            if llw > *best_ll {
+                *best_ll = llw;
+                t_arms[3] = tw;
+                ws.propagate_block(spec.raw_w, tw, false, arms.m_w_with_pi);
+                multiply_pi_in_place(arms.m_w_with_pi, &ws.spectral.stationary_probs_f64, u_count);
+            }
+        } else {
+            // `spec.raw_w` already carries stationary `pi` at `gp = parent[p]`; `outside_arm = msg_e * m_z`
+            // is the unpropagated inside CLV at `p` (without `pi`), matching `L_pi^T P(t_w) R`.
+            multiply_clv_blocks(msg_e, arms.m_z, u_count, outside_arm);
+            ws.prepare_edge_eigen_projection(spec.raw_w, outside_arm);
+            let (tw, llw) = ws.optimize_prepared_edge(t_arms[3].max(1e-3), 8);
+            if llw > *best_ll {
+                *best_ll = llw;
+                t_arms[3] = tw;
+                ws.propagate_block(spec.raw_w, tw, true, arms.m_w_with_pi);
+            }
+        }
+
+        // Refresh side_v and polish central edge
+        multiply_clv_blocks(arms.m_x, arms.m_y, u_count, arms.side_u);
+        multiply_clv_blocks(arms.m_z, arms.m_w_with_pi, u_count, arms.side_v);
+        ws.prepare_edge_eigen_projection(arms.side_v, arms.side_u);
+        let (te2, lle2) = ws.optimize_prepared_edge((*t_e).max(1e-3), 8);
+        if lle2 > *best_ll {
+            *t_e = te2;
+            *best_ll = lle2;
+        }
+        if *best_ll - prev_ll < 1e-4 {
+            break;
+        }
     }
 }
 
@@ -1015,59 +1159,8 @@ fn multiply_pi_in_place(blk: &mut PatternClvBlock, pi: &[f64; 20], u_count: usiz
     }
 }
 
-/// Computes `down` messages for every non-root node in one preorder pass (`stack`-bounded
-/// traversal, returning `down_blocks` indexed by `node` for `0..node_count` only during sweeps).
-fn compute_all_down_blocks(
-    ws: &MlNniWorkspace<'_>,
-    graph: &UnrootedMlGraph,
-    anchor_root: usize,
-    parent: &[usize],
-    postorder: &[usize],
-) -> Vec<PatternClvBlock> {
-    let u_count = ws.patterns.pattern_count;
-    let mut down: Vec<PatternClvBlock> = (0..graph.node_count)
-        .map(|_| PatternClvBlock::new(u_count))
-        .collect();
-    let mut m0 = PatternClvBlock::new(u_count);
-    let mut m1 = PatternClvBlock::new(u_count);
-    let mut m2 = PatternClvBlock::new(u_count);
-    let mut combined = PatternClvBlock::new(u_count);
-
-    // At trifurcated anchor_root, compute each child's incoming message from the other two children * pi.
-    let r_nbrs = graph.nbrs[anchor_root];
-    ws.propagate_child_upward(r_nbrs[0].0, r_nbrs[0].1, &mut m0);
-    ws.propagate_child_upward(r_nbrs[1].0, r_nbrs[1].1, &mut m1);
-    ws.propagate_child_upward(r_nbrs[2].0, r_nbrs[2].1, &mut m2);
-    let pi = &ws.spectral.stationary_probs_f64;
-
-    multiply_clv_blocks_with_pi(&m1, &m2, pi, u_count, &mut combined);
-    ws.propagate_block(&combined, r_nbrs[0].1, true, &mut down[r_nbrs[0].0]);
-
-    multiply_clv_blocks_with_pi(&m0, &m2, pi, u_count, &mut combined);
-    ws.propagate_block(&combined, r_nbrs[1].1, true, &mut down[r_nbrs[1].0]);
-
-    multiply_clv_blocks_with_pi(&m0, &m1, pi, u_count, &mut combined);
-    ws.propagate_block(&combined, r_nbrs[2].1, true, &mut down[r_nbrs[2].0]);
-
-    // Preorder traversal over remaining internal nodes.
-    for &u in postorder.iter().rev() {
-        if u == anchor_root || graph.is_leaf(u) {
-            continue;
-        }
-        let ch = graph.other_two_neighbors(u, parent[u]);
-        ws.propagate_child_upward(ch[0].0, ch[0].1, &mut m0);
-        ws.propagate_child_upward(ch[1].0, ch[1].1, &mut m1);
-
-        multiply_clv_blocks(&down[u], &m1, u_count, &mut combined);
-        ws.propagate_block(&combined, ch[0].1, true, &mut down[ch[0].0]);
-
-        multiply_clv_blocks(&down[u], &m0, u_count, &mut combined);
-        ws.propagate_block(&combined, ch[1].1, true, &mut down[ch[1].0]);
-    }
-    down
-}
-
-/// Optimizes all `2M - 3` branch lengths of `graph` in one top-down/bottom-up pass, returning
+/// Optimizes all `2M - 3` branch lengths of `graph` in one top-down/bottom-up pass using the
+/// reusable flat 1D internal-node downward CLV slab (zero per-pass heap allocations), returning
 /// the updated exact tree log-likelihood.
 fn optimize_all_branch_lengths_pass(
     ws: &mut MlNniWorkspace<'_>,
@@ -1077,7 +1170,7 @@ fn optimize_all_branch_lengths_pass(
 ) -> f64 {
     let (parent, postorder) = graph.build_rooted_order(anchor_root);
     let _ = ws.full_upward_pass_and_ll(graph, anchor_root, &parent, &postorder, scratch);
-    let mut down = compute_all_down_blocks(ws, graph, anchor_root, &parent, &postorder);
+    ws.compute_all_internal_down_clvs(graph, anchor_root, &parent, &postorder, scratch);
     let u_count = ws.patterns.pattern_count;
     let pi = ws.spectral.stationary_probs_f64;
 
@@ -1102,44 +1195,52 @@ fn optimize_all_branch_lengths_pass(
             let sibs = graph.other_two_neighbors(p, parent[p]);
             let sib = if sibs[0].0 == u { sibs[1] } else { sibs[0] };
             ws.propagate_child_upward(sib.0, sib.1, &mut scratch.m_c);
-            multiply_clv_blocks(&down[p], &scratch.m_c, u_count, &mut scratch.side_v);
+            ws.copy_down_internal(p, &mut scratch.m_d);
+            multiply_clv_blocks(&scratch.m_d, &scratch.m_c, u_count, &mut scratch.side_v);
         }
         ws.fill_unpropagated_node_clv(u, &mut scratch.side_u);
         ws.prepare_edge_eigen_projection(&scratch.side_v, &scratch.side_u);
         let (opt_t, _) = ws.optimize_prepared_edge(cur_len, 10);
         graph.set_edge_len(p, u, opt_t);
 
-        ws.propagate_block(&scratch.side_v, opt_t, true, &mut down[u]);
+        if !graph.is_leaf(u) {
+            ws.propagate_block(&scratch.side_v, opt_t, true, &mut scratch.m_a);
+            ws.store_down_internal(u, &scratch.m_a);
+        }
     }
 
     ws.full_upward_pass_and_ll(graph, anchor_root, &parent, &postorder, scratch)
 }
 
-/// Runs one bounded ML-NNI sweep across all `M - 3` internal edges, accepting strictly improving
-/// NNI rearrangements (`delta_ll > NNI_DELTA_LL_EPS`). Returns `(accepted_swaps, updated_ll)`.
-fn run_ml_nni_sweep(
+#[derive(Copy, Clone)]
+struct NniSwapProposal {
+    delta_ll: f64,
+    u: usize,
+    p: usize,
+    a_node: usize,
+    b_node: usize,
+    c_node: usize,
+    swap_child: usize,
+    new_e_len: f64,
+}
+
+fn collect_improving_nni_proposals(
     ws: &mut MlNniWorkspace<'_>,
-    graph: &mut UnrootedMlGraph,
+    graph: &UnrootedMlGraph,
     anchor_root: usize,
+    parent: &[usize],
+    postorder: &[usize],
     scratch: &mut QuartetScratch,
-) -> (usize, f64) {
-    let (parent, postorder) = graph.build_rooted_order(anchor_root);
-    let _ = ws.full_upward_pass_and_ll(graph, anchor_root, &parent, &postorder, scratch);
-    let down = compute_all_down_blocks(ws, graph, anchor_root, &parent, &postorder);
+) -> Vec<NniSwapProposal> {
     let u_count = ws.patterns.pattern_count;
     let pi = ws.spectral.stationary_probs_f64;
-
-    let mut touched = vec![false; graph.node_count];
-    let mut swaps = 0usize;
+    let mut proposals = Vec::new();
 
     for &u in postorder.iter().rev() {
         if u == anchor_root || graph.is_leaf(u) {
             continue;
         }
         let p = parent[u];
-        if touched[u] || touched[p] {
-            continue;
-        }
         let u_ch = graph.other_two_neighbors(u, p);
         let (a_node, t_a) = u_ch[0];
         let (b_node, t_b) = u_ch[1];
@@ -1158,8 +1259,7 @@ fn run_ml_nni_sweep(
             let p_ch = graph.other_two_neighbors(p, parent[p]);
             let sib = if p_ch[0].0 == u { p_ch[1] } else { p_ch[0] };
             ws.propagate_child_upward(sib.0, sib.1, &mut scratch.m_c);
-            scratch.m_d.vals.copy_from_slice(&down[p].vals);
-            scratch.m_d.scales.copy_from_slice(&down[p].scales);
+            ws.copy_down_internal(p, &mut scratch.m_d);
             sib.0
         };
 
@@ -1204,21 +1304,98 @@ fn run_ml_nni_sweep(
         );
 
         if ll_1 >= ll_2 && ll_1 > ll_0 + NNI_DELTA_LL_EPS {
-            graph.apply_nni_swap(u, p, b_node, c_node, te_1);
-            touched[u] = true;
-            touched[p] = true;
-            swaps += 1;
+            proposals.push(NniSwapProposal {
+                delta_ll: ll_1 - ll_0,
+                u,
+                p,
+                a_node,
+                b_node,
+                c_node,
+                swap_child: b_node,
+                new_e_len: te_1,
+            });
         } else if ll_2 > ll_0 + NNI_DELTA_LL_EPS {
-            graph.apply_nni_swap(u, p, a_node, c_node, te_2);
-            touched[u] = true;
-            touched[p] = true;
-            swaps += 1;
+            proposals.push(NniSwapProposal {
+                delta_ll: ll_2 - ll_0,
+                u,
+                p,
+                a_node,
+                b_node,
+                c_node,
+                swap_child: a_node,
+                new_e_len: te_2,
+            });
         }
+    }
+    proposals
+}
+
+/// Runs one bounded ML-NNI sweep across all `M - 3` internal edges: evaluates all edges read-only
+/// against the consistent `(up, down)` state, greedily applies strictly vertex-disjoint improving
+/// swaps (`delta_ll > NNI_DELTA_LL_EPS`), and enforces strict global log-likelihood monotonicity
+/// (falling back to the single best swap if multi-swap interaction does not improve global `ll`).
+fn run_ml_nni_sweep(
+    ws: &mut MlNniWorkspace<'_>,
+    graph: &mut UnrootedMlGraph,
+    anchor_root: usize,
+    scratch: &mut QuartetScratch,
+) -> (usize, f64) {
+    let (parent, postorder) = graph.build_rooted_order(anchor_root);
+    let ll_before = ws.full_upward_pass_and_ll(graph, anchor_root, &parent, &postorder, scratch);
+    ws.compute_all_internal_down_clvs(graph, anchor_root, &parent, &postorder, scratch);
+
+    let mut proposals =
+        collect_improving_nni_proposals(ws, graph, anchor_root, &parent, &postorder, scratch);
+    if proposals.is_empty() {
+        return (0, ll_before);
+    }
+    proposals.sort_unstable_by(|a, b| {
+        b.delta_ll
+            .total_cmp(&a.delta_ll)
+            .then_with(|| a.u.cmp(&b.u))
+            .then_with(|| a.p.cmp(&b.p))
+            .then_with(|| a.swap_child.cmp(&b.swap_child))
+            .then_with(|| a.c_node.cmp(&b.c_node))
+    });
+
+    let saved_nbrs = graph.nbrs.clone();
+    let mut touched = vec![false; graph.node_count];
+    let mut swaps = 0usize;
+    for prop in &proposals {
+        let incident = [prop.u, prop.p, prop.a_node, prop.b_node, prop.c_node];
+        if incident.iter().any(|&node| touched[node]) {
+            continue;
+        }
+        graph.apply_nni_swap(prop.u, prop.p, prop.swap_child, prop.c_node, prop.new_e_len);
+        for node in incident {
+            touched[node] = true;
+        }
+        swaps += 1;
     }
 
     let (parent2, postorder2) = graph.build_rooted_order(anchor_root);
     let ll_after = ws.full_upward_pass_and_ll(graph, anchor_root, &parent2, &postorder2, scratch);
-    (swaps, ll_after)
+    if ll_after > ll_before + NNI_DELTA_LL_EPS * 0.5 {
+        return (swaps, ll_after);
+    }
+
+    // Strict global monotonicity safeguard: if multi-swap interaction degraded likelihood, roll
+    // back and apply only the single highest-gain swap (guaranteed exact improvement on `ll_before`).
+    graph.nbrs = saved_nbrs;
+    let best = proposals[0];
+    graph.apply_nni_swap(best.u, best.p, best.swap_child, best.c_node, best.new_e_len);
+    let (parent3, postorder3) = graph.build_rooted_order(anchor_root);
+    let ll_best = ws.full_upward_pass_and_ll(graph, anchor_root, &parent3, &postorder3, scratch);
+    if ll_best > ll_before {
+        (1, ll_best)
+    } else {
+        graph.nbrs = {
+            // Undo best swap cleanly (exact involution)
+            graph.apply_nni_swap(best.u, best.p, best.c_node, best.swap_child, best.new_e_len);
+            graph.nbrs.clone()
+        };
+        (0, ll_before)
+    }
 }
 
 fn copy_clv_block(src: &PatternClvBlock, dst: &mut PatternClvBlock) {
@@ -1231,6 +1408,8 @@ struct AltQuartetScratch {
     y: PatternClvBlock,
     z: PatternClvBlock,
     w: PatternClvBlock,
+    msg_e: PatternClvBlock,
+    outside_arm: PatternClvBlock,
 }
 
 impl AltQuartetScratch {
@@ -1240,6 +1419,8 @@ impl AltQuartetScratch {
             y: PatternClvBlock::new(u_count),
             z: PatternClvBlock::new(u_count),
             w: PatternClvBlock::new(u_count),
+            msg_e: PatternClvBlock::new(u_count),
+            outside_arm: PatternClvBlock::new(u_count),
         }
     }
 }
@@ -1248,7 +1429,6 @@ struct EdgeSupportContext<'a> {
     graph: &'a UnrootedMlGraph,
     anchor_root: usize,
     parent: &'a [usize],
-    down: &'a [PatternClvBlock],
     pi: [f64; 20],
 }
 
@@ -1271,9 +1451,63 @@ fn eval_polished_alt_quartet(
             side_v,
         },
         t_e,
-        Some(polish),
+        Some((polish, &mut alt.msg_e, &mut alt.outside_arm)),
     );
     ll
+}
+
+fn fill_outside_parent_arm_clv(
+    ws: &MlNniWorkspace<'_>,
+    ctx: &EdgeSupportContext<'_>,
+    p: usize,
+    u: usize,
+    scratch: &mut QuartetScratch,
+) -> (f64, f64, bool) {
+    let u_count = ws.patterns.pattern_count;
+    if p == ctx.anchor_root {
+        let p_oth = ctx.graph.other_two_neighbors(ctx.anchor_root, u);
+        ws.fill_unpropagated_node_clv(p_oth[0].0, &mut scratch.raw_c);
+        ws.fill_unpropagated_node_clv(p_oth[1].0, &mut scratch.raw_d);
+        ws.propagate_child_upward(p_oth[0].0, p_oth[0].1, &mut scratch.m_c);
+        ws.propagate_child_upward(p_oth[1].0, p_oth[1].1, &mut scratch.m_d);
+        multiply_pi_in_place(&mut scratch.m_d, &ctx.pi, u_count);
+        return (p_oth[0].1, p_oth[1].1, true);
+    }
+
+    let gp = ctx.parent[p];
+    let t_d = ctx.graph.edge_len(gp, p);
+    let p_ch = ctx.graph.other_two_neighbors(p, gp);
+    let sib = if p_ch[0].0 == u { p_ch[1] } else { p_ch[0] };
+    ws.fill_unpropagated_node_clv(sib.0, &mut scratch.raw_c);
+    ws.propagate_child_upward(sib.0, sib.1, &mut scratch.m_c);
+    ws.copy_down_internal(p, &mut scratch.m_d);
+
+    // Populate `scratch.raw_d` with the exact unpropagated outside CLV at `gp` looking toward `p`
+    // (already carrying stationary `pi`) so 5-branch polish optimizes `t_d = len(gp, p)` exactly.
+    if gp == ctx.anchor_root {
+        let gp_oth = ctx.graph.other_two_neighbors(ctx.anchor_root, p);
+        ws.propagate_child_upward(gp_oth[0].0, gp_oth[0].1, &mut scratch.side_u);
+        ws.propagate_child_upward(gp_oth[1].0, gp_oth[1].1, &mut scratch.side_v);
+        multiply_clv_blocks_with_pi(
+            &scratch.side_u,
+            &scratch.side_v,
+            &ctx.pi,
+            u_count,
+            &mut scratch.raw_d,
+        );
+    } else {
+        let gp_ch = ctx.graph.other_two_neighbors(gp, ctx.parent[gp]);
+        let gp_sib = if gp_ch[0].0 == p { gp_ch[1] } else { gp_ch[0] };
+        ws.propagate_child_upward(gp_sib.0, gp_sib.1, &mut scratch.side_u);
+        ws.copy_down_internal(gp, &mut scratch.side_v);
+        multiply_clv_blocks(
+            &scratch.side_v,
+            &scratch.side_u,
+            u_count,
+            &mut scratch.raw_d,
+        );
+    }
+    (sib.1, t_d, false)
 }
 
 #[expect(
@@ -1287,7 +1521,6 @@ fn compute_single_edge_abayes_alrt(
     scratch: &mut QuartetScratch,
     alt: &mut AltQuartetScratch,
 ) -> EdgeSupportStats {
-    let u_count = ws.patterns.pattern_count;
     let p = ctx.parent[u];
     let u_ch = ctx.graph.other_two_neighbors(u, p);
     let (a_node, t_a) = u_ch[0];
@@ -1299,23 +1532,7 @@ fn compute_single_edge_abayes_alrt(
     ws.propagate_child_upward(a_node, t_a, &mut scratch.m_a);
     ws.propagate_child_upward(b_node, t_b, &mut scratch.m_b);
 
-    let (t_c, t_d, d_is_root_child) = if p == ctx.anchor_root {
-        let p_oth = ctx.graph.other_two_neighbors(ctx.anchor_root, u);
-        ws.fill_unpropagated_node_clv(p_oth[0].0, &mut scratch.raw_c);
-        ws.fill_unpropagated_node_clv(p_oth[1].0, &mut scratch.raw_d);
-        ws.propagate_child_upward(p_oth[0].0, p_oth[0].1, &mut scratch.m_c);
-        ws.propagate_child_upward(p_oth[1].0, p_oth[1].1, &mut scratch.m_d);
-        multiply_pi_in_place(&mut scratch.m_d, &ctx.pi, u_count);
-        (p_oth[0].1, p_oth[1].1, true)
-    } else {
-        let p_ch = ctx.graph.other_two_neighbors(p, ctx.parent[p]);
-        let sib = if p_ch[0].0 == u { p_ch[1] } else { p_ch[0] };
-        ws.fill_unpropagated_node_clv(sib.0, &mut scratch.raw_c);
-        ws.propagate_child_upward(sib.0, sib.1, &mut scratch.m_c);
-        copy_clv_block(&ctx.down[p], &mut scratch.m_d);
-        copy_clv_block(&ctx.down[p], &mut scratch.raw_d);
-        (sib.1, 0.05, false)
-    };
+    let (t_c, t_d, d_is_root_child) = fill_outside_parent_arm_clv(ws, ctx, p, u, scratch);
 
     let (ll_0, _) = evaluate_quartet_topology(
         ws,
@@ -1394,13 +1611,12 @@ fn compute_abayes_and_alrt_supports(
 ) -> HashMap<(usize, usize), EdgeSupportStats> {
     let (parent, postorder) = graph.build_rooted_order(anchor_root);
     let _ = ws.full_upward_pass_and_ll(graph, anchor_root, &parent, &postorder, scratch);
-    let down = compute_all_down_blocks(ws, graph, anchor_root, &parent, &postorder);
+    ws.compute_all_internal_down_clvs(graph, anchor_root, &parent, &postorder, scratch);
     let u_count = ws.patterns.pattern_count;
     let ctx = EdgeSupportContext {
         graph,
         anchor_root,
         parent: &parent,
-        down: &down,
         pi: ws.spectral.stationary_probs_f64,
     };
 
@@ -1634,5 +1850,63 @@ mod tests {
             (ll_anchor4 - brute_ll).abs() < 1e-10,
             "Felsenstein log-likelihood diverged from brute-force f64 oracle: got={ll_anchor4}, brute={brute_ll}"
         );
+    }
+
+    #[test]
+    fn abayes_and_alrt_are_anchor_root_invariant_on_five_taxon_tree() {
+        // 5-taxon unrooted binary tree: ((0, 1) - 5 - 6(2) - 7 - (3, 4))
+        // Internal edges: (5, 6) and (6, 7). Anchoring at 5 makes (6, 7) have p != anchor_root;
+        // anchoring at 7 makes (5, 6) have p != anchor_root; anchoring at 6 makes both p == anchor_root.
+        let adj = vec![
+            vec![(5, 0.14_f32)],
+            vec![(5, 0.19_f32)],
+            vec![(6, 0.22_f32)],
+            vec![(7, 0.16_f32)],
+            vec![(7, 0.21_f32)],
+            vec![(0, 0.14_f32), (1, 0.19_f32), (6, 0.11_f32)],
+            vec![(5, 0.11_f32), (2, 0.22_f32), (7, 0.13_f32)],
+            vec![(6, 0.13_f32), (3, 0.16_f32), (4, 0.21_f32)],
+        ];
+        let seqs: [&[u8]; 5] = [
+            b"AAAAACDEFGHIKLMNPQRS",
+            b"AAAATCDEFGHIKLMNPQRS",
+            b"AAVVVCDEFGHIKLMNPQRT",
+            b"GGVVVCDDFGHIKLMNPQRT",
+            b"GGVVVCDEFGHIKLMNPQRW",
+        ];
+        let ref_len = seqs[0].len();
+        let mut aligned = vec![0_u8; 5 * ref_len];
+        for (leaf, seq) in seqs.iter().enumerate() {
+            for (c, &ch) in seq.iter().enumerate() {
+                aligned[leaf * ref_len + c] = Residue::from_ascii(ch).expect("aa").as_u8();
+            }
+        }
+        let patterns = UniqueSitePatterns::from_aligned_matrix(&aligned, 5, ref_len);
+        let mut graph = UnrootedMlGraph::from_adj(&adj, 5).expect("graph");
+        let spectral = build_lg_empirical_plus_f_model(&patterns.empirical_aa_freqs);
+        let rates = yang1994_gamma4_rates(0.8);
+
+        let mut ws = MlNniWorkspace::new(&patterns, &spectral, rates);
+        let mut scratch = QuartetScratch::new(patterns.pattern_count);
+        let _ = optimize_all_branch_lengths_pass(&mut ws, &mut graph, 5, &mut scratch);
+        let sup_a5 = compute_abayes_and_alrt_supports(&mut ws, &graph, 5, &mut scratch);
+        let sup_a6 = compute_abayes_and_alrt_supports(&mut ws, &graph, 6, &mut scratch);
+        let sup_a7 = compute_abayes_and_alrt_supports(&mut ws, &graph, 7, &mut scratch);
+
+        for edge in [edge_key(5, 6), edge_key(6, 7)] {
+            let s5 = sup_a5[&edge];
+            let s6 = sup_a6[&edge];
+            let s7 = sup_a7[&edge];
+            assert!(
+                (s5.abayes_support - s6.abayes_support).abs() < 3e-3
+                    && (s5.abayes_support - s7.abayes_support).abs() < 3e-3,
+                "aBayes support on edge {edge:?} must be anchor-root invariant: a5={s5:?}, a6={s6:?}, a7={s7:?}"
+            );
+            assert!(
+                (s5.alrt_stat - s6.alrt_stat).abs() < 2e-2
+                    && (s5.alrt_stat - s7.alrt_stat).abs() < 2e-2,
+                "aLRT stat on edge {edge:?} must be anchor-root invariant: a5={s5:?}, a6={s6:?}, a7={s7:?}"
+            );
+        }
     }
 }

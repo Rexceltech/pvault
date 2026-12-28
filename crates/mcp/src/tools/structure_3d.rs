@@ -129,9 +129,12 @@ impl<S: VaultStorage> McpServer<S> {
         };
         if let Some(og_bm) = og_spec.as_ref().and_then(|o| o.matched_seq_ids.as_ref())
             && let Some(meta) = svc.reader().index_view().cluster_meta(cluster_id)
-            && og_bm.range_cardinality(meta.seq_id_range()) == 0
+            && og_bm.range_cardinality(meta.seq_id_range()) < og_bm.len()
         {
-            let mut union_bm = where_bm.unwrap_or_else(|| meta.seq_id_range().collect());
+            let mut union_bm: roaring::RoaringBitmap = match where_bm {
+                Some(w) => w.range(meta.seq_id_range()).collect(),
+                None => meta.seq_id_range().collect(),
+            };
             union_bm |= og_bm;
             return self.inspect_union_anchored_handle(&svc, &union_bm, &delivery);
         }
@@ -370,7 +373,9 @@ impl<S: VaultStorage> McpServer<S> {
         let (out_path, download, exported_bytes) =
             if raw_out.is_some() || self.is_remote_http_transport() {
                 let len = full_json.len();
-                let (p, u) = self.write_or_sink_artifact(raw_out, full_json)?.into_parts();
+                let (p, u) = self
+                    .write_or_sink_artifact(raw_out, full_json)?
+                    .into_parts();
                 (p, u, Some(len))
             } else {
                 (None, None, None)
@@ -657,9 +662,7 @@ impl<S: VaultStorage> McpServer<S> {
         tree_query.max_leaves = phy.max_leaves;
         tree_query.outgroup = delivery.outgroup.map(OwnedOutgroupSpec::as_borrowed);
         tree_query.sampling_quotas = CladeSamplingQuotas {
-            outgroup: delivery
-                .outgroup
-                .and_then(|o| o.matched_seq_ids.as_ref()),
+            outgroup: delivery.outgroup.and_then(|o| o.matched_seq_ids.as_ref()),
             foreground: None,
             background: None,
         };

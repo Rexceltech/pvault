@@ -184,7 +184,7 @@ pvault asr \
 # add --newick-support for numeric aBayes FigTree/iTOL Newick labels)
 pvault converge \
   --vault pfam_seed.pvault \
-  --family PF00001 \
+  --target PF00001 \
   --outgroup "OUT_01" \
   --foreground "tax_id = 9606" \
   --background "tax_id = 7227" \
