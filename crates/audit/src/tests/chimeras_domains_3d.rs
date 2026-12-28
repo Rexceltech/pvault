@@ -704,9 +704,12 @@ fn batch4_multimer_already_solved_requires_all_subunits_and_operon_ignores_raw_s
     // Operon proximity ignores raw adjacent SeqIds when RefSeq serials are distant
     let seq_a = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVK";
     let seq_b = "MDGSGTGSRSGVESLPITFLLPHEKAAKPLDLKLPNLKLRIVAIKILNRRKIKNMEMEEK";
+    // Authentic 1-aa-divergent orthologs so Filtered per-chain ungapped dedup retains the pair.
+    let hom_a = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEIQAPILSRVGDGTQDNLSGAEKAVQVKVK";
+    let hom_b = "MDGSGTGSRSGVESLPITFLLPHEKAAKPLDLKLPNLKLRIIAIKILNRRKIKNMEMEEK";
     let sto = format!(
-        "# STOCKHOLM 1.0\n#=GF ID Fam1\n#=GS WP_012345678.1 DE TaxID=562\nWP_012345678.1 {seq_a}\n//\n\
-         # STOCKHOLM 1.0\n#=GF ID Fam2\n#=GS WP_099999999.1 DE TaxID=562\nWP_099999999.1 {seq_b}\n//\n"
+        "# STOCKHOLM 1.0\n#=GF ID Fam1\n#=GS WP_012345678.1 DE TaxID=562\nWP_012345678.1 {hom_a}\n//\n\
+         # STOCKHOLM 1.0\n#=GF ID Fam2\n#=GS WP_099999999.1 DE TaxID=562\nWP_099999999.1 {hom_b}\n//\n"
     );
     let h = open_sto_vault(&sto);
     let fasta = format!(">Q1\n{seq_a}\n>Q2\n{seq_b}\n");

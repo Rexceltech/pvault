@@ -43,7 +43,6 @@ pub use fasta::{
     extract_canonical_query_accession, lookup_header_accession_seq_id, parse_colabfold_fasta,
     sanitize_glued_sv_suffix,
 };
-pub(crate) use multimer::synthesize_paired_msa_with_precomputed;
 pub use multimer::{
     CladeProjectionCache, DEFAULT_OPERON_MAX_RANK_DELTA, MAX_DISCORDANT_OUTLIER_CLADE_SPECIES,
     MajorCladeAnchor, MultimerChainTaxInput, MultimerPairingSummary, MultimerPairingWithTaxa,
@@ -51,13 +50,17 @@ pub use multimer::{
     count_paired_species_and_operons_from_hits, extract_accession_numeric_id,
     is_synthetic_or_vector_tax_id, resolve_operon_numeric_id,
 };
+pub(crate) use multimer::{
+    PairedDedupOutcome, UngappedChainArena, synthesize_paired_msa_with_precomputed,
+};
 #[cfg(test)]
 use projection::filter_and_stratify_projected_rows;
 pub(crate) use projection::{
     DirectPssmRealignSpec, MemberProjectionSpec, MemberQscFilterPolicy, RealignPostGuard,
     align_centroid_for_projection_slices, build_cluster_expansion_pssm,
-    front_load_diverse_projected_indices, passes_paired_overlap_guard,
-    project_clip_and_maybe_realign_member_into, realign_projected_member_if_beneficial,
+    count_observed_a3m_match_cols, front_load_diverse_projected_indices,
+    passes_paired_overlap_guard, project_clip_and_maybe_realign_member_into,
+    realign_projected_member_if_beneficial,
 };
 
 /// Maximum total residues allowed across all chains in a single `ColabFold` request (`16,384`).
@@ -1293,6 +1296,7 @@ pub(crate) fn synthesize_query_msa_from_clusters_with_pssm<S: VaultStorage>(
     let dctx = projection::ClusterDecodeContext {
         q_res,
         query_pssm: query_pssm.as_deref(),
+        filter_mode: query.filter_mode,
         clone_prune_ceiling: effective_clone_prune,
     };
     let mut decoded = projection::select_and_decode_stratified_members(

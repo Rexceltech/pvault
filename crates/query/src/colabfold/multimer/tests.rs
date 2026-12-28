@@ -297,12 +297,16 @@ fn test_best_identity_lazy_tie_break_and_operon_count_parity() -> anyhow::Result
 
     let seq_a = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVK";
     let seq_b = "MDGSGTGSRSGVESLPITFLLPHEKAAKPLDLKLPNLKLRIVAIKILNRRKIKNMEMEEK";
+    // Authentic 1-aa-divergent chromosomal homologs so per-chain ungapped dedup retains the
+    // paired species while both Chain-B paralogs retain identical pct_id to trigger operon tie-break.
+    let hom_a = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEIQAPILSRVGDGTQDNLSGAEKAVQVKVK";
+    let hom_b = "MDGSGTGSRSGVESLPITFLLPHEKAAKPLDLKLPNLKLRIIAIKILNRRKIKNMEMEEK";
     let sto = format!(
         "# STOCKHOLM 1.0\n#=GF ID FamA\n\
-         #=GS NP_414542.1 DE TaxID=562\nNP_414542.1 {seq_a}\n//\n\
+         #=GS NP_414542.1 DE TaxID=562\nNP_414542.1 {hom_a}\n//\n\
          # STOCKHOLM 1.0\n#=GF ID FamB\n\
-         #=GS NP_499999.1 DE TaxID=562\nNP_499999.1 {seq_b}\n\
-         #=GS NP_414543.1 DE TaxID=562\nNP_414543.1 {seq_b}\n//\n"
+         #=GS NP_499999.1 DE TaxID=562\nNP_499999.1 {hom_b}\n\
+         #=GS NP_414543.1 DE TaxID=562\nNP_414543.1 {hom_b}\n//\n"
     );
     let tmp = tempfile::tempdir()?;
     let vault_path = tmp.path().join("best_id_lazy.pvault");
@@ -1328,17 +1332,28 @@ fn pairgreedy_3chain_subset_ranking_gap_fill_and_2chain_parity() -> anyhow::Resu
     let seq_a = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSG";
     let seq_b = "MDGSGTGSRSGVESLPITFLLPHEKAAKPLDLKLPNLKLRIVAIKILNRR";
     let seq_c = "MGSSHHHHHHENLYFQGADEGKLNQRSTVWYGCAADEGKLNQRSTVYGCA";
+    // Distinct 98%-ID orthologs per species so Filtered per-chain ungapped dedup retains all 4 species.
+    let a101 = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEIQAPILSRVGDGTQDNLSG";
+    let a102 = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPVLSRVGDGTQDNLSG";
+    let a103 = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSKVGDGTQDNLSG";
+    let a105 = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRIGDGTQDNLSG";
+    let b101 = "MDGSGTGSRSGVESLPITFLLPHEKAAKPLDLKLPNLKLRIIAIKILNRR";
+    let b102 = "MDGSGTGSRSGVESLPITFLLPHEKAAKPLDLKLPNLKLRIVAVKILNRR";
+    let b104 = "MDGSGTGSRSGVESLPITFLLPHEKAAKPLDLKLPNLKLRIVAIKVLNRR";
+    let c101 = "MGSSHHHHHHENLYFQGADEGKLNQRSTVWYGCAADEGKLNQRSTVFGCA";
+    let c103 = "MGSSHHHHHHENLYFQGADEGKLNQRSTVWYGCAADEGKLNQRSTIYGCW";
+    let c104 = "MGSSHHHHHHENLYFQGADEGKLNQRSTVWYGCAADEGKLNQKSTVYGCA";
     // S1(101): A,B,C | S2(102): A,B | S3(103): A,C | S4(104): B,C | S5(105): A only
     let sto = format!(
         "# STOCKHOLM 1.0\n#=GF ID FamA\n\
-         #=GS A_101 DE TaxID=101\nA_101 {seq_a}\n#=GS A_102 DE TaxID=102\nA_102 {seq_a}\n\
-         #=GS A_103 DE TaxID=103\nA_103 {seq_a}\n#=GS A_105 DE TaxID=105\nA_105 {seq_a}\n//\n\
+         #=GS A_101 DE TaxID=101\nA_101 {a101}\n#=GS A_102 DE TaxID=102\nA_102 {a102}\n\
+         #=GS A_103 DE TaxID=103\nA_103 {a103}\n#=GS A_105 DE TaxID=105\nA_105 {a105}\n//\n\
          # STOCKHOLM 1.0\n#=GF ID FamB\n\
-         #=GS B_101 DE TaxID=101\nB_101 {seq_b}\n#=GS B_102 DE TaxID=102\nB_102 {seq_b}\n\
-         #=GS B_104 DE TaxID=104\nB_104 {seq_b}\n//\n\
+         #=GS B_101 DE TaxID=101\nB_101 {b101}\n#=GS B_102 DE TaxID=102\nB_102 {b102}\n\
+         #=GS B_104 DE TaxID=104\nB_104 {b104}\n//\n\
          # STOCKHOLM 1.0\n#=GF ID FamC\n\
-         #=GS C_101 DE TaxID=101\nC_101 {seq_c}\n#=GS C_103 DE TaxID=103\nC_103 {seq_c}\n\
-         #=GS C_104 DE TaxID=104\nC_104 {seq_c}\n//\n"
+         #=GS C_101 DE TaxID=101\nC_101 {c101}\n#=GS C_103 DE TaxID=103\nC_103 {c103}\n\
+         #=GS C_104 DE TaxID=104\nC_104 {c104}\n//\n"
     );
     let tmp = tempfile::tempdir()?;
     let reader = build_synthetic_multimer_vault(tmp.path(), "greedy3.pvault", &sto)?;
@@ -1397,10 +1412,13 @@ fn homodimer_and_heterotrimer_self_pairing_and_permutation_invariance() -> anyho
 
     let seq_a = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSG";
     let seq_b = "MDGSGTGSRSGVESLPITFLLPHEKAAKPLDLKLPNLKLRIVAIKILNRR";
+    let a201 = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEIQAPILSRVGDGTQDNLSG";
+    let a202 = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPVLSRVGDGTQDNLSG";
+    let b201 = "MDGSGTGSRSGVESLPITFLLPHEKAAKPLDLKLPNLKLRIIAIKILNRR";
     let sto = format!(
         "# STOCKHOLM 1.0\n#=GF ID FamA\n\
-         #=GS A_201 DE TaxID=201\nA_201 {seq_a}\n#=GS A_202 DE TaxID=202\nA_202 {seq_a}\n//\n\
-         # STOCKHOLM 1.0\n#=GF ID FamB\n#=GS B_201 DE TaxID=201\nB_201 {seq_b}\n//\n"
+         #=GS A_201 DE TaxID=201\nA_201 {a201}\n#=GS A_202 DE TaxID=202\nA_202 {a202}\n//\n\
+         # STOCKHOLM 1.0\n#=GF ID FamB\n#=GS B_201 DE TaxID=201\nB_201 {b201}\n//\n"
     );
     let tmp = tempfile::tempdir()?;
     let reader = build_synthetic_multimer_vault(tmp.path(), "homo_hetero.pvault", &sto)?;
@@ -1553,8 +1571,9 @@ fn clade_discordance_and_pairing_32_chain_bitmask_boundary() -> anyhow::Result<(
 
     // 32-chain homomer end-to-end intersection exercises bit 31 without shift overflow.
     let seq_a = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSG";
+    let hom_a = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEIQAPILSRVGDGTQDNLSG";
     let sto =
-        format!("# STOCKHOLM 1.0\n#=GF ID Homo32\n#=GS H_562 DE TaxID=562\nH_562 {seq_a}\n//\n");
+        format!("# STOCKHOLM 1.0\n#=GF ID Homo32\n#=GS H_562 DE TaxID=562\nH_562 {hom_a}\n//\n");
     let tmp = tempfile::tempdir()?;
     let reader = build_synthetic_multimer_vault(tmp.path(), "homo32.pvault", &sto)?;
     let qa: Vec<Residue> = seq_a.bytes().filter_map(Residue::from_ascii).collect();
@@ -2112,4 +2131,182 @@ fn test_b2_pmi_small_sample_abstention_and_gamma_poisson_independence_zeros() {
     let mut unseen = Vec::new();
     extract_reference_column_residues(b"MWVLCEFY", 8, &mut unseen);
     assert_eq!(indep_model.score_concatenated_row(&unseen), 0.0);
+}
+
+#[test]
+fn test_pair_a3m_per_chain_dedup_before_cap_and_sparse_fallback() {
+    use super::pmi_decode::finalize_paired_slab_order_and_cap;
+    use crate::colabfold::{ColabFoldChainPlan, ColabFoldFilterMode};
+
+    let q_a = vec![Residue::A; 20];
+    let q_b = vec![Residue::G; 20];
+    let chains = make_chain_queries(&[&q_a, &q_b]);
+    let plan = ColabFoldChainPlan::from_chain_queries(&chains);
+    let alphabet = b"ACDEFGHIKLMNPQRSTVWY";
+
+    // Build 100 rows:
+    // - 80 rows with >=50% cov: 70 per-chain unique, 10 duplicating Chain A of row 0 with fresh Chain B
+    // - 20 rows with 30% cov (<50%)
+    // Under Filtered + cap=70: all 70 per-chain-unique >=50% rows must fill cap (ZERO <50% rows,
+    // ZERO Chain-A duplicates, ZERO poisoning of Chain B!).
+    let mut slab = PairedMsaSlab::with_num_chains(2);
+    let mut seq_a0 = vec![b'A'; 20];
+    seq_a0[0] = b'V';
+    for i in 0..70u32 {
+        let mut sa = vec![b'A'; 20];
+        let mut sb = vec![b'G'; 20];
+        // Bijective base-19 encoding over positions (0, 1) guarantees 70 pairwise-distinct
+        // non-query sequences (skipping A/G self-letters at index 0).
+        let hi = usize::try_from(i / 19).expect("hi") + 1;
+        let lo = usize::try_from(i % 19).expect("lo") + 1;
+        sa[0] = alphabet[hi];
+        sa[1] = alphabet[lo];
+        if i == 0 {
+            sa = seq_a0.clone();
+        }
+        sb[0] = alphabet[(hi + 5) % 19 + 1];
+        sb[1] = alphabet[(lo + 7) % 19 + 1];
+        push_test_paired_seed_row(
+            &mut slab,
+            1000 + i,
+            &format!("u{i}"),
+            &[&sa, &sb],
+            0b11,
+            i * 2,
+        );
+    }
+    // 10 rows sharing seq_a0 on chain A, fresh chain B (must be skipped when >=64 unique exist!)
+    for i in 0..10u32 {
+        let mut sb = vec![b'G'; 20];
+        sb[0] = b'W';
+        sb[1] = alphabet[usize::try_from(i + 1).expect("k")];
+        push_test_paired_seed_row(
+            &mut slab,
+            2000 + i,
+            &format!("dupA{i}"),
+            &[&seq_a0, &sb],
+            0b11,
+            200 + i * 2,
+        );
+    }
+    // 20 rows with 30% canonical cov (6 AAs + 14 gaps) -> must be excluded when >=64 ge50 exist!
+    for i in 0..20u32 {
+        let mut sa = vec![b'-'; 20];
+        let mut sb = vec![b'-'; 20];
+        sa[0..6].fill(b'A');
+        sa[5] = alphabet[usize::try_from(i % 20).expect("m")];
+        sb[0..6].fill(b'G');
+        sb[5] = alphabet[usize::try_from((i + 3) % 20).expect("n")];
+        push_test_paired_seed_row(
+            &mut slab,
+            3000 + i,
+            &format!("low{i}"),
+            &[&sa, &sb],
+            0b11,
+            400 + i * 2,
+        );
+    }
+
+    finalize_paired_slab_order_and_cap(
+        &chains,
+        &plan,
+        &mut slab,
+        40,
+        ColabFoldFilterMode::Filtered,
+        70,
+    );
+    assert_eq!(slab.len(), 70);
+    assert!(
+        slab.rows.iter().all(|r| r.tax_id.get() < 2000),
+        "All 70 cap slots must go to >=50% per-chain unique rows (no Chain-A dupes, no <50% rows)"
+    );
+}
+
+#[test]
+fn test_pair_a3m_sparse_fallback_non_poisoning_and_cap_zero() {
+    use super::pmi_decode::finalize_paired_slab_order_and_cap;
+    use crate::colabfold::{ColabFoldChainPlan, ColabFoldFilterMode};
+
+    let q_a = vec![Residue::A; 20];
+    let q_b = vec![Residue::G; 20];
+    let chains = make_chain_queries(&[&q_a, &q_b]);
+    let plan = ColabFoldChainPlan::from_chain_queries(&chains);
+
+    let mut sparse = PairedMsaSlab::with_num_chains(2);
+    let q_a_bytes = vec![b'A'; 20];
+    let q_b_bytes = vec![b'G'; 20];
+    push_test_paired_seed_row(&mut sparse, 1, "qdup", &[&q_a_bytes, &q_b_bytes], 0b11, 0);
+    let mut p0_a = vec![b'A'; 20];
+    p0_a[0] = b'C';
+    let mut p0_b = vec![b'G'; 20];
+    p0_b[0] = b'D';
+    push_test_paired_seed_row(&mut sparse, 2, "p0", &[&p0_a, &p0_b], 0b11, 2);
+    push_test_paired_seed_row(&mut sparse, 3, "p0_exact_dup", &[&p0_a, &p0_b], 0b11, 4);
+    let mut p1_a = vec![b'A'; 20];
+    p1_a[0] = b'E';
+    let mut p1_b = vec![b'G'; 20];
+    p1_b[0] = b'F';
+    push_test_paired_seed_row(&mut sparse, 4, "p1", &[&p1_a, &p1_b], 0b11, 6);
+    // Joint-unique (reuses p0_a, fresh p2_b) — also tests non-poisoning: p2_b must NOT block a later row!
+    let mut p2_b = vec![b'G'; 20];
+    p2_b[0] = b'H';
+    push_test_paired_seed_row(&mut sparse, 5, "joint1", &[&p0_a, &p2_b], 0b11, 8);
+    // Fresh Chain A + reuses p2_b: because `joint1` did NOT poison `chain_heads[1]`, this row is PerChainUnique!
+    let mut p3_a = vec![b'A'; 20];
+    p3_a[0] = b'I';
+    push_test_paired_seed_row(&mut sparse, 6, "non_poisoned", &[&p3_a, &p2_b], 0b11, 10);
+    // Low-cov (30%) row retained strictly under sparse <64 fallback
+    let mut low_a = vec![b'-'; 20];
+    low_a[0..6].copy_from_slice(b"KLMNPQ");
+    let mut low_b = vec![b'-'; 20];
+    low_b[0..6].copy_from_slice(b"RSTVWY");
+    push_test_paired_seed_row(&mut sparse, 7, "low_sparse", &[&low_a, &low_b], 0b11, 12);
+
+    finalize_paired_slab_order_and_cap(
+        &chains,
+        &plan,
+        &mut sparse,
+        40,
+        ColabFoldFilterMode::Filtered,
+        64,
+    );
+    let kept_taxa: Vec<u32> = sparse.rows.iter().map(|r| r.tax_id.get()).collect();
+    assert!(
+        !kept_taxa.contains(&1),
+        "Query exact duplicate must be dropped"
+    );
+    assert!(
+        !kept_taxa.contains(&3),
+        "Exact duplicate row must be dropped"
+    );
+    assert_eq!(
+        kept_taxa.len(),
+        5,
+        "Expected 5 surviving sparse rows: {kept_taxa:?}"
+    );
+    // Primary >=50% per-chain unique rows (2, 4, 6 — including non-poisoned 6!) must precede
+    // backfill rows (5 joint-only, 7 low-cov).
+    let pos_6 = kept_taxa
+        .iter()
+        .position(|&t| t == 6)
+        .expect("non_poisoned");
+    let pos_5 = kept_taxa.iter().position(|&t| t == 5).expect("joint1");
+    let pos_7 = kept_taxa.iter().position(|&t| t == 7).expect("low_sparse");
+    assert!(
+        pos_6 < pos_5 && pos_5 < pos_7,
+        "Expected primary < joint_backfill < low_cov: {kept_taxa:?}"
+    );
+
+    // cap == 0 must clear rows, member_seq_ids, and row_chain_seq_ends atomically.
+    finalize_paired_slab_order_and_cap(
+        &chains,
+        &plan,
+        &mut sparse,
+        40,
+        ColabFoldFilterMode::Filtered,
+        0,
+    );
+    assert!(sparse.rows.is_empty());
+    assert!(sparse.member_seq_ids.is_empty());
+    assert!(sparse.row_chain_seq_ends.is_empty());
 }

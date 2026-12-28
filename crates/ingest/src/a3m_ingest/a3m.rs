@@ -301,10 +301,14 @@ fn encode_member_delta_gapless_centroid<C: pvault_core::delta::ColumnCountSlice 
                     && let Ok(eq_u16) = u16::try_from(eq_len)
                     && let Some(nz_len) = NonZeroU16::new(eq_u16)
                 {
+                    let mut observed_non_x = 0u16;
                     for (offset, &aa) in centroid[c_idx..c_idx + eq_len].iter().enumerate() {
                         col_counts.increment_col(c_idx + offset, aa.as_usize());
+                        if aa != Residue::X {
+                            observed_non_x = observed_non_x.saturating_add(1);
+                        }
                     }
-                    encoder.emit_match_run(nz_len)?;
+                    encoder.emit_match_run_with_observed(nz_len, observed_non_x)?;
                     c_idx += eq_len;
                     s_pos += eq_len;
                     if s_pos >= slice.len() {

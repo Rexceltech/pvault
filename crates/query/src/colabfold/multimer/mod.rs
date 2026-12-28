@@ -3,6 +3,7 @@
 mod clade_purity;
 mod pairing;
 mod pmi_decode;
+pub(crate) use pmi_decode::{PairedDedupOutcome, UngappedChainArena};
 mod tarball;
 
 #[cfg(test)]
@@ -132,11 +133,16 @@ pub(crate) fn synthesize_paired_msa_with_precomputed<S: VaultStorage>(
     );
 
     // Prioritize higher chain coverage (`present_chains` desc), then mean_pct_id desc, then TaxId asc.
-    let cap = query
-        .max_paired_rows
-        .get()
-        .min(options.filter_mode.max_msa_rows()) as usize;
-    sort_and_cap_stage2_species(&mut winning, &mut ambiguous, cap);
+    // Under `ColabFoldFilterMode::Filtered`, retain modest (+25%) Stage-2 headroom capped at
+    // `MAX_COLABFOLD_MSA_ROWS` so post-filter/post-dedup `pair.a3m` can still saturate `cap`
+    // (`INV-MSA-PAIR-PERCHAIN-DEDUP-3`).
+    let max_mode_rows = options.filter_mode.max_msa_rows() as usize;
+    let cap = (query.max_paired_rows.get() as usize).min(max_mode_rows);
+    let stage2_cap = match options.filter_mode {
+        super::ColabFoldFilterMode::Filtered => cap.saturating_add(cap / 4).min(max_mode_rows),
+        super::ColabFoldFilterMode::NoFilter => cap,
+    };
+    sort_and_cap_stage2_species(&mut winning, &mut ambiguous, stage2_cap);
 
     if winning.is_empty() && ambiguous.is_empty() {
         let num_chains_u16 = u16::try_from(chains.len()).unwrap_or(0);

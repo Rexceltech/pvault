@@ -11,9 +11,9 @@
 mod a3m;
 
 pub use a3m::{
-    compose_delta, compute_alignment_stats, compute_delta_stats, decode_sequence,
-    decode_sequence_into, extract_delta_from_a3m, strip_a3m_row, transcode_to_a3m,
-    transcode_to_a3m_into,
+    compose_delta, compute_alignment_stats, compute_alignment_stats_with_ref, compute_delta_stats,
+    compute_delta_stats_with_centroid, decode_sequence, decode_sequence_into,
+    extract_delta_from_a3m, strip_a3m_row, transcode_to_a3m, transcode_to_a3m_into,
 };
 
 use crate::blosum::{decode_sub_rank, encode_sub_rank};
@@ -354,9 +354,15 @@ impl DeltaEncoder {
         Ok(())
     }
 
-    /// Emits a contiguous run of `len` matching columns in $O(1)$ time.
+    /// Emits a contiguous run of `len` matching columns in $O(1)$ time, adding `observed_non_x`
+    /// (excluding IUPAC-IUBMB `Residue::X` scaffold-gap matches, `INV-MSA-IUPAC-X-UNOBSERVED-1`)
+    /// to `self.matches` while preserving lossless `DeltaOp::Match` run encoding and `seq_len`.
     #[inline]
-    pub fn emit_match_run(&mut self, len: NonZeroU16) -> anyhow::Result<()> {
+    pub fn emit_match_run_with_observed(
+        &mut self,
+        len: NonZeroU16,
+        observed_non_x: u16,
+    ) -> anyhow::Result<()> {
         self.transition_to_active();
         let n = len.get();
         let n_u32 = u32::from(n);
@@ -365,8 +371,16 @@ impl DeltaEncoder {
             .checked_add(n_u32)
             .ok_or_else(|| anyhow::anyhow!("Member sequence length exceeds u32::MAX"))?;
         push_match(&mut self.ops, n);
-        self.matches = self.matches.saturating_add(n_u32);
+        self.matches = self
+            .matches
+            .saturating_add(u32::from(observed_non_x.min(n)));
         Ok(())
+    }
+
+    /// Emits a contiguous run of `len` matching columns in $O(1)$ time.
+    #[inline]
+    pub fn emit_match_run(&mut self, len: NonZeroU16) -> anyhow::Result<()> {
+        self.emit_match_run_with_observed(len, len.get())
     }
 
     /// Emits `count` matching columns, splitting runs `> 65,535` into `u16::MAX` chunks.
@@ -383,6 +397,9 @@ impl DeltaEncoder {
     }
 
     /// Emits a single aligned match/substitution column (`'A'..='Z'`).
+    ///
+    /// Losslessly encodes `Residue::X` into `DeltaOp` and `seq_len`, while excluding
+    /// `target_aa == Residue::X` from `matches`/`subs` (`INV-MSA-IUPAC-X-UNOBSERVED-1`).
     #[inline]
     pub fn emit_match_or_sub_one(
         &mut self,
@@ -394,14 +411,19 @@ impl DeltaEncoder {
             .seq_len
             .checked_add(1)
             .ok_or_else(|| anyhow::anyhow!("Member sequence length exceeds u32::MAX"))?;
+        let is_observed = target_aa != Residue::X;
         if ref_aa != target_aa
             && let Some(rank) = encode_sub_rank(ref_aa, target_aa)
         {
             push_substitute(&mut self.ops, rank);
-            self.subs = self.subs.saturating_add(1);
+            if is_observed {
+                self.subs = self.subs.saturating_add(1);
+            }
         } else {
             push_match(&mut self.ops, 1);
-            self.matches = self.matches.saturating_add(1);
+            if is_observed {
+                self.matches = self.matches.saturating_add(1);
+            }
         }
         Ok(())
     }
@@ -439,35 +461,48 @@ impl DeltaEncoder {
             .ok_or_else(|| anyhow::anyhow!("Member sequence length exceeds u32::MAX"))?;
 
         let mut match_run = 0u16;
+        let mut match_observed = 0u16;
         for (c, (&ref_aa, &target_aa)) in ref_slice.iter().zip(target_slice.iter()).enumerate() {
             col_counts.increment_col(c_offset + c, target_aa.as_usize());
+            let is_observed = target_aa != Residue::X;
             if ref_aa == target_aa {
                 if match_run == u16::MAX {
                     push_match(&mut self.ops, u16::MAX);
-                    self.matches = self.matches.saturating_add(u32::from(u16::MAX));
+                    self.matches = self.matches.saturating_add(u32::from(match_observed));
                     match_run = 0;
+                    match_observed = 0;
                 }
                 match_run += 1;
+                if is_observed {
+                    match_observed += 1;
+                }
             } else if let Some(rank) = encode_sub_rank(ref_aa, target_aa) {
                 if match_run > 0 {
                     push_match(&mut self.ops, match_run);
-                    self.matches = self.matches.saturating_add(u32::from(match_run));
+                    self.matches = self.matches.saturating_add(u32::from(match_observed));
                     match_run = 0;
+                    match_observed = 0;
                 }
                 push_substitute(&mut self.ops, rank);
-                self.subs = self.subs.saturating_add(1);
+                if is_observed {
+                    self.subs = self.subs.saturating_add(1);
+                }
             } else {
                 if match_run == u16::MAX {
                     push_match(&mut self.ops, u16::MAX);
-                    self.matches = self.matches.saturating_add(u32::from(u16::MAX));
+                    self.matches = self.matches.saturating_add(u32::from(match_observed));
                     match_run = 0;
+                    match_observed = 0;
                 }
                 match_run += 1;
+                if is_observed {
+                    match_observed += 1;
+                }
             }
         }
         if match_run > 0 {
             push_match(&mut self.ops, match_run);
-            self.matches = self.matches.saturating_add(u32::from(match_run));
+            self.matches = self.matches.saturating_add(u32::from(match_observed));
         }
         Ok(())
     }
@@ -876,25 +911,36 @@ impl<'a> CompactDeltaBuilder<'a> {
             .ok_or_else(|| anyhow::anyhow!("Member sequence length exceeds u16::MAX"))?;
 
         let mut match_run = 0u16;
+        let mut match_observed = 0u16;
         for (c, (&ref_aa, &target_aa)) in ref_slice.iter().zip(target_slice.iter()).enumerate() {
             col_counts.increment_col(c_offset + c, target_aa.as_usize());
+            let is_observed = target_aa != Residue::X;
             if ref_aa == target_aa {
                 match_run += 1;
+                if is_observed {
+                    match_observed += 1;
+                }
             } else if let Some(rank) = encode_sub_rank(ref_aa, target_aa) {
                 if match_run > 0 {
                     self.push_match(match_run);
-                    self.matches = self.matches.saturating_add(match_run);
+                    self.matches = self.matches.saturating_add(match_observed);
                     match_run = 0;
+                    match_observed = 0;
                 }
                 self.push_substitute(rank);
-                self.subs = self.subs.saturating_add(1);
+                if is_observed {
+                    self.subs = self.subs.saturating_add(1);
+                }
             } else {
                 match_run += 1;
+                if is_observed {
+                    match_observed += 1;
+                }
             }
         }
         if match_run > 0 {
             self.push_match(match_run);
-            self.matches = self.matches.saturating_add(match_run);
+            self.matches = self.matches.saturating_add(match_observed);
         }
         Ok(())
     }
@@ -1317,6 +1363,68 @@ mod tests {
                 &mut arena
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn delta_encoders_and_ref_stats_exclude_iupac_x_while_preserving_lossless_decode() {
+        // 10-aa centroid with 1 X at col 9; member has 4 X scaffold gaps + 5 exact + 1 sub -> 6 observed cols
+        let centroid = crate::test_helpers::parse_seq("ACDEFGHIKX");
+        let member = crate::test_helpers::parse_seq("ACXXXXHVLX");
+        let cigar = b"10M";
+        let mut counts_vec = vec![[0u16; Residue::COUNT]; centroid.len()];
+        let mut counts_compact = vec![[0u16; Residue::COUNT]; centroid.len()];
+        let mut ops_out = Vec::new();
+        let mut arena = DeltaOpArena::default();
+
+        let vec_stats =
+            decode_cigar_to_delta_into(&centroid, &member, 0, cigar, &mut counts_vec, &mut ops_out)
+                .expect("vec decode");
+        let compact_stats = decode_cigar_to_compact_delta_into(
+            &centroid,
+            &member,
+            0,
+            cigar,
+            &mut counts_compact,
+            &mut arena,
+        )
+        .expect("compact decode");
+
+        // Observed non-X target residues: A,C (matches), H (match), V,L (subs against I,K) => 3 matches, 2 subs, 5 observed / 10 centroid
+        assert_eq!(vec_stats.cov, 50);
+        assert_eq!(vec_stats.pct_id, 60);
+        assert_eq!(vec_stats.seq_len, 10);
+        assert_eq!(compact_stats.cov, 50);
+        assert_eq!(compact_stats.pct_id, 60);
+        assert_eq!(compact_stats.seq_len, 10);
+
+        let delta = SequenceDelta {
+            start_pos: vec_stats.start_pos,
+            ops: ops_out,
+        };
+        assert_eq!(decode_sequence(&centroid, &delta).expect("decode"), member);
+        assert_eq!(
+            compute_delta_stats_with_centroid(&centroid, &delta),
+            (60, 50)
+        );
+
+        // All-X member must yield (0, 0) without divide-by-zero and still decode losslessly
+        let all_x = vec![Residue::X; 10];
+        let mut enc = DeltaEncoder::new();
+        for (&r, &t) in centroid.iter().zip(all_x.iter()) {
+            enc.emit_match_or_sub_one(r, t).expect("emit x");
+        }
+        let encoded_x = enc.finish(centroid.len());
+        assert_eq!(encoded_x.cov, 0);
+        assert_eq!(encoded_x.pct_id, 0);
+        assert_eq!(encoded_x.seq_len, 10);
+        assert_eq!(
+            decode_sequence(&centroid, &encoded_x.delta).expect("decode all-X"),
+            all_x
+        );
+        assert_eq!(
+            compute_delta_stats_with_centroid(&centroid, &encoded_x.delta),
+            (0, 0)
         );
     }
 }

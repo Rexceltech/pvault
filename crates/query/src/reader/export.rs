@@ -1,5 +1,8 @@
 //! Filtered, Column-Sliced, and Query-Projected `.a3m` MSA Export (`pvault_query::reader::export`).
 
+use crate::colabfold::count_observed_a3m_match_cols;
+use crate::dsl::ast::{CanonicalFilterField, FieldPredicate, FilterExpr};
+use crate::dsl::optimizer::OptimizerUniverseScope;
 use crate::prosite::PrositePattern;
 use crate::reader::lookup::{ColumnConstraint, VaultLookupExt};
 use crate::reader::search::VaultSearchExt;
@@ -13,8 +16,8 @@ use pvault_core::search::{
     align_query_to_centroid_with_seq_options, with_tls_aligner_scratch,
 };
 use pvault_core::types::{
-    CentroidColSpan0, ClusterId, ClusterMemberRole, EmittedRowSpan, Percentage, QueryColSpan0,
-    RawClusterMeta, Residue, SeqId,
+    CentroidColSpan0, ClusterId, ClusterMemberRole, EmittedRowSpan, Percentage, PercentageRange,
+    QueryColSpan0, RawClusterMeta, Residue, SeqId,
 };
 use pvault_storage::backend::VaultStorage;
 use rayon::prelude::*;
@@ -798,14 +801,372 @@ pub struct MsaExportDropStats {
     pub drop_reason: Option<String>,
 }
 
+/// Closed 1-byte strong Kleene 3-valued truth domain (`size_of::<Option<KleeneTruth>>() == 1`)
+/// for zero-reingest export-time `WHERE cov` re-verification (`INV-MSA-IUPAC-X-UNOBSERVED-1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum KleeneTruth {
+    KnownFalse = 1,
+    KnownTrue = 2,
+    Unknown = 3,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<KleeneTruth>>() == 1);
+
+impl KleeneTruth {
+    #[inline]
+    const fn from_bool(b: bool) -> Self {
+        if b { Self::KnownTrue } else { Self::KnownFalse }
+    }
+
+    #[inline]
+    const fn not(self) -> Self {
+        match self {
+            Self::KnownFalse => Self::KnownTrue,
+            Self::KnownTrue => Self::KnownFalse,
+            Self::Unknown => Self::Unknown,
+        }
+    }
+
+    #[inline]
+    const fn and(self, rhs: Self) -> Self {
+        match (self, rhs) {
+            (Self::KnownFalse, _) | (_, Self::KnownFalse) => Self::KnownFalse,
+            (Self::KnownTrue, Self::KnownTrue) => Self::KnownTrue,
+            _ => Self::Unknown,
+        }
+    }
+
+    #[inline]
+    const fn or(self, rhs: Self) -> Self {
+        match (self, rhs) {
+            (Self::KnownTrue, _) | (_, Self::KnownTrue) => Self::KnownTrue,
+            (Self::KnownFalse, Self::KnownFalse) => Self::KnownFalse,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+/// Returns `true` iff `expr` references centroid-relative coverage (`cov` / `cov_to_centroid`),
+/// including inside `ABS(...)` or nested boolean combinators (`INV-MSA-IUPAC-X-UNOBSERVED-1`).
+#[must_use]
+pub fn filter_expr_references_cov(expr: &FilterExpr) -> bool {
+    match expr {
+        FilterExpr::All | FilterExpr::Empty | FilterExpr::Handle(_) | FilterExpr::Bitmap(_) => {
+            false
+        }
+        FilterExpr::Pred(p) => matches!(p, FieldPredicate::Cov(_)),
+        FilterExpr::Abs(abs) => abs.canonical_field() == CanonicalFilterField::Cov,
+        FilterExpr::ClustersOf(inner)
+        | FilterExpr::Chain(inner)
+        | FilterExpr::Protein(inner)
+        | FilterExpr::Not(inner) => filter_expr_references_cov(inner),
+        FilterExpr::And(children) | FilterExpr::Or(children) => {
+            children.iter().any(filter_expr_references_cov)
+        }
+    }
+}
+
+fn eval_filter_expr_kleene_cov(expr: &FilterExpr, canonical_cov: Percentage) -> KleeneTruth {
+    match expr {
+        FilterExpr::All => KleeneTruth::KnownTrue,
+        FilterExpr::Empty => KleeneTruth::KnownFalse,
+        FilterExpr::Pred(FieldPredicate::Cov(np)) => {
+            KleeneTruth::from_bool(np.matches_ord(canonical_cov))
+        }
+        FilterExpr::Handle(_)
+        | FilterExpr::Bitmap(_)
+        | FilterExpr::ClustersOf(_)
+        | FilterExpr::Chain(_)
+        | FilterExpr::Protein(_)
+        | FilterExpr::Pred(_) => KleeneTruth::Unknown,
+        FilterExpr::Abs(abs) => {
+            if abs.canonical_field() == CanonicalFilterField::Cov {
+                let lowered = crate::dsl::optimizer::abs::lower_abs_predicate(
+                    abs,
+                    OptimizerUniverseScope::VaultSeq,
+                );
+                eval_filter_expr_kleene_cov(&lowered, canonical_cov)
+            } else {
+                KleeneTruth::Unknown
+            }
+        }
+        FilterExpr::Not(inner) => eval_filter_expr_kleene_cov(inner, canonical_cov).not(),
+        FilterExpr::And(children) => {
+            let mut acc = KleeneTruth::KnownTrue;
+            for child in children {
+                acc = acc.and(eval_filter_expr_kleene_cov(child, canonical_cov));
+                if acc == KleeneTruth::KnownFalse {
+                    return KleeneTruth::KnownFalse;
+                }
+            }
+            acc
+        }
+        FilterExpr::Or(children) => {
+            let mut acc = KleeneTruth::KnownFalse;
+            for child in children {
+                acc = acc.or(eval_filter_expr_kleene_cov(child, canonical_cov));
+                if acc == KleeneTruth::KnownTrue {
+                    return KleeneTruth::KnownTrue;
+                }
+            }
+            acc
+        }
+    }
+}
+
+/// Evaluates whether a row with canonical (`X`-excluded) centroid coverage `canonical_cov` may
+/// satisfy `expr` under strong Kleene 3-valued logic (returns `false` iff provably false for all
+/// possible values of non-`cov` attributes; `INV-MSA-IUPAC-X-UNOBSERVED-1`).
+#[inline]
+#[must_use]
+pub fn filter_expr_may_match_canonical_cov(expr: &FilterExpr, canonical_cov: Percentage) -> bool {
+    eval_filter_expr_kleene_cov(expr, canonical_cov) != KleeneTruth::KnownFalse
+}
+
+/// Cohesive zero-reingest canonical (`X`-excluded) centroid-coverage re-verification guard.
+#[derive(Copy, Clone, Debug, Default)]
+pub struct CanonicalCovReverify<'a> {
+    pub where_expr: Option<&'a FilterExpr>,
+    pub coverage_range: PercentageRange,
+}
+
+impl<'a> CanonicalCovReverify<'a> {
+    #[inline]
+    #[must_use]
+    pub fn new(where_expr: Option<&'a FilterExpr>, coverage_range: PercentageRange) -> Self {
+        Self {
+            where_expr: where_expr.filter(|e| filter_expr_references_cov(e)),
+            coverage_range,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_active(self) -> bool {
+        self.where_expr.is_some()
+            || self.coverage_range.min().get() > 0
+            || self.coverage_range.max().get() < 100
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn matches(self, canonical_cov: Percentage) -> bool {
+        if !self.coverage_range.contains_raw(canonical_cov.get()) {
+            return false;
+        }
+        self.where_expr
+            .is_none_or(|e| filter_expr_may_match_canonical_cov(e, canonical_cov))
+    }
+}
+
+#[inline]
+fn canonical_cov_pct_from_observed(observed_cols: usize, centroid_len: usize) -> Percentage {
+    if centroid_len == 0 {
+        return Percentage::FULL;
+    }
+    let raw =
+        u8::try_from((observed_cols.saturating_mul(100) / centroid_len).min(100)).unwrap_or(100);
+    Percentage::clamped(raw)
+}
+
+fn compute_member_canonical_cov_to_centroid_in_block(
+    view: &pvault_storage::format::PinnedIndexView<'_>,
+    tables: &pvault_codec::tables::FrozenStaticCdfTables,
+    luts: &pvault_codec::tables::StaticDecodeLutTables,
+    ctx: &ClusterBlockContext<'_>,
+    seq_id: SeqId,
+    scratch: &mut Vec<u8>,
+) -> anyhow::Result<Percentage> {
+    let c_len = ctx.profile.residues.len();
+    let Some((entry, role)) = view.resolve_cluster_member(ctx.cluster_id, ctx.meta, seq_id) else {
+        anyhow::bail!("SeqId {} out of bounds", seq_id.get());
+    };
+    match role {
+        ClusterMemberRole::Centroid => {
+            let obs = ctx
+                .profile
+                .residues
+                .iter()
+                .filter(|&&r| r != Residue::X)
+                .count();
+            Ok(canonical_cov_pct_from_observed(obs, c_len))
+        }
+        ClusterMemberRole::DeltaRecord { .. } => {
+            let rec = role
+                .slice_from_block(ctx.block_bytes)
+                .ok_or_else(|| anyhow::anyhow!("Member delta slice out of bounds"))?;
+            let dctx = DeltaDecodeContext {
+                tables,
+                luts,
+                centroid: &ctx.profile.residues,
+                col_entropy_bins: &ctx.profile.entropy_bins,
+                pct_id_to_centroid: entry.pct_id_to_centroid,
+            };
+            scratch.clear();
+            let _ = decode_record_to_a3m_with_lut_into(&dctx, rec, entry.seq_len, scratch)?;
+            let obs = count_observed_a3m_match_cols(scratch);
+            Ok(canonical_cov_pct_from_observed(obs, c_len))
+        }
+    }
+}
+
+fn filter_cluster_candidate_ids_by_canonical_cov<S: VaultStorage>(
+    reader: &VaultReader<S>,
+    ctx: &ClusterBlockContext<'_>,
+    cov_reverify: CanonicalCovReverify<'_>,
+) -> anyhow::Result<Vec<u32>> {
+    if !cov_reverify.is_active() || ctx.candidate_raw_ids.is_empty() {
+        return Ok(ctx.candidate_raw_ids.to_vec());
+    }
+    let view = reader.index_view();
+    let tables = &view.header().global_rans_cdfs;
+    let luts = reader.decode_luts();
+    let c_len = ctx.profile.residues.len();
+    let min_grain = pvault_storage::config::PvaultResourceConfig::global()
+        .query
+        .rayon_grain_for_centroid_len(c_len)
+        .max(32);
+
+    let chunks: Vec<Vec<u32>> = ctx
+        .candidate_raw_ids
+        .par_chunks(min_grain)
+        .map(|chunk_ids| {
+            let mut kept = Vec::with_capacity(chunk_ids.len());
+            let mut scratch = Vec::with_capacity(c_len + 32);
+            for &raw_id in chunk_ids {
+                let seq_id =
+                    SeqId::new(raw_id).ok_or_else(|| anyhow::anyhow!("Invalid SeqId {raw_id}"))?;
+                let cov = compute_member_canonical_cov_to_centroid_in_block(
+                    &view,
+                    tables,
+                    luts,
+                    ctx,
+                    seq_id,
+                    &mut scratch,
+                )?;
+                if cov_reverify.matches(cov) {
+                    kept.push(raw_id);
+                }
+            }
+            Ok(kept)
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+
+    let total: usize = chunks.iter().map(Vec::len).sum();
+    let mut out = Vec::with_capacity(total);
+    for c in chunks {
+        out.extend(c);
+    }
+    Ok(out)
+}
+
+/// Batch-verifies canonical (`X`-excluded) owning-cluster `cov_to_centroid` across arbitrary
+/// `seq_ids`, grouping by owning `ClusterId` so each cluster centroid and delta block is fetched
+/// at most once (`INV-MSA-IUPAC-X-UNOBSERVED-1`).
+pub(crate) fn filter_seq_ids_by_canonical_cov_to_centroid<S: VaultStorage>(
+    reader: &VaultReader<S>,
+    seq_ids: &[SeqId],
+    cov_reverify: CanonicalCovReverify<'_>,
+) -> anyhow::Result<RoaringBitmap> {
+    if seq_ids.is_empty() {
+        return Ok(RoaringBitmap::new());
+    }
+    if !cov_reverify.is_active() {
+        return Ok(seq_ids.iter().map(|s| s.get()).collect());
+    }
+    let view = reader.index_view();
+    let mut by_cluster: std::collections::BTreeMap<u32, Vec<u32>> =
+        std::collections::BTreeMap::new();
+    for &sid in seq_ids {
+        if let Some(cid) = view.cluster_id_for_seq(sid) {
+            by_cluster.entry(cid.get()).or_default().push(sid.get());
+        }
+    }
+    for ids in by_cluster.values_mut() {
+        ids.sort_unstable();
+        ids.dedup();
+    }
+
+    let mut passing = RoaringBitmap::new();
+    for (raw_cid, raw_ids) in by_cluster {
+        let Some(cid) = ClusterId::new(raw_cid) else {
+            continue;
+        };
+        let Some(meta) = view.cluster_meta(cid) else {
+            continue;
+        };
+        let profile = reader.unpack_centroid_profile(cid)?;
+        let only_centroid = raw_ids.len() == 1 && raw_ids[0] == meta.first_seq_id;
+        let block_bytes = if only_centroid {
+            bytes::Bytes::new()
+        } else {
+            let extent = meta
+                .delta_extent()
+                .ok_or_else(|| anyhow::anyhow!("Invalid cluster delta extent"))?;
+            reader.storage().fetch_extent(extent)?
+        };
+        let ctx = ClusterBlockContext {
+            cluster_id: cid,
+            meta: &meta,
+            profile: &profile,
+            block_bytes: &block_bytes,
+            candidate_raw_ids: &raw_ids,
+        };
+        for raw_id in filter_cluster_candidate_ids_by_canonical_cov(reader, &ctx, cov_reverify)? {
+            passing.insert(raw_id);
+        }
+    }
+    Ok(passing)
+}
+
 #[derive(Copy, Clone, Debug)]
 struct MsaExportStageCounts {
     cluster_members: u32,
     after_filter: u32,
     after_pool_cap: u32,
+    after_cov_reverify: u32,
+    after_post_cov_cap: u32,
     after_subclade: u32,
     decoded_members: u32,
     written_members: u32,
+}
+
+fn push_subsampling_drop_part(
+    parts: &mut Vec<String>,
+    subsampling: MsaSubsamplingMode,
+    sub_dropped: u32,
+) {
+    if sub_dropped == 0 {
+        return;
+    }
+    match subsampling {
+        MsaSubsamplingMode::MaxDiversityHhfilter {
+            max_seq_identity,
+            target_depth,
+        } => {
+            parts.push(format!(
+                "hhfilter_dedup_and_max_sequences(id<={}%, max_sequences={}, -{})",
+                max_seq_identity.get(),
+                target_depth.get(),
+                sub_dropped
+            ));
+        }
+        MsaSubsamplingMode::SubCladeAfCluster {
+            num_subclades,
+            target_clade_idx,
+        } => {
+            parts.push(format!(
+                "subclade_afcluster(clade={}/{}, -{})",
+                target_clade_idx,
+                num_subclades.get(),
+                sub_dropped
+            ));
+        }
+        MsaSubsamplingMode::TopIdentity => {
+            parts.push(format!("max_sequences(-{sub_dropped})"));
+        }
+    }
 }
 
 impl MsaExportDropStats {
@@ -828,15 +1189,25 @@ impl MsaExportDropStats {
             };
         }
 
-        let mut parts: Vec<String> = Vec::with_capacity(5);
+        let mut parts: Vec<String> = Vec::with_capacity(6);
         let filter_dropped = counts.cluster_members.saturating_sub(counts.after_filter);
         if filter_dropped > 0 {
             parts.push(format!("where_or_constraint_filter(-{filter_dropped})"));
         }
-        let cap_dropped = counts.after_filter.saturating_sub(counts.after_pool_cap);
+        let cov_reverify_dropped = counts
+            .after_pool_cap
+            .saturating_sub(counts.after_cov_reverify);
+        if cov_reverify_dropped > 0 {
+            parts.push(format!("canonical_cov_reverify(-{cov_reverify_dropped})"));
+        }
+        let pre_cap_dropped = counts.after_filter.saturating_sub(counts.after_pool_cap);
+        let post_cap_dropped = counts
+            .after_cov_reverify
+            .saturating_sub(counts.after_post_cov_cap);
+        let cap_dropped = pre_cap_dropped.saturating_add(post_cap_dropped);
         if cap_dropped > 0 {
             if matches!(subsampling, MsaSubsamplingMode::TopIdentity) {
-                let cap_label = max_rows.map_or(counts.after_pool_cap, NonZeroU32::get);
+                let cap_label = max_rows.map_or(counts.after_post_cov_cap, NonZeroU32::get);
                 parts.push(format!("max_sequences(cap={cap_label}, -{cap_dropped})"));
             } else if matches!(subsampling, MsaSubsamplingMode::MaxDiversityHhfilter { .. }) {
                 parts.push(format!(
@@ -850,7 +1221,9 @@ impl MsaExportDropStats {
                 ));
             }
         }
-        let subclade_dropped = counts.after_pool_cap.saturating_sub(counts.after_subclade);
+        let subclade_dropped = counts
+            .after_post_cov_cap
+            .saturating_sub(counts.after_subclade);
         if subclade_dropped > 0
             && let MsaSubsamplingMode::SubCladeAfCluster {
                 num_subclades,
@@ -871,35 +1244,7 @@ impl MsaExportDropStats {
         let sub_dropped = counts
             .decoded_members
             .saturating_sub(counts.written_members);
-        if sub_dropped > 0 {
-            match subsampling {
-                MsaSubsamplingMode::MaxDiversityHhfilter {
-                    max_seq_identity,
-                    target_depth,
-                } => {
-                    parts.push(format!(
-                        "hhfilter_dedup_and_max_sequences(id<={}%, max_sequences={}, -{})",
-                        max_seq_identity.get(),
-                        target_depth.get(),
-                        sub_dropped
-                    ));
-                }
-                MsaSubsamplingMode::SubCladeAfCluster {
-                    num_subclades,
-                    target_clade_idx,
-                } => {
-                    parts.push(format!(
-                        "subclade_afcluster(clade={}/{}, -{})",
-                        target_clade_idx,
-                        num_subclades.get(),
-                        sub_dropped
-                    ));
-                }
-                MsaSubsamplingMode::TopIdentity => {
-                    parts.push(format!("max_sequences(-{sub_dropped})"));
-                }
-            }
-        }
+        push_subsampling_drop_part(&mut parts, subsampling, sub_dropped);
 
         let drop_reason = if parts.is_empty() {
             Some(format!("filtered_or_subsampled(-{dropped_count})"))
@@ -944,6 +1289,15 @@ pub trait VaultExportExt<S: VaultStorage> {
         &self,
         query: &MsaExportQuery<'_>,
         subsampling: MsaSubsamplingMode,
+    ) -> anyhow::Result<(ExportedA3mSlab, MsaExportDropStats)>;
+
+    /// Subsampled slab export with optional zero-reingest `WHERE cov` canonical (`X`-excluded)
+    /// centroid-coverage re-verification (`INV-MSA-IUPAC-X-UNOBSERVED-1`).
+    fn export_cluster_a3m_subsampled_slab_with_stats_and_cov_filter(
+        &self,
+        query: &MsaExportQuery<'_>,
+        subsampling: MsaSubsamplingMode,
+        where_cov_expr: Option<&FilterExpr>,
     ) -> anyhow::Result<(ExportedA3mSlab, MsaExportDropStats)>;
 
     #[cfg(test)]
@@ -1050,41 +1404,41 @@ impl<S: VaultStorage> VaultExportExt<S> for VaultReader<S> {
         query: &MsaExportQuery<'_>,
         subsampling: MsaSubsamplingMode,
     ) -> anyhow::Result<(ExportedA3mSlab, MsaExportDropStats)> {
+        self.export_cluster_a3m_subsampled_slab_with_stats_and_cov_filter(query, subsampling, None)
+    }
+
+    fn export_cluster_a3m_subsampled_slab_with_stats_and_cov_filter(
+        &self,
+        query: &MsaExportQuery<'_>,
+        subsampling: MsaSubsamplingMode,
+        where_cov_expr: Option<&FilterExpr>,
+    ) -> anyhow::Result<(ExportedA3mSlab, MsaExportDropStats)> {
         let view = self.index_view();
         let meta = view
             .cluster_meta(query.cluster_id)
             .ok_or_else(|| anyhow::anyhow!("ClusterId {} out of bounds", query.cluster_id.get()))?;
         let profile = self.unpack_centroid_profile(query.cluster_id)?;
-        let (filtered_ids, after_filter_count) = select_filtered_member_ids_with_counts(
+        let cov_reverify = CanonicalCovReverify::new(where_cov_expr, query.filter.coverage);
+        let cov_active = cov_reverify.is_active();
+        let (filtered_ids, after_filter_count) = select_filtered_member_ids_with_counts_inner(
             self,
             query.cluster_id,
             &meta,
             query,
             subsampling,
+            cov_active,
         )?;
         let after_pool_cap_count = u32::try_from(filtered_ids.len()).unwrap_or(u32::MAX);
-        let candidate_raw_ids =
-            select_subclade_af_cluster_ids(self, query, &meta, subsampling, filtered_ids);
-        let after_subclade_count = u32::try_from(candidate_raw_ids.len()).unwrap_or(u32::MAX);
-        if candidate_raw_ids.is_empty()
-            && matches!(query.mode, MsaProjectionMode::CentroidAnchored { .. })
-        {
-            let stats = MsaExportDropStats::from_counts(
-                MsaExportStageCounts {
-                    cluster_members: meta.member_count,
-                    after_filter: after_filter_count,
-                    after_pool_cap: after_pool_cap_count,
-                    after_subclade: 0,
-                    decoded_members: 0,
-                    written_members: 0,
-                },
-                subsampling,
-                query.max_rows,
-            );
-            return Ok((ExportedA3mSlab::default(), stats));
-        }
-        let block_bytes = if candidate_raw_ids.is_empty()
-            || (candidate_raw_ids.len() == 1 && candidate_raw_ids[0] == meta.first_seq_id)
+        let anchor_reserve = usize::from(matches!(
+            query.mode,
+            MsaProjectionMode::QueryProjected { .. }
+        ));
+        let base_cap = query.max_rows.map_or(usize::MAX, |n| {
+            (n.get() as usize).saturating_sub(anchor_reserve)
+        });
+
+        let block_bytes = if filtered_ids.is_empty()
+            || (filtered_ids.len() == 1 && filtered_ids[0] == meta.first_seq_id)
         {
             bytes::Bytes::new()
         } else {
@@ -1093,42 +1447,53 @@ impl<S: VaultStorage> VaultExportExt<S> for VaultReader<S> {
                 .ok_or_else(|| anyhow::anyhow!("Invalid cluster delta extent"))?;
             self.storage().fetch_extent(extent)?
         };
-        let ctx = ClusterBlockContext {
-            cluster_id: query.cluster_id,
-            meta: &meta,
-            profile: &profile,
-            block_bytes: &block_bytes,
-            candidate_raw_ids: &candidate_raw_ids,
-        };
-        let slab = match query.mode {
-            MsaProjectionMode::CentroidAnchored { cols } => {
-                export_centroid_anchored_slab(self, &ctx, cols, query.header_format)?
-            }
-            MsaProjectionMode::QueryProjected { query: q_res, cols } => {
-                export_query_projected_slab(self, &ctx, q_res, cols, query.header_format)?
-            }
-        };
-        let decoded_member_count = u32::try_from(slab.member_row_count()).unwrap_or(u32::MAX);
-        let post_mode = if matches!(subsampling, MsaSubsamplingMode::SubCladeAfCluster { .. }) {
-            MsaSubsamplingMode::TopIdentity
-        } else {
-            subsampling
-        };
-        let final_slab = subsample_exported_a3m_slab(slab, post_mode);
-        let written_member_count = u32::try_from(final_slab.member_row_count()).unwrap_or(u32::MAX);
-        let stats = MsaExportDropStats::from_counts(
-            MsaExportStageCounts {
-                cluster_members: meta.member_count,
-                after_filter: after_filter_count,
-                after_pool_cap: after_pool_cap_count,
-                after_subclade: after_subclade_count,
-                decoded_members: decoded_member_count,
-                written_members: written_member_count,
+
+        // Fast zero-double-decode path for `CentroidAnchored { cols: None }` + `TopIdentity` with
+        // active `CanonicalCovReverify`: decode and filter each row once, then cap to `base_cap`.
+        if cov_active
+            && matches!(subsampling, MsaSubsamplingMode::TopIdentity)
+            && matches!(
+                query.mode,
+                MsaProjectionMode::CentroidAnchored { cols: None }
+            )
+        {
+            return export_top_identity_centroid_with_cov_reverify(
+                self,
+                &ClusterBlockContext {
+                    cluster_id: query.cluster_id,
+                    meta: &meta,
+                    profile: &profile,
+                    block_bytes: &block_bytes,
+                    candidate_raw_ids: &filtered_ids,
+                },
+                TopIdentityCovReverifySpec {
+                    header_format: query.header_format,
+                    cov_reverify,
+                    after_filter_count,
+                    after_pool_cap_count,
+                    base_cap,
+                    max_rows: query.max_rows,
+                },
+            );
+        }
+
+        // General path: run `CanonicalCovReverify` strictly PRIOR to `SubCladeAfCluster` DBSCAN,
+        // `MaxDiversityHhfilter`, and `QueryProjected` / sliced export (`INV-MSA-IUPAC-X-UNOBSERVED-1`).
+        export_general_cluster_slab_with_cov_reverify(
+            self,
+            GeneralClusterExportSpec {
+                query,
+                meta: &meta,
+                profile: &profile,
+                block_bytes: &block_bytes,
+                subsampling,
+                cov_reverify,
+                after_filter_count,
+                after_pool_cap_count,
+                base_cap,
             },
-            subsampling,
-            query.max_rows,
-        );
-        Ok((final_slab, stats))
+            filtered_ids,
+        )
     }
 
     #[cfg(test)]
@@ -1703,16 +2068,193 @@ fn select_filtered_member_ids<S: VaultStorage>(
     query: &MsaExportQuery<'_>,
     subsampling: MsaSubsamplingMode,
 ) -> anyhow::Result<Vec<u32>> {
-    select_filtered_member_ids_with_counts(reader, cluster_id, meta, query, subsampling)
-        .map(|(ids, _)| ids)
+    select_filtered_member_ids_with_counts_inner(
+        reader,
+        cluster_id,
+        meta,
+        query,
+        subsampling,
+        false,
+    )
+    .map(|(ids, _)| ids)
 }
 
-fn select_filtered_member_ids_with_counts<S: VaultStorage>(
+#[derive(Copy, Clone)]
+struct GeneralClusterExportSpec<'a> {
+    query: &'a MsaExportQuery<'a>,
+    meta: &'a RawClusterMeta,
+    profile: &'a CentroidProfile,
+    block_bytes: &'a [u8],
+    subsampling: MsaSubsamplingMode,
+    cov_reverify: CanonicalCovReverify<'a>,
+    after_filter_count: u32,
+    after_pool_cap_count: u32,
+    base_cap: usize,
+}
+
+fn export_general_cluster_slab_with_cov_reverify<S: VaultStorage>(
+    reader: &VaultReader<S>,
+    spec: GeneralClusterExportSpec<'_>,
+    filtered_ids: Vec<u32>,
+) -> anyhow::Result<(ExportedA3mSlab, MsaExportDropStats)> {
+    let cov_active = spec.cov_reverify.is_active();
+    let mut cov_verified_ids = if cov_active {
+        let ctx = ClusterBlockContext {
+            cluster_id: spec.query.cluster_id,
+            meta: spec.meta,
+            profile: spec.profile,
+            block_bytes: spec.block_bytes,
+            candidate_raw_ids: &filtered_ids,
+        };
+        filter_cluster_candidate_ids_by_canonical_cov(reader, &ctx, spec.cov_reverify)?
+    } else {
+        filtered_ids
+    };
+    let after_cov_reverify_count = u32::try_from(cov_verified_ids.len()).unwrap_or(u32::MAX);
+    if cov_active && matches!(spec.subsampling, MsaSubsamplingMode::TopIdentity) {
+        cov_verified_ids.truncate(spec.base_cap);
+    }
+    let after_post_cov_cap_count = u32::try_from(cov_verified_ids.len()).unwrap_or(u32::MAX);
+
+    let candidate_raw_ids = select_subclade_af_cluster_ids(
+        reader,
+        spec.query,
+        spec.meta,
+        spec.subsampling,
+        cov_verified_ids,
+    );
+    let after_subclade_count = u32::try_from(candidate_raw_ids.len()).unwrap_or(u32::MAX);
+    if candidate_raw_ids.is_empty()
+        && matches!(spec.query.mode, MsaProjectionMode::CentroidAnchored { .. })
+    {
+        let stats = MsaExportDropStats::from_counts(
+            MsaExportStageCounts {
+                cluster_members: spec.meta.member_count,
+                after_filter: spec.after_filter_count,
+                after_pool_cap: spec.after_pool_cap_count,
+                after_cov_reverify: after_cov_reverify_count,
+                after_post_cov_cap: after_post_cov_cap_count,
+                after_subclade: 0,
+                decoded_members: 0,
+                written_members: 0,
+            },
+            spec.subsampling,
+            spec.query.max_rows,
+        );
+        return Ok((ExportedA3mSlab::default(), stats));
+    }
+    let ctx = ClusterBlockContext {
+        cluster_id: spec.query.cluster_id,
+        meta: spec.meta,
+        profile: spec.profile,
+        block_bytes: spec.block_bytes,
+        candidate_raw_ids: &candidate_raw_ids,
+    };
+    let slab = match spec.query.mode {
+        MsaProjectionMode::CentroidAnchored { cols } => {
+            export_centroid_anchored_slab(reader, &ctx, cols, spec.query.header_format)?
+        }
+        MsaProjectionMode::QueryProjected { query: q_res, cols } => {
+            export_query_projected_slab(reader, &ctx, q_res, cols, spec.query.header_format)?
+        }
+    };
+    let decoded_member_count = u32::try_from(slab.member_row_count()).unwrap_or(u32::MAX);
+    let post_mode = if matches!(
+        spec.subsampling,
+        MsaSubsamplingMode::SubCladeAfCluster { .. }
+    ) {
+        MsaSubsamplingMode::TopIdentity
+    } else {
+        spec.subsampling
+    };
+    let final_slab = subsample_exported_a3m_slab(slab, post_mode);
+    let written_member_count = u32::try_from(final_slab.member_row_count()).unwrap_or(u32::MAX);
+    let stats = MsaExportDropStats::from_counts(
+        MsaExportStageCounts {
+            cluster_members: spec.meta.member_count,
+            after_filter: spec.after_filter_count,
+            after_pool_cap: spec.after_pool_cap_count,
+            after_cov_reverify: after_cov_reverify_count,
+            after_post_cov_cap: after_post_cov_cap_count,
+            after_subclade: after_subclade_count,
+            decoded_members: decoded_member_count,
+            written_members: written_member_count,
+        },
+        spec.subsampling,
+        spec.query.max_rows,
+    );
+    Ok((final_slab, stats))
+}
+
+#[derive(Copy, Clone)]
+struct TopIdentityCovReverifySpec<'a> {
+    header_format: MsaHeaderFormat,
+    cov_reverify: CanonicalCovReverify<'a>,
+    after_filter_count: u32,
+    after_pool_cap_count: u32,
+    base_cap: usize,
+    max_rows: Option<NonZeroU32>,
+}
+
+fn export_top_identity_centroid_with_cov_reverify<S: VaultStorage>(
+    reader: &VaultReader<S>,
+    ctx: &ClusterBlockContext<'_>,
+    spec: TopIdentityCovReverifySpec<'_>,
+) -> anyhow::Result<(ExportedA3mSlab, MsaExportDropStats)> {
+    let mut slab = export_centroid_anchored_slab_with_cov_filter(
+        reader,
+        ctx,
+        spec.header_format,
+        spec.cov_reverify,
+    )?;
+    let after_cov_reverify = u32::try_from(slab.member_row_count()).unwrap_or(u32::MAX);
+    slab.truncate_rows(spec.base_cap);
+    let after_post_cov_cap = u32::try_from(slab.member_row_count()).unwrap_or(u32::MAX);
+    let stats = MsaExportDropStats::from_counts(
+        MsaExportStageCounts {
+            cluster_members: ctx.meta.member_count,
+            after_filter: spec.after_filter_count,
+            after_pool_cap: spec.after_pool_cap_count,
+            after_cov_reverify,
+            after_post_cov_cap,
+            after_subclade: after_post_cov_cap,
+            decoded_members: after_post_cov_cap,
+            written_members: after_post_cov_cap,
+        },
+        MsaSubsamplingMode::TopIdentity,
+        spec.max_rows,
+    );
+    Ok((slab, stats))
+}
+
+#[inline]
+fn compute_candidate_fetch_cap(
+    subsampling: MsaSubsamplingMode,
+    base_cap: usize,
+    cov_reverify_active: bool,
+) -> usize {
+    match subsampling {
+        MsaSubsamplingMode::TopIdentity => {
+            if cov_reverify_active {
+                base_cap.max(base_cap.saturating_mul(2).min(4_096))
+            } else {
+                base_cap
+            }
+        }
+        MsaSubsamplingMode::MaxDiversityHhfilter { target_depth, .. } => {
+            (usize::from(target_depth.get()) * 8).clamp(base_cap.min(1024), HHFILTER_MAX_POOL_ROWS)
+        }
+        MsaSubsamplingMode::SubCladeAfCluster { .. } => AF_CLUSTER_MAX_ROWS,
+    }
+}
+
+fn select_filtered_member_ids_with_counts_inner<S: VaultStorage>(
     reader: &VaultReader<S>,
     cluster_id: ClusterId,
     meta: &RawClusterMeta,
     query: &MsaExportQuery<'_>,
     subsampling: MsaSubsamplingMode,
+    cov_reverify_active: bool,
 ) -> anyhow::Result<(Vec<u32>, u32)> {
     let has_content_filters = query.prosite_pattern.is_some() || !query.sdp_constraints.is_empty();
     let is_unconstrained = query.filter.is_unconstrained() && !has_content_filters;
@@ -1737,15 +2279,7 @@ fn select_filtered_member_ids_with_counts<S: VaultStorage>(
         };
         return Ok((Vec::new(), after_filter_count));
     }
-    let cap = match subsampling {
-        MsaSubsamplingMode::TopIdentity => base_cap,
-        MsaSubsamplingMode::MaxDiversityHhfilter { target_depth, .. } => {
-            (usize::from(target_depth.get()) * 8).clamp(base_cap.min(1024), HHFILTER_MAX_POOL_ROWS)
-        }
-        // Full-cluster strided pool up to AF_CLUSTER_MAX_ROWS (1,024), independent of small
-        // `query.max_rows`, deferring `max_rows` truncation strictly until post-DBSCAN selection.
-        MsaSubsamplingMode::SubCladeAfCluster { .. } => AF_CLUSTER_MAX_ROWS,
-    };
+    let cap = compute_candidate_fetch_cap(subsampling, base_cap, cov_reverify_active);
 
     if is_unconstrained {
         let after_filter_count = meta.member_count;
@@ -2067,6 +2601,59 @@ fn append_centroid_anchored_row_to_slab<S: VaultStorage>(
     let header_len = slab.buf.len() - header_start;
 
     slab.push_checked_span(Some(seq_id), header_start, header_len, seq_start, seq_len)
+}
+
+fn export_centroid_anchored_slab_with_cov_filter<S: VaultStorage>(
+    reader: &VaultReader<S>,
+    ctx: &ClusterBlockContext<'_>,
+    header_format: MsaHeaderFormat,
+    cov_reverify: CanonicalCovReverify<'_>,
+) -> anyhow::Result<ExportedA3mSlab> {
+    let view = reader.index_view();
+    let tables = &view.header().global_rans_cdfs;
+    let luts = reader.decode_luts();
+    let c_len = ctx.profile.residues.len();
+    let min_grain = pvault_storage::config::PvaultResourceConfig::global()
+        .query
+        .rayon_grain_for_centroid_len(c_len)
+        .max(32);
+    let env = SlabDecodeEnv {
+        reader,
+        view: &view,
+        tables,
+        luts,
+        ctx,
+        cols: None,
+        header_format,
+    };
+
+    let chunks: Vec<A3mChunkSlab> = ctx
+        .candidate_raw_ids
+        .par_chunks(min_grain)
+        .map(|chunk_ids| {
+            let est_row_bytes = c_len + 24;
+            let mut slab = A3mChunkSlab {
+                rows: Vec::with_capacity(chunk_ids.len()),
+                buf: Vec::with_capacity(chunk_ids.len() * est_row_bytes),
+            };
+            for &raw_id in chunk_ids {
+                let buf_mark = slab.buf.len();
+                append_centroid_anchored_row_to_slab(&env, raw_id, &mut slab)?;
+                if let Some(span) = slab.rows.last() {
+                    let obs = count_observed_a3m_match_cols(slab.row_seq(span));
+                    let cov = canonical_cov_pct_from_observed(obs, c_len);
+                    if !cov_reverify.matches(cov) {
+                        slab.rows.pop();
+                        slab.buf.truncate(buf_mark);
+                    }
+                }
+            }
+            Ok(slab)
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+
+    let total_rows = chunks.iter().map(|c| c.rows.len()).sum();
+    Ok(ExportedA3mSlab { chunks, total_rows })
 }
 
 fn export_centroid_anchored_slab<S: VaultStorage>(
@@ -4111,6 +4698,99 @@ ACDEFGHIKLMNPQRSTVWYWWWWWWWWWW
         let (_slab_deep, st_deep) =
             reader.export_cluster_a3m_subsampled_slab_with_stats(&q, sub_deep)?;
         assert_eq!(st_deep.after_pool_cap_count, 1_100);
+        Ok(())
+    }
+
+    #[test]
+    fn test_msa_purity_canonical_cov_kleene_and_zero_reingest_export_reverify() -> anyhow::Result<()>
+    {
+        use crate::dsl::FilterExpr;
+        use pvault_core::types::{Percentage, TopologyMode};
+        use pvault_ingest::build_cluster_from_a3m_bytes;
+        use pvault_storage::backend::LocalMmapStorage;
+        use pvault_storage::writer::VaultWriter;
+
+        let pct = |v: u8| Percentage::new(v).expect("valid pct");
+
+        // 1. Kleene three-valued logic & ABS(cov) parity checks.
+        let expr_and = FilterExpr::parse("cov >= 80 AND tax_id = 9606")?;
+        assert!(filter_expr_references_cov(&expr_and));
+        assert!(filter_expr_may_match_canonical_cov(&expr_and, pct(80)));
+        assert!(!filter_expr_may_match_canonical_cov(&expr_and, pct(60)));
+
+        // OR branch on non-cov attribute MUST remain conservative (may match even at cov=60!).
+        let expr_or = FilterExpr::parse("cov >= 80 OR tax_id = 9606")?;
+        assert!(filter_expr_may_match_canonical_cov(&expr_or, pct(60)));
+
+        // NOT (cov < 80) <=> cov >= 80 -> rejects 60, accepts 80.
+        let expr_not = FilterExpr::parse("NOT (cov < 80)")?;
+        assert!(!filter_expr_may_match_canonical_cov(&expr_not, pct(60)));
+        assert!(filter_expr_may_match_canonical_cov(&expr_not, pct(80)));
+
+        // ABS(cov - 90) <= 5 -> accepts 85..=95, rejects 60 and 96.
+        let expr_abs = FilterExpr::parse("ABS(cov - 90) <= 5")?;
+        assert!(filter_expr_references_cov(&expr_abs));
+        assert!(filter_expr_may_match_canonical_cov(&expr_abs, pct(85)));
+        assert!(filter_expr_may_match_canonical_cov(&expr_abs, pct(95)));
+        assert!(!filter_expr_may_match_canonical_cov(&expr_abs, pct(60)));
+        assert!(!filter_expr_may_match_canonical_cov(&expr_abs, pct(96)));
+
+        // Non-cov expression skips re-verification entirely.
+        let expr_tax = FilterExpr::parse("tax_id = 9606")?;
+        assert!(!filter_expr_references_cov(&expr_tax));
+
+        // 2. Build a synthetic legacy `.pvault` where member 1 (`G0KUT3_LEGACY`) has 40% X's
+        // (60% canonical cov) but a legacy stored `cov_to_centroid = 94` (simulating pre-fix `.pvault`).
+        let cent_str = "ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWYACDEFGHIKL"; // 50 aa
+        let x_str = format!("{}{}", &cent_str[..30], "X".repeat(20)); // 60% canonical cov
+        let clean_str = format!("V{}", &cent_str[1..]); // 100% canonical cov
+        let a3m = format!(
+            ">CENTROID_0 OX=9606\n{cent_str}\n\
+             >G0KUT3_LEGACY OX=9606\n{x_str}\n\
+             >CLEAN_MEMBER OX=9606\n{clean_str}\n"
+        );
+        let mut cl =
+            build_cluster_from_a3m_bytes(a3m.as_bytes(), "LEGACY_X_FAM")?.expect("cluster");
+        // Simulate legacy pre-fix `.pvault` on-disk metadata where X inflated stored cov to 94%!
+        assert_eq!(cl.members[1].cov_to_centroid, 60);
+        cl.members[1].cov_to_centroid = 94;
+
+        let dir = tempfile::tempdir()?;
+        let vp = dir.path().join("legacy_x_cov.pvault");
+        let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+        writer.add_cluster(cl)?;
+        writer.finish(&vp)?;
+
+        let reader = VaultReader::open(LocalMmapStorage::open(&vp)?)?;
+        let where_cov = FilterExpr::parse("cov >= 80")?;
+        let q = MsaExportQuery {
+            cluster_id: ClusterId::ZERO,
+            mode: MsaProjectionMode::CentroidAnchored { cols: None },
+            filter: ClusterFacetFilter::default(),
+            prosite_pattern: None,
+            sdp_constraints: &[],
+            max_rows: NonZeroU32::new(2),
+            header_format: MsaHeaderFormat::AccessionOnly,
+        };
+        let (slab, stats) = reader.export_cluster_a3m_subsampled_slab_with_stats_and_cov_filter(
+            &q,
+            MsaSubsamplingMode::TopIdentity,
+            Some(&where_cov),
+        )?;
+        let hdrs: Vec<&str> = slab.iter_rows().map(|(_, h, _)| h).collect();
+        assert_eq!(hdrs, vec!["CENTROID_0", "CLEAN_MEMBER"]);
+        assert_eq!(stats.cluster_member_count, 3);
+        assert_eq!(stats.written_member_count, 2);
+        assert_eq!(stats.dropped_count, 1);
+        let reason = stats.drop_reason.as_deref().expect("drop_reason");
+        assert!(
+            reason.contains("canonical_cov_reverify(-1)"),
+            "Drop reason must attribute G0KUT3_LEGACY to canonical_cov_reverify(-1), got: {reason}"
+        );
+        // Zero-reingest conservation check: without cov reverify, G0KUT3_LEGACY would have filled slot 2!
+        let (slab_no_reverify, _) = reader
+            .export_cluster_a3m_subsampled_slab_with_stats(&q, MsaSubsamplingMode::TopIdentity)?;
+        assert_eq!(slab_no_reverify.len(), 2);
         Ok(())
     }
 }

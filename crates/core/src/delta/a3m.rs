@@ -64,6 +64,71 @@ pub fn extract_delta_from_a3m(
     Ok(encoder.finish(centroid.len()).delta)
 }
 
+/// Computes `(pct_id_to_centroid, cov_to_centroid)` in `0..=100` directly from `centroid` and
+/// `delta`, excluding IUPAC-IUBMB `Residue::X` from `aligned_cols` (`INV-MSA-IUPAC-X-UNOBSERVED-1`).
+#[must_use]
+pub fn compute_delta_stats_with_centroid(centroid: &[Residue], delta: &SequenceDelta) -> (u8, u8) {
+    let (pct_id_aligned, cov, _) =
+        compute_alignment_stats_with_ref(centroid, centroid.len(), delta);
+    (pct_id_aligned, cov)
+}
+
+/// Computes `(pct_id_aligned, cov_query, cov_target)` in `0..=100` in a single pass over `delta.ops`,
+/// decoding each aligned column against `ref_seq` so IUPAC-IUBMB `Residue::X` target columns are
+/// excluded from `aligned_cols` (`INV-MSA-IUPAC-X-UNOBSERVED-1`).
+#[must_use]
+pub fn compute_alignment_stats_with_ref(
+    ref_seq: &[Residue],
+    target_len: usize,
+    delta: &SequenceDelta,
+) -> (u8, u8, u8) {
+    let query_len = ref_seq.len();
+    let mut c_pos = usize::from(delta.start_pos);
+    let mut matches = 0usize;
+    let mut subs = 0usize;
+    for op in &delta.ops {
+        match op {
+            DeltaOp::Match { len } => {
+                let n = len.get() as usize;
+                let end = c_pos.saturating_add(n).min(query_len);
+                if c_pos < end {
+                    for &aa in &ref_seq[c_pos..end] {
+                        if aa != Residue::X {
+                            matches += 1;
+                        }
+                    }
+                }
+                c_pos = c_pos.saturating_add(n);
+            }
+            DeltaOp::Substitute { ranks } => {
+                for &rank in ranks {
+                    if let Some(&ref_aa) = ref_seq.get(c_pos)
+                        && decode_sub_rank(ref_aa, rank) != Residue::X
+                    {
+                        subs += 1;
+                    }
+                    c_pos = c_pos.saturating_add(1);
+                }
+            }
+            DeltaOp::Delete { len } => {
+                c_pos = c_pos.saturating_add(len.get() as usize);
+            }
+            DeltaOp::Insert { .. } => {}
+        }
+    }
+    let aligned_cols = matches + subs;
+    let pct_id_aligned = (matches * 100)
+        .checked_div(aligned_cols)
+        .map_or(0, |v| u8::try_from(v.min(100)).unwrap_or(100));
+    let cov_query = (aligned_cols * 100)
+        .checked_div(query_len)
+        .map_or(100, |v| u8::try_from(v.min(100)).unwrap_or(100));
+    let cov_target = (aligned_cols * 100)
+        .checked_div(target_len)
+        .map_or(100, |v| u8::try_from(v.min(100)).unwrap_or(100));
+    (pct_id_aligned, cov_query, cov_target)
+}
+
 /// Computes `(pct_id_to_centroid, cov_to_centroid)` in `0..=100` directly from a `SequenceDelta` and `centroid_len`.
 #[must_use]
 pub fn compute_delta_stats(centroid_len: usize, delta: &SequenceDelta) -> (u8, u8) {

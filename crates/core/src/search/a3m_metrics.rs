@@ -119,6 +119,10 @@ impl QscHalfBitsPerColX10 {
 }
 
 /// Compact, zero-allocation metrics computed in a single linear pass over a projected `.a3m` row.
+///
+/// Uppercase `b'X'` (IUPAC-IUBMB 1984 undetermined/scaffold-gap residue) advances `q_col` and
+/// increments `x_cols`, but is excluded from `non_gap_cols`, `qcov`, `domain_cov`, `qid`,
+/// `aligned_query_span`, and BLOSUM62/Gotoh `qsc` scoring (`INV-MSA-IUPAC-X-UNOBSERVED-1`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct ProjectedA3mMetrics {
     pub qcov: u8,
@@ -126,6 +130,7 @@ pub struct ProjectedA3mMetrics {
     pub domain_cov: u8,
     pub non_gap_cols: u16,
     pub exact_canonical_matches: u16,
+    pub x_cols: u16,
     pub aligned_query_span: Option<ConstructSpan1>,
     pub raw_ungapped_half_bits: i32,
     pub raw_gapped_half_bits: i32,
@@ -147,6 +152,7 @@ impl ProjectedA3mMetrics {
         domain_cov: 0,
         non_gap_cols: 0,
         exact_canonical_matches: 0,
+        x_cols: 0,
         aligned_query_span: None,
         raw_ungapped_half_bits: 0,
         raw_gapped_half_bits: 0,
@@ -159,12 +165,15 @@ impl ProjectedA3mMetrics {
 /// core-span BLOSUM62 ungapped + Gotoh (`-11/-1`) `qsc` metrics for `a3m_ascii` in a single linear
 /// pass (`O(|a3m|)` time, `O(1)` stack space, zero heap allocation).
 ///
-/// Canonical A3M byte semantics:
+/// Canonical A3M byte semantics (`INV-MSA-IUPAC-X-UNOBSERVED-1`):
 /// - `b'a'..=b'z'`: insertion run of length `k`; does not advance `q_col`; incurs `-(11 + k)` iff
 ///   strictly inside `(first_q, last_q]` (breaks any active deletion run).
 /// - `b'-' | b'.'`: match-column deletion gap advancing `q_col` by `1`; incurs `-11` on open plus
 ///   `-1` per deleted column iff strictly inside `(first_q, last_q)`.
-/// - `b'A'..=b'Z'` (including `b'X'`): advances `q_col` by `1`, increments `non_gap_cols`, scores
+/// - `b'X'`: IUPAC-IUBMB (1984) unobserved/unknown scaffold-gap residue; advances `q_col` by `1`
+///   and increments `x_cols` without contributing to `non_gap_cols`, `qcov`, `domain_cov`, `qid`,
+///   `aligned_query_span`, substitution score, or Gotoh gap transitions.
+/// - `b'A'..=b'Z'` excluding `b'X'`: advances `q_col` by `1`, increments `non_gap_cols`, scores
 ///   via `BLOSUM62_SCORES`, and increments `exact_canonical_matches` iff `t_res == q_res && t_res < 20`.
 /// - Other bytes (whitespace/control): ignored without advancing `q_col`.
 #[must_use]
@@ -201,6 +210,7 @@ struct A3mScanAccum {
     non_gap: usize,
     exact_canonical: usize,
     dom_non_gap: usize,
+    x_cols: usize,
     first_q: usize,
     last_q: usize,
     raw_ungapped: i32,
@@ -230,11 +240,75 @@ fn finalize_projected_a3m_metrics(
         domain_cov,
         non_gap_cols: u16::try_from(acc.non_gap).unwrap_or(u16::MAX),
         exact_canonical_matches: u16::try_from(acc.exact_canonical).unwrap_or(u16::MAX),
+        x_cols: u16::try_from(acc.x_cols).unwrap_or(u16::MAX),
         aligned_query_span,
         raw_ungapped_half_bits: acc.raw_ungapped,
         raw_gapped_half_bits: acc.raw_gapped,
         qsc_ungapped: QscHalfBitsPerColX10::from_score_and_cols(acc.raw_ungapped, acc.non_gap),
         qsc_gapped: QscHalfBitsPerColX10::from_score_and_cols(acc.raw_gapped, acc.non_gap),
+    }
+}
+
+struct A3mScanState {
+    q_col: usize,
+    non_gap: usize,
+    exact_canonical: usize,
+    dom_non_gap: usize,
+    x_cols: usize,
+    first_q: Option<usize>,
+    last_q: usize,
+    raw_ungapped: i32,
+    raw_gapped: i32,
+    pending_gap: i32,
+    in_del: bool,
+}
+
+impl A3mScanState {
+    const fn new() -> Self {
+        Self {
+            q_col: 0,
+            non_gap: 0,
+            exact_canonical: 0,
+            dom_non_gap: 0,
+            x_cols: 0,
+            first_q: None,
+            last_q: 0,
+            raw_ungapped: 0,
+            raw_gapped: 0,
+            pending_gap: 0,
+            in_del: false,
+        }
+    }
+
+    #[inline]
+    fn record_observed_match(
+        &mut self,
+        q_res: Residue,
+        t_res: Residue,
+        dom_bounds: Option<(usize, usize)>,
+    ) {
+        if self.first_q.is_some() {
+            self.raw_gapped = self.raw_gapped.saturating_add(self.pending_gap);
+            self.pending_gap = 0;
+        } else {
+            self.first_q = Some(self.q_col);
+        }
+        self.in_del = false;
+        self.last_q = self.q_col;
+        let sc = i32::from(BLOSUM62_SCORES[q_res.as_usize()][t_res.as_usize()]);
+        self.raw_ungapped = self.raw_ungapped.saturating_add(sc);
+        self.raw_gapped = self.raw_gapped.saturating_add(sc);
+        self.non_gap += 1;
+        if t_res == q_res && t_res.as_u8() < 20 {
+            self.exact_canonical += 1;
+        }
+        if let Some((ds0, de0)) = dom_bounds
+            && self.q_col >= ds0
+            && self.q_col < de0
+        {
+            self.dom_non_gap += 1;
+        }
+        self.q_col += 1;
     }
 }
 
@@ -253,17 +327,7 @@ fn scan_projected_a3m_metrics_inner(
         (e0 > s0).then_some((s0, e0))
     });
 
-    let mut q_col = 0usize;
-    let mut non_gap = 0usize;
-    let mut exact_canonical = 0usize;
-    let mut dom_non_gap = 0usize;
-    let mut first_q: Option<usize> = None;
-    let mut last_q = 0usize;
-    let mut raw_ungapped = 0i32;
-    let mut raw_gapped = 0i32;
-    let mut pending_gap = 0i32;
-    let mut in_del = false;
-
+    let mut st = A3mScanState::new();
     let mut idx = 0usize;
     let n = a3m_ascii.len();
     while idx < n {
@@ -273,73 +337,59 @@ fn scan_projected_a3m_metrics_inner(
             while idx < n && a3m_ascii[idx].is_ascii_lowercase() {
                 idx += 1;
             }
-            if first_q.is_some() && q_col <= q_len {
+            if st.first_q.is_some() && st.q_col <= q_len {
                 let k = i32::try_from(idx - run_start).unwrap_or(i32::MAX);
-                pending_gap = pending_gap
+                st.pending_gap = st
+                    .pending_gap
                     .saturating_add(A3M_GOTOH_GAP_OPEN)
                     .saturating_add(k.saturating_mul(A3M_GOTOH_GAP_EXT));
-                in_del = false;
+                st.in_del = false;
             }
             continue;
         }
-        if q_col >= q_len {
+        if st.q_col >= q_len {
             break;
         }
         if b == b'-' || b == b'.' {
-            if first_q.is_some() {
-                if !in_del {
-                    pending_gap = pending_gap.saturating_add(A3M_GOTOH_GAP_OPEN);
-                    in_del = true;
+            if st.first_q.is_some() {
+                if !st.in_del {
+                    st.pending_gap = st.pending_gap.saturating_add(A3M_GOTOH_GAP_OPEN);
+                    st.in_del = true;
                 }
-                pending_gap = pending_gap.saturating_add(A3M_GOTOH_GAP_EXT);
+                st.pending_gap = st.pending_gap.saturating_add(A3M_GOTOH_GAP_EXT);
             }
-            q_col += 1;
-            idx += 1;
-            continue;
-        }
-        if b.is_ascii_uppercase() {
-            if first_q.is_some() {
-                raw_gapped = raw_gapped.saturating_add(pending_gap);
-                pending_gap = 0;
-            } else {
-                first_q = Some(q_col);
-            }
-            in_del = false;
-            last_q = q_col;
-            let q_res = query_res_at(q_col);
+            st.q_col += 1;
+        } else if b == b'X' {
+            // IUPAC-IUBMB (1984) unobserved scaffold-gap column: advance `q_col` and record
+            // `x_cols` without counting coverage, identity, score, or breaking active deletions.
+            st.x_cols += 1;
+            st.q_col += 1;
+        } else if b.is_ascii_uppercase() {
+            let q_res = query_res_at(st.q_col);
             let t_res = Residue::from_ascii(b).unwrap_or(Residue::X);
-            let sc = i32::from(BLOSUM62_SCORES[q_res.as_usize()][t_res.as_usize()]);
-            raw_ungapped = raw_ungapped.saturating_add(sc);
-            raw_gapped = raw_gapped.saturating_add(sc);
-            non_gap += 1;
-            if t_res == q_res && t_res.as_u8() < 20 {
-                exact_canonical += 1;
-            }
-            if let Some((ds0, de0)) = dom_bounds
-                && q_col >= ds0
-                && q_col < de0
-            {
-                dom_non_gap += 1;
-            }
-            q_col += 1;
+            st.record_observed_match(q_res, t_res, dom_bounds);
         }
         idx += 1;
     }
 
-    let Some(fq) = first_q else {
-        return ProjectedA3mMetrics::EMPTY;
+    let Some(fq) = st.first_q else {
+        return ProjectedA3mMetrics {
+            x_cols: u16::try_from(st.x_cols).unwrap_or(u16::MAX),
+            ..ProjectedA3mMetrics::EMPTY
+        };
     };
     finalize_projected_a3m_metrics(
         q_len,
         dom_bounds,
         A3mScanAccum {
-            non_gap,
-            exact_canonical,
-            dom_non_gap,
+            non_gap: st.non_gap,
+            exact_canonical: st.exact_canonical,
+            dom_non_gap: st.dom_non_gap,
+            x_cols: st.x_cols,
             first_q: fq,
-            last_q,
-            raw_ungapped,
-            raw_gapped,
+            last_q: st.last_q,
+            raw_ungapped: st.raw_ungapped,
+            raw_gapped: st.raw_gapped,
         },
     )
 }
@@ -476,7 +526,7 @@ pub fn compute_projected_indel_profile(
         if q_col >= query_len {
             break;
         }
-        if b != b'-' && b != b'.' {
+        if b != b'-' && b != b'.' && b != b'X' {
             non_gap += 1;
             if first_q.is_none() {
                 first_q = Some(q_col);
@@ -511,7 +561,7 @@ pub fn compute_projected_indel_profile(
                 internal_del_runs = internal_del_runs.saturating_add(1);
                 in_del = true;
             }
-        } else {
+        } else if b != b'X' {
             in_del = false;
         }
         cur_q += 1;
@@ -554,13 +604,13 @@ mod tests {
             if q_col >= q_len {
                 break;
             }
-            if b.is_ascii_uppercase() {
+            if b.is_ascii_uppercase() && b != b'X' {
                 if first_q.is_none() {
                     first_q = Some(q_col);
                 }
                 last_q = q_col;
                 q_col += 1;
-            } else if b == b'-' || b == b'.' {
+            } else if b == b'-' || b == b'.' || b == b'X' {
                 q_col += 1;
             }
         }
@@ -600,6 +650,8 @@ mod tests {
                 } else {
                     in_del = false;
                 }
+                cur_q += 1;
+            } else if b == b'X' {
                 cur_q += 1;
             } else if b.is_ascii_uppercase() {
                 let t = Residue::from_ascii(b).unwrap_or(Residue::X);
@@ -669,6 +721,10 @@ mod tests {
             b"---DEFGHaa--KLMNP---zzz",
             b"WWWWWWWWWWWWWWWWWWWW",
             b"ACDEFGHIKLMNPQRSTVWX",
+            b"XXXXFGHIKLMNPQRSXXXX",
+            b"ACDE-X-HIKLMNPQRSTVW",
+            b"ACDE-aaX-KLMNPQRSTVW",
+            b"XXXXXXXXXXXXXXXXXXXX",
             b"ACDE...HIKLvvMNPQRST...",
             b"--------------------",
             b"abcdefg",
@@ -717,9 +773,61 @@ mod tests {
                     );
                 }
             } else {
-                assert_eq!(m_res, ProjectedA3mMetrics::EMPTY);
+                assert_eq!(m_res.qcov, 0);
+                assert_eq!(m_res.qid, 0);
+                assert_eq!(m_res.non_gap_cols, 0);
+                assert_eq!(m_res.aligned_query_span, None);
+                assert_eq!(m_res.qsc_ungapped, QscHalfBitsPerColX10::MIN);
+                assert_eq!(m_res.qsc_gapped, QscHalfBitsPerColX10::MIN);
+                let expected_x = a3m
+                    .iter()
+                    .fold(0usize, |acc, &b| acc + usize::from(b == b'X'))
+                    .min(q_res.len());
+                assert_eq!(usize::from(m_res.x_cols), expected_x);
             }
         }
+    }
+
+    #[test]
+    fn iupac_x_excluded_from_cov_qid_qsc_and_preserves_verbatim_x_on_clip() {
+        // 480-aa query with a G0KUT3-like 167-X scaffold gap + 20 deletions + 293 identical observed cols
+        let pattern = b"ACDEFGHIKLMNPQRSTVWY";
+        let q_ascii: Vec<u8> = pattern.iter().copied().cycle().take(480).collect();
+        let q_res = residues_from_ascii(&q_ascii);
+
+        let mut g0kut3 = q_ascii.clone();
+        for b in &mut g0kut3[100..267] {
+            *b = b'X';
+        }
+        for b in &mut g0kut3[460..480] {
+            *b = b'-';
+        }
+        let m = compute_projected_a3m_metrics(&q_res, &g0kut3, None);
+        assert_eq!(m.x_cols, 167);
+        assert_eq!(m.non_gap_cols, 293);
+        assert_eq!(m.exact_canonical_matches, 293);
+        // 293 * 100 / 480 = 61% (NOT 460/480 = 95%!)
+        assert_eq!(m.qcov, 61);
+        // 293 / 293 = 100% identity over observed cols (NOT 293/460 = 63%!)
+        assert_eq!(m.qid, 100);
+        assert_eq!(m.qsc_ungapped, m.qsc_gapped);
+        assert!(m.qsc_gapped > QscHalfBitsPerColX10::MMSEQS_UNGAPPED_DEFAULT);
+
+        // Indel profile keeps deletion run continuous across `-X-`
+        let indel = compute_projected_indel_profile(20, b"ACDE-X-HIKLMNPQRSTVW");
+        assert_eq!(indel.non_gap_cols, 17);
+        assert_eq!(indel.internal_del_cols, 2);
+        assert_eq!(indel.internal_del_runs, 1);
+
+        // Terminal overhang clipping preserves uppercase `X` verbatim
+        let mut buf = b"leadXXXDEFGHtrail".to_vec();
+        let _ = clip_a3m_terminal_target_overhangs_in_place(
+            &mut buf,
+            0,
+            8,
+            EmittedRowSpan::full_length(17),
+        );
+        assert_eq!(&buf, b"XXXDEFGH");
     }
 
     #[test]

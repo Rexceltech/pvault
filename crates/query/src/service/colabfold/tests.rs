@@ -2680,3 +2680,136 @@ fn rm198_two_layer_cache_pair_msa_multibinder_quaternary_and_isolation() -> anyh
     assert_bundle_parity(&post_exp, &cold_msa_ab);
     Ok(())
 }
+
+fn push_test_paired_qc_row(
+    slab: &mut crate::colabfold::PairedMsaSlab,
+    tax: u32,
+    sa: &[u8],
+    sb: &[u8],
+) {
+    use pvault_core::types::{Percentage, SeqId, TaxId};
+
+    let seq_start = slab.buf.len();
+    slab.buf.extend_from_slice(sa);
+    let end_a = u32::try_from(slab.buf.len() - seq_start).expect("end_a");
+    slab.buf.extend_from_slice(sb);
+    let end_b = u32::try_from(slab.buf.len() - seq_start).expect("end_b");
+    let seq_len = slab.buf.len() - seq_start;
+    let hdr_start = slab.buf.len();
+    slab.buf.extend_from_slice(b"hA\thB");
+    let hdr_len = slab.buf.len() - hdr_start;
+    slab.row_chain_seq_ends.extend_from_slice(&[end_a, end_b]);
+    slab.member_seq_ids
+        .extend_from_slice(&[SeqId::new(tax), SeqId::new(tax + 100)]);
+    slab.push_checked_span(crate::colabfold::PairedRowSpanInput {
+        tax_id: TaxId::new(tax).expect("tax"),
+        mean_pct_id: Percentage::new(90).expect("90"),
+        present_chains: 2,
+        present_chain_mask: 0b11,
+        header_start: hdr_start,
+        header_len: hdr_len,
+        seq_start,
+        seq_len,
+    })
+    .expect("push");
+}
+
+#[test]
+fn test_msa_qc_summary_exact_percentiles_x_masked_and_non_poisoning_unique() {
+    use super::orchestrate::compute_msa_qc_summary;
+    use crate::colabfold::{ChainQuery, ColabFoldChainPlan, PairedMsaSlab, SynthesizedPairedMsa};
+    use crate::reader::A3mChunkSlab;
+    use pvault_core::types::{Residue, SeqId};
+
+    let qa = vec![Residue::A; 20];
+    let qb = vec![Residue::G; 20];
+    let chains = [
+        ChainQuery {
+            chain_id: 101,
+            header: "101",
+            residues: &qa,
+        },
+        ChainQuery {
+            chain_id: 102,
+            header: "102",
+            residues: &qb,
+        },
+    ];
+    let plan = ColabFoldChainPlan::from_chain_queries(&chains);
+
+    let mut u0 = A3mChunkSlab::default();
+    u0.push_row_slices(SeqId::new(1), b"r100", b"AAAAAAAAAAAAAAAAAAAA")
+        .expect("r100");
+    u0.push_row_slices(SeqId::new(2), b"r80x", b"AAAAAAAAAAAAAAAAXXXX")
+        .expect("r80x");
+    u0.push_row_slices(SeqId::new(3), b"r50x", b"AAAAAAAAAAX---------")
+        .expect("r50x");
+    u0.push_row_slices(SeqId::new(4), b"r30", b"AAAAAA--------------")
+        .expect("r30");
+    let u0_slab = crate::reader::ExportedA3mSlab::from_single_chunk(u0);
+
+    let bundle0 = std::sync::Arc::new(crate::colabfold::SynthesizedMsaBundle {
+        cardinality_header: "#20\t1".to_owned(),
+        query_header: "101".to_owned(),
+        query_ascii: b"AAAAAAAAAAAAAAAAAAAA".to_vec(),
+        member_slab: u0_slab,
+        matched_clusters: Vec::new(),
+        total_candidate_seqs: 4,
+        query_pssm: None,
+    });
+
+    let mut p_slab = PairedMsaSlab::with_num_chains(2);
+    push_test_paired_qc_row(
+        &mut p_slab,
+        10,
+        b"VAAAAAAAAAAAAAAAAAAA",
+        b"WGGGGGGGGGGGGGGGGGGG",
+    );
+    push_test_paired_qc_row(
+        &mut p_slab,
+        11,
+        b"VAAAAAAAAAAAAAAAAAAA",
+        b"YGGGGGGGGGGGGGGGGGGG",
+    );
+    push_test_paired_qc_row(
+        &mut p_slab,
+        12,
+        b"CAAAAAAAAAAAAAAAAAAA",
+        b"YGGGGGGG------------",
+    );
+
+    let paired = SynthesizedPairedMsa {
+        cardinality_header: "#20,20\t1,1".to_owned(),
+        chain_query_rows: vec![
+            (
+                ">101".to_owned(),
+                b"AAAAAAAAAAAAAAAAAAAA--------------------".to_vec(),
+            ),
+            (
+                ">102".to_owned(),
+                b"--------------------GGGGGGGGGGGGGGGGGGGG".to_vec(),
+            ),
+        ],
+        chain_unpadded_queries: vec![
+            b"AAAAAAAAAAAAAAAAAAAA".to_vec(),
+            b"GGGGGGGGGGGGGGGGGGGG".to_vec(),
+        ],
+        disjoint_query_ids: vec![101, 102],
+        chain_unique_seq_indices: vec![0, 1],
+        slab: p_slab,
+    };
+
+    let qc = compute_msa_qc_summary(&[bundle0], &plan, Some(&paired));
+    assert_eq!(qc.unpaired_row_counts, vec![4]);
+    assert_eq!(qc.unpaired_cov_p10, vec![30]);
+    assert_eq!(qc.unpaired_cov_p50, vec![50]);
+    assert_eq!(qc.paired_row_count, 3);
+    assert_eq!(
+        qc.paired_unique_per_chain_count, 2,
+        "Non-poisoning per-chain unique count must credit Row 0 and Row 2"
+    );
+    assert_eq!(qc.paired_cov_p50, 100);
+    assert_eq!(qc.paired_cov_p10, 40);
+    assert_eq!(qc.low_cov_count, 2);
+    assert_eq!(qc.x_masked_count, 2);
+}

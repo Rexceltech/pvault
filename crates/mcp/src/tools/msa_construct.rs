@@ -47,6 +47,7 @@ struct MsaMaterializeContext<'a, S: VaultStorage> {
     sdp_constraints: &'a [ColumnConstraint],
     subsampling: MsaSubsamplingMode,
     where_bm: Option<&'a RoaringBitmap>,
+    where_cov_expr: Option<&'a pvault_query::dsl::FilterExpr>,
     start: Instant,
 }
 
@@ -60,6 +61,7 @@ struct CrossClusterHandleMsaInput<'a, S: VaultStorage> {
     clone_prune_ceiling: ClonePruneCeiling,
     sdp_constraints: &'a [ColumnConstraint],
     query_filter: QueryFrameMsaFilter,
+    where_cov_expr: Option<&'a pvault_query::dsl::FilterExpr>,
     where_references_centroid_similarity: bool,
     start: Instant,
 }
@@ -203,6 +205,7 @@ impl<S: VaultStorage> McpServer<S> {
             "template_hits": template_lines,
             "template_cif_count": template_cif_count,
             "archive_bytes": archive_bytes,
+            "msa_qc": bundle.msa_qc,
             "elapsed_ms": start.elapsed().as_secs_f64() * 1000.0,
         });
         if let Some(uri) = artifact_uri {
@@ -266,9 +269,14 @@ impl<S: VaultStorage> McpServer<S> {
             .unwrap_or(DEFAULT_MCP_MSA_MAX_SEQUENCES);
         let (subsampling, clone_prune_ceiling) =
             params.resolve_subsampling_and_clone_prune(raw_max)?;
-        let where_references_centroid_similarity =
-            pvault_query::dsl::FilterExpr::parse_opt(params.where_clause.as_deref())
-                .is_ok_and(|expr| expr.references_centroid_similarity());
+        let parsed_where =
+            pvault_query::dsl::FilterExpr::parse_opt(params.where_clause.as_deref()).ok();
+        let where_references_centroid_similarity = parsed_where
+            .as_ref()
+            .is_some_and(pvault_query::dsl::FilterExpr::references_centroid_similarity);
+        let where_cov_expr = parsed_where
+            .as_ref()
+            .filter(|e| pvault_query::reader::export::filter_expr_references_cov(e));
         let resolved = self.resolve_handle_target_for_vault(
             params.vault.as_deref(),
             target_trimmed,
@@ -285,6 +293,7 @@ impl<S: VaultStorage> McpServer<S> {
                 clone_prune_ceiling,
                 sdp_constraints: spec.sdp_constraints,
                 query_filter,
+                where_cov_expr,
                 where_references_centroid_similarity,
                 start,
             });
@@ -324,6 +333,7 @@ impl<S: VaultStorage> McpServer<S> {
             sdp_constraints: spec.sdp_constraints,
             subsampling,
             where_bm: Some(&resolved.effective_seq_bitmap),
+            where_cov_expr,
             start,
         };
         self.materialize_single_cluster_msa(&ctx, cluster_id)
@@ -371,6 +381,11 @@ impl<S: VaultStorage> McpServer<S> {
             svc.reader()
                 .resolve_cluster(ClusterSelector::ByFamily(target_trimmed))?
         };
+        let parsed_where =
+            pvault_query::dsl::FilterExpr::parse_opt(params.where_clause.as_deref()).ok();
+        let where_cov_expr = parsed_where
+            .as_ref()
+            .filter(|e| pvault_query::reader::export::filter_expr_references_cov(e));
         let where_bm = self.resolve_optional_where_bitmap(
             params.where_clause.as_deref(),
             &svc,
@@ -387,6 +402,7 @@ impl<S: VaultStorage> McpServer<S> {
             sdp_constraints: spec.sdp_constraints,
             subsampling,
             where_bm: where_bm.as_ref(),
+            where_cov_expr,
             start,
         };
 
@@ -487,14 +503,19 @@ impl<S: VaultStorage> McpServer<S> {
                 Some(input.effective_seq_bm),
                 anchor_3d,
             );
-            input.svc.materialize_cross_cluster_msa(&ctx, &msa_opts)?
+            input.svc.materialize_cross_cluster_msa_with_cov_reverify(
+                &ctx,
+                &msa_opts,
+                input.where_cov_expr,
+            )?
         } else {
-            input.svc.materialize_union_msa(
+            input.svc.materialize_union_msa_with_cov_reverify(
                 &CrossClusterUnionAnchorSpec {
                     candidate_seqs: input.effective_seq_bm,
                     explicit_anchor: None,
                 },
                 &msa_opts,
+                input.where_cov_expr,
             )?
         };
         Self::truncate_cross_cluster_telemetry_for_mcp(
@@ -506,17 +527,13 @@ impl<S: VaultStorage> McpServer<S> {
         self.finalize_monomer_a3m_payload(input.output_path, buf, payload)
     }
 
-    fn materialize_single_cluster_msa(
-        &mut self,
-        ctx: &MsaMaterializeContext<'_, S>,
-        cluster_id: ClusterId,
-    ) -> anyhow::Result<Value> {
-        let reader = ctx.svc.reader();
-        let meta = reader
-            .cluster_meta(cluster_id)
-            .ok_or_else(|| anyhow::anyhow!("Cluster {} not found", cluster_id.get()))?;
-
-        let raw_cols = match (ctx.col_start, ctx.col_count) {
+    fn resolve_single_cluster_projection_mode(
+        col_start: Option<u16>,
+        col_count: Option<u16>,
+        centroid_len: u16,
+        query_residues: &[Residue],
+    ) -> anyhow::Result<MsaProjectionMode<'_>> {
+        let raw_cols = match (col_start, col_count) {
             (Some(s), Some(l)) => {
                 if l == 0 {
                     anyhow::bail!("col_count must be > 0");
@@ -527,7 +544,7 @@ impl<S: VaultStorage> McpServer<S> {
                 Some((s, l.min(u16::MAX - s)))
             }
             (Some(s), None) => {
-                let rem = meta.centroid_len.saturating_sub(s);
+                let rem = centroid_len.saturating_sub(s);
                 if rem == 0 || s == u16::MAX {
                     anyhow::bail!("col_start out of centroid bounds");
                 }
@@ -541,7 +558,7 @@ impl<S: VaultStorage> McpServer<S> {
             }
             (None, None) => None,
         };
-        let mode = if ctx.query_residues.is_empty() {
+        if query_residues.is_empty() {
             let cols = match raw_cols {
                 Some((s, l)) => Some(
                     CentroidColSpan0::from_raw(s, l)
@@ -549,7 +566,7 @@ impl<S: VaultStorage> McpServer<S> {
                 ),
                 None => None,
             };
-            MsaProjectionMode::CentroidAnchored { cols }
+            Ok(MsaProjectionMode::CentroidAnchored { cols })
         } else {
             let cols = match raw_cols {
                 Some((s, l)) => Some(
@@ -558,11 +575,28 @@ impl<S: VaultStorage> McpServer<S> {
                 ),
                 None => None,
             };
-            MsaProjectionMode::QueryProjected {
-                query: ctx.query_residues,
+            Ok(MsaProjectionMode::QueryProjected {
+                query: query_residues,
                 cols,
-            }
-        };
+            })
+        }
+    }
+
+    fn materialize_single_cluster_msa(
+        &mut self,
+        ctx: &MsaMaterializeContext<'_, S>,
+        cluster_id: ClusterId,
+    ) -> anyhow::Result<Value> {
+        let reader = ctx.svc.reader();
+        let meta = reader
+            .cluster_meta(cluster_id)
+            .ok_or_else(|| anyhow::anyhow!("Cluster {} not found", cluster_id.get()))?;
+        let mode = Self::resolve_single_cluster_projection_mode(
+            ctx.col_start,
+            ctx.col_count,
+            meta.centroid_len,
+            ctx.query_residues,
+        )?;
         let max_rows = u32::try_from(
             ctx.params
                 .max_sequences
@@ -594,8 +628,12 @@ impl<S: VaultStorage> McpServer<S> {
             header_format,
         };
 
-        let (slab, drop_stats) =
-            reader.export_cluster_a3m_subsampled_slab_with_stats(&export_query, ctx.subsampling)?;
+        let (slab, drop_stats) = reader
+            .export_cluster_a3m_subsampled_slab_with_stats_and_cov_filter(
+                &export_query,
+                ctx.subsampling,
+                ctx.where_cov_expr,
+            )?;
         let buf = pvault_query::reader::format_exported_a3m_slab_bytes(&slab, None);
 
         let mut payload = serde_json::Map::new();
@@ -1807,5 +1845,102 @@ mod pass1_batch_tests {
         assert!(val.get("report_handle").is_none());
         assert!(val.get("drill_down").is_none());
         assert!(!frame.contains("pvault://audit/"));
+    }
+}
+
+#[cfg(test)]
+mod msa_purity_tests {
+    use crate::McpServer;
+    use crate::compaction::MAX_MCP_RESPONSE_BYTES;
+    use pvault_core::types::TopologyMode;
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::reader::VaultReader;
+    use pvault_storage::writer::VaultWriter;
+    use pvault_test_utils::parse_stockholm_stream;
+    use serde_json::json;
+    use std::io::Cursor;
+
+    #[test]
+    fn mcp_multimer_msa_emits_msa_qc_within_16k_and_single_cluster_where_cov_rejects_x_inflated()
+    -> anyhow::Result<()> {
+        let seq_a_str = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSG";
+        let seq_b_str = "MDGSGTGSRSGVESLPITFLLPHEKAAKPLDLKLPNLKLRIVAIKILNRR";
+        let x_a_str = format!("{}{}", &seq_a_str[..30], "X".repeat(20)); // 60% canonical cov
+        // 84%-ID divergent ortholog (8 mutations) survives default MCP max_id=90 hhfilter!
+        let clean_a_str = "MKTAYVAKQRQLSFVKSHYSRQLEEKVGLIEIQAPVLSRVGDGTQDNLSG";
+        let clean_b_str = "MDGSGAGSRSGIESLPITFMLPHEKAAKPLDLKLPNLKLRIIAVKILNRR";
+
+        let sto = format!(
+            "# STOCKHOLM 1.0\n#=GF ID FAM_A\n\
+             #=GS CENT_A DE TaxID=9606\nCENT_A {seq_a_str}\n\
+             #=GS G0KUT3_MCP DE TaxID=3702\nG0KUT3_MCP {x_a_str}\n\
+             #=GS CLEAN_A_101 DE TaxID=101\nCLEAN_A_101 {clean_a_str}\n//\n\
+             # STOCKHOLM 1.0\n#=GF ID FAM_B\n\
+             #=GS CENT_B DE TaxID=9606\nCENT_B {seq_b_str}\n\
+             #=GS CLEAN_B_101 DE TaxID=101\nCLEAN_B_101 {clean_b_str}\n//\n"
+        );
+        let dir = tempfile::tempdir()?;
+        let vp = dir.path().join("mcp_msa_purity.pvault");
+        let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+        let mut cluster_idx = 0usize;
+        parse_stockholm_stream(Cursor::new(sto.as_bytes()), |mut cl| {
+            if cluster_idx == 0 {
+                // Simulate pre-fix `.pvault` where X inflated stored cov to 94%!
+                assert_eq!(cl.members[1].cov_to_centroid, 60);
+                cl.members[1].cov_to_centroid = 94;
+            }
+            cluster_idx += 1;
+            writer.add_cluster(cl)
+        })?;
+        writer.finish(&vp)?;
+
+        let reader = VaultReader::open(LocalMmapStorage::open(&vp)?)?;
+        let mut mcp = McpServer::new(reader);
+
+        // 1. Single-cluster `pvault_materialize_msa` with `where="cov >= 80"` rejects G0KUT3_MCP!
+        let sc_resp = mcp.tool_materialize_msa(&json!({
+            "target": "0",
+            "where": "cov >= 80",
+            "max_sequences": 10
+        }))?;
+        let a3m_text = sc_resp["a3m_preview"].as_str().expect("inline a3m_preview");
+        assert!(
+            !a3m_text.contains("G0KUT3_MCP"),
+            "Single-cluster MCP materialize_msa with where='cov >= 80' must reject X-inflated G0KUT3_MCP: {a3m_text}"
+        );
+        assert!(a3m_text.contains("CLEAN_A_101"));
+        assert_eq!(sc_resp["sequences_written"], json!(2));
+        assert!(
+            sc_resp["drop_reason"]
+                .as_str()
+                .is_some_and(|r| r.contains("canonical_cov_reverify(-1)")),
+            "Expected canonical_cov_reverify(-1) in drop_reason, got {:?}",
+            sc_resp["drop_reason"]
+        );
+
+        // 2. Multimer `pvault_materialize_msa` emits `"msa_qc"` and stays strictly < 16,384 B (INV-5.1).
+        let fasta = format!(">101\n{seq_a_str}\n>102\n{seq_b_str}\n");
+        let mm_out = dir.path().join("multimer_bundle.tar.gz");
+        let mm_resp = mcp.tool_materialize_msa(&json!({
+            "target": fasta,
+            "output_path": mm_out.to_string_lossy(),
+            "max_sequences": 32
+        }))?;
+        let mm_json_bytes = serde_json::to_vec(&mm_resp)?;
+        assert!(
+            mm_json_bytes.len() < MAX_MCP_RESPONSE_BYTES,
+            "Multimer MCP response must stay < 16,384 B (INV-5.1), got {}",
+            mm_json_bytes.len()
+        );
+        let qc = mm_resp
+            .get("msa_qc")
+            .and_then(serde_json::Value::as_object)
+            .expect("multimer materialize_msa must include msa_qc object");
+        assert_eq!(qc["paired_row_count"], json!(1));
+        assert_eq!(qc["paired_unique_per_chain_count"], json!(1));
+        assert_eq!(qc["paired_cov_p50"], json!(100));
+        assert_eq!(qc["low_cov_count"], json!(0));
+        assert!(qc["unpaired_row_counts"].is_array());
+        Ok(())
     }
 }
