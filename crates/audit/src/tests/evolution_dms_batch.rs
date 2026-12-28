@@ -4958,6 +4958,19 @@ fn wave8_p1_9_cross_kingdom_expression_vector_rejected() {
 fn wave8_p1_9_broad_multi_kingdom_and_native_heteromers() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let pvtax = build_rich_pvtax(tmp.path());
+    // Distinct 2-aa interior variants per species so Filtered per-chain ungapped dedup retains
+    // every species ortholog rather than collapsing identical query clones.
+    let alphabet = b"ACDEFGHIKLMNPQRSTVWY";
+    let make_distinct_ortholog = |base: &str, idx: usize| -> String {
+        let mut bytes = base.as_bytes().to_vec();
+        let p1 = 5 + (idx % 20);
+        let p2 = 26 + ((idx / 20) * 3 + (idx % 7));
+        let cur1 = alphabet.iter().position(|&b| b == bytes[p1]).unwrap_or(0);
+        let cur2 = alphabet.iter().position(|&b| b == bytes[p2]).unwrap_or(0);
+        bytes[p1] = alphabet[(cur1 + 1 + (idx % 19)) % 20];
+        bytes[p2] = alphabet[(cur2 + 2 + (idx % 18)) % 20];
+        String::from_utf8(bytes).expect("ascii")
+    };
 
     // 1. Universal ribosomal-like complex (20 shared across Bacteria/Archaea/Chordata)
     let shared_taxa: Vec<u32> = (70_000..70_012)
@@ -4966,9 +4979,13 @@ fn wave8_p1_9_broad_multi_kingdom_and_native_heteromers() {
         .collect();
     let mut sto_ribo = String::new();
     for (fam, seq) in [("RiboA", SEQ_B_CHORDATA), ("RiboB", SEQ_D_BACTERIA)] {
+        let owned_seqs: Vec<String> = (0..shared_taxa.len())
+            .map(|i| make_distinct_ortholog(seq, i))
+            .collect();
         let rows: Vec<_> = shared_taxa
             .iter()
-            .map(|&tid| (format!("{fam}_{tid}"), "Ribo", tid, seq))
+            .zip(owned_seqs.iter())
+            .map(|(&tid, s)| (format!("{fam}_{tid}"), "Ribo", tid, s.as_str()))
             .collect();
         append_tax_cluster_owned(&mut sto_ribo, fam, &rows);
     }
@@ -4997,8 +5014,21 @@ fn wave8_p1_9_broad_multi_kingdom_and_native_heteromers() {
     // 2. Native same-clade heteromer (30 Chordata species) with permutation invariance
     let mut sto_nat = String::new();
     for (fam, seq) in [("Hba", SEQ_B_CHORDATA), ("Hbb", SEQ_C_CHORDATA)] {
-        let rows: Vec<_> = (0..30u32)
-            .map(|i| (format!("{fam}_{i:02}"), "Globin", 60_000 + i, seq))
+        let owned_seqs: Vec<String> = (0..30usize)
+            .map(|i| make_distinct_ortholog(seq, i))
+            .collect();
+        let rows: Vec<_> = owned_seqs
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                let i_u32 = u32::try_from(i).expect("i");
+                (
+                    format!("{fam}_{i:02}"),
+                    "Globin",
+                    60_000 + i_u32,
+                    s.as_str(),
+                )
+            })
             .collect();
         append_tax_cluster_owned(&mut sto_nat, fam, &rows);
     }

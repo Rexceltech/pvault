@@ -1,8 +1,8 @@
 //! Multi-Cluster Transitive Member Projection, Overhang Clipping & Diversity Stratification (`pvault_query::colabfold::projection`).
 
 use super::{
-    ClonePruneCeiling, compute_stratified_cluster_quotas, select_coverage_aware_range_ids,
-    select_strided_slice_ids,
+    ClonePruneCeiling, ColabFoldFilterMode, compute_stratified_cluster_quotas,
+    select_coverage_aware_range_ids, select_strided_slice_ids,
 };
 #[cfg(test)]
 use crate::reader::ExportedA3mRow;
@@ -39,6 +39,7 @@ use roaring::RoaringBitmap;
 pub(super) struct ClusterDecodeContext<'a> {
     pub(super) q_res: &'a [Residue],
     pub(super) query_pssm: Option<&'a QueryPssmProfile>,
+    pub(super) filter_mode: ColabFoldFilterMode,
     pub(super) clone_prune_ceiling: ClonePruneCeiling,
 }
 
@@ -230,19 +231,27 @@ impl RealignPostGuard {
     }
 }
 
-/// Shared post-decode overlap guard for paired multimer chains: rejects members aligning strictly
-/// to a non-overlapping domain (`< 25%` of `q_len` AND `< 35` aligned match columns).
+/// Counts observed (non-gap, non-`X`) uppercase A3M match columns in `a3m_slice` per IUPAC-IUBMB
+/// (1984) (`INV-MSA-IUPAC-X-UNOBSERVED-1`).
+#[inline]
+#[must_use]
+pub(crate) fn count_observed_a3m_match_cols(a3m_slice: &[u8]) -> usize {
+    a3m_slice
+        .iter()
+        .filter(|&&b| b.is_ascii_uppercase() && b != b'X')
+        .count()
+}
+
+/// Shared post-decode overlap guard for paired multimer chains: requires canonical (`X`-excluded)
+/// `qcov >= 25%` (`observed_cols * 100 >= q_len * 25`), permanently retiring any absolute residue
+/// count bypass (`INV-MSA-DIFF-COLUMN-DEFICIT-2`).
 #[inline]
 #[must_use]
 pub(crate) fn passes_paired_overlap_guard(q_len: usize, a3m_slice: &[u8]) -> bool {
     if q_len == 0 {
         return true;
     }
-    let matched_cols = a3m_slice
-        .iter()
-        .filter(|&&b| b.is_ascii_uppercase())
-        .count();
-    !(matched_cols.saturating_mul(100) < q_len.saturating_mul(25) && matched_cols < 35)
+    count_observed_a3m_match_cols(a3m_slice).saturating_mul(100) >= q_len.saturating_mul(25)
 }
 
 struct PreparedClusterCandidate<'a> {
@@ -278,6 +287,7 @@ pub(super) struct ScoredProjectedRowSpan {
     pub(super) domain_cov: u8,
     pub(super) domain_group: Option<u16>,
     pub(super) non_gap_cols: u16,
+    pub(super) x_cols: u16,
     pub(super) aligned_query_span: Option<ConstructSpan1>,
     pub(super) qsc_ungapped: QscHalfBitsPerColX10,
     pub(super) qsc_gapped: QscHalfBitsPerColX10,
@@ -390,48 +400,65 @@ fn prepare_cluster_candidates<'a, S: VaultStorage>(
 /// Pre-within-cluster-prune row counts folded across decoded clusters so downstream coverage-floor,
 /// `MMseqs2` `--filter-min-enable 100` `qsc` gating, all-bucket `>= 95%` pruning, and `< 64`
 /// `fallback_raw` decisions reflect true pre-collapse family depth (`INV-CF-MEMBER-QSC-GATE-1`).
+///
+/// Global-coverage (`qcov >= floor`) counts are tracked strictly separately from sub-floor
+/// `domain_only_*` counts so pruned short barcode fragments overlapping a well-covered full-length
+/// core never inflate pre-prune passing depth (`INV-MSA-DIFF-COLUMN-DEFICIT-2`).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct WithinClusterPruneStats {
     pub(super) total: usize,
     pub(super) qcov_ge_50: usize,
     pub(super) qcov_ge_35: usize,
-    pub(super) passing_50: usize,
-    pub(super) passing_35: usize,
-    pub(super) passing_20: usize,
-    pub(super) qsc_passing_50: usize,
-    pub(super) qsc_passing_35: usize,
-    pub(super) qsc_passing_20: usize,
+    pub(super) qcov_ge_20: usize,
+    pub(super) qsc_qcov_ge_50: usize,
+    pub(super) qsc_qcov_ge_35: usize,
+    pub(super) qsc_qcov_ge_20: usize,
+    pub(super) domain_only_50: usize,
+    pub(super) domain_only_35: usize,
+    pub(super) domain_only_20: usize,
+    pub(super) qsc_domain_only_50: usize,
+    pub(super) qsc_domain_only_35: usize,
+    pub(super) qsc_domain_only_20: usize,
 }
 
 impl WithinClusterPruneStats {
     #[inline]
     fn record_dropped(&mut self, row: &ScoredProjectedRowSpan) {
         self.total = self.total.saturating_add(1);
-        if row.qcov >= 50 {
-            self.qcov_ge_50 = self.qcov_ge_50.saturating_add(1);
-        }
-        if row.qcov >= 35 {
-            self.qcov_ge_35 = self.qcov_ge_35.saturating_add(1);
-        }
         let passes_domain = row.domain_cov >= 50 && row.non_gap_cols >= 20;
         let passes_qsc =
             MemberQscFilterPolicy::UNPAIRED_DEFAULT.passes(row.qsc_ungapped, row.qsc_gapped);
-        if row.qcov >= 50 || passes_domain {
-            self.passing_50 = self.passing_50.saturating_add(1);
+        if row.qcov >= 50 {
+            self.qcov_ge_50 = self.qcov_ge_50.saturating_add(1);
             if passes_qsc {
-                self.qsc_passing_50 = self.qsc_passing_50.saturating_add(1);
+                self.qsc_qcov_ge_50 = self.qsc_qcov_ge_50.saturating_add(1);
+            }
+        } else if passes_domain {
+            self.domain_only_50 = self.domain_only_50.saturating_add(1);
+            if passes_qsc {
+                self.qsc_domain_only_50 = self.qsc_domain_only_50.saturating_add(1);
             }
         }
-        if row.qcov >= 35 || passes_domain {
-            self.passing_35 = self.passing_35.saturating_add(1);
+        if row.qcov >= 35 {
+            self.qcov_ge_35 = self.qcov_ge_35.saturating_add(1);
             if passes_qsc {
-                self.qsc_passing_35 = self.qsc_passing_35.saturating_add(1);
+                self.qsc_qcov_ge_35 = self.qsc_qcov_ge_35.saturating_add(1);
+            }
+        } else if passes_domain {
+            self.domain_only_35 = self.domain_only_35.saturating_add(1);
+            if passes_qsc {
+                self.qsc_domain_only_35 = self.qsc_domain_only_35.saturating_add(1);
             }
         }
-        if row.qcov >= 20 || passes_domain {
-            self.passing_20 = self.passing_20.saturating_add(1);
+        if row.qcov >= 20 {
+            self.qcov_ge_20 = self.qcov_ge_20.saturating_add(1);
             if passes_qsc {
-                self.qsc_passing_20 = self.qsc_passing_20.saturating_add(1);
+                self.qsc_qcov_ge_20 = self.qsc_qcov_ge_20.saturating_add(1);
+            }
+        } else if passes_domain {
+            self.domain_only_20 = self.domain_only_20.saturating_add(1);
+            if passes_qsc {
+                self.qsc_domain_only_20 = self.qsc_domain_only_20.saturating_add(1);
             }
         }
     }
@@ -441,20 +468,54 @@ impl WithinClusterPruneStats {
         self.total = self.total.saturating_add(other.total);
         self.qcov_ge_50 = self.qcov_ge_50.saturating_add(other.qcov_ge_50);
         self.qcov_ge_35 = self.qcov_ge_35.saturating_add(other.qcov_ge_35);
-        self.passing_50 = self.passing_50.saturating_add(other.passing_50);
-        self.passing_35 = self.passing_35.saturating_add(other.passing_35);
-        self.passing_20 = self.passing_20.saturating_add(other.passing_20);
-        self.qsc_passing_50 = self.qsc_passing_50.saturating_add(other.qsc_passing_50);
-        self.qsc_passing_35 = self.qsc_passing_35.saturating_add(other.qsc_passing_35);
-        self.qsc_passing_20 = self.qsc_passing_20.saturating_add(other.qsc_passing_20);
+        self.qcov_ge_20 = self.qcov_ge_20.saturating_add(other.qcov_ge_20);
+        self.qsc_qcov_ge_50 = self.qsc_qcov_ge_50.saturating_add(other.qsc_qcov_ge_50);
+        self.qsc_qcov_ge_35 = self.qsc_qcov_ge_35.saturating_add(other.qsc_qcov_ge_35);
+        self.qsc_qcov_ge_20 = self.qsc_qcov_ge_20.saturating_add(other.qsc_qcov_ge_20);
+        self.domain_only_50 = self.domain_only_50.saturating_add(other.domain_only_50);
+        self.domain_only_35 = self.domain_only_35.saturating_add(other.domain_only_35);
+        self.domain_only_20 = self.domain_only_20.saturating_add(other.domain_only_20);
+        self.qsc_domain_only_50 = self
+            .qsc_domain_only_50
+            .saturating_add(other.qsc_domain_only_50);
+        self.qsc_domain_only_35 = self
+            .qsc_domain_only_35
+            .saturating_add(other.qsc_domain_only_35);
+        self.qsc_domain_only_20 = self
+            .qsc_domain_only_20
+            .saturating_add(other.qsc_domain_only_20);
     }
 
     #[inline]
-    const fn passing_counts_for_floor(self, min_cov_floor: u8) -> (usize, usize) {
-        match min_cov_floor {
-            50 => (self.passing_50, self.qsc_passing_50),
-            35 => (self.passing_35, self.qsc_passing_35),
-            _ => (self.passing_20, self.qsc_passing_20),
+    const fn passing_counts_for_floor(
+        self,
+        min_cov_floor: u8,
+        include_domain_only: bool,
+    ) -> (usize, usize) {
+        let (base, base_qsc, dom, dom_qsc) = match min_cov_floor {
+            50 => (
+                self.qcov_ge_50,
+                self.qsc_qcov_ge_50,
+                self.domain_only_50,
+                self.qsc_domain_only_50,
+            ),
+            35 => (
+                self.qcov_ge_35,
+                self.qsc_qcov_ge_35,
+                self.domain_only_35,
+                self.qsc_domain_only_35,
+            ),
+            _ => (
+                self.qcov_ge_20,
+                self.qsc_qcov_ge_20,
+                self.domain_only_20,
+                self.qsc_domain_only_20,
+            ),
+        };
+        if include_domain_only {
+            (base.saturating_add(dom), base_qsc.saturating_add(dom_qsc))
+        } else {
+            (base, base_qsc)
         }
     }
 }
@@ -471,25 +532,96 @@ pub(super) struct DecodedStratifiedMembers {
 /// (Steinegger & Söding 2017; Mirdita et al. 2022 `colabfold/msa.sh`: `result2msa --diff 3000`).
 const MMSEQS_MSA_DIFF: u32 = 3_000;
 
-/// Returns `true` iff `[s0..e0]` contains a meaningful block (`clamp(span_len / 4, 1, 16)`) of
-/// columns whose current depth sits below `target`, ignoring 1–2 aa terminal fringes.
+/// Minimum full-length cluster capacity required before non-deficit short (`hit_cov_query < 50`)
+/// barcode-fragment clusters are suppressed pre-decode under `ColabFoldFilterMode::Filtered`
+/// (`INV-MSA-DIFF-COLUMN-DEFICIT-2`).
+const FULL_LENGTH_CORE_SUPPRESS_MIN_CAP: usize = 256;
+
+/// Zeroes effective decode capacity on individual short (`hit_cov_query < 50`) clusters whose
+/// aligned query span exhibits zero column deficit relative to full-length (`hit_cov_query >= 50`)
+/// clusters under `ColabFoldFilterMode::Filtered` (`INV-MSA-DIFF-COLUMN-DEFICIT-2`).
+fn apply_filtered_short_cluster_deficit_suppression(
+    query_len: usize,
+    prepared: &[PreparedClusterCandidate<'_>],
+    spans: &[(usize, usize)],
+    effective_caps: &mut [usize],
+) {
+    if query_len == 0 {
+        return;
+    }
+    let mut full_len_total_cap = 0usize;
+    let mut full_len_col_cap = vec![0u32; query_len];
+    for (i, cand) in prepared.iter().enumerate() {
+        if cand.hit_cov_query >= 50 && effective_caps[i] > 0 {
+            let cap = effective_caps[i];
+            full_len_total_cap = full_len_total_cap.saturating_add(cap);
+            let cap_u32 = u32::try_from(cap).unwrap_or(u32::MAX);
+            let (s0, e0) = spans[i];
+            for slot in &mut full_len_col_cap[s0..e0] {
+                *slot = slot.saturating_add(cap_u32);
+            }
+        }
+    }
+    if full_len_total_cap < FULL_LENGTH_CORE_SUPPRESS_MIN_CAP {
+        return;
+    }
+    let deficit_target = u32::try_from((full_len_total_cap / 4).clamp(1, MMSEQS_MSA_DIFF as usize))
+        .unwrap_or(MMSEQS_MSA_DIFF);
+    for (i, cand) in prepared.iter().enumerate() {
+        if cand.hit_cov_query < 50
+            && effective_caps[i] > 0
+            && !span_has_column_deficit(&full_len_col_cap, spans[i].0, spans[i].1, deficit_target)
+        {
+            effective_caps[i] = 0;
+        }
+    }
+}
+
+fn advance_waterfill_level(
+    rem_cap: &[usize],
+    spans: &[(usize, usize)],
+    col_depth: &[u32],
+    level: u32,
+    step: u32,
+    diff_cap: u32,
+) -> Option<u32> {
+    if level >= diff_cap {
+        return None;
+    }
+    let mut next_min = u32::MAX;
+    for (i, &rc) in rem_cap.iter().enumerate() {
+        if rc == 0 {
+            continue;
+        }
+        for &d in &col_depth[spans[i].0..spans[i].1] {
+            next_min = next_min.min(d);
+        }
+    }
+    if next_min >= diff_cap {
+        return None;
+    }
+    let bumped = next_min.saturating_add(step).min(diff_cap);
+    Some(if bumped <= level {
+        level.saturating_add(step).min(diff_cap)
+    } else {
+        bumped
+    })
+}
+
 /// Computes per-cluster decode quotas using canonical per-column water-filling on multi-domain
-/// queries while reducing bit-identically to [`compute_stratified_cluster_quotas`] when every
-/// matched cluster covers `>= 50%` of the query (`INV-CF-PERCOL-DIFF-BALANCER-1`).
+/// queries while suppressing non-deficit short barcode clusters under `ColabFoldFilterMode::Filtered`
+/// and reducing bit-identically to [`compute_stratified_cluster_quotas`] when every active cluster
+/// covers `>= 50%` of the query (`INV-CF-PERCOL-DIFF-BALANCER-1`, `INV-MSA-DIFF-COLUMN-DEFICIT-2`).
 fn compute_column_balanced_cluster_quotas(
     query_len: usize,
     prepared: &[PreparedClusterCandidate<'_>],
     max_total: usize,
+    filter_mode: ColabFoldFilterMode,
 ) -> Vec<usize> {
-    let capacities: Vec<usize> = prepared.iter().map(|c| c.capacity).collect();
-    let is_single_domain = query_len == 0
-        || prepared
-            .iter()
-            .all(|c| c.domain_span.is_none_or(|s| s.len() * 2 >= query_len));
-    if is_single_domain || max_total == 0 || prepared.is_empty() {
-        return compute_stratified_cluster_quotas(&capacities, max_total);
+    let mut effective_caps: Vec<usize> = prepared.iter().map(|c| c.capacity).collect();
+    if max_total == 0 || prepared.is_empty() {
+        return compute_stratified_cluster_quotas(&effective_caps, max_total);
     }
-
     let spans: Vec<(usize, usize)> = prepared
         .iter()
         .map(|c| match c.domain_span {
@@ -500,8 +632,25 @@ fn compute_column_balanced_cluster_quotas(
             None => (0, query_len),
         })
         .collect();
+    if filter_mode == ColabFoldFilterMode::Filtered {
+        apply_filtered_short_cluster_deficit_suppression(
+            query_len,
+            prepared,
+            &spans,
+            &mut effective_caps,
+        );
+    }
+    let is_single_domain = query_len == 0
+        || prepared.iter().enumerate().all(|(i, c)| {
+            effective_caps[i] == 0
+                || (c.hit_cov_query >= 50 && c.domain_span.is_none_or(|s| s.len() * 2 >= query_len))
+        });
+    if is_single_domain {
+        return compute_stratified_cluster_quotas(&effective_caps, max_total);
+    }
+
     let mut quotas = vec![0usize; prepared.len()];
-    let mut rem_cap = capacities;
+    let mut rem_cap = effective_caps;
     let mut col_depth = vec![0u32; query_len];
     let mut rem_budget = max_total;
     // Cap pre-pruning decode water-filling at `2 * MMSEQS_MSA_DIFF` (`6_000`, matching
@@ -526,27 +675,12 @@ fn compute_column_balanced_cluster_quotas(
             }
         }
         if qual_idx.is_empty() {
-            if level >= diff_cap {
+            let Some(next_level) =
+                advance_waterfill_level(&rem_cap, &spans, &col_depth, level, step, diff_cap)
+            else {
                 break;
-            }
-            let mut next_min = u32::MAX;
-            for (i, &rc) in rem_cap.iter().enumerate() {
-                if rc == 0 {
-                    continue;
-                }
-                for &d in &col_depth[spans[i].0..spans[i].1] {
-                    next_min = next_min.min(d);
-                }
-            }
-            if next_min >= diff_cap {
-                break;
-            }
-            let bumped = next_min.saturating_add(step).min(diff_cap);
-            level = if bumped <= level {
-                level.saturating_add(step).min(diff_cap)
-            } else {
-                bumped
             };
+            level = next_level;
             continue;
         }
         let pass_budget = (step as usize).min(rem_budget);
@@ -619,7 +753,12 @@ pub(super) fn select_and_decode_stratified_members<S: VaultStorage>(
         filter,
         max_per_cluster,
     )?;
-    let quotas = compute_column_balanced_cluster_quotas(dctx.q_res.len(), &prepared, max_total);
+    let quotas = compute_column_balanced_cluster_quotas(
+        dctx.q_res.len(),
+        &prepared,
+        max_total,
+        dctx.filter_mode,
+    );
 
     let mut emitted_by_group: Vec<RoaringBitmap> =
         (0..num_groups).map(|_| RoaringBitmap::new()).collect();
@@ -854,6 +993,7 @@ pub(crate) fn filter_and_stratify_projected_rows(
                 domain_cov: 0,
                 domain_group: None,
                 non_gap_cols: m.non_gap_cols,
+                x_cols: m.x_cols,
                 aligned_query_span: m.aligned_query_span,
                 qsc_ungapped: m.qsc_ungapped,
                 qsc_gapped: m.qsc_gapped,
@@ -933,6 +1073,7 @@ pub(crate) fn filter_and_stratify_projected_rows_with_ceiling(
             domain_cov: 0,
             domain_group: None,
             non_gap_cols: m.non_gap_cols,
+            x_cols: m.x_cols,
             aligned_query_span: m.aligned_query_span,
             qsc_ungapped: m.qsc_ungapped,
             qsc_gapped: m.qsc_gapped,
@@ -967,83 +1108,87 @@ pub(crate) fn filter_and_stratify_projected_rows_with_ceiling(
         .collect()
 }
 
-fn infer_plan_free_secondary_domains(
+/// Unified `HHblits --diff` column-deficit secondary-domain gate applied identically to both
+/// plan-backed (`domain_group.is_some()`) and plan-free (`domain_group.is_none()`) sub-`min_cov_floor`
+/// rows using the `X`-excluded [`NormalizedMatchSlab`] (`INV-MSA-DIFF-COLUMN-DEFICIT-2`).
+///
+/// Clears `domain_cov = 0` on any sub-floor row whose aligned span does NOT exhibit a genuine
+/// column deficit relative to `qcov >= min_cov_floor` rows, preventing barcode fragments from
+/// bypassing `min_cov_floor` while preserving genuine uncovered secondary domains.
+/// Returns `true` iff at least one sub-floor row passed the column-deficit gate.
+fn apply_column_deficit_secondary_domain_gate(
     query_len: usize,
     scored_rows: &mut [ScoredProjectedRowSpan],
-    bufs: &[Vec<u8>],
+    slab: &NormalizedMatchSlab,
     min_cov_floor: u8,
-) {
-    let has_sub_domain_cand = scored_rows.iter().any(|r| {
-        r.domain_group.is_none()
-            && r.qcov < min_cov_floor
-            && r.non_gap_cols >= 20
-            && r.aligned_query_span.is_some()
-    });
-    if !has_sub_domain_cand {
-        return;
+) -> bool {
+    let has_sub_floor = scored_rows.iter().any(|r| r.qcov < min_cov_floor);
+    if !has_sub_floor || query_len == 0 {
+        return false;
     }
     let mut global_col_depth = vec![0u32; query_len];
     let mut count_global_pass = 0usize;
-    for r in scored_rows.iter() {
+    for (idx, r) in scored_rows.iter().enumerate() {
         if r.qcov < min_cov_floor {
             continue;
         }
         count_global_pass += 1;
-        let mut col = 0usize;
-        for &b in r.seq(bufs) {
-            if b.is_ascii_lowercase() {
-                continue;
-            }
-            if col >= query_len {
-                break;
-            }
-            if b != b'-' && b != b'.' {
-                global_col_depth[col] = global_col_depth[col].saturating_add(1);
-            }
-            col += 1;
-        }
+        add_row_match_cols_to_depth(slab, idx, &mut global_col_depth);
     }
-    if count_global_pass == 0 {
-        return;
-    }
-    let Some(full_span) = full_query_span1(query_len) else {
-        return;
-    };
-    let low_depth_thresh = u32::try_from((count_global_pass / 4).clamp(1, 32)).unwrap_or(32);
-    let mut group_spans: Vec<ConstructSpan1> = vec![full_span];
+
+    let low_depth_thresh = u32::try_from((count_global_pass / 4).clamp(1, 512)).unwrap_or(512);
+    let mut group_spans: Vec<ConstructSpan1> =
+        full_query_span1(query_len).map_or_else(Vec::new, |full| vec![full]);
+    let mut any_exempt = false;
+
     for r in scored_rows.iter_mut() {
-        if r.domain_group.is_some() {
-            continue;
-        }
         if r.qcov >= min_cov_floor {
-            r.domain_group = Some(0);
+            if r.domain_group.is_none() {
+                r.domain_group = Some(0);
+            }
             continue;
         }
         let Some(row_span) = r.aligned_query_span else {
+            r.domain_cov = 0;
             continue;
         };
         if r.non_gap_cols < 20 {
+            r.domain_cov = 0;
             continue;
         }
         let s0 = usize::from(row_span.start_1based() - 1).min(query_len);
         let e0 = usize::from(row_span.end_1based()).min(query_len);
         let span_len = e0.saturating_sub(s0);
-        if span_len < 20 || usize::from(r.non_gap_cols) * 2 < span_len {
+        let effective_dom_cov = if r.domain_cov >= 50 {
+            r.domain_cov
+        } else if span_len >= 20 && usize::from(r.non_gap_cols) * 2 >= span_len {
+            u8::try_from(((usize::from(r.non_gap_cols) * 100) / span_len).min(100)).unwrap_or(100)
+        } else {
+            0
+        };
+        if span_len < 20 || effective_dom_cov < 50 {
+            r.domain_cov = 0;
             continue;
         }
-        let low_cov_cols = global_col_depth[s0..e0]
-            .iter()
-            .filter(|&&d| d < low_depth_thresh)
-            .count();
-        if low_cov_cols * 2 >= span_len {
-            r.domain_cov = u8::try_from(((usize::from(r.non_gap_cols) * 100) / span_len).min(100))
-                .unwrap_or(100);
-            let Some(clamped_span) =
+        let has_deficit = if count_global_pass == 0 {
+            true
+        } else {
+            let low_cov_cols = global_col_depth[s0..e0]
+                .iter()
+                .filter(|&&d| d < low_depth_thresh)
+                .count();
+            low_cov_cols * 2 >= span_len
+        };
+        if !has_deficit {
+            r.domain_cov = 0;
+            continue;
+        }
+        r.domain_cov = effective_dom_cov;
+        any_exempt = true;
+        if r.domain_group.is_none()
+            && let Some(clamped_span) =
                 row_span.clamp_to_len(u16::try_from(query_len).unwrap_or(u16::MAX))
-            else {
-                continue;
-            };
-            // Match against secondary groups [1..], creating a new secondary group if disjoint
+        {
             let mut matched_g: Option<u16> = None;
             for (g_idx, ex) in group_spans.iter_mut().enumerate().skip(1) {
                 if spans1_overlap(clamped_span, *ex, 10) {
@@ -1062,6 +1207,7 @@ fn infer_plan_free_secondary_domains(
             r.domain_group = Some(g);
         }
     }
+    any_exempt
 }
 
 fn row_aligned_span0(row: &ScoredProjectedRowSpan, query_len: usize) -> (usize, usize) {
@@ -1283,22 +1429,30 @@ fn prune_within_cluster_near_duplicates(
     if query_len == 0 || total_rows < 4 {
         return WithinClusterPruneStats::default();
     }
-    let mut flat_refs: Vec<(usize, usize, bool, u16, QscHalfBitsPerColX10)> =
+    let mut flat_refs: Vec<(usize, usize, bool, u16, QscHalfBitsPerColX10, u16)> =
         Vec::with_capacity(total_rows);
     for (s_idx, slab) in slabs.iter().enumerate() {
         for (r_idx, row) in slab.rows.iter().enumerate() {
             let passes_qsc =
                 MemberQscFilterPolicy::UNPAIRED_DEFAULT.passes(row.qsc_ungapped, row.qsc_gapped);
-            flat_refs.push((s_idx, r_idx, passes_qsc, row.non_gap_cols, row.qsc_gapped));
+            flat_refs.push((
+                s_idx,
+                r_idx,
+                passes_qsc,
+                row.non_gap_cols,
+                row.qsc_gapped,
+                row.x_cols,
+            ));
         }
     }
-    // Order `qsc`-passing rows strictly ahead of failing rows so a failing row can never become a
-    // representative that suppresses a `qsc`-passing homolog.
-    flat_refs.sort_unstable_by_key(|&(s_idx, r_idx, passes_qsc, ng, qsc)| {
+    // Order `qsc`-passing, higher observed non-X coverage, higher `qsc_gapped`, fewer `X` columns
+    // strictly ahead so clean full-length homologs always represent `X`-masked copies.
+    flat_refs.sort_unstable_by_key(|&(s_idx, r_idx, passes_qsc, ng, qsc, x_cols)| {
         (
             core::cmp::Reverse(passes_qsc),
             core::cmp::Reverse(ng),
             core::cmp::Reverse(qsc),
+            x_cols,
             s_idx,
             r_idx,
         )
@@ -1306,7 +1460,7 @@ fn prune_within_cluster_near_duplicates(
 
     let mut norm_data: Vec<u8> = Vec::with_capacity(total_rows.saturating_mul(query_len));
     let mut non_gap_counts: Vec<u16> = Vec::with_capacity(total_rows);
-    for &(s_idx, r_idx, _, _, _) in &flat_refs {
+    for &(s_idx, r_idx, _, _, _, _) in &flat_refs {
         let slab = &slabs[s_idx];
         let span = slab.rows[r_idx].span;
         let start = span.seq_start as usize;
@@ -1335,7 +1489,7 @@ fn prune_within_cluster_near_duplicates(
     }
     let mut keep_flags: Vec<Vec<bool>> = slabs.iter().map(|s| vec![false; s.rows.len()]).collect();
     for slot in kept_slots {
-        let (s_idx, r_idx, _, _, _) = flat_refs[slot];
+        let (s_idx, r_idx, _, _, _, _) = flat_refs[slot];
         keep_flags[s_idx][r_idx] = true;
     }
     let mut stats = WithinClusterPruneStats::default();
@@ -1433,6 +1587,7 @@ fn prune_bucket_clones_coverage_descending(
             (
                 core::cmp::Reverse(r.non_gap_cols),
                 core::cmp::Reverse(r.qsc_gapped),
+                r.x_cols,
                 idx,
             )
         });
@@ -1446,7 +1601,7 @@ fn prune_bucket_clones_coverage_descending(
     }
 }
 
-fn select_stratified_and_front_loaded_indices(
+pub(super) fn select_stratified_and_front_loaded_indices(
     query_len: usize,
     scored_rows: &mut [ScoredProjectedRowSpan],
     bufs: &[Vec<u8>],
@@ -1471,9 +1626,9 @@ fn select_stratified_and_front_loaded_indices(
         20
     };
 
-    infer_plan_free_secondary_domains(query_len, scored_rows, bufs, min_cov_floor);
-
     let slab = NormalizedMatchSlab::from_rows(query_len, scored_rows, bufs);
+    let any_sub_floor_domain_exempt =
+        apply_column_deficit_secondary_domain_gate(query_len, scored_rows, &slab, min_cov_floor);
     let mut passing_raw: Vec<usize> = Vec::with_capacity(n_rows);
     let mut fallback_raw: Vec<usize> = Vec::new();
     for (idx, item) in scored_rows.iter().enumerate() {
@@ -1490,7 +1645,7 @@ fn select_stratified_and_front_loaded_indices(
         by_cols: seen_exact_hashes,
     } = dedup_exact_normalized_match_rows(scored_rows, &slab, &passing_raw);
     let (pruned_cov_passing, pruned_qsc_passing) =
-        within_cluster_prune.passing_counts_for_floor(min_cov_floor);
+        within_cluster_prune.passing_counts_for_floor(min_cov_floor, any_sub_floor_domain_exempt);
     let (unique_passing, qsc_gate_active) = apply_unpaired_qsc_gate(
         scored_rows,
         unique_cov_passing,
@@ -1617,7 +1772,9 @@ impl NormalizedMatchSlab {
         for &b in seq {
             if !b.is_ascii_lowercase() {
                 let up = b.to_ascii_uppercase();
-                let norm = if up == b'.' { b'-' } else { up };
+                // Map IUPAC-IUBMB `X` to `b'-'` inside the comparison-only slab so clean
+                // full-length homologs outrank and prune `X`-masked copies (`INV-MSA-IUPAC-X-UNOBSERVED-1`).
+                let norm = if up == b'.' || up == b'X' { b'-' } else { up };
                 if norm != b'-' {
                     non_gap = non_gap.saturating_add(1);
                 }
@@ -1666,6 +1823,7 @@ struct ExactDedupWinnerKey {
     domain_cov: u8,
     qcov: u8,
     qsc_gapped: QscHalfBitsPerColX10,
+    rev_x_cols: core::cmp::Reverse<u16>,
     qid: u8,
     rev_row_idx: core::cmp::Reverse<usize>,
 }
@@ -1680,6 +1838,7 @@ fn exact_dedup_winner_key(
         domain_cov: r.domain_cov,
         qcov: r.qcov,
         qsc_gapped: r.qsc_gapped,
+        rev_x_cols: core::cmp::Reverse(r.x_cols),
         qid: r.qid,
         rev_row_idx: core::cmp::Reverse(idx),
     }
@@ -2527,6 +2686,7 @@ fn decode_single_projected_member_into_slab<S: VaultStorage>(
         domain_cov: m.domain_cov,
         domain_group: env.domain_group,
         non_gap_cols: m.non_gap_cols,
+        x_cols: m.x_cols,
         aligned_query_span: m.aligned_query_span,
         qsc_ungapped: m.qsc_ungapped,
         qsc_gapped: m.qsc_gapped,

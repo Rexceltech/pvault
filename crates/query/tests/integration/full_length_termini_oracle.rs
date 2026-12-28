@@ -723,14 +723,16 @@ fn test_deep_cluster_members_overhang_motif_recall() {
 fn test_universal_a3m_span_bijection_across_export_viewport_multimer_and_pssm_rescue() {
     let tmp = tempfile::tempdir().unwrap();
     let c_a = "ACDEFGHIKLMNPQRSTVWYACDEFGHIKL"; // 30 aa
+    let c_a_mouse = "ACDEFGHIKLMNPQRTAVWYACDEFGHIKL"; // 30 aa (2-aa distinct mouse ortholog)
     let dom2 = "MNPQRSTVWYACDEFGHIKLMNPQRSTVWY"; // 30 aa
     let c_b = "WVYTSRQPNMLKIHGFEDCAWVYTSRQPNM"; // 30 aa
+    let c_b_mouse = "WVYTSRQPNMLKIHGYEDCAWVYTSRQPNM"; // 30 aa (1-aa distinct mouse ortholog)
     let c_a_res = aa_vec(c_a);
     let c_b_res = aa_vec(c_b);
 
     let a3m_a = format!(
         ">sp|P60000|CHA_HUMAN Chain A centroid OX=9606\n{c_a}\n\
-         >sp|P60001|CHA_MOUSE Chain A overhang homolog OX=10090\n{c_a}\n\
+         >sp|P60001|CHA_MOUSE Chain A overhang homolog OX=10090\n{c_a_mouse}\n\
          >P60002.1/10-39 Pre-sliced homolog OX=7955\n{c_a}\n\
          >sp|P60003|CHA_RESCUE Two-domain rescue member OX=83333\nACDEFGHIKLMN------------------\n"
     );
@@ -746,7 +748,7 @@ fn test_universal_a3m_span_bijection_across_export_viewport_multimer_and_pssm_re
 
     let a3m_b = format!(
         ">sp|P61000|CHB_HUMAN Chain B centroid OX=9606\n{c_b}\n\
-         >sp|P61001|CHB_MOUSE Chain B overhang homolog OX=10090\n{c_b}\n"
+         >sp|P61001|CHB_MOUSE Chain B overhang homolog OX=10090\n{c_b_mouse}\n"
     );
     let mut cl_b = build_cluster_from_a3m_bytes(a3m_b.as_bytes(), "PF60002.1")
         .unwrap()
@@ -928,18 +930,24 @@ fn verify_colabfold_rescue_and_multimer_bijection(
         "direct-PSSM rescued full-length member must emit un-ranged header matching all 42 residues"
     );
 
-    // 2. Hetero-multimer paired MSA across Chain A (30 aa) + Chain B (30 aa) on shared TaxID=10090 & 9606
-    let c_a_res = aa_vec(c_a);
+    // 2. Hetero-multimer paired MSA across Chain A (30 aa) + Chain B (30 aa) on shared TaxID=10090 & 9606.
+    // Query with an interior conservative substitution so local alignment still covers 1..=30
+    // (`/9-38`, `/5-34`) while both Human (9606) and Mouse (10090) are distinct from the query
+    // and from each other under Filtered per-chain ungapped deduplication.
+    let mut c_a_q = aa_vec(c_a);
+    c_a_q[10] = Residue::L;
+    let mut c_b_q = c_b_res.to_vec();
+    c_b_q[10] = Residue::I;
     let chains = [
         ChainQuery {
             chain_id: 101,
             header: "101",
-            residues: &c_a_res,
+            residues: &c_a_q,
         },
         ChainQuery {
             chain_id: 102,
             header: "102",
-            residues: c_b_res,
+            residues: &c_b_q,
         },
     ];
     let paired = reader

@@ -2,10 +2,13 @@
 //! (`pvault_query::service::cross_cluster`, `E59` Part 2, `INV-E59-CROSS-CLUSTER-BOUNDS-4`).
 
 use crate::colabfold::{
-    ClonePruneCeiling, ColabFoldFilterMode, MultiClusterMsaQuery, VaultColabFoldExt,
+    ClonePruneCeiling, ColabFoldFilterMode, MAX_COLABFOLD_MSA_ROWS, MultiClusterMsaQuery,
+    VaultColabFoldExt,
 };
-use crate::dsl::TaxonCountDto;
-use crate::reader::export::ExportedA3mSlab;
+use crate::dsl::{FilterExpr, TaxonCountDto};
+use crate::reader::export::{
+    CanonicalCovReverify, ExportedA3mSlab, filter_seq_ids_by_canonical_cov_to_centroid,
+};
 use crate::reader::search::{HomologSearchParams, TransitiveClusterHit};
 use crate::reader::{
     AlignedMatrixTreeInput, AncestralNodeReconstruction, AsrSubstitutionModel, ClusterFacetFilter,
@@ -198,6 +201,16 @@ pub struct CrossClusterMsaOutcome {
     pub candidate_seq_count: u32,
     pub sdp_dropped_count: u32,
     pub query_filter_dropped_count: u32,
+}
+
+#[derive(Copy, Clone)]
+struct CrossClusterQueryFilteredSpec<'a> {
+    ctx: &'a CrossClusterQueryContext<'a>,
+    opts: &'a CrossClusterMsaOptions<'a>,
+    query_filter: QueryFrameMsaFilter,
+    cov_reverify: CanonicalCovReverify<'a>,
+    reconciled: &'a ReconciledClusters,
+    candidate_seq_count: u32,
 }
 
 struct ReconciledClusters {
@@ -1581,11 +1594,25 @@ impl<S: VaultStorage> VaultService<S> {
         ctx: &CrossClusterQueryContext<'_>,
         opts: &CrossClusterMsaOptions<'_>,
     ) -> anyhow::Result<CrossClusterMsaOutcome> {
+        self.materialize_cross_cluster_msa_with_cov_reverify(ctx, opts, None)
+    }
+
+    /// Materializes a query-anchored `.a3m` MSA across a provenance-backed handle's surviving
+    /// clusters with optional zero-reingest centroid-frame `WHERE cov` re-verification
+    /// (`INV-MSA-IUPAC-X-UNOBSERVED-1`).
+    pub fn materialize_cross_cluster_msa_with_cov_reverify(
+        &self,
+        ctx: &CrossClusterQueryContext<'_>,
+        opts: &CrossClusterMsaOptions<'_>,
+        where_cov_expr: Option<&FilterExpr>,
+    ) -> anyhow::Result<CrossClusterMsaOutcome> {
         let q_len = ctx.query_residues.len();
         anyhow::ensure!(q_len > 0, "Originating query sequence cannot be empty");
         let query_filter =
             QueryFrameMsaFilter::try_from_raw(opts.min_query_pct_id, opts.min_query_cov)?;
         validate_query_frame_sdp_constraints(q_len, opts.sdp_constraints)?;
+        let cov_reverify =
+            CanonicalCovReverify::new(where_cov_expr, pvault_core::types::PercentageRange::ALL);
 
         let reconciled = reconcile_surviving_clusters(self, ctx)?;
         let candidate_seq_count = ctx.candidate_seqs.map_or_else(
@@ -1626,13 +1653,16 @@ impl<S: VaultStorage> VaultService<S> {
             });
         }
 
-        if query_filter.is_active() {
+        if query_filter.is_active() || cov_reverify.is_active() {
             return self.materialize_cross_cluster_msa_query_filtered(
-                ctx,
-                opts,
-                query_filter,
-                &reconciled,
-                candidate_seq_count,
+                CrossClusterQueryFilteredSpec {
+                    ctx,
+                    opts,
+                    query_filter,
+                    cov_reverify,
+                    reconciled: &reconciled,
+                    candidate_seq_count,
+                },
                 out_chunk,
             );
         }
@@ -1725,19 +1755,74 @@ impl<S: VaultStorage> VaultService<S> {
         })
     }
 
+    fn filter_cross_cluster_pass_slab(
+        &self,
+        raw_slab: &ExportedA3mSlab,
+        query_residues: &[Residue],
+        query_filter: QueryFrameMsaFilter,
+        cov_reverify: CanonicalCovReverify<'_>,
+        sdp_constraints: &[ColumnConstraint],
+    ) -> anyhow::Result<FilteredMemberSlabOutcome> {
+        let mut cov_reverify_dropped = 0u32;
+        let cov_filtered_slab: Option<ExportedA3mSlab> = if cov_reverify.is_active() {
+            let sids: Vec<SeqId> = raw_slab
+                .iter_rows()
+                .filter_map(|(span, _, _)| span.seq_id)
+                .collect();
+            let passing_bm =
+                filter_seq_ids_by_canonical_cov_to_centroid(self.reader(), &sids, cov_reverify)?;
+            let mut kept_chunk = crate::reader::A3mChunkSlab::default();
+            for (span, hdr, seq) in raw_slab.iter_rows() {
+                if span
+                    .seq_id
+                    .is_some_and(|sid| !passing_bm.contains(sid.get()))
+                {
+                    cov_reverify_dropped = cov_reverify_dropped.saturating_add(1);
+                    continue;
+                }
+                kept_chunk.push_row_slices(span.seq_id, hdr.as_bytes(), seq)?;
+            }
+            Some(ExportedA3mSlab::from_single_chunk(kept_chunk))
+        } else {
+            None
+        };
+        let active_slab = cov_filtered_slab.as_ref().unwrap_or(raw_slab);
+        let mut outcome = filter_member_slab_by_query_and_sdp(
+            active_slab,
+            query_residues,
+            query_filter,
+            sdp_constraints,
+        )?;
+        outcome.query_filter_dropped_count = outcome
+            .query_filter_dropped_count
+            .saturating_add(cov_reverify_dropped);
+        Ok(outcome)
+    }
+
     fn materialize_cross_cluster_msa_query_filtered(
         &self,
-        ctx: &CrossClusterQueryContext<'_>,
-        opts: &CrossClusterMsaOptions<'_>,
-        query_filter: QueryFrameMsaFilter,
-        reconciled: &ReconciledClusters,
-        candidate_seq_count: u32,
+        spec: CrossClusterQueryFilteredSpec<'_>,
         mut out_chunk: crate::reader::A3mChunkSlab,
     ) -> anyhow::Result<CrossClusterMsaOutcome> {
+        let ctx = spec.ctx;
+        let opts = spec.opts;
+        let query_filter = spec.query_filter;
+        let cov_reverify = spec.cov_reverify;
+        let reconciled = spec.reconciled;
+        let candidate_seq_count = spec.candidate_seq_count;
         let q_len = ctx.query_residues.len();
         let max_total_inclusive = opts.max_sequences.get() as usize;
         let max_member_rows = max_total_inclusive.saturating_sub(1);
-        let prefilter_rows = bounded_query_prefilter_pool(max_member_rows);
+        let prefilter_rows = if cov_reverify.is_active() {
+            // Bound multi-million-row handles strictly <= MAX_COLABFOLD_MSA_ROWS without
+            // shrinking caller requests in 4,097..=MAX_COLABFOLD_MSA_ROWS (`INV-MSA-IUPAC-X-UNOBSERVED-1`).
+            max_member_rows
+                .min(MAX_COLABFOLD_MSA_ROWS as usize)
+                .max(max_member_rows.saturating_mul(2).min(4_096))
+                .max(1)
+        } else {
+            bounded_query_prefilter_pool(max_member_rows)
+        };
         let prefilter_budget = NonZeroU32::new(u32::try_from(prefilter_rows).unwrap_or(u32::MAX))
             .unwrap_or(NonZeroU32::MIN);
 
@@ -1755,14 +1840,15 @@ impl<S: VaultStorage> VaultService<S> {
                 filter_mode: ColabFoldFilterMode::Filtered,
             },
         )?;
-        let mut filtered = filter_member_slab_by_query_and_sdp(
+        let mut filtered = self.filter_cross_cluster_pass_slab(
             &filtered_raw,
             ctx.query_residues,
             query_filter,
+            cov_reverify,
             opts.sdp_constraints,
         )?;
         // Fallback to `NoFilter` only when the `Filtered` pass yielded 0 passing rows (e.g.,
-        // fragment-only handles with explicit `min_query_cov < 50`).
+        // fragment-only handles with explicit `min_query_cov < 50` or `WHERE cov` on fragments).
         if filtered.member_slab.is_empty() {
             let nofilter_raw = project_cross_cluster_a3m_slab_with_mode(
                 self,
@@ -1776,10 +1862,11 @@ impl<S: VaultStorage> VaultService<S> {
                     filter_mode: ColabFoldFilterMode::NoFilter,
                 },
             )?;
-            let fallback = filter_member_slab_by_query_and_sdp(
+            let fallback = self.filter_cross_cluster_pass_slab(
                 &nofilter_raw,
                 ctx.query_residues,
                 query_filter,
+                cov_reverify,
                 opts.sdp_constraints,
             )?;
             if !fallback.member_slab.is_empty()
@@ -2467,6 +2554,76 @@ mod tests {
             })
             .expect_err("out-of-bounds cluster_id must fail closed even at max_rows=1");
         assert!(oob_err.to_string().contains("out of bounds"));
+        Ok(())
+    }
+
+    #[test]
+    fn test_cross_cluster_zero_reingest_cov_reverify_and_nofilter_recovery() -> anyhow::Result<()> {
+        use crate::dsl::FilterExpr;
+        use crate::reader::search::VaultSearchExt;
+        use pvault_core::types::{Residue, TopologyMode};
+        use pvault_ingest::build_cluster_from_a3m_bytes;
+        use pvault_storage::backend::LocalMmapStorage;
+        use pvault_storage::writer::VaultWriter;
+        use roaring::RoaringBitmap;
+
+        let cent_str = "ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWYACDEFGHIKL"; // 50 aa
+        let cent: Vec<Residue> = cent_str.bytes().filter_map(Residue::from_ascii).collect();
+        let x_str = format!("{}{}", &cent_str[..30], "X".repeat(20)); // 60% canonical cov
+        let clean_str = format!("{}V{}", &cent_str[..10], &cent_str[11..]);
+        let a3m = format!(
+            ">CENT_CC OX=9606\n{cent_str}\n\
+             >G0KUT3_CC OX=9606\n{x_str}\n\
+             >CLEAN_CC OX=9606\n{clean_str}\n"
+        );
+        let mut cl = build_cluster_from_a3m_bytes(a3m.as_bytes(), "CC_LEGACY")?.expect("cluster");
+        // Simulate pre-fix `.pvault` where X inflated stored cov to 94%!
+        assert_eq!(cl.members[1].cov_to_centroid, 60);
+        cl.members[1].cov_to_centroid = 94;
+
+        let dir = tempfile::tempdir()?;
+        let vp = dir.path().join("cc_legacy_cov.pvault");
+        let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+        writer.add_cluster(cl)?;
+        writer.finish(&vp)?;
+
+        let reader = std::sync::Arc::new(VaultReader::open(LocalMmapStorage::open(&vp)?)?);
+        let svc = VaultService::new(reader);
+        let hits = svc.reader().search_homologous_clusters(&cent, 30, None);
+        let mut bm = RoaringBitmap::new();
+        for sid in 0..3u32 {
+            bm.insert(sid);
+        }
+        let ctx = CrossClusterQueryContext {
+            query_residues: &cent,
+            query_label: "Q_CC",
+            matched_clusters: &hits,
+            candidate_seqs: Some(&bm),
+        };
+        let where_cov = FilterExpr::parse("cov >= 80")?;
+        let res = svc.materialize_cross_cluster_msa_with_cov_reverify(
+            &ctx,
+            &CrossClusterMsaOptions {
+                max_sequences: NonZeroU32::new(16).expect("16"),
+                subsampling: MsaSubsamplingMode::TopIdentity,
+                clone_prune_ceiling: ClonePruneCeiling::Disabled,
+                header_format: MsaHeaderFormat::AccessionOnly,
+                sdp_constraints: &[],
+                min_query_pct_id: None,
+                min_query_cov: None,
+            },
+            Some(&where_cov),
+        )?;
+        let hdrs: Vec<&str> = res.slab.iter_rows().map(|(_, h, _)| h).collect();
+        assert!(
+            !hdrs.contains(&"G0KUT3_CC"),
+            "Cross-cluster cov reverify must reject legacy X-inflated G0KUT3_CC: {hdrs:?}"
+        );
+        assert!(
+            hdrs.contains(&"CLEAN_CC"),
+            "Clean full-coverage member must survive cross-cluster cov reverify: {hdrs:?}"
+        );
+        assert!(res.query_filter_dropped_count >= 1);
         Ok(())
     }
 }

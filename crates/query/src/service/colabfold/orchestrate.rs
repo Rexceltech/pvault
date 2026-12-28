@@ -8,17 +8,19 @@ use super::chain_cache::{
 use super::templates::ChainTemplateSynthContext;
 use super::{
     ChainClusterHitCsr, ChainSeedCentroidCsr, ColabFoldArchiveBundle, ColabFoldAuditContext,
-    ColabFoldSynthesisOptions, EnvChainArtifacts, MAX_ENV_SEED_CENTROIDS, PairedChainArtifacts,
-    PairedSynthesisInput, PrimaryChainArtifacts, RenderedCifEntry, TemplateSeedPolicy,
+    ColabFoldSynthesisOptions, EnvChainArtifacts, MAX_ENV_SEED_CENTROIDS, MsaQcSummary,
+    PairedChainArtifacts, PairedSynthesisInput, PrimaryChainArtifacts, RenderedCifEntry,
+    TemplateSeedPolicy,
 };
 use crate::colabfold::{
     COLABFOLD_ENV_DB_UNMOUNTED_WARNING, ChainQuery, ClonePruneCeiling, ColabFoldA3mWireFormat,
     ColabFoldChainPlan, ColabFoldEnvDbStatus, ColabFoldEnvMode, ColabFoldFilterMode,
     ColabFoldSearchMode, ColabFoldTemplateMode, DEFAULT_MAX_CLUSTERS, DEFAULT_MAX_SEQS_PER_CLUSTER,
-    MAX_COLABFOLD_NOFILTER_MSA_ROWS, MultiClusterMsaQuery, MultimerPairCoverage, PairedMsaQuery,
-    PairedMsaSynthesisOptions, ParalogPairingStrategy, ParsedFastaChain, PrecomputedPssm,
-    SynthesizedMsaBundle, TarArchiveEntry, VaultColabFoldExt, build_cluster_expansion_pssm,
-    build_colabfold_tar_gz, parse_colabfold_fasta, synthesize_paired_msa_with_precomputed,
+    MAX_COLABFOLD_NOFILTER_MSA_ROWS, MultiClusterMsaQuery, MultimerPairCoverage,
+    PairedDedupOutcome, PairedMsaQuery, PairedMsaSynthesisOptions, ParalogPairingStrategy,
+    ParsedFastaChain, PrecomputedPssm, SynthesizedMsaBundle, SynthesizedPairedMsa, TarArchiveEntry,
+    UngappedChainArena, VaultColabFoldExt, build_cluster_expansion_pssm, build_colabfold_tar_gz,
+    parse_colabfold_fasta, synthesize_paired_msa_with_precomputed,
     synthesize_query_msa_from_clusters_with_pssm,
 };
 use crate::reader::search::{SeedCentroidEntry, TransitiveClusterHit, VaultSearchExt};
@@ -347,6 +349,11 @@ impl<S: VaultStorage> VaultService<S> {
             Some(p) => (Some(p.standalone_pair_a3m), Some(p.paired_msa)),
             None => (None, None),
         };
+        let msa_qc = compute_msa_qc_summary(
+            &primary.primary_bundles,
+            &plan.chain_plan,
+            paired_msa.as_ref(),
+        );
         let bundle = ColabFoldArchiveBundle {
             mode: plan.opts.mode,
             env_db_status: plan.env_db_status,
@@ -357,6 +364,7 @@ impl<S: VaultStorage> VaultService<S> {
             pdb70_m8: primary.pdb70_m8,
             template_cifs: primary.template_cifs,
             tarball_gz,
+            msa_qc,
         };
         let audit_ctx = ColabFoldAuditContext {
             parsed_chains: plan.parsed_chains,
@@ -999,5 +1007,173 @@ impl<S: VaultStorage> VaultService<S> {
         });
 
         build_colabfold_tar_gz(&tar_entries)
+    }
+}
+
+#[inline]
+fn histogram_percentile_u8(hist: &[u32; 101], total: u32, rank_0based: u32) -> u8 {
+    if total == 0 {
+        return 0;
+    }
+    let mut acc = 0u32;
+    for (pct, &cnt) in hist.iter().enumerate() {
+        acc = acc.saturating_add(cnt);
+        if acc > rank_0based {
+            return u8::try_from(pct).unwrap_or(100);
+        }
+    }
+    100
+}
+
+#[inline]
+fn count_a3m_observed_and_x_cols(seq: &[u8]) -> (usize, usize) {
+    let mut obs = 0usize;
+    let mut x_cols = 0usize;
+    for &b in seq {
+        if b == b'X' {
+            x_cols += 1;
+        } else if b.is_ascii_uppercase() {
+            obs += 1;
+        }
+    }
+    (obs, x_cols)
+}
+
+#[inline]
+const fn is_x_masked_chain(x_cols: usize, denom_len: usize) -> bool {
+    x_cols > 0 && denom_len > 0 && x_cols.saturating_mul(20) >= denom_len
+}
+
+fn compute_unpaired_bundle_qc(bundle: &SynthesizedMsaBundle) -> (u32, u8, u8, u32, u32) {
+    let q_len = bundle.query_ascii.len();
+    let mut hist = [0u32; 101];
+    let mut row_count = 0u32;
+    let mut low_cov = 0u32;
+    let mut x_masked = 0u32;
+    for (_, _, seq) in bundle.member_slab.iter_rows() {
+        let (obs, x_cols) = count_a3m_observed_and_x_cols(seq);
+        let qcov = obs
+            .saturating_mul(100)
+            .checked_div(q_len)
+            .map_or(0, |v| v.min(100));
+        hist[qcov] = hist[qcov].saturating_add(1);
+        row_count = row_count.saturating_add(1);
+        if qcov < 50 {
+            low_cov = low_cov.saturating_add(1);
+        }
+        if is_x_masked_chain(x_cols, q_len) {
+            x_masked = x_masked.saturating_add(1);
+        }
+    }
+    let p50 = histogram_percentile_u8(&hist, row_count, row_count.saturating_sub(1) / 2);
+    let p10 = histogram_percentile_u8(&hist, row_count, row_count.saturating_sub(1) / 10);
+    (row_count, p50, p10, low_cov, x_masked)
+}
+
+/// Computes single-pass [`MsaQcSummary`] over synthesized unpaired and paired slabs using fixed
+/// `[u32; 101]` stack histograms and the shared non-poisoning [`UngappedChainArena`] classifier
+/// (`INV-MSA-QC-SINGLEPASS-4`).
+pub(super) fn compute_msa_qc_summary(
+    primary_bundles: &[Arc<SynthesizedMsaBundle>],
+    chain_plan: &ColabFoldChainPlan,
+    paired_msa: Option<&SynthesizedPairedMsa>,
+) -> MsaQcSummary {
+    let mut unpaired_row_counts = Vec::with_capacity(primary_bundles.len());
+    let mut unpaired_cov_p50 = Vec::with_capacity(primary_bundles.len());
+    let mut unpaired_cov_p10 = Vec::with_capacity(primary_bundles.len());
+    let mut low_cov_count = 0u32;
+    let mut x_masked_count = 0u32;
+
+    for bundle in primary_bundles {
+        let (rows, p50, p10, low_c, x_m) = compute_unpaired_bundle_qc(bundle);
+        unpaired_row_counts.push(rows);
+        unpaired_cov_p50.push(p50);
+        unpaired_cov_p10.push(p10);
+        low_cov_count = low_cov_count.saturating_add(low_c);
+        x_masked_count = x_masked_count.saturating_add(x_m);
+    }
+
+    let Some(paired) = paired_msa else {
+        return MsaQcSummary {
+            unpaired_row_counts,
+            unpaired_cov_p50,
+            unpaired_cov_p10,
+            paired_row_count: 0,
+            paired_unique_per_chain_count: 0,
+            paired_cov_p50: 0,
+            paired_cov_p10: 0,
+            low_cov_count,
+            x_masked_count,
+        };
+    };
+
+    let unique_reps = chain_plan.unique_rep_chain_indices();
+    let chain_unique_indices = chain_plan.chain_unique_seq_indices();
+    let mut arena = UngappedChainArena::new_seeded(unique_reps.len(), |u| {
+        paired
+            .chain_unpadded_queries
+            .get(unique_reps[u])
+            .map_or(&[][..], Vec::as_slice)
+    });
+    let chain_lens: Vec<usize> = paired.chain_unpadded_queries.iter().map(Vec::len).collect();
+    let mut pair_hist = [0u32; 101];
+    let mut paired_row_count = 0u32;
+    let mut paired_unique_per_chain_count = 0u32;
+
+    for r in 0..paired.slab.len() {
+        let mask = paired.slab.rows[r].present_chain_mask;
+        if arena.classify_and_record_non_poisoning(mask, &chain_unique_indices, |c_idx| {
+            paired.slab.row_chain_seq(r, c_idx)
+        }) == PairedDedupOutcome::PerChainUnique
+        {
+            paired_unique_per_chain_count = paired_unique_per_chain_count.saturating_add(1);
+        }
+        let mut min_cov = 100usize;
+        let mut any_present = false;
+        let mut row_x_masked = false;
+        for (c_idx, &q_len) in chain_lens.iter().enumerate() {
+            if c_idx >= 32 || (mask & (1u32 << c_idx)) == 0 || q_len == 0 {
+                continue;
+            }
+            any_present = true;
+            let (obs, x_cols) = count_a3m_observed_and_x_cols(paired.slab.row_chain_seq(r, c_idx));
+            let cov = (obs.saturating_mul(100) / q_len).min(100);
+            min_cov = min_cov.min(cov);
+            if is_x_masked_chain(x_cols, q_len) {
+                row_x_masked = true;
+            }
+        }
+        let eff_cov = if any_present { min_cov } else { 0 };
+        pair_hist[eff_cov] = pair_hist[eff_cov].saturating_add(1);
+        paired_row_count = paired_row_count.saturating_add(1);
+        if eff_cov < 50 {
+            low_cov_count = low_cov_count.saturating_add(1);
+        }
+        if row_x_masked {
+            x_masked_count = x_masked_count.saturating_add(1);
+        }
+    }
+
+    let paired_cov_p50 = histogram_percentile_u8(
+        &pair_hist,
+        paired_row_count,
+        paired_row_count.saturating_sub(1) / 2,
+    );
+    let paired_cov_p10 = histogram_percentile_u8(
+        &pair_hist,
+        paired_row_count,
+        paired_row_count.saturating_sub(1) / 10,
+    );
+
+    MsaQcSummary {
+        unpaired_row_counts,
+        unpaired_cov_p50,
+        unpaired_cov_p10,
+        paired_row_count,
+        paired_unique_per_chain_count,
+        paired_cov_p50,
+        paired_cov_p10,
+        low_cov_count,
+        x_masked_count,
     }
 }

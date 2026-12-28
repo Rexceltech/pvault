@@ -178,6 +178,26 @@ pub type ChainClusterHitCsr = ChainSliceCsr<TransitiveClusterHit>;
 /// Flat 1D CSR slab storing per-chain [`SeedCentroidEntry`] slices.
 pub(super) type ChainSeedCentroidCsr = ChainSliceCsr<SeedCentroidEntry>;
 
+/// Lightweight single-pass MSA purity and coverage QC summary (`INV-MSA-QC-SINGLEPASS-4`).
+///
+/// Coverage percentages exclude IUPAC-IUBMB (1984) unobserved `b'X'` columns (`INV-MSA-IUPAC-X-UNOBSERVED-1`).
+/// `x_masked_count` counts emitted member rows (unpaired + paired) with `>= 5%` uppercase `X`
+/// columns (`x_cols * 20 >= denom_len && x_cols > 0`; for paired rows, any present chain meeting
+/// this threshold). `low_cov_count` counts emitted member rows (unpaired + paired) with canonical
+/// coverage `< 50%` (for paired rows, minimum present-chain coverage `< 50%`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MsaQcSummary {
+    pub unpaired_row_counts: Vec<u32>,
+    pub unpaired_cov_p50: Vec<u8>,
+    pub unpaired_cov_p10: Vec<u8>,
+    pub paired_row_count: u32,
+    pub paired_unique_per_chain_count: u32,
+    pub paired_cov_p50: u8,
+    pub paired_cov_p10: u8,
+    pub low_cov_count: u32,
+    pub x_masked_count: u32,
+}
+
 /// Synthesized `ColabFold` archive and raw `.a3m` / `.cif` artifacts returned by `VaultService::synthesize_colabfold`.
 #[derive(Clone, Debug)]
 pub struct ColabFoldArchiveBundle {
@@ -190,6 +210,7 @@ pub struct ColabFoldArchiveBundle {
     pub pdb70_m8: Vec<u8>,
     pub template_cifs: Vec<RenderedCifEntry>,
     pub tarball_gz: Bytes,
+    pub msa_qc: MsaQcSummary,
 }
 
 /// Intermediate multi-chain homology and template synthesis context emitted alongside

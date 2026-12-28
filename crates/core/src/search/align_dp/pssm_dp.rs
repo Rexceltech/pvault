@@ -2091,7 +2091,12 @@ impl QueryPssmProfile {
         let mut idx = 0usize;
         while idx < a3m_row.len() {
             let b = a3m_row[idx];
-            if b.is_ascii_uppercase() {
+            if b == b'X' {
+                // IUPAC-IUBMB (1984) unobserved scaffold-gap column: advance `emitted_q_cols`
+                // without scoring or breaking active deletion runs (`INV-MSA-IUPAC-X-UNOBSERVED-1`).
+                emitted_q_cols += 1;
+                idx += 1;
+            } else if b.is_ascii_uppercase() {
                 let q = emitted_q_cols;
                 emitted_q_cols += 1;
                 in_del_run = false;
@@ -2905,7 +2910,9 @@ fn find_aligned_query_col_bounds(a3m_row: &[u8], q_len: usize) -> Option<(usize,
     let mut last_q = 0usize;
     let mut q_col = 0usize;
     for &b in a3m_row {
-        if b.is_ascii_uppercase() {
+        if b == b'X' {
+            q_col += 1;
+        } else if b.is_ascii_uppercase() {
             if q_col < q_len {
                 if first_q.is_none() {
                     first_q = Some(q_col);

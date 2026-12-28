@@ -3,9 +3,9 @@
 use super::super::{
     ChainQuery, ColabFoldChainPlan, ColabFoldFilterMode, DirectPssmRealignSpec, MAX_PAIRING_CHAINS,
     MemberProjectionSpec, MemberQscFilterPolicy, PairedMsaSlab, PairedRowSpanInput,
-    RealignPostGuard, align_centroid_for_projection_slices, front_load_diverse_projected_indices,
-    passes_paired_overlap_guard, project_clip_and_maybe_realign_member_into,
-    realign_projected_member_if_beneficial,
+    RealignPostGuard, align_centroid_for_projection_slices, count_observed_a3m_match_cols,
+    front_load_diverse_projected_indices, passes_paired_overlap_guard,
+    project_clip_and_maybe_realign_member_into, realign_projected_member_if_beneficial,
 };
 use super::pairing::{
     AmbiguousSpeciesCsr, AmbiguousSpeciesMeta, ChainTaxCandidate, ChainTaxCsr,
@@ -538,7 +538,14 @@ pub(super) fn decode_winning_paired_rows<S: VaultStorage>(
         }
     }
 
-    finalize_paired_slab_order_and_cap(&mut slab, total_q_len, spec.filter_mode, spec.cap);
+    finalize_paired_slab_order_and_cap(
+        chains,
+        spec.chain_plan,
+        &mut slab,
+        total_q_len,
+        spec.filter_mode,
+        spec.cap,
+    );
     if !touched_extents.is_empty() {
         reader.storage().demote_cold_extents(&touched_extents);
     }
@@ -890,58 +897,522 @@ fn decode_ambiguous_species_chunks<S: VaultStorage>(
         .collect()
 }
 
-fn finalize_paired_slab_order_and_cap(
+#[derive(Copy, Clone, Default)]
+struct Fnv1aBuildHasher;
+
+impl core::hash::BuildHasher for Fnv1aBuildHasher {
+    type Hasher = pvault_core::hash::Fnv1a64;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        pvault_core::hash::Fnv1a64::new()
+    }
+}
+
+/// Closed 1-byte outcome of non-poisoning per-chain ungapped paired row classification
+/// (`INV-MSA-PAIR-PERCHAIN-DEDUP-3`, `size_of::<Option<PairedDedupOutcome>>() == 1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PairedDedupOutcome {
+    /// Every present unique chain in the row is strictly unseen across the query and all prior
+    /// `PerChainUnique` rows.
+    PerChainUnique = 1,
+    /// At least one present unique chain was already seen, but the full `(present_chain_mask,
+    /// ungapped chains)` joint tuple is strictly unseen (recorded only in `joint_seen`, never
+    /// mutating per-chain `seen` sets).
+    JointTupleUniqueOnly = 2,
+    /// Exact duplicate of the query tuple or a previously recorded joint tuple.
+    ExactDuplicate = 3,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<PairedDedupOutcome>>() == 1);
+
+#[derive(Copy, Clone)]
+struct ArenaSpanNode {
+    start: u32,
+    len: u32,
+    next: u32,
+}
+
+/// Flat 1D collision-free ungapped sequence deduplication arena (`INV-MSA-PAIR-PERCHAIN-DEDUP-3`).
+///
+/// Stores all committed ungapped chain & joint-tuple bytes in one contiguous `Vec<u8>` with
+/// intrusive bucket nodes (`0` per-row heap allocations) and exact slice comparison on hash
+/// match. Reused identically by `finalize_paired_slab_order_and_cap` and `compute_msa_qc_summary`.
+pub(crate) struct UngappedChainArena {
+    bytes: Vec<u8>,
+    nodes: Vec<ArenaSpanNode>,
+    chain_heads: Vec<HashMap<u64, u32, Fnv1aBuildHasher>>,
+    joint_heads: HashMap<u64, u32, Fnv1aBuildHasher>,
+    scratch_chains: Vec<u8>,
+    scratch_joint: Vec<u8>,
+}
+
+impl UngappedChainArena {
+    /// Appends the ungapped uppercase representation of an A3M chain slice (stripping `-`, `.`,
+    /// and ASCII whitespace; uppercasing lowercase insertions; preserving `X` verbatim to match
+    /// Boltz-2 `parse_csv` deduplication).
+    #[inline]
+    pub(crate) fn push_ungapped_upper(a3m_chain: &[u8], out: &mut Vec<u8>) {
+        for &b in a3m_chain {
+            if b == b'-' || b == b'.' || b.is_ascii_whitespace() {
+                continue;
+            }
+            out.push(b.to_ascii_uppercase());
+        }
+    }
+
+    /// Creates an arena sized for `num_unique_chains` and pre-seeded with the query chains'
+    /// ungapped uppercase sequences (`query_ascii_by_unique[u]` for each `u in 0..num_unique`).
+    pub(crate) fn new_seeded<'a>(
+        num_unique_chains: usize,
+        query_ascii_by_unique: impl Fn(usize) -> &'a [u8],
+    ) -> Self {
+        let mut arena = Self {
+            bytes: Vec::with_capacity(num_unique_chains.saturating_mul(256)),
+            nodes: Vec::with_capacity(num_unique_chains.saturating_add(16)),
+            chain_heads: (0..num_unique_chains)
+                .map(|_| HashMap::with_hasher(Fnv1aBuildHasher))
+                .collect(),
+            joint_heads: HashMap::with_hasher(Fnv1aBuildHasher),
+            scratch_chains: Vec::with_capacity(1024),
+            scratch_joint: Vec::with_capacity(1024),
+        };
+        let mut full_mask = 0u32;
+        arena.scratch_joint.clear();
+        let mask_placeholder_start = 0usize;
+        arena.scratch_joint.extend_from_slice(&0u32.to_le_bytes());
+        for u in 0..num_unique_chains {
+            let q_seq = query_ascii_by_unique(u);
+            arena.scratch_chains.clear();
+            Self::push_ungapped_upper(q_seq, &mut arena.scratch_chains);
+            if !arena.scratch_chains.is_empty() {
+                if u < 32 {
+                    full_mask |= 1u32 << u;
+                }
+                let h = pvault_core::hash::Fnv1a64::hash_bytes(&arena.scratch_chains);
+                let slice_start = arena.bytes.len();
+                arena.bytes.extend_from_slice(&arena.scratch_chains);
+                let slice_len = arena.bytes.len() - slice_start;
+                arena.insert_chain_span(u, h, slice_start, slice_len);
+                arena.scratch_joint.extend_from_slice(&arena.scratch_chains);
+            }
+            arena.scratch_joint.push(0u8);
+        }
+        arena.scratch_joint[mask_placeholder_start..mask_placeholder_start + 4]
+            .copy_from_slice(&full_mask.to_le_bytes());
+        let jh = pvault_core::hash::Fnv1a64::hash_bytes(&arena.scratch_joint);
+        let j_start = arena.bytes.len();
+        arena.bytes.extend_from_slice(&arena.scratch_joint);
+        let j_len = arena.bytes.len() - j_start;
+        arena.insert_joint_span(jh, j_start, j_len);
+        arena
+    }
+
+    #[inline]
+    fn contains_in_map(
+        bytes: &[u8],
+        nodes: &[ArenaSpanNode],
+        map: &HashMap<u64, u32, Fnv1aBuildHasher>,
+        hash: u64,
+        needle: &[u8],
+    ) -> bool {
+        let Some(&mut_head) = map.get(&hash) else {
+            return false;
+        };
+        let mut cur = mut_head;
+        while cur != u32::MAX {
+            let node = nodes[cur as usize];
+            let s = node.start as usize;
+            let e = s + (node.len as usize);
+            if &bytes[s..e] == needle {
+                return true;
+            }
+            cur = node.next;
+        }
+        false
+    }
+
+    fn insert_chain_span(&mut self, u_idx: usize, hash: u64, start: usize, len: usize) {
+        let Ok(start_u32) = u32::try_from(start) else {
+            return;
+        };
+        let Ok(len_u32) = u32::try_from(len) else {
+            return;
+        };
+        let Ok(node_idx) = u32::try_from(self.nodes.len()) else {
+            return;
+        };
+        let prev = self.chain_heads[u_idx]
+            .insert(hash, node_idx)
+            .unwrap_or(u32::MAX);
+        self.nodes.push(ArenaSpanNode {
+            start: start_u32,
+            len: len_u32,
+            next: prev,
+        });
+    }
+
+    fn insert_joint_span(&mut self, hash: u64, start: usize, len: usize) {
+        let Ok(start_u32) = u32::try_from(start) else {
+            return;
+        };
+        let Ok(len_u32) = u32::try_from(len) else {
+            return;
+        };
+        let Ok(node_idx) = u32::try_from(self.nodes.len()) else {
+            return;
+        };
+        let prev = self.joint_heads.insert(hash, node_idx).unwrap_or(u32::MAX);
+        self.nodes.push(ArenaSpanNode {
+            start: start_u32,
+            len: len_u32,
+            next: prev,
+        });
+    }
+
+    /// Classifies one paired row non-poisoningly against `chain_heads` and `joint_heads`:
+    /// - Evaluates each present unique chain (`u_idx`) ONCE per row (homomer-safe, absent-chain-safe).
+    /// - Mutates `chain_heads` strictly when the row is [`PairedDedupOutcome::PerChainUnique`].
+    /// - Records [`PairedDedupOutcome::JointTupleUniqueOnly`] strictly in `joint_heads`.
+    pub(crate) fn classify_and_record_non_poisoning<'a>(
+        &mut self,
+        present_chain_mask: u32,
+        chain_unique_seq_indices: &[usize],
+        chain_seq_at: impl Fn(usize) -> &'a [u8],
+    ) -> PairedDedupOutcome {
+        let num_unique = self.chain_heads.len().min(MAX_PAIRING_CHAINS);
+        let mut rep_chain_for_unique: [Option<usize>; MAX_PAIRING_CHAINS] =
+            [None; MAX_PAIRING_CHAINS];
+        for (c_idx, &u_idx) in chain_unique_seq_indices.iter().enumerate() {
+            if c_idx < 32
+                && (present_chain_mask & (1u32 << c_idx)) != 0
+                && u_idx < num_unique
+                && rep_chain_for_unique[u_idx].is_none()
+            {
+                rep_chain_for_unique[u_idx] = Some(c_idx);
+            }
+        }
+
+        self.scratch_chains.clear();
+        self.scratch_joint.clear();
+        let mut unique_present_mask = 0u32;
+        self.scratch_joint.extend_from_slice(&0u32.to_le_bytes());
+
+        let mut spans: [(usize, usize, u64); MAX_PAIRING_CHAINS] = [(0, 0, 0); MAX_PAIRING_CHAINS];
+        let mut all_present_unique_unseen = true;
+        let mut any_non_empty_chain = false;
+
+        for u_idx in 0..num_unique {
+            if let Some(c_idx) = rep_chain_for_unique[u_idx] {
+                let s = self.scratch_chains.len();
+                Self::push_ungapped_upper(chain_seq_at(c_idx), &mut self.scratch_chains);
+                let e = self.scratch_chains.len();
+                if e > s {
+                    any_non_empty_chain = true;
+                    unique_present_mask |= 1u32 << u_idx;
+                    let slice = &self.scratch_chains[s..e];
+                    let h = pvault_core::hash::Fnv1a64::hash_bytes(slice);
+                    spans[u_idx] = (s, e, h);
+                    if Self::contains_in_map(
+                        &self.bytes,
+                        &self.nodes,
+                        &self.chain_heads[u_idx],
+                        h,
+                        slice,
+                    ) {
+                        all_present_unique_unseen = false;
+                    }
+                    self.scratch_joint.extend_from_slice(slice);
+                }
+            }
+            self.scratch_joint.push(0u8);
+        }
+        if !any_non_empty_chain {
+            return PairedDedupOutcome::ExactDuplicate;
+        }
+        self.scratch_joint[0..4].copy_from_slice(&unique_present_mask.to_le_bytes());
+        let jh = pvault_core::hash::Fnv1a64::hash_bytes(&self.scratch_joint);
+
+        if all_present_unique_unseen {
+            for (u_idx, &(s, e, h)) in spans.iter().enumerate().take(num_unique) {
+                if e > s {
+                    let dst_start = self.bytes.len();
+                    self.bytes.extend_from_slice(&self.scratch_chains[s..e]);
+                    let dst_len = self.bytes.len() - dst_start;
+                    self.insert_chain_span(u_idx, h, dst_start, dst_len);
+                }
+            }
+            if !Self::contains_in_map(
+                &self.bytes,
+                &self.nodes,
+                &self.joint_heads,
+                jh,
+                &self.scratch_joint,
+            ) {
+                let j_start = self.bytes.len();
+                self.bytes.extend_from_slice(&self.scratch_joint);
+                let j_len = self.bytes.len() - j_start;
+                self.insert_joint_span(jh, j_start, j_len);
+            }
+            return PairedDedupOutcome::PerChainUnique;
+        }
+
+        if Self::contains_in_map(
+            &self.bytes,
+            &self.nodes,
+            &self.joint_heads,
+            jh,
+            &self.scratch_joint,
+        ) {
+            return PairedDedupOutcome::ExactDuplicate;
+        }
+        let j_start = self.bytes.len();
+        self.bytes.extend_from_slice(&self.scratch_joint);
+        let j_len = self.bytes.len() - j_start;
+        self.insert_joint_span(jh, j_start, j_len);
+        PairedDedupOutcome::JointTupleUniqueOnly
+    }
+}
+
+/// Computes canonical chain ordering sorted by `(residues.len(), residues)` so paired row
+/// tie-breaking is 100% invariant to all $M!$ FASTA chain permutations (`INV-PARALOG-SCORE-4`).
+fn canonical_chain_order(chains: &[ChainQuery<'_>]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..chains.len()).collect();
+    order.sort_unstable_by(|&a, &b| {
+        chains[a]
+            .residues
+            .len()
+            .cmp(&chains[b].residues.len())
+            .then_with(|| chains[a].residues.cmp(chains[b].residues))
+    });
+    order
+}
+
+/// Computes per-row minimum canonical (`X`-excluded) coverage (`0..=100`) across all present chains.
+pub(crate) fn compute_paired_row_min_chain_qcov(
+    slab: &PairedMsaSlab,
+    row_idx: usize,
+    chain_lens: &[usize],
+) -> u8 {
+    let mask = slab.rows[row_idx].present_chain_mask;
+    let mut min_cov = 100u8;
+    let mut any_present = false;
+    for (c_idx, &q_len) in chain_lens.iter().enumerate() {
+        if c_idx >= 32 || (mask & (1u32 << c_idx)) == 0 || q_len == 0 {
+            continue;
+        }
+        any_present = true;
+        let obs = count_observed_a3m_match_cols(slab.row_chain_seq(row_idx, c_idx));
+        let cov = u8::try_from((obs.saturating_mul(100) / q_len).min(100)).unwrap_or(100);
+        min_cov = min_cov.min(cov);
+    }
+    if any_present { min_cov } else { 0 }
+}
+
+fn cmp_paired_rows_canonical(
+    slab: &PairedMsaSlab,
+    canon_order: &[usize],
+    min_qcov: Option<&[u8]>,
+    ia: usize,
+    ib: usize,
+) -> std::cmp::Ordering {
+    let a = &slab.rows[ia];
+    let b = &slab.rows[ib];
+    let primary = if let Some(qcovs) = min_qcov {
+        (qcovs[ib] >= 50)
+            .cmp(&(qcovs[ia] >= 50))
+            .then_with(|| b.present_chains.cmp(&a.present_chains))
+            .then_with(|| b.mean_pct_id.get().cmp(&a.mean_pct_id.get()))
+            .then_with(|| qcovs[ib].cmp(&qcovs[ia]))
+            .then_with(|| a.tax_id.cmp(&b.tax_id))
+    } else {
+        b.present_chains
+            .cmp(&a.present_chains)
+            .then_with(|| b.mean_pct_id.get().cmp(&a.mean_pct_id.get()))
+            .then_with(|| a.tax_id.cmp(&b.tax_id))
+    };
+    if primary != std::cmp::Ordering::Equal {
+        return primary;
+    }
+    let ids_a = slab.row_member_seq_ids(ia);
+    let ids_b = slab.row_member_seq_ids(ib);
+    for &c_idx in canon_order {
+        let sa = ids_a.get(c_idx).copied().flatten().map(SeqId::get);
+        let sb = ids_b.get(c_idx).copied().flatten().map(SeqId::get);
+        let ord = sa.cmp(&sb);
+        if ord != std::cmp::Ordering::Equal {
+            return ord;
+        }
+    }
+    for &c_idx in canon_order {
+        let ord = slab
+            .row_chain_seq(ia, c_idx)
+            .cmp(slab.row_chain_seq(ib, c_idx));
+        if ord != std::cmp::Ordering::Equal {
+            return ord;
+        }
+    }
+    ia.cmp(&ib)
+}
+
+fn front_load_paired_rows_by_present_tier(
+    slab: &PairedMsaSlab,
+    total_q_len: usize,
+    indices: &[usize],
+    cap: usize,
+) -> Vec<usize> {
+    let mut tiered = Vec::with_capacity(indices.len().min(cap));
+    let mut pos = 0usize;
+    while pos < indices.len() && tiered.len() < cap {
+        let tier_present = slab.rows[indices[pos]].present_chains;
+        let mut end = pos + 1;
+        while end < indices.len() && slab.rows[indices[end]].present_chains == tier_present {
+            end += 1;
+        }
+        let tier_indices = indices[pos..end].to_vec();
+        let front_loaded = front_load_diverse_projected_indices(
+            total_q_len,
+            |idx| slab.row_seq(idx),
+            tier_indices,
+        );
+        let take = cap.saturating_sub(tiered.len());
+        tiered.extend(front_loaded.into_iter().take(take));
+        pos = end;
+    }
+    tiered
+}
+
+fn select_filtered_paired_indices(
+    chains: &[ChainQuery<'_>],
+    chain_plan: &ColabFoldChainPlan,
+    slab: &PairedMsaSlab,
+    total_q_len: usize,
+    canon_order: &[usize],
+    cap: usize,
+) -> Vec<usize> {
+    let n = slab.rows.len();
+    let chain_lens: Vec<usize> = chains.iter().map(|c| c.residues.len()).collect();
+    let min_qcov: Vec<u8> = (0..n)
+        .map(|r| compute_paired_row_min_chain_qcov(slab, r, &chain_lens))
+        .collect();
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_unstable_by(|&ia, &ib| {
+        cmp_paired_rows_canonical(slab, canon_order, Some(&min_qcov), ia, ib)
+    });
+
+    let unique_reps = chain_plan.unique_rep_chain_indices();
+    let unique_queries: Vec<Vec<u8>> = unique_reps
+        .iter()
+        .map(|&rep| {
+            chains[rep]
+                .residues
+                .iter()
+                .map(|r| r.to_ascii_upper())
+                .collect()
+        })
+        .collect();
+    let chain_unique_indices = chain_plan.chain_unique_seq_indices();
+    let mut arena = UngappedChainArena::new_seeded(unique_reps.len(), |u| &unique_queries[u]);
+
+    // Phase 1 (`min_chain_qcov >= 50` only): strictly non-poisoning per-chain ungapped dedup.
+    let split_pos = order.partition_point(|&idx| min_qcov[idx] >= 50);
+    let (ge_50, lt_50) = order.split_at(split_pos);
+    let mut primary_unique_ge_50 = Vec::with_capacity(ge_50.len());
+    let mut joint_backfill_ge_50 = Vec::new();
+    for &row_idx in ge_50 {
+        match arena.classify_and_record_non_poisoning(
+            slab.rows[row_idx].present_chain_mask,
+            &chain_unique_indices,
+            |c_idx| slab.row_chain_seq(row_idx, c_idx),
+        ) {
+            PairedDedupOutcome::PerChainUnique => primary_unique_ge_50.push(row_idx),
+            PairedDedupOutcome::JointTupleUniqueOnly => joint_backfill_ge_50.push(row_idx),
+            PairedDedupOutcome::ExactDuplicate => {}
+        }
+    }
+
+    // Phase 2: sparse fallback strictly iff Phase 1 yields fewer than `64.min(cap)` rows.
+    let sparse_target = MIN_PMI_SEED_ROWS.min(cap);
+    let mut backfill = Vec::new();
+    if primary_unique_ge_50.len() < sparse_target {
+        let need = sparse_target - primary_unique_ge_50.len();
+        if primary_unique_ge_50
+            .len()
+            .saturating_add(joint_backfill_ge_50.len())
+            >= sparse_target
+        {
+            backfill.extend(joint_backfill_ge_50.into_iter().take(need));
+        } else {
+            let mut primary_unique_lt_50 = Vec::new();
+            let mut joint_backfill_lt_50 = Vec::new();
+            for &row_idx in lt_50 {
+                match arena.classify_and_record_non_poisoning(
+                    slab.rows[row_idx].present_chain_mask,
+                    &chain_unique_indices,
+                    |c_idx| slab.row_chain_seq(row_idx, c_idx),
+                ) {
+                    PairedDedupOutcome::PerChainUnique => primary_unique_lt_50.push(row_idx),
+                    PairedDedupOutcome::JointTupleUniqueOnly => joint_backfill_lt_50.push(row_idx),
+                    PairedDedupOutcome::ExactDuplicate => {}
+                }
+            }
+            for src in [
+                joint_backfill_ge_50,
+                primary_unique_lt_50,
+                joint_backfill_lt_50,
+            ] {
+                let rem = need.saturating_sub(backfill.len());
+                if rem == 0 {
+                    break;
+                }
+                backfill.extend(src.into_iter().take(rem));
+            }
+        }
+    }
+
+    // Partitioned front-loading: front-load strictly within `primary_unique_ge_50`, appending
+    // any sparse backfill rows strictly afterward (zero priority inversion).
+    let mut ordered =
+        front_load_paired_rows_by_present_tier(slab, total_q_len, &primary_unique_ge_50, cap);
+    let rem = cap.saturating_sub(ordered.len());
+    if rem > 0 && !backfill.is_empty() {
+        ordered.extend(backfill.into_iter().take(rem));
+    }
+    ordered
+}
+
+pub(super) fn finalize_paired_slab_order_and_cap(
+    chains: &[ChainQuery<'_>],
+    chain_plan: &ColabFoldChainPlan,
     slab: &mut PairedMsaSlab,
     total_q_len: usize,
     filter_mode: ColabFoldFilterMode,
     cap: usize,
 ) {
-    let n = slab.rows.len();
     let stride = usize::from(slab.num_chains);
-    if n <= 1 {
-        if n > cap {
-            slab.rows.truncate(cap);
-            slab.member_seq_ids.truncate(cap * stride);
-            slab.row_chain_seq_ends.truncate(cap * stride);
-        }
+    if cap == 0 {
+        slab.rows.clear();
+        slab.member_seq_ids.clear();
+        slab.row_chain_seq_ends.clear();
         return;
     }
-    let mut order: Vec<usize> = (0..n).collect();
-    order.sort_unstable_by(|&ia, &ib| {
-        let a = &slab.rows[ia];
-        let b = &slab.rows[ib];
-        b.present_chains
-            .cmp(&a.present_chains)
-            .then_with(|| b.mean_pct_id.get().cmp(&a.mean_pct_id.get()))
-            .then_with(|| a.tax_id.cmp(&b.tax_id))
-    });
+    let n = slab.rows.len();
+    if n == 0 {
+        return;
+    }
+    let canon_order = canonical_chain_order(chains);
     let ordered: Vec<usize> = match filter_mode {
         ColabFoldFilterMode::NoFilter => {
+            let mut order: Vec<usize> = (0..n).collect();
+            order.sort_unstable_by(|&ia, &ib| {
+                cmp_paired_rows_canonical(slab, &canon_order, None, ia, ib)
+            });
             order.truncate(cap);
             order
         }
         ColabFoldFilterMode::Filtered => {
-            // Apply diversity front-loading strictly within each contiguous `present_chains` tier
-            // so lower-coverage `pairgreedy` rows never overtake higher-coverage rows (`INV-CF-PAIRGREEDY-COVERAGE-RANK-5`).
-            let mut tiered = Vec::with_capacity(order.len().min(cap));
-            let mut pos = 0usize;
-            while pos < order.len() && tiered.len() < cap {
-                let tier_present = slab.rows[order[pos]].present_chains;
-                let mut end = pos + 1;
-                while end < order.len() && slab.rows[order[end]].present_chains == tier_present {
-                    end += 1;
-                }
-                let tier_indices = order[pos..end].to_vec();
-                let front_loaded = front_load_diverse_projected_indices(
-                    total_q_len,
-                    |idx| slab.row_seq(idx),
-                    tier_indices,
-                );
-                let take = cap.saturating_sub(tiered.len());
-                tiered.extend(front_loaded.into_iter().take(take));
-                pos = end;
-            }
-            tiered
+            select_filtered_paired_indices(chains, chain_plan, slab, total_q_len, &canon_order, cap)
         }
     };
     let mut sorted_rows = Vec::with_capacity(ordered.len());

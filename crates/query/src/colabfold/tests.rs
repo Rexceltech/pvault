@@ -445,6 +445,7 @@ fn test_dedup_identical_seq_projections_collapses_identical_rescues_and_keeps_di
             domain_cov,
             domain_group: Some(g),
             non_gap_cols: 10,
+            x_cols: 0,
             aligned_query_span: ConstructSpan1::from_raw_1based(1, 20),
             qsc_ungapped: QscHalfBitsPerColX10::MMSEQS_UNGAPPED_DEFAULT,
             qsc_gapped: QscHalfBitsPerColX10::MMSEQS_GAPPED_FLOOR,
@@ -2006,6 +2007,405 @@ fn test_pair_a3m_accession_only_bit_identity() -> anyhow::Result<()> {
         paired_acc.to_wire_bytes(ColabFoldA3mWireFormat::ColabFoldTarNulSections),
         paired_acc_only.to_wire_bytes(ColabFoldA3mWireFormat::ColabFoldTarNulSections),
         "pair.a3m NUL-section wire bytes must be 100% byte-identical"
+    );
+    Ok(())
+}
+
+#[test]
+fn test_msa_purity_x_masked_clone_pruning_and_verbatim_preservation() {
+    use super::projection::filter_and_stratify_projected_rows;
+    use crate::reader::ExportedA3mRow;
+
+    // 100-aa query; one clean 95%-ID homolog + three 95%-ID copies with heavy X-masking (35 X's).
+    let query: Vec<u8> = b"ACDEFGHIKLMNPQRSTVWY"
+        .iter()
+        .cycle()
+        .take(100)
+        .copied()
+        .collect();
+    let mut clean_95 = query.clone();
+    for pos in [5usize, 15, 25, 35, 45] {
+        clean_95[pos] = if clean_95[pos] == b'A' { b'S' } else { b'A' };
+    }
+    let mut x_copy_1 = clean_95.clone();
+    x_copy_1[60..95].fill(b'X');
+    let mut x_copy_2 = clean_95.clone();
+    x_copy_2[55..90].fill(b'X');
+
+    // Distinct 60%-ID homolog carrying 10 X's (90% canonical cov) must survive with X verbatim!
+    let mut distinct_x = query.clone();
+    for (i, b) in distinct_x.iter_mut().enumerate().take(40) {
+        *b = b"WVYTSRQPNMLKIHGFEDCA"[i % 20];
+    }
+    distinct_x[85..95].fill(b'X');
+
+    // X-inflated fragment: 35 observed + 55 X's = 35% canonical cov (<50%) -> must be rejected
+    // once full-length pool is non-empty!
+    let mut x_frag = vec![b'-'; 100];
+    x_frag[0..35].copy_from_slice(&clean_95[0..35]);
+    x_frag[35..90].fill(b'X');
+
+    let mut rows = vec![
+        ExportedA3mRow {
+            seq_id: Some(pvault_core::types::SeqId::new(1).expect("s1")),
+            header: "X_COPY_1".to_owned(),
+            a3m_ascii: x_copy_1,
+        },
+        ExportedA3mRow {
+            seq_id: Some(pvault_core::types::SeqId::new(2).expect("s2")),
+            header: "CLEAN_95".to_owned(),
+            a3m_ascii: clean_95,
+        },
+        ExportedA3mRow {
+            seq_id: Some(pvault_core::types::SeqId::new(3).expect("s3")),
+            header: "X_COPY_2".to_owned(),
+            a3m_ascii: x_copy_2,
+        },
+        ExportedA3mRow {
+            seq_id: Some(pvault_core::types::SeqId::new(4).expect("s4")),
+            header: "DISTINCT_X".to_owned(),
+            a3m_ascii: distinct_x,
+        },
+        ExportedA3mRow {
+            seq_id: Some(pvault_core::types::SeqId::new(5).expect("s5")),
+            header: "X_FRAG".to_owned(),
+            a3m_ascii: x_frag,
+        },
+    ];
+    // Populate 110 diverse high-ID background rows (87% ID, bucket 8) so
+    // `pre_clone_prune_passing_count >= 100` AND `b8 + b9 > 64` activates bucket clone pruning
+    // (`INV-CF-HIGH-ID-CLONE-PRUNE-1`) and disables the sparse fragment-only fallback.
+    let alphabet = b"ACDEFGHIKLMNPQRSTVWY";
+    for i in 0..110u32 {
+        let mut bg = query.clone();
+        for k in 0..13usize {
+            let pos = (k * 7 + (i as usize)) % 100;
+            // Shift by 1..=19 (mod 20) so every mutation strictly differs from `query[pos]`.
+            bg[pos] = alphabet[(pos + 1 + ((i as usize) % 19)) % 20];
+        }
+        rows.push(ExportedA3mRow {
+            seq_id: Some(pvault_core::types::SeqId::new(100 + i).expect("bg")),
+            header: format!("BG_{i}"),
+            a3m_ascii: bg,
+        });
+    }
+
+    let kept = filter_and_stratify_projected_rows(&query, rows, 200);
+    let headers: Vec<&str> = kept.iter().map(|r| r.header.as_str()).collect();
+    assert!(
+        headers.contains(&"CLEAN_95"),
+        "Clean 0%-X 95%-ID representative must survive: {headers:?}"
+    );
+    assert!(
+        !headers.contains(&"X_COPY_1") && !headers.contains(&"X_COPY_2"),
+        "X-masked 95%-ID copies must collapse against CLEAN_95 under >=90%/95% clone pruning: {headers:?}"
+    );
+    assert!(
+        !headers.contains(&"X_FRAG"),
+        "X-inflated 35%-canonical-cov fragment must be rejected: {headers:?}"
+    );
+    let kept_distinct = kept
+        .iter()
+        .find(|r| r.header == "DISTINCT_X")
+        .expect("Distinct 60%-ID homolog carrying 10 X's must survive");
+    assert_eq!(
+        kept_distinct
+            .a3m_ascii
+            .iter()
+            .fold(0usize, |acc, &b| acc + usize::from(b == b'X')),
+        10,
+        "Emitted A3M sequence bytes must preserve X verbatim (never mutating X -> -)"
+    );
+}
+
+#[test]
+fn test_msa_purity_paired_overlap_guard_retires_35aa_bypass_and_excludes_x() {
+    use super::passes_paired_overlap_guard;
+
+    // 476-aa rbcL chain: 35 observed aa (7.3%) MUST be rejected (retired 35-aa bypass).
+    let mut frag35 = vec![b'-'; 476];
+    frag35[100..135].fill(b'A');
+    assert!(!passes_paired_overlap_guard(476, &frag35));
+
+    // 119 observed aa on 476 aa = exact 25.0% -> passes.
+    let mut cov25 = vec![b'-'; 476];
+    cov25[0..119].fill(b'A');
+    assert!(passes_paired_overlap_guard(476, &cov25));
+
+    // 118 observed aa + 200 X's on 476 aa = 24.8% canonical -> MUST fail!
+    let mut x_inflated = vec![b'-'; 476];
+    x_inflated[0..118].fill(b'A');
+    x_inflated[118..318].fill(b'X');
+    assert!(!passes_paired_overlap_guard(476, &x_inflated));
+}
+
+fn build_test_scored_projected_row(
+    query: &[u8],
+    chunk: &mut crate::reader::A3mChunkSlab,
+    sid: u32,
+    hdr: &str,
+    seq: &[u8],
+    domain_span: Option<pvault_core::types::ConstructSpan1>,
+    domain_group: Option<u16>,
+) -> super::projection::ScoredProjectedRowSpan {
+    use pvault_core::search::compute_projected_a3m_metrics_ascii;
+    use pvault_core::types::{EmittedRowSpan, SeqId};
+
+    let m = compute_projected_a3m_metrics_ascii(query, seq, domain_span);
+    chunk
+        .push_row_slices(SeqId::new(sid), hdr.as_bytes(), seq)
+        .expect("push row");
+    let span = *chunk.rows.last().expect("span");
+    let len_u16 = u16::try_from(seq.len()).expect("len");
+    super::projection::ScoredProjectedRowSpan {
+        cluster_idx: 0,
+        span,
+        seq_len: len_u16,
+        row_span: EmittedRowSpan::full_length(len_u16),
+        qcov: m.qcov,
+        qid: m.qid,
+        domain_cov: m.domain_cov,
+        domain_group,
+        non_gap_cols: m.non_gap_cols,
+        x_cols: m.x_cols,
+        aligned_query_span: m.aligned_query_span,
+        qsc_ungapped: m.qsc_ungapped,
+        qsc_gapped: m.qsc_gapped,
+    }
+}
+
+#[test]
+fn test_msa_purity_domain_span_column_deficit_rejects_barcodes() {
+    use super::ClonePruneCeiling;
+    use super::projection::{WithinClusterPruneStats, select_stratified_and_front_loaded_indices};
+    use crate::reader::A3mChunkSlab;
+    use pvault_core::types::ConstructSpan1;
+
+    let q_len = 480usize;
+    let query: Vec<u8> = b"ACDEFGHIKLMNPQRSTVWY"
+        .iter()
+        .cycle()
+        .take(q_len)
+        .copied()
+        .collect();
+    let alphabet = b"ACDEFGHIKLMNPQRSTVWY";
+
+    let mut chunk_a = A3mChunkSlab::default();
+    let mut spans_a = Vec::new();
+    let full_span = ConstructSpan1::from_raw_1based(1, 480).expect("full");
+    let barcode_span = ConstructSpan1::from_raw_1based(150, 195).expect("barcode");
+    for i in 0..160u32 {
+        let mut s = query.clone();
+        for k in 0..144usize {
+            let pos = (k * 3 + (i as usize)) % q_len;
+            s[pos] = alphabet[(pos + (i as usize) + 1) % 20];
+        }
+        spans_a.push(build_test_scored_projected_row(
+            &query,
+            &mut chunk_a,
+            1 + i,
+            &format!("FULL_{i}"),
+            &s,
+            Some(full_span),
+            Some(0),
+        ));
+    }
+    for i in 0..40u32 {
+        let mut s = vec![b'-'; q_len];
+        for (pos, dst) in s.iter_mut().enumerate().take(195).skip(149) {
+            *dst = if (pos + (i as usize)).is_multiple_of(4) {
+                alphabet[(pos + (i as usize) + 3) % 20]
+            } else {
+                query[pos]
+            };
+        }
+        spans_a.push(build_test_scored_projected_row(
+            &query,
+            &mut chunk_a,
+            1_000 + i,
+            &format!("BARCODE_{i}"),
+            &s,
+            Some(barcode_span),
+            Some(1),
+        ));
+    }
+    let bufs_a = [chunk_a.buf];
+    let kept_a = select_stratified_and_front_loaded_indices(
+        q_len,
+        &mut spans_a,
+        &bufs_a,
+        200,
+        WithinClusterPruneStats::default(),
+        ClonePruneCeiling::Default90Within95Bucket,
+    );
+    let kept_barcodes = kept_a.iter().filter(|&&idx| spans_a[idx].qcov < 50).count();
+    assert_eq!(
+        kept_barcodes, 0,
+        "Barcode fragments overlapping well-covered full-length core must be rejected even with domain_span=Some(...)"
+    );
+    assert!(kept_a.len() >= 100);
+}
+
+#[test]
+fn test_msa_purity_domain_span_column_deficit_retains_multidomain() {
+    use super::ClonePruneCeiling;
+    use super::projection::{WithinClusterPruneStats, select_stratified_and_front_loaded_indices};
+    use crate::reader::A3mChunkSlab;
+    use pvault_core::types::ConstructSpan1;
+
+    let q_len = 480usize;
+    let query: Vec<u8> = b"ACDEFGHIKLMNPQRSTVWY"
+        .iter()
+        .cycle()
+        .take(q_len)
+        .copied()
+        .collect();
+    let alphabet = b"ACDEFGHIKLMNPQRSTVWY";
+
+    let mut chunk_b = A3mChunkSlab::default();
+    let mut spans_b = Vec::new();
+    let dom_a_span = ConstructSpan1::from_raw_1based(1, 260).expect("domA");
+    let dom_b_span = ConstructSpan1::from_raw_1based(281, 480).expect("domB");
+    for i in 0..160u32 {
+        let mut s = vec![b'-'; q_len];
+        s[0..260].copy_from_slice(&query[0..260]);
+        for k in 0..78usize {
+            let pos = (k * 3 + (i as usize)) % 260;
+            s[pos] = alphabet[(pos + (i as usize) + 2) % 20];
+        }
+        spans_b.push(build_test_scored_projected_row(
+            &query,
+            &mut chunk_b,
+            1 + i,
+            &format!("DOMA_{i}"),
+            &s,
+            Some(dom_a_span),
+            Some(0),
+        ));
+    }
+    for i in 0..40u32 {
+        let mut s = vec![b'-'; q_len];
+        s[280..480].copy_from_slice(&query[280..480]);
+        for k in 0..60usize {
+            let pos = 280 + ((k * 3 + (i as usize)) % 200);
+            s[pos] = alphabet[(pos + (i as usize) + 5) % 20];
+        }
+        spans_b.push(build_test_scored_projected_row(
+            &query,
+            &mut chunk_b,
+            2_000 + i,
+            &format!("DOMB_{i}"),
+            &s,
+            Some(dom_b_span),
+            Some(1),
+        ));
+    }
+    let bufs_b = [chunk_b.buf];
+    let kept_b = select_stratified_and_front_loaded_indices(
+        q_len,
+        &mut spans_b,
+        &bufs_b,
+        200,
+        WithinClusterPruneStats::default(),
+        ClonePruneCeiling::Default90Within95Bucket,
+    );
+    let kept_dom_b = kept_b
+        .iter()
+        .filter(|&&idx| spans_b[idx].domain_group == Some(1))
+        .count();
+    assert!(
+        kept_dom_b >= 20,
+        "True secondary Domain B with column deficit MUST be retained (got {kept_dom_b})"
+    );
+}
+
+#[test]
+fn test_msa_purity_pre_decode_quota_suppresses_non_deficit_barcode_clusters_only_when_filtered()
+-> anyhow::Result<()> {
+    use super::{ColabFoldFilterMode, MsaHeaderFormat, MultiClusterMsaQuery, VaultColabFoldExt};
+    use pvault_core::types::{Percentage, Residue, TopologyMode};
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::reader::VaultReader;
+    use pvault_storage::writer::VaultWriter;
+    use pvault_test_utils::parse_stockholm_stream;
+    use std::fmt::Write as _;
+    use std::io::Cursor;
+    use std::num::NonZeroU16;
+
+    // 100-aa query; Cluster 0 = 300 full-length homologs (100% cov >= 256 threshold);
+    // Cluster 1 = 80 short 35-aa barcode fragments overlapping cols 30..65 (35% cov, ZERO deficit).
+    let query_str: String = "ACDEFGHIKLMNPQRSTVWY".repeat(5);
+    let query_res: Vec<Residue> = query_str.bytes().filter_map(Residue::from_ascii).collect();
+    let alphabet = b"ACDEFGHIKLMNPQRSTVWY";
+    let mut sto = String::new();
+    writeln!(sto, "# STOCKHOLM 1.0\n#=GF ID FULL_CORE\n#=GF AC PF88001.1")?;
+    writeln!(sto, "FULL_CENT {query_str}")?;
+    for i in 1..300usize {
+        let mut b = query_str.as_bytes().to_vec();
+        for k in 0..18usize {
+            let pos = (k * 5 + i) % 100;
+            b[pos] = alphabet[(pos + i + 1) % 20];
+        }
+        writeln!(sto, "FULL_{i:03} {}", std::str::from_utf8(&b)?)?;
+    }
+    writeln!(sto, "//")?;
+
+    // 44-aa short fragment centroid (44% >= 40% search centroid-length ratio, < 50% hit_cov_query)
+    // overlapping well-covered cols 28..72 with zero column deficit.
+    let frag_cent = &query_str[28..72];
+    writeln!(
+        sto,
+        "# STOCKHOLM 1.0\n#=GF ID BARCODE_FRAG\n#=GF AC PF88002.1"
+    )?;
+    writeln!(sto, "FRAG_CENT {frag_cent}")?;
+    for i in 1..80usize {
+        let mut b = frag_cent.as_bytes().to_vec();
+        for k in 0..4usize {
+            let pos = (k * 7 + i) % 44;
+            b[pos] = alphabet[(pos + i + 2) % 20];
+        }
+        writeln!(sto, "FRAG_{i:03} {}", std::str::from_utf8(&b)?)?;
+    }
+    writeln!(sto, "//")?;
+
+    let dir = tempfile::tempdir()?;
+    let vp = dir.path().join("barcode_quota.pvault");
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))?;
+    writer.finish(&vp)?;
+    let reader = VaultReader::open(LocalMmapStorage::open(&vp)?)?;
+
+    // Filtered mode suppresses non-deficit short barcode cluster!
+    let mut q_filt = MultiClusterMsaQuery::new("101", &query_res);
+    q_filt.min_centroid_pct_id = Percentage::new(30).expect("30");
+    q_filt.max_clusters = NonZeroU16::new(8).expect("8");
+    q_filt.max_total_seqs = NonZeroU32::new(300).expect("300");
+    q_filt.max_seqs_per_cluster = NonZeroU32::new(300).expect("300");
+    q_filt.header_format = MsaHeaderFormat::AccessionOnly;
+    q_filt.filter_mode = ColabFoldFilterMode::Filtered;
+    let res_filt = reader.synthesize_query_msa(&q_filt)?;
+    let frag_rows_filt = res_filt
+        .member_slab
+        .iter_rows()
+        .filter(|(_, hdr, _)| hdr.starts_with("FRAG_"))
+        .count();
+    assert_eq!(
+        frag_rows_filt, 0,
+        "Filtered mode must suppress non-deficit short barcode fragments"
+    );
+
+    // NoFilter mode preserves unfiltered recall of short fragment clusters!
+    let mut q_nofilt = q_filt;
+    q_nofilt.filter_mode = ColabFoldFilterMode::NoFilter;
+    let res_nofilt = reader.synthesize_query_msa(&q_nofilt)?;
+    let frag_rows_nofilt = res_nofilt
+        .member_slab
+        .iter_rows()
+        .filter(|(_, hdr, _)| hdr.starts_with("FRAG_"))
+        .count();
+    assert!(
+        frag_rows_nofilt > 0,
+        "NoFilter mode must still decode short fragment clusters"
     );
     Ok(())
 }
