@@ -1,12 +1,13 @@
 //! Vault Overview, Cluster Conservation Inspection, & `.p3d` Presence Lookups
 //! (`pvault_query::service::overview`).
 
+use super::structure3d::{BioHoloPriority, TemplateCoverageTier};
 use super::{
     ClusterColumn3dContext, ClusterColumnConservationRow, ClusterInspectionDto,
     ClusterInspectionWithColumns, ConservedColumnDto, P3D_JOIN_LEGACY_V8_VERSION,
-    P3D_JOIN_LEGACY_V9_VERSION, P3D_JOIN_VERSION, P3dJoinIndex, P3dJoinLoadPolicy,
-    P3dJoinParentStamp, P3dJoinSidecarRefreshStats, TaxonCountDto, VaultOverviewDto,
-    VaultSectionDto, VaultService, p3djoin_companion_path, save_p3djoin_sidecar,
+    P3D_JOIN_LEGACY_V9_VERSION, P3D_JOIN_VERSION, P3dJoinEntriesView, P3dJoinEntry, P3dJoinIndex,
+    P3dJoinLoadPolicy, P3dJoinParentStamp, P3dJoinSidecarRefreshStats, TaxonCountDto,
+    VaultOverviewDto, VaultSectionDto, VaultService, p3djoin_companion_path, save_p3djoin_sidecar,
     try_load_p3djoin_sidecar, try_save_p3djoin_sidecar,
 };
 use crate::reader::{CladeConservationProfile, ClusterSelector, VaultConservationExt};
@@ -16,14 +17,386 @@ use pvault_codec::delta_codec::{
 use pvault_core::biophysics::SignalPeptideOverride;
 use pvault_core::types::{
     Canonical, CanonicalPos1, CentroidCol, CentroidCol0, CentroidCol1, ClusterId,
-    ClusterMemberRole, FrameProjection, Member, ModelAtom, ModelAtomIdx0, ProvenancePreset,
-    RefSegmentTarget, Residue, SectionKind, SeqId, SubRank, TaxId, canonicalize_polymer_gap_runs,
+    ClusterMemberRole, FrameProjection, Member, ModelAtom, ModelAtomIdx0, P3dChainId,
+    ProvenancePreset, RefSegmentTarget, Residue, SectionKind, SeqId, StructureSource, SubRank,
+    TaxId, canonicalize_polymer_gap_runs,
 };
 use pvault_storage::backend::VaultStorage;
-use pvault_storage::p3d::{SignalPeptideExcisionInput, build_n_terminal_sp_excised_mask};
+use pvault_storage::p3d::{
+    P3dPinnedIndexView, ResolvedSequenceEnsemble3D, SignalPeptideExcisionInput,
+    StructuralAccuracyTier, build_n_terminal_sp_excised_mask,
+};
 use pvault_storage::reader::CentroidProfile;
 use roaring::RoaringBitmap;
 use std::collections::HashMap;
+
+/// Maximum candidate sequences evaluated per scan phase during metadata-only cluster 3D
+/// representative selection (`INV-CLUSTER-3D-HOLO-AUTHORITY-1`).
+const MAX_CLUSTER_3D_CANDIDATE_SEQS: u64 = 2_048;
+
+/// Closed 1-byte biological authority class for cluster 3D structural representative selection
+/// (`ExperimentalBioHolo < ExperimentalApo < Predicted`; `INV-CLUSTER-3D-HOLO-AUTHORITY-1`).
+///
+/// Makes the illegal state `(!is_experimental, BioHolo)` unrepresentable by construction.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum Cluster3dAuthorityClass {
+    /// Experimental PDB/EM/NMR chain carrying at least one slice-overlapping biological cofactor.
+    ExperimentalBioHolo = 0,
+    /// Experimental chain without a slice-overlapping biological cofactor (apo, inhibitor/glycan-only).
+    ExperimentalApo = 1,
+    /// Predicted model (AFDB / `AlphaFold` / Boltz / `ESMFold`).
+    Predicted = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<Cluster3dAuthorityClass>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<Cluster3dAuthorityClass>>() == 1);
+
+impl Cluster3dAuthorityClass {
+    #[inline]
+    #[must_use]
+    const fn from_modality_and_holo(is_experimental: bool, bio_holo: BioHoloPriority) -> Self {
+        if !is_experimental {
+            Self::Predicted
+        } else if matches!(bio_holo, BioHoloPriority::BioHolo) {
+            Self::ExperimentalBioHolo
+        } else {
+            Self::ExperimentalApo
+        }
+    }
+}
+
+/// Authority projection `(TemplateCoverageTier, Cluster3dAuthorityClass)` governing whether a
+/// filtered-subset 3D candidate is retained or upgraded to the full cluster's holo/experimental
+/// representative (`INV-CLUSTER-3D-HOLO-AUTHORITY-1`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct Cluster3dAuthorityGate {
+    coverage_tier: TemplateCoverageTier,
+    authority_class: Cluster3dAuthorityClass,
+}
+
+/// Deterministic, zero-copy total-order ranking key for cluster 3D spatial conservation and
+/// contrastive SDP template selection (`INV-CLUSTER-3D-HOLO-AUTHORITY-1`).
+///
+/// Lower keys compare strictly better.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct Cluster3dRankKey {
+    coverage_tier: TemplateCoverageTier,
+    authority_class: Cluster3dAuthorityClass,
+    accuracy_tier: StructuralAccuracyTier,
+    resolution_hundredths_key: u16,
+    source_rank: u8,
+    secondary_quality_key: u16,
+    neg_cov_pct: core::cmp::Reverse<u8>,
+    seq_id: u32,
+    chain_id: u32,
+}
+
+impl Cluster3dRankKey {
+    #[inline]
+    #[must_use]
+    const fn authority_gate(self) -> Cluster3dAuthorityGate {
+        Cluster3dAuthorityGate {
+            coverage_tier: self.coverage_tier,
+            authority_class: self.authority_class,
+        }
+    }
+
+    /// Evaluates a candidate `(seq_id, cid, slice_start_0based, slice_atom_len)` strictly from
+    /// pinned zero-copy `.p3d` index metadata (`0` conformation decodes, `0 B` heap).
+    #[inline]
+    #[must_use]
+    fn from_p3d_slice_in_view(
+        p3d_view: &P3dPinnedIndexView<'_>,
+        centroid_len: u16,
+        seq_id: SeqId,
+        cid: P3dChainId,
+        slice_start_0based: u16,
+        slice_atom_len: u16,
+    ) -> Option<Self> {
+        if slice_atom_len == 0 {
+            return None;
+        }
+        let full_span_len = p3d_view.chain_entry(cid)?.span_len;
+        if full_span_len == 0 {
+            return None;
+        }
+        let c_idx = cid.get() as usize;
+        let soa = p3d_view.soa_3d();
+        let src = soa.source(c_idx).unwrap_or(StructureSource::AfdbSwissProt);
+        let is_experimental = src.is_experimental();
+        let res_hundredths = if is_experimental {
+            soa.resolution_hundredths_at(c_idx)
+        } else {
+            0
+        };
+        let q0 = soa.mean_plddt_q(c_idx);
+        let mean_plddt = (!is_experimental && q0 <= 100).then_some(q0);
+        let (accuracy_tier, resolution_hundredths_key) =
+            StructuralAccuracyTier::from_modality_quality(
+                is_experimental,
+                res_hundredths,
+                mean_plddt,
+            );
+        let secondary_quality_key = if is_experimental {
+            if q0 == 0 { u16::MAX } else { u16::from(q0) }
+        } else if q0 <= 100 {
+            u16::from(100 - q0)
+        } else {
+            u16::MAX
+        };
+        let bio_holo = bio_holo_priority_for_slice(
+            is_experimental,
+            p3d_view,
+            cid,
+            full_span_len,
+            slice_start_0based,
+            slice_atom_len,
+        );
+        let aligned_aa = slice_atom_len.min(centroid_len);
+        let cov_pct = cluster_cov_pct_u8(u32::from(aligned_aa), u32::from(centroid_len));
+        Some(Self {
+            coverage_tier: TemplateCoverageTier::from_aligned_and_pct(aligned_aa, cov_pct),
+            authority_class: Cluster3dAuthorityClass::from_modality_and_holo(
+                is_experimental,
+                bio_holo,
+            ),
+            accuracy_tier,
+            resolution_hundredths_key,
+            source_rank: src.priority_rank(),
+            secondary_quality_key,
+            neg_cov_pct: core::cmp::Reverse(cov_pct),
+            seq_id: seq_id.get(),
+            chain_id: cid.get(),
+        })
+    }
+}
+
+/// Evaluates `BioHoloPriority` strictly over `PV3DCOF2` ligands whose contact positions overlap
+/// `[slice_start_0based .. slice_start_0based + slice_atom_len)` (`INV-CLUSTER-3D-SLICE-COFACTOR-LOCALITY-2`).
+#[inline]
+fn bio_holo_priority_for_slice(
+    is_experimental: bool,
+    p3d_view: &P3dPinnedIndexView<'_>,
+    cid: P3dChainId,
+    full_span_len: u16,
+    slice_start_0based: u16,
+    slice_atom_len: u16,
+) -> BioHoloPriority {
+    if !is_experimental || slice_atom_len == 0 {
+        return BioHoloPriority::ApoOrInhibitorOnly;
+    }
+    let is_full_chain = slice_start_0based == 0 && slice_atom_len == full_span_len;
+    let slice_end = slice_start_0based.saturating_add(slice_atom_len);
+    let codes = p3d_view
+        .soa_3d()
+        .chain_ligand_entries_iter(cid.get() as usize)
+        .filter(move |lig| {
+            is_full_chain
+                || lig
+                    .contact_positions
+                    .iter()
+                    .any(|&pos| pos >= slice_start_0based && pos < slice_end)
+        })
+        .map(|lig| lig.code);
+    BioHoloPriority::from_experimental_cofactors_iter(true, codes)
+}
+
+/// Winning 3D structural representative for a cluster (`SeqId` + optional exact winning `P3dJoinEntry`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SelectedCluster3dCandidate {
+    pub seq_id: SeqId,
+    pub join_entry: Option<P3dJoinEntry>,
+}
+
+struct Cluster3dBestAccumulator<'a> {
+    p3d_view: &'a P3dPinnedIndexView<'a>,
+    centroid_len: u16,
+    preferred_seqs: Option<&'a RoaringBitmap>,
+    subset_best: Option<(Cluster3dRankKey, SelectedCluster3dCandidate)>,
+    full_best: Option<(Cluster3dRankKey, SelectedCluster3dCandidate)>,
+}
+
+impl<'a> Cluster3dBestAccumulator<'a> {
+    #[inline]
+    fn new(
+        p3d_view: &'a P3dPinnedIndexView<'a>,
+        centroid_len: u16,
+        preferred_seqs: Option<&'a RoaringBitmap>,
+    ) -> Self {
+        Self {
+            p3d_view,
+            centroid_len,
+            preferred_seqs,
+            subset_best: None,
+            full_best: None,
+        }
+    }
+
+    #[inline]
+    fn record(&mut self, key: Cluster3dRankKey, cand: SelectedCluster3dCandidate) {
+        if self.full_best.is_none_or(|(best, _)| key < best) {
+            self.full_best = Some((key, cand));
+        }
+        if self
+            .preferred_seqs
+            .is_some_and(|pref| pref.contains(cand.seq_id.get()))
+            && self.subset_best.is_none_or(|(best, _)| key < best)
+        {
+            self.subset_best = Some((key, cand));
+        }
+    }
+
+    #[inline]
+    fn consider_join_entry(&mut self, seq_id: SeqId, entry: P3dJoinEntry) {
+        if let Some(key) = Cluster3dRankKey::from_p3d_slice_in_view(
+            self.p3d_view,
+            self.centroid_len,
+            seq_id,
+            entry.chain_id,
+            entry.chain_start_0based,
+            entry.chain_atom_len,
+        ) {
+            self.record(
+                key,
+                SelectedCluster3dCandidate {
+                    seq_id,
+                    join_entry: Some(entry),
+                },
+            );
+        }
+    }
+
+    #[inline]
+    fn consider_coindexed_chain(&mut self, seq_id: SeqId, cid: P3dChainId) {
+        let Some(chain) = self.p3d_view.chain_entry(cid) else {
+            return;
+        };
+        if let Some(key) = Cluster3dRankKey::from_p3d_slice_in_view(
+            self.p3d_view,
+            self.centroid_len,
+            seq_id,
+            cid,
+            0,
+            chain.span_len,
+        ) {
+            self.record(
+                key,
+                SelectedCluster3dCandidate {
+                    seq_id,
+                    join_entry: None,
+                },
+            );
+        }
+    }
+
+    /// Applies the holo-aware filtered-subset rule: keeps `subset_best` iff its
+    /// `(TemplateCoverageTier, Cluster3dAuthorityClass)` is at least as authoritative as
+    /// `full_best`, otherwise upgrades to `full_best` (`INV-CLUSTER-3D-HOLO-AUTHORITY-1`).
+    #[inline]
+    fn finish(self) -> Option<SelectedCluster3dCandidate> {
+        match (self.subset_best, self.full_best) {
+            (Some((sub_key, sub_cand)), Some((full_key, full_cand))) => {
+                if sub_key.authority_gate() <= full_key.authority_gate() {
+                    Some(sub_cand)
+                } else {
+                    Some(full_cand)
+                }
+            }
+            (Some((_, sub_cand)), None) => Some(sub_cand),
+            (None, Some((_, full_cand))) => Some(full_cand),
+            (None, None) => None,
+        }
+    }
+}
+
+/// Exhaustive zero-copy contiguous scan over all `.p3djoin` entries within `seq_range`
+/// (`INV-P3DJOIN-MMAP-ZEROCOPY-ENTRIES`).
+fn visit_contiguous_join_range(
+    join_idx: &P3dJoinIndex,
+    seq_range: &core::ops::Range<u32>,
+    umask: Option<&RoaringBitmap>,
+    acc: &mut Cluster3dBestAccumulator<'_>,
+) {
+    let start = join_idx
+        .seq_to_chain
+        .partition_point_seq_id(seq_range.start);
+    match join_idx.seq_to_chain.view() {
+        P3dJoinEntriesView::Decoded(entries) => {
+            for &entry in &entries[start..] {
+                if entry.pvault_seq_id >= seq_range.end {
+                    break;
+                }
+                if umask.is_none_or(|u| u.contains(entry.pvault_seq_id))
+                    && let Some(sid) = SeqId::new(entry.pvault_seq_id)
+                {
+                    acc.consider_join_entry(sid, entry);
+                }
+            }
+        }
+        P3dJoinEntriesView::RawChunks(chunks) => {
+            for &chunk in &chunks[start..] {
+                let raw_id = P3dJoinEntry::seq_id_from_le_chunk(chunk);
+                if raw_id >= seq_range.end {
+                    break;
+                }
+                if umask.is_none_or(|u| u.contains(raw_id))
+                    && let (Some(sid), Some(entry)) =
+                        (SeqId::new(raw_id), P3dJoinEntry::from_le_bytes(chunk))
+                {
+                    acc.consider_join_entry(sid, entry);
+                }
+            }
+        }
+    }
+}
+
+/// Scans all `.p3djoin` entries for a single `seq_id` strictly via `P3dJoinEntries::view()`
+/// (zero `Deref` table materialization; `INV-P3DJOIN-MMAP-ZEROCOPY-ENTRIES`).
+#[inline]
+fn visit_join_entries_for_seq(
+    join_idx: &P3dJoinIndex,
+    seq_id: SeqId,
+    acc: &mut Cluster3dBestAccumulator<'_>,
+) {
+    let raw_id = seq_id.get();
+    let start = join_idx.seq_to_chain.partition_point_seq_id(raw_id);
+    match join_idx.seq_to_chain.view() {
+        P3dJoinEntriesView::Decoded(entries) => {
+            for &entry in &entries[start..] {
+                if entry.pvault_seq_id != raw_id {
+                    break;
+                }
+                acc.consider_join_entry(seq_id, entry);
+            }
+        }
+        P3dJoinEntriesView::RawChunks(chunks) => {
+            for &chunk in &chunks[start..] {
+                if P3dJoinEntry::seq_id_from_le_chunk(chunk) != raw_id {
+                    break;
+                }
+                if let Some(entry) = P3dJoinEntry::from_le_bytes(chunk) {
+                    acc.consider_join_entry(seq_id, entry);
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn cluster_cov_pct_u8(num: u32, den: u32) -> u8 {
+    if den == 0 {
+        return 0;
+    }
+    u8::try_from(((num.saturating_mul(100)) / den).min(100)).unwrap_or(100)
+}
+
+#[inline]
+fn strided_step(total: u64) -> usize {
+    usize::try_from(total.div_ceil(MAX_CLUSTER_3D_CANDIDATE_SEQS))
+        .unwrap_or(1)
+        .max(1)
+}
 
 impl<S: VaultStorage> VaultService<S> {
     /// Returns the optional universe restriction bitmap (`with_pfam_tier`) applied to this service.
@@ -567,8 +940,12 @@ impl<S: VaultStorage> VaultService<S> {
         let centroid_is_fragment =
             self.is_cluster_centroid_fragment(centroid_seq_id, &centroid_description);
 
-        let spatial_out =
-            self.compute_cluster_spatial_and_cofactors(cluster_id, &profile, detail_policy);
+        let spatial_out = self.compute_cluster_spatial_and_cofactors(
+            cluster_id,
+            &profile,
+            candidate_seqs,
+            detail_policy,
+        );
         let (columns, has_3d_mapping) = match detail_policy {
             ClusterColumnDetailPolicy::SummaryOnly => (Vec::new(), false),
             ClusterColumnDetailPolicy::FullColumns => {
@@ -1072,19 +1449,244 @@ impl<S: VaultStorage> VaultService<S> {
         (mapped, col_3d)
     }
 
+    /// Selects the highest-authority 3D structural representative for `cluster_id` using zero-copy
+    /// `.p3d` index metadata only (`0` conformation decodes, `0` `.p3djoin` `Deref` materialization,
+    /// `INV-CLUSTER-3D-HOLO-AUTHORITY-1`).
+    ///
+    /// When `preferred_seqs` is `Some(pref)`, prefers the best 3D member inside `pref ∩ cluster`
+    /// whenever it achieves at least the same `(TemplateCoverageTier, Cluster3dAuthorityClass)` as
+    /// the full cluster's best representative; otherwise upgrades to the full cluster's winner.
+    pub(crate) fn select_best_cluster_3d_candidate(
+        &self,
+        cluster_id: ClusterId,
+        preferred_seqs: Option<&RoaringBitmap>,
+    ) -> Option<SelectedCluster3dCandidate> {
+        let meta = self.reader.cluster_meta(cluster_id)?;
+        let p3d = self.structure_vault.as_ref()?;
+        let p3d_view = p3d.index_view();
+        let seq_range = meta.seq_id_range();
+        let mut acc = Cluster3dBestAccumulator::new(&p3d_view, meta.centroid_len, preferred_seqs);
+
+        if self.is_coindexed_p3d() {
+            self.rank_coindexed_cluster_3d_candidates(
+                seq_range,
+                p3d_view.header().num_chains,
+                preferred_seqs,
+                &mut acc,
+            );
+            return acc.finish();
+        }
+        if self.requires_p3d_join_sidecar() {
+            let join_idx = self.p3d_join_bitmaps()?;
+            if !join_idx.clusters_with_3d.contains(cluster_id.get()) {
+                return None;
+            }
+            self.rank_sidecar_cluster_3d_candidates(
+                cluster_id,
+                seq_range,
+                join_idx,
+                preferred_seqs,
+                &mut acc,
+            );
+            return acc.finish();
+        }
+        self.rank_exempt_cluster_3d_candidates(p3d, seq_range, preferred_seqs, &mut acc);
+        acc.finish()
+    }
+
+    fn rank_coindexed_cluster_3d_candidates(
+        &self,
+        seq_range: core::ops::Range<u32>,
+        num_chains: u64,
+        preferred_seqs: Option<&RoaringBitmap>,
+        acc: &mut Cluster3dBestAccumulator<'_>,
+    ) {
+        let umask = self.universe_mask();
+        let full_len = u64::from(seq_range.end.saturating_sub(seq_range.start));
+        let full_step = strided_step(full_len);
+        for raw_id in seq_range.clone().step_by(full_step) {
+            if u64::from(raw_id) < num_chains
+                && umask.is_none_or(|u| u.contains(raw_id))
+                && let (Some(sid), Some(cid)) = (SeqId::new(raw_id), P3dChainId::new(raw_id))
+            {
+                acc.consider_coindexed_chain(sid, cid);
+            }
+        }
+        if full_step > 1
+            && let Some(pref) = preferred_seqs
+        {
+            let pref_card = pref.range_cardinality(seq_range.clone());
+            if pref_card > 0 {
+                let pref_step = strided_step(pref_card);
+                for raw_id in pref.range(seq_range).step_by(pref_step) {
+                    if u64::from(raw_id) < num_chains
+                        && umask.is_none_or(|u| u.contains(raw_id))
+                        && let (Some(sid), Some(cid)) =
+                            (SeqId::new(raw_id), P3dChainId::new(raw_id))
+                    {
+                        acc.consider_coindexed_chain(sid, cid);
+                    }
+                }
+            }
+        }
+    }
+
+    fn rank_sidecar_cluster_3d_candidates(
+        &self,
+        cluster_id: ClusterId,
+        seq_range: core::ops::Range<u32>,
+        join_idx: &P3dJoinIndex,
+        preferred_seqs: Option<&RoaringBitmap>,
+        acc: &mut Cluster3dBestAccumulator<'_>,
+    ) {
+        let acc_bm = self.p3d_acc_matches_for_universe(join_idx);
+        let total_3d = acc_bm.range_cardinality(seq_range.clone());
+        if total_3d == 0 {
+            return;
+        }
+        let raw_total_3d = if self.universe_mask.is_some() {
+            join_idx.acc_matches.range_cardinality(seq_range.clone())
+        } else {
+            total_3d
+        };
+        if raw_total_3d <= MAX_CLUSTER_3D_CANDIDATE_SEQS {
+            visit_contiguous_join_range(join_idx, &seq_range, self.universe_mask(), acc);
+            return;
+        }
+        if total_3d <= MAX_CLUSTER_3D_CANDIDATE_SEQS {
+            // Tier-masked mega-cluster where only <= 2,048 in-universe sequences have 3D.
+            for raw_id in acc_bm.range(seq_range) {
+                if let Some(sid) = SeqId::new(raw_id) {
+                    visit_join_entries_for_seq(join_idx, sid, acc);
+                }
+            }
+            return;
+        }
+
+        // Mega-cluster safeguard (> 2,048 3D members):
+        // (a) Probe experimental PDB CSR first so holo crystals are never skipped in AFDB-heavy clusters.
+        let pdb_entries = join_idx.cluster_pdb_entries(cluster_id);
+        if !pdb_entries.is_empty() {
+            let pdb_step = strided_step(pdb_entries.len() as u64);
+            for raw_pdb in pdb_entries.iter().step_by(pdb_step) {
+                if let Some(cid) = P3dChainId::new(raw_pdb.chain_id)
+                    && let Some(sid) = join_idx.seq_id_for_chain(cid)
+                    && seq_range.contains(&sid.get())
+                    && acc_bm.contains(sid.get())
+                    && let Some(entry) = join_idx.entry_for_seq_and_chain(sid, cid)
+                {
+                    acc.consider_join_entry(sid, entry);
+                }
+            }
+        }
+        // (b) Bounded strided scan of full-cluster 3D sequences.
+        let full_step = strided_step(total_3d);
+        for raw_id in acc_bm.range(seq_range.clone()).step_by(full_step) {
+            if let Some(sid) = SeqId::new(raw_id) {
+                visit_join_entries_for_seq(join_idx, sid, acc);
+            }
+        }
+        // (c) Cluster-scoped zero-allocation subset scan (never intersects full-vault bitmaps).
+        if let Some(pref) = preferred_seqs {
+            let pref_card = pref.range_cardinality(seq_range.clone());
+            if pref_card > 0 {
+                let (smaller, larger, smaller_card) = if pref_card <= total_3d {
+                    (pref, acc_bm, pref_card)
+                } else {
+                    (acc_bm, pref, total_3d)
+                };
+                let step = strided_step(smaller_card);
+                for raw_id in smaller.range(seq_range).step_by(step) {
+                    if larger.contains(raw_id)
+                        && let Some(sid) = SeqId::new(raw_id)
+                    {
+                        visit_join_entries_for_seq(join_idx, sid, acc);
+                    }
+                }
+            }
+        }
+    }
+
+    fn rank_exempt_cluster_3d_candidates(
+        &self,
+        p3d: &pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
+        seq_range: core::ops::Range<u32>,
+        preferred_seqs: Option<&RoaringBitmap>,
+        acc: &mut Cluster3dBestAccumulator<'_>,
+    ) {
+        let umask = self.universe_mask();
+        let full_len = u64::from(seq_range.end.saturating_sub(seq_range.start));
+        let full_step = strided_step(full_len);
+        let mut run_entries = Vec::new();
+        let mut scratch_seq = Vec::new();
+        let mut scratch_chain = Vec::new();
+        let mut visit_exempt = |raw_id: u32, acc: &mut Cluster3dBestAccumulator<'_>| {
+            if umask.is_some_and(|u| !u.contains(raw_id)) {
+                return;
+            }
+            let Some(sid) = SeqId::new(raw_id) else {
+                return;
+            };
+            self.certify_exempt_p3d_entries_for_seq(
+                p3d,
+                sid,
+                &mut run_entries,
+                &mut scratch_seq,
+                &mut scratch_chain,
+            );
+            for &entry in &run_entries {
+                acc.consider_join_entry(sid, entry);
+            }
+        };
+        for raw_id in seq_range.clone().step_by(full_step) {
+            visit_exempt(raw_id, acc);
+        }
+        if full_step > 1
+            && let Some(pref) = preferred_seqs
+        {
+            let pref_card = pref.range_cardinality(seq_range.clone());
+            if pref_card > 0 {
+                let pref_step = strided_step(pref_card);
+                for raw_id in pref.range(seq_range).step_by(pref_step) {
+                    visit_exempt(raw_id, acc);
+                }
+            }
+        }
+    }
+
+    /// Loads the exact winning `.p3d` ensemble selected by [`Self::select_best_cluster_3d_candidate`]
+    /// (preserving `LinearSingleSegment` isolation), falling back to `resolve_sequence_ensemble_3d`
+    /// if the exact `P3dJoinEntry` is absent or unloadable.
+    pub(crate) fn resolve_selected_cluster_3d_ensemble(
+        &self,
+        selected: SelectedCluster3dCandidate,
+        residues: &[Residue],
+    ) -> anyhow::Result<ResolvedSequenceEnsemble3D> {
+        if let (Some(p3d), Some(entry)) = (self.structure_vault.as_ref(), selected.join_entry) {
+            let explicit_domain = self.explicit_canonical_domain_for_seq(selected.seq_id);
+            if let Some(ens) = Self::try_load_join_entry(p3d, entry, false, explicit_domain) {
+                return Ok(ens);
+            }
+        }
+        self.resolve_sequence_ensemble_3d(selected.seq_id, residues)
+    }
+
     fn compute_cluster_spatial_and_cofactors(
         &self,
         cluster_id: ClusterId,
         profile: &CladeConservationProfile,
+        candidate_seqs: Option<&RoaringBitmap>,
         detail_policy: ClusterColumnDetailPolicy,
     ) -> ClusterSpatialAndCofactors {
-        let Some(sid) = self.first_3d_seq_in_cluster(cluster_id) else {
+        let Some(selected) = self.select_best_cluster_3d_candidate(cluster_id, candidate_seqs)
+        else {
             return ClusterSpatialAndCofactors::empty();
         };
+        let sid = selected.seq_id;
         let Ok(residues) = self.reader.decode_sequence(sid) else {
             return ClusterSpatialAndCofactors::empty();
         };
-        let Ok(resolved_3d) = self.resolve_sequence_ensemble_3d(sid, &residues) else {
+        let Ok(resolved_3d) = self.resolve_selected_cluster_3d_ensemble(selected, &residues) else {
             return ClusterSpatialAndCofactors::empty();
         };
         let active_residues: &[Residue] =
@@ -1355,4 +1957,339 @@ pub(crate) fn rollup_cluster_taxon_summary(
     let top_superkingdoms = finalize_taxon_rollup(superkingdom_counts, 5, meta_index);
     let top_clades = finalize_taxon_rollup(clade_counts, 10, meta_index);
     (top_tax_ids, top_superkingdoms, top_clades)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pvault_3d::state3di::extract_3di_sequence;
+    use pvault_core::types::{CanonicalSpan0, CofactorCode, ExperimentalResolution, TopologyMode};
+    use pvault_ingest::stockholm::parse_stockholm_stream;
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::p3d::{
+        LocalP3dMmapStorage, P3dChainInput, StructureVaultReader, StructureVaultWriter,
+    };
+    use pvault_storage::reader::VaultReader;
+    use pvault_storage::writer::VaultWriter;
+    use std::io::Cursor;
+    use std::sync::Arc;
+
+    struct ChainSpec<'a> {
+        accession: &'a str,
+        secondary: &'a str,
+        seq_str: &'a str,
+        source: StructureSource,
+        res_hundredths: u16,
+        cofactors: &'a [&'a str],
+        contacts: &'a [u16],
+    }
+
+    fn build_p3d_chain_input(spec: &ChainSpec<'_>) -> P3dChainInput {
+        let residues: Vec<Residue> = spec
+            .seq_str
+            .bytes()
+            .map(|b| Residue::from_ascii(b).unwrap_or(Residue::A))
+            .collect();
+        let ens = crate::service::tests::build_test_ensemble(&residues, 0.20).expect("ens");
+        let atoms = ens.state0.reconstruct_full(&residues).expect("reconstruct");
+        let states_3di = extract_3di_sequence(&atoms);
+        let span =
+            CanonicalSpan0::from_raw(0, u16::try_from(residues.len()).expect("len")).expect("span");
+        let bound_cofactors: Vec<CofactorCode> = spec
+            .cofactors
+            .iter()
+            .map(|c| CofactorCode::from_hetatm_comp_id(c).expect("cofactor"))
+            .collect();
+        let (col0_quality_q, col1_worst_quality_q) = if spec.source.is_experimental() {
+            (40, 48)
+        } else {
+            (95, 90)
+        };
+        P3dChainInput {
+            accession: spec.accession.to_owned(),
+            secondary_accession: Some(spec.secondary.to_owned()),
+            description: spec.accession.to_owned(),
+            tax_id: TaxId::new(2763),
+            residues,
+            span,
+            resolution: ExperimentalResolution::from_hundredths(spec.res_hundredths),
+            source: spec.source,
+            col0_quality_q,
+            col1_worst_quality_q,
+            states_3di,
+            state0_frame: ens.state0,
+            variants: Vec::new(),
+            bound_cofactors,
+            cofactor_contact_positions: spec.contacts.to_vec(),
+        }
+    }
+
+    fn build_rubisco_like_cluster_service(
+        dir: &std::path::Path,
+        extra_chains: &[ChainSpec<'_>],
+    ) -> VaultService<LocalMmapStorage> {
+        let pvault_path = dir.join("cluster3d.pvault");
+        let p3d_path = dir.join("cluster3d.p3d");
+        let seq_base = "MKVLWALLVGKLTGVDACDE";
+        let sto = format!(
+            "# STOCKHOLM 1.0\n\
+             #=GF ID RubiscoTest\n\
+             #=GF AC PF00016.1\n\
+             #=GS B0YPN8 OS Cyanidioschyzon (OX=280699)\n\
+             #=GS APO_PDB OS Galdieria (OX=130081)\n\
+             #=GS O98949 OS Galdieria (OX=130081)\n\
+             #=GS P00875 OS Spinacia (OX=3562)\n\
+             #=GS NO3D_MEM OS Chlamydomonas (OX=3055)\n\
+             B0YPN8 {seq_base}\n\
+             APO_PDB {seq_base}\n\
+             O98949 {seq_base}\n\
+             P00875 {seq_base}\n\
+             NO3D_MEM {seq_base}\n\
+             //\n"
+        );
+        let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+        parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))
+            .expect("parse stockholm");
+        writer.finish(&pvault_path).expect("finish pvault");
+
+        let mut p3d_w = StructureVaultWriter::new();
+        for spec in extra_chains {
+            p3d_w.add_chain(build_p3d_chain_input(spec)).expect("add");
+        }
+        p3d_w.finish(&p3d_path).expect("finish p3d");
+
+        let reader = Arc::new(
+            VaultReader::open(LocalMmapStorage::open(&pvault_path).expect("open pvault"))
+                .expect("reader"),
+        );
+        let p3d_reader = Arc::new(
+            StructureVaultReader::open(LocalP3dMmapStorage::open(&p3d_path).expect("open p3d"))
+                .expect("p3d reader"),
+        );
+        VaultService::new(reader).with_structure_vault(p3d_reader)
+    }
+
+    #[test]
+    fn cluster_3d_prefers_holo_pdb_and_honors_filtered_subset_with_holo_upgrade() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let seq = "MKVLWALLVGKLTGVDACDE";
+        let chains = [
+            // Seq 0 (centroid): AFDB apo (would win under legacy first_3d_seq_in_cluster!)
+            ChainSpec {
+                accession: "AF-B0YPN8-F1",
+                secondary: "B0YPN8",
+                seq_str: seq,
+                source: StructureSource::AfdbSwissProt,
+                res_hundredths: 0,
+                cofactors: &[],
+                contacts: &[],
+            },
+            // Seq 1: 1.50 A experimental APO PDB
+            ChainSpec {
+                accession: "1APO_A",
+                secondary: "APO_PDB",
+                seq_str: seq,
+                source: StructureSource::WwPdb,
+                res_hundredths: 150,
+                cofactors: &[],
+                contacts: &[],
+            },
+            // Seq 2 (Rhodophyta subset): 2.40 A experimental HOLO PDB (MG)
+            ChainSpec {
+                accession: "1BWV_A",
+                secondary: "O98949",
+                seq_str: seq,
+                source: StructureSource::WwPdb,
+                res_hundredths: 240,
+                cofactors: &["MG"],
+                contacts: &[4, 8],
+            },
+            // Seq 3 (Viridiplantae): 1.60 A experimental HOLO PDB (MG)
+            ChainSpec {
+                accession: "8RUC_A",
+                secondary: "P00875",
+                seq_str: seq,
+                source: StructureSource::WwPdb,
+                res_hundredths: 160,
+                cofactors: &["MG"],
+                contacts: &[4, 8],
+            },
+        ];
+        let svc = build_rubisco_like_cluster_service(tmp.path(), &chains);
+
+        // 1. Unfiltered cluster inspection picks the 1.60 A holo PDB (8RUC_A) over centroid AFDB and 1.50 A apo PDB.
+        let full = svc
+            .inspect_cluster_filtered(ClusterSelector::ById(ClusterId::ZERO), 5, None)
+            .expect("full inspect");
+        assert_eq!(
+            full.spatial_conservation
+                .as_ref()
+                .and_then(|s| s.structure_accession.as_deref()),
+            Some("8RUC_A")
+        );
+        assert_eq!(full.bound_cofactors, vec!["MG".to_owned()]);
+        assert!(!full.cofactor_contact_positions.is_empty());
+
+        // 2. Filtered subset containing Seq 0 (AFDB) + Seq 2 (1BWV_A 2.40 A holo):
+        // Subset achieves (PrimaryConstructCover, ExperimentalBioHolo) == full cluster => keeps subset's 1BWV_A!
+        let rhodophyta_bm = RoaringBitmap::from_iter([0u32, 2u32]);
+        let rhodo = svc
+            .inspect_cluster_filtered(
+                ClusterSelector::ById(ClusterId::ZERO),
+                5,
+                Some(&rhodophyta_bm),
+            )
+            .expect("rhodophyta inspect");
+        assert_eq!(
+            rhodo
+                .spatial_conservation
+                .as_ref()
+                .and_then(|s| s.structure_accession.as_deref()),
+            Some("1BWV_A")
+        );
+        assert_eq!(rhodo.bound_cofactors, vec!["MG".to_owned()]);
+
+        // 3. Filtered subset containing only AFDB (Seq 0) + Apo PDB (Seq 1) => upgrades to full cluster's 8RUC_A holo!
+        let apo_only_bm = RoaringBitmap::from_iter([0u32, 1u32]);
+        let upgraded = svc
+            .inspect_cluster_filtered(
+                ClusterSelector::ById(ClusterId::ZERO),
+                5,
+                Some(&apo_only_bm),
+            )
+            .expect("apo upgrade");
+        assert_eq!(
+            upgraded
+                .spatial_conservation
+                .as_ref()
+                .and_then(|s| s.structure_accession.as_deref()),
+            Some("8RUC_A")
+        );
+        assert_eq!(upgraded.bound_cofactors, vec!["MG".to_owned()]);
+
+        // 4. Filtered subset with NO 3D member (Seq 4) => falls back cleanly to full cluster's 8RUC_A.
+        let no3d_bm = RoaringBitmap::from_iter([4u32]);
+        let fallback = svc
+            .inspect_cluster_filtered(ClusterSelector::ById(ClusterId::ZERO), 5, Some(&no3d_bm))
+            .expect("no3d fallback");
+        assert_eq!(
+            fallback
+                .spatial_conservation
+                .as_ref()
+                .and_then(|s| s.structure_accession.as_deref()),
+            Some("8RUC_A")
+        );
+    }
+
+    #[test]
+    fn cluster_3d_same_seq_multi_chain_loads_holo_and_guards_short_peptide_and_universe() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let seq = "MKVLWALLVGKLTGVDACDE";
+        let short_pep = "MKVLW"; // 5 aa / 20 aa = 25% < 50% and < 40 aa => ShortPeptideOrFragment
+        let chains = [
+            // Seq 0: Short 5-aa holo peptide co-crystal (must NOT beat full-length AFDB or PDB!)
+            ChainSpec {
+                accession: "1PEP_A",
+                secondary: "B0YPN8",
+                seq_str: short_pep,
+                source: StructureSource::WwPdb,
+                res_hundredths: 110,
+                cofactors: &["ZN"],
+                contacts: &[1, 2],
+            },
+            // Seq 1: Full-length AFDB
+            ChainSpec {
+                accession: "AF-APO-F1",
+                secondary: "APO_PDB",
+                seq_str: seq,
+                source: StructureSource::AfdbSwissProt,
+                res_hundredths: 0,
+                cofactors: &[],
+                contacts: &[],
+            },
+            // Seq 2: Two experimental PDBs on the SAME SeqId — 1.40 A apo AND 1.80 A holo (ZN).
+            ChainSpec {
+                accession: "2APO_A",
+                secondary: "O98949",
+                seq_str: seq,
+                source: StructureSource::WwPdb,
+                res_hundredths: 140,
+                cofactors: &[],
+                contacts: &[],
+            },
+            ChainSpec {
+                accession: "2HOL_A",
+                secondary: "O98949",
+                seq_str: seq,
+                source: StructureSource::WwPdb,
+                res_hundredths: 180,
+                cofactors: &["ZN"],
+                contacts: &[3, 7],
+            },
+        ];
+        let svc = build_rubisco_like_cluster_service(tmp.path(), &chains);
+
+        // Same-SeqId multi-chain must load the exact winning 1.80 A holo entry (2HOL_A), not 1.40 A apo (2APO_A).
+        let full = svc
+            .inspect_cluster_filtered(ClusterSelector::ById(ClusterId::ZERO), 5, None)
+            .expect("multi-chain holo");
+        assert_eq!(
+            full.spatial_conservation
+                .as_ref()
+                .and_then(|s| s.structure_accession.as_deref()),
+            Some("2HOL_A")
+        );
+        assert_eq!(full.bound_cofactors, vec!["ZN".to_owned()]);
+
+        // Masking out Seq 2 via universe_mask must exclude 2HOL_A and prefer full-length AFDB (Seq 1)
+        // strictly ahead of short 5-aa holo peptide (Seq 0).
+        let mut masked_svc = svc;
+        masked_svc.universe_mask = Some(Arc::new(RoaringBitmap::from_iter([0u32, 1u32])));
+        let masked = masked_svc
+            .inspect_cluster_filtered(ClusterSelector::ById(ClusterId::ZERO), 5, None)
+            .expect("masked inspect");
+        assert_eq!(
+            masked
+                .spatial_conservation
+                .as_ref()
+                .and_then(|s| s.structure_accession.as_deref()),
+            Some("AF-APO-F1")
+        );
+        assert!(masked.bound_cofactors.is_empty());
+    }
+
+    #[test]
+    fn slice_cofactor_locality_ignores_cofactors_outside_sliced_window() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let p3d_path = tmp.path().join("slice_cof.p3d");
+        let seq = "MKVLWALLVGKLTGVDACDE";
+        let mut p3d_w = StructureVaultWriter::new();
+        p3d_w
+            .add_chain(build_p3d_chain_input(&ChainSpec {
+                accession: "3DOM_A",
+                secondary: "DOM1",
+                seq_str: seq,
+                source: StructureSource::WwPdb,
+                res_hundredths: 180,
+                cofactors: &["ZN"],
+                contacts: &[15, 18],
+            }))
+            .expect("add");
+        p3d_w.finish(&p3d_path).expect("finish");
+
+        let p3d = StructureVaultReader::open(LocalP3dMmapStorage::open(&p3d_path).expect("open"))
+            .expect("reader");
+        let view = p3d.index_view();
+        let cid = P3dChainId::new(0).expect("cid");
+        // Slice [0..10) excludes contacts [15, 18] => ApoOrInhibitorOnly.
+        assert_eq!(
+            bio_holo_priority_for_slice(true, &view, cid, 20, 0, 10),
+            BioHoloPriority::ApoOrInhibitorOnly
+        );
+        // Slice [10..20) includes contacts [15, 18] => BioHolo.
+        assert_eq!(
+            bio_holo_priority_for_slice(true, &view, cid, 20, 10, 10),
+            BioHoloPriority::BioHolo
+        );
+    }
 }

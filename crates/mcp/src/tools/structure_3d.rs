@@ -24,6 +24,23 @@ struct SubcladeExportArtifacts {
     exported_bytes: Option<usize>,
 }
 
+/// Cohesive borrowed context for single-cluster MCP inspection & phylogenetic subclade slicing.
+struct SingleClusterInspectCtx<'a, S: VaultStorage> {
+    svc: &'a pvault_query::service::VaultService<S>,
+    concrete_vname: &'a str,
+    cluster_id: ClusterId,
+    where_clause: Option<&'a str>,
+    output_path: Option<&'a str>,
+}
+
+impl<S: VaultStorage> SingleClusterInspectCtx<'_, S> {
+    fn empty_where_tax_hint_suffix(&self) -> String {
+        self.where_clause
+            .and_then(|w| self.svc.internal_taxon_node_clade_hint_from_where(w))
+            .map_or_default(|h| h.format_error_suffix())
+    }
+}
+
 /// Conservative upper-bound estimate of the final JSON-RPC 2.0 `TextContentOnly` wire frame size
 /// for a serialized tool payload `raw_json`, accounting for double-encoding `"`/`\`/control-byte
 /// escapes plus the JSON-RPC wrapper and spill-metadata fields (`INV-5.1`,
@@ -59,11 +76,19 @@ impl<S: VaultStorage> McpServer<S> {
         if let Some(target_str) = family_name_opt
             && ResultSetHandleId::looks_like_handle_token(target_str)
         {
-            let resolved = self.resolve_handle_target_for_vault(
-                params.vault.as_deref(),
-                target_str,
-                params.where_clause.as_deref(),
-            )?;
+            let resolved = self
+                .resolve_handle_target_for_vault(
+                    params.vault.as_deref(),
+                    target_str,
+                    params.where_clause.as_deref(),
+                )
+                .map_err(|err| {
+                    self.enrich_empty_handle_where_error(
+                        params.vault.as_deref(),
+                        params.where_clause.as_deref(),
+                        err,
+                    )
+                })?;
             if let Some(prov) = resolved.query_provenance {
                 return self.inspect_query_anchored_handle(
                     &resolved.svc,
@@ -89,13 +114,17 @@ impl<S: VaultStorage> McpServer<S> {
                 .next()
                 .and_then(ClusterId::new)
                 .ok_or_else(|| anyhow::anyhow!("Handle {target_str} has no valid cluster_id"))?;
+            let inspect_ctx = SingleClusterInspectCtx {
+                svc: &resolved.svc,
+                concrete_vname: &resolved.vault_name,
+                cluster_id: raw_cid,
+                where_clause: params.where_clause.as_deref(),
+                output_path: params.output_path.as_deref(),
+            };
             return self.inspect_single_cluster_with_bitmap(
-                &resolved.svc,
-                &resolved.vault_name,
-                raw_cid,
+                &inspect_ctx,
                 Some(resolved.effective_seq_bitmap),
                 phy_opt.as_ref(),
-                params.output_path.as_deref(),
             );
         }
 
@@ -111,41 +140,63 @@ impl<S: VaultStorage> McpServer<S> {
             &svc,
             Some(concrete_vname.as_str()),
         )?;
-        self.inspect_single_cluster_with_bitmap(
-            &svc,
-            &concrete_vname,
+        let inspect_ctx = SingleClusterInspectCtx {
+            svc: &svc,
+            concrete_vname: &concrete_vname,
             cluster_id,
-            where_bm,
-            phy_opt.as_ref(),
-            params.output_path.as_deref(),
-        )
+            where_clause: params.where_clause.as_deref(),
+            output_path: params.output_path.as_deref(),
+        };
+        self.inspect_single_cluster_with_bitmap(&inspect_ctx, where_bm, phy_opt.as_ref())
+    }
+
+    pub(super) fn enrich_empty_handle_where_error(
+        &self,
+        requested_vault: Option<&str>,
+        where_clause: Option<&str>,
+        err: anyhow::Error,
+    ) -> anyhow::Error {
+        let Some(where_str) = where_clause.map(str::trim).filter(|s| !s.is_empty()) else {
+            return err;
+        };
+        let msg = err.to_string();
+        if !msg.contains("0 surviving sequences") {
+            return err;
+        }
+        let named_svc = requested_vault.and_then(|v| self.catalog.resolve_single_named_vault(v));
+        let tax_opt = named_svc
+            .as_ref()
+            .and_then(|(_, svc)| svc.reader().metadata().taxonomy())
+            .or_else(|| self.reader.metadata().taxonomy());
+        let Some(tax) = tax_opt else {
+            return err;
+        };
+        let Ok(expr) = pvault_query::service::FilterExpr::parse_opt(Some(where_str)) else {
+            return err;
+        };
+        let Some(hint) = pvault_query::service::filter::internal_taxon_node_clade_hint(&expr, tax)
+        else {
+            return err;
+        };
+        anyhow::anyhow!("{msg}{}", hint.format_error_suffix())
     }
 
     fn inspect_single_cluster_with_bitmap(
         &mut self,
-        svc: &pvault_query::service::VaultService<S>,
-        concrete_vname: &str,
-        cluster_id: ClusterId,
+        ctx: &SingleClusterInspectCtx<'_, S>,
         where_bm: Option<roaring::RoaringBitmap>,
         phy_opt: Option<&crate::protocol::PhylogenySliceSpec>,
-        output_path: Option<&str>,
     ) -> anyhow::Result<Value> {
         if let Some(phy) = phy_opt {
-            return self.inspect_cluster_subclade_slice(
-                svc,
-                concrete_vname,
-                cluster_id,
-                where_bm,
-                phy,
-                output_path,
-            );
+            return self.inspect_cluster_subclade_slice(ctx, where_bm, phy);
         }
 
-        let mut inspected = svc.inspect_cluster_filtered_with_columns(
-            ClusterSelector::ById(cluster_id),
+        let mut inspected = ctx.svc.inspect_cluster_filtered_with_columns(
+            ClusterSelector::ById(ctx.cluster_id),
             5,
             where_bm.as_ref(),
         )?;
+        let member_count = inspected.dto.member_count;
         inspected.dto.top_superkingdoms.truncate(4);
         inspected.dto.top_clades.truncate(5);
         inspected.dto.top_tax_ids.truncate(5);
@@ -154,9 +205,15 @@ impl<S: VaultStorage> McpServer<S> {
             .register_cluster_conservation_artifact(&inspected.columns, inspected.has_3d_mapping);
         let mut val = serde_json::to_value(inspected.dto)?;
         if let Some(obj) = val.as_object_mut() {
-            obj.insert("vault".to_owned(), json!(concrete_vname));
+            obj.insert("vault".to_owned(), json!(ctx.concrete_vname));
             if let Some(uri) = conservation_uri {
                 obj.insert("conservation_uri".to_owned(), json!(uri));
+            }
+            if member_count == 0
+                && let Some(where_str) = ctx.where_clause
+                && let Some(hint) = ctx.svc.internal_taxon_node_clade_hint_from_where(where_str)
+            {
+                obj.insert("hint".to_owned(), json!(hint.format_json_hint()));
             }
         }
         Ok(val)
@@ -344,18 +401,15 @@ impl<S: VaultStorage> McpServer<S> {
 
     fn inspect_cluster_subclade_slice(
         &mut self,
-        svc: &pvault_query::service::VaultService<S>,
-        concrete_vname: &str,
-        cluster_id: pvault_core::types::ClusterId,
+        ctx: &SingleClusterInspectCtx<'_, S>,
         mut where_bm: Option<roaring::RoaringBitmap>,
         phy: &crate::protocol::PhylogenySliceSpec,
-        output_path: Option<&str>,
     ) -> anyhow::Result<Value> {
-        let reader = svc.reader();
-        let cluster_id = reader.resolve_cluster(ClusterSelector::ById(cluster_id))?;
+        let reader = ctx.svc.reader();
+        let cluster_id = reader.resolve_cluster(ClusterSelector::ById(ctx.cluster_id))?;
         let mut sdp_matched_count: Option<u64> = None;
         if !phy.sdp_constraints.is_empty() {
-            let sdp_bm = svc.filter_cluster_by_column_constraints(
+            let sdp_bm = ctx.svc.filter_cluster_by_column_constraints(
                 ClusterSelector::ById(cluster_id),
                 where_bm.as_ref(),
                 &phy.sdp_constraints,
@@ -364,8 +418,9 @@ impl<S: VaultStorage> McpServer<S> {
             if matched == 0 {
                 let rules_label = phy.raw_sdp_rules.as_deref().unwrap_or("<unspecified>");
                 anyhow::bail!(
-                    "SDP rules '{rules_label}' matched 0 sequences in cluster {}",
-                    cluster_id.get()
+                    "SDP rules '{rules_label}' matched 0 sequences in cluster {}{}",
+                    cluster_id.get(),
+                    ctx.empty_where_tax_hint_suffix()
                 );
             }
             sdp_matched_count = Some(matched);
@@ -380,15 +435,17 @@ impl<S: VaultStorage> McpServer<S> {
         let tree = reader.compute_cluster_phylogeny(&tree_query)?;
         let Some(target_node) = phy.node_id.or(tree.root) else {
             anyhow::bail!(
-                "Cluster {} produced an empty phylogenetic tree (0 sequences matched active filters)",
-                cluster_id.get()
+                "Cluster {} produced an empty phylogenetic tree (0 sequences matched active filters){}",
+                cluster_id.get(),
+                ctx.empty_where_tax_hint_suffix()
             );
         };
         let clade_bm = tree
             .clade_bitmap(target_node)
             .ok_or_else(|| anyhow::anyhow!("Invalid phylogenetic TreeNodeId"))?;
         let asr = tree.reconstruct_ancestral_node(target_node, phy.asr_model)?;
-        let entry = self.store_handle_for_service(svc, Some(concrete_vname), clade_bm.clone());
+        let entry =
+            self.store_handle_for_service(ctx.svc, Some(ctx.concrete_vname), clade_bm.clone());
         let handle_id = entry.as_ref().map(|e| e.handle_id);
         let subclade_seq_count = entry
             .as_ref()
@@ -396,15 +453,15 @@ impl<S: VaultStorage> McpServer<S> {
             .map_or(clade_bm.len(), |s| s.seq_bitmap.len());
 
         let exported = self.materialize_subclade_export_artifact(
-            concrete_vname,
+            ctx.concrete_vname,
             cluster_id.get(),
             handle_id,
             &tree,
             &asr,
-            output_path,
+            ctx.output_path,
         )?;
 
-        let mut inspected = svc.inspect_cluster_filtered_with_columns(
+        let mut inspected = ctx.svc.inspect_cluster_filtered_with_columns(
             ClusterSelector::ById(cluster_id),
             3,
             Some(&clade_bm),
@@ -419,7 +476,7 @@ impl<S: VaultStorage> McpServer<S> {
             .register_cluster_conservation_artifact(&inspected.columns, inspected.has_3d_mapping);
         let mut val = serde_json::to_value(inspected.dto)?;
         if let Some(obj) = val.as_object_mut() {
-            obj.insert("vault".to_owned(), json!(concrete_vname));
+            obj.insert("vault".to_owned(), json!(ctx.concrete_vname));
             if let Some(uri) = conservation_uri {
                 obj.insert("conservation_uri".to_owned(), json!(uri));
             }
@@ -937,4 +994,133 @@ fn parse_mcp_residue_contact_pairs(
         contact_pairs.push(pair);
     }
     Ok(contact_pairs)
+}
+
+#[cfg(test)]
+mod zero_hit_tax_hint_tests {
+    use super::*;
+    use pvault_core::types::TopologyMode;
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::format::IntegrityPolicy;
+    use pvault_storage::reader::VaultReader;
+    use pvault_storage::taxonomy::{TaxPvtaxBuilder, TaxPvtaxView, TaxonomyInputSource};
+    use pvault_storage::writer::VaultWriter;
+    use pvault_test_utils::parse_stockholm_stream;
+    use std::io::Cursor;
+
+    fn build_mcp_server_with_tax(dir: &std::path::Path) -> McpServer<LocalMmapStorage> {
+        let taxdump = dir.join("taxdump");
+        std::fs::create_dir_all(&taxdump).expect("mkdir");
+        std::fs::write(
+            taxdump.join("nodes.dmp"),
+            "1\t|\t1\t|\tno rank\t|\n\
+             2759\t|\t1\t|\tsuperkingdom\t|\n\
+             2763\t|\t2759\t|\tphylum\t|\n\
+             130081\t|\t2763\t|\tspecies\t|\n\
+             9606\t|\t2759\t|\tspecies\t|\n",
+        )
+        .expect("nodes");
+        std::fs::write(
+            taxdump.join("names.dmp"),
+            "1\t|\troot\t|\t\t|\tscientific name\t|\n\
+             2759\t|\tEukaryota\t|\t\t|\tscientific name\t|\n\
+             2763\t|\tRhodophyta\t|\t\t|\tscientific name\t|\n\
+             130081\t|\tGaldieria sulphuraria\t|\t\t|\tscientific name\t|\n\
+             9606\t|\tHomo sapiens\t|\t\t|\tscientific name\t|\n",
+        )
+        .expect("names");
+        let pvtax_path = dir.join("tax.pvtax");
+        let src = TaxonomyInputSource::detect(&taxdump).expect("detect");
+        TaxPvtaxBuilder::build_to_file(&src, &pvtax_path, "2026_01").expect("pvtax");
+        let tax_view = Arc::new(
+            TaxPvtaxView::open(&pvtax_path, IntegrityPolicy::VerifyAllCrc32c).expect("open tax"),
+        );
+
+        let sto = "# STOCKHOLM 1.0\n\
+                   #=GF ID TestFam\n\
+                   #=GF AC PF00016.1\n\
+                   #=GS A1 OS Galdieria sulphuraria (OX=130081)\n\
+                   #=GS A2 OS Galdieria sulphuraria (OX=130081)\n\
+                   #=GS A3 OS Galdieria sulphuraria (OX=130081)\n\
+                   A1 MKVLCAIIVG\n\
+                   A2 MKILCAIIVG\n\
+                   A3 MKVLCAIIVA\n\
+                   //\n";
+        let pvault_path = dir.join("test.pvault");
+        let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+        parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))
+            .expect("parse");
+        writer.finish(&pvault_path).expect("finish");
+        let reader = Arc::new(
+            VaultReader::open(LocalMmapStorage::open(&pvault_path).expect("open"))
+                .expect("reader")
+                .with_taxonomy(tax_view),
+        );
+        McpServer::with_shared(reader)
+    }
+
+    #[test]
+    fn inspect_cluster_emits_internal_tax_hint_on_empty_json_and_subclade_error() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut srv = build_mcp_server_with_tax(tmp.path());
+
+        // 1. Standard inspect_cluster with tax_id=2763 -> member_count=0 + JSON "hint".
+        let res_empty = srv
+            .tool_inspect_cluster(&json!({
+                "target": 0,
+                "where": "tax_id=2763"
+            }))
+            .expect("standard empty inspect");
+        assert_eq!(res_empty["member_count"], 0);
+        let hint = res_empty["hint"]
+            .as_str()
+            .expect("hint must be attached on member_count == 0");
+        assert!(hint.contains("TaxID 2763 (Rhodophyta)"), "hint={hint}");
+        assert!(hint.contains("clade=2763"), "hint={hint}");
+
+        // 2. slice_subclade=true with tax_id=2763 -> empty tree error with appended hint.
+        let err_subclade = srv
+            .tool_inspect_cluster(&json!({
+                "target": 0,
+                "where": "tax_id=2763",
+                "slice_subclade": true
+            }))
+            .expect_err("empty subclade must fail");
+        let msg = err_subclade.to_string();
+        assert!(
+            msg.contains("empty phylogenetic tree")
+                && msg.contains("TaxID 2763 (Rhodophyta)")
+                && msg.contains("use clade=2763 instead of tax_id=2763"),
+            "msg={msg}"
+        );
+
+        // 3. Leaf species tax_id=9606 -> NO spurious hint on standard or slice_subclade=true.
+        let res_leaf = srv
+            .tool_inspect_cluster(&json!({
+                "target": 0,
+                "where": "tax_id=9606"
+            }))
+            .expect("leaf empty inspect");
+        assert_eq!(res_leaf["member_count"], 0);
+        assert!(res_leaf.get("hint").is_none());
+
+        let err_leaf = srv
+            .tool_inspect_cluster(&json!({
+                "target": 0,
+                "where": "tax_id=9606",
+                "slice_subclade": true
+            }))
+            .expect_err("leaf empty subclade");
+        assert!(!err_leaf.to_string().contains("internal taxonomy node"));
+
+        // 4. Non-empty match (clade=2763) -> NO hint.
+        let res_hit = srv
+            .tool_inspect_cluster(&json!({
+                "target": 0,
+                "where": "clade=2763"
+            }))
+            .expect("clade inspect");
+        assert_eq!(res_hit["member_count"], 3);
+        assert!(res_hit.get("hint").is_none());
+    }
 }

@@ -747,10 +747,35 @@ fn compute_morans_i_8a_binary(points: &[([f64; 3], f64)]) -> MoransIResult {
     }
 }
 
+/// Fail-closed descending `f32` comparator: finite values compare descending, while any
+/// non-finite value (`NaN` / `±Inf`) sorts strictly after all finite values.
+#[inline]
+fn cmp_f32_desc_finite_first(a: f32, b: f32) -> core::cmp::Ordering {
+    match (a.is_finite(), b.is_finite()) {
+        (true, true) => b.total_cmp(&a),
+        (true, false) => core::cmp::Ordering::Less,
+        (false, true) => core::cmp::Ordering::Greater,
+        (false, false) => core::cmp::Ordering::Equal,
+    }
+}
+
+/// Fail-closed ascending `f64` comparator: finite values compare ascending, while any
+/// non-finite value (`NaN` / `±Inf`) sorts strictly after all finite values.
+#[inline]
+fn cmp_f64_asc_finite_first(a: f64, b: f64) -> core::cmp::Ordering {
+    match (a.is_finite(), b.is_finite()) {
+        (true, true) => a.total_cmp(&b),
+        (true, false) => core::cmp::Ordering::Less,
+        (false, true) => core::cmp::Ordering::Greater,
+        (false, false) => core::cmp::Ordering::Equal,
+    }
+}
+
 /// Evaluates all columns passing Ekeberg-weighted occupancy & non-zero effective depth guards,
 /// applying Lin (1991) JSD / balanced MI, $N_{\text{eff}}$-calibrated Wilks G-test, and
 /// Benjamini–Hochberg (1995) step-up FDR, then ranks deterministically by
-/// `(jsd_bits DESC, mi_bits DESC, col_1based ASC)`.
+/// `(jsd_bits DESC, g_statistic DESC, q_value ASC, col_1based ASC)` with fail-closed non-finite
+/// ordering (`INV-SDP-TIEBREAK-WILKS-1`).
 #[expect(
     clippy::cast_possible_truncation,
     reason = "col_1based <= MAX_SEQ_LEN (65535); finite probabilities and scores narrow safely to f32"
@@ -843,9 +868,9 @@ fn evaluate_contrast_columns(
 
     apply_benjamini_hochberg_fdr(&mut cols);
     cols.sort_unstable_by(|a, b| {
-        f64::from(b.jsd_bits)
-            .total_cmp(&f64::from(a.jsd_bits))
-            .then_with(|| f64::from(b.mi_bits).total_cmp(&f64::from(a.mi_bits)))
+        cmp_f32_desc_finite_first(a.jsd_bits, b.jsd_bits)
+            .then_with(|| cmp_f32_desc_finite_first(a.g_statistic, b.g_statistic))
+            .then_with(|| cmp_f64_asc_finite_first(a.q_value, b.q_value))
             .then_with(|| a.col_1based.cmp(&b.col_1based))
     });
     cols
@@ -1339,10 +1364,14 @@ impl<S: VaultStorage> VaultService<S> {
     fn resolve_single_cluster_contrast_3d(
         &self,
         cluster_id: ClusterId,
+        preferred_seqs: Option<&RoaringBitmap>,
     ) -> Option<ResolvedContrast3dContext> {
-        let sid = self.first_3d_seq_in_cluster(cluster_id)?;
+        let selected = self.select_best_cluster_3d_candidate(cluster_id, preferred_seqs)?;
+        let sid = selected.seq_id;
         let residues = self.reader.decode_sequence(sid).ok()?;
-        let resolved_3d = self.resolve_sequence_ensemble_3d(sid, &residues).ok()?;
+        let resolved_3d = self
+            .resolve_selected_cluster_3d_ensemble(selected, &residues)
+            .ok()?;
         let active_residues: &[Residue] =
             if resolved_3d.chain_residues.len() == resolved_3d.ensemble.state0.len() {
                 &resolved_3d.chain_residues
@@ -1496,17 +1525,25 @@ impl<S: VaultStorage> VaultService<S> {
         let bm_a: RoaringBitmap = req.group_a_seqs.range(seq_range.clone()).collect();
         let bm_b: RoaringBitmap = req.group_b_seqs.range(seq_range).collect();
         if bm_a.is_empty() {
+            let hint = self
+                .internal_taxon_node_clade_hint_from_where(req.group_a_label)
+                .map_or_default(|h| h.format_error_suffix());
             anyhow::bail!(
-                "Contrast Group A ('{}') matched 0 sequences in cluster {}",
+                "Contrast Group A ('{}') matched 0 sequences in cluster {}{}",
                 req.group_a_label,
-                cluster_id.get()
+                cluster_id.get(),
+                hint
             );
         }
         if bm_b.is_empty() {
+            let hint = self
+                .internal_taxon_node_clade_hint_from_where(req.group_b_label)
+                .map_or_default(|h| h.format_error_suffix());
             anyhow::bail!(
-                "Contrast Group B ('{}') matched 0 sequences in cluster {}",
+                "Contrast Group B ('{}') matched 0 sequences in cluster {}{}",
                 req.group_b_label,
-                cluster_id.get()
+                cluster_id.get(),
+                hint
             );
         }
 
@@ -1543,7 +1580,8 @@ impl<S: VaultStorage> VaultService<S> {
         let reference_accession = SeqId::new(meta.first_seq_id)
             .and_then(|sid| self.reader.metadata().get_accession(sid).ok())
             .filter(|a| !a.is_empty());
-        let ctx_3d = self.resolve_single_cluster_contrast_3d(cluster_id);
+        let union_bm = &bm_a | &bm_b;
+        let ctx_3d = self.resolve_single_cluster_contrast_3d(cluster_id, Some(&union_bm));
 
         Ok(assemble_contrast_outcome(
             self,
@@ -2155,6 +2193,300 @@ mod tests {
         assert!(
             allocated_sum <= MAX_STRATIFY_METADATA_CANDIDATES,
             "Sum of per-cluster caps ({allocated_sum}) must never exceed MAX_STRATIFY_METADATA_CANDIDATES ({MAX_STRATIFY_METADATA_CANDIDATES})"
+        );
+    }
+
+    #[test]
+    fn evaluate_contrast_columns_breaks_equal_jsd_ties_by_g_statistic_then_q_value() {
+        // 3 columns all fixed A vs W (jsd_bits == 1.0 identically):
+        // - col 1 (idx 0): lower effective depth (na=2.0, nb=2.0) => smaller G
+        // - col 2 (idx 1): highest effective depth (na=8.0, nb=8.0) => largest G => MUST rank #1
+        // - col 3 (idx 2): medium effective depth (na=4.0, nb=4.0) => middle G => MUST rank #2
+        let mut prof_a = GroupWeightedProfile {
+            neff: 8.0,
+            col_weights: vec![[0.0; 20]; 3],
+            col_neff: vec![2.0, 8.0, 4.0],
+        };
+        let mut prof_b = GroupWeightedProfile {
+            neff: 8.0,
+            col_weights: vec![[0.0; 20]; 3],
+            col_neff: vec![2.0, 8.0, 4.0],
+        };
+        for (c, &w) in [2.0_f64, 8.0, 4.0].iter().enumerate() {
+            prof_a.col_weights[c][Residue::A as usize] = w;
+            prof_b.col_weights[c][Residue::W as usize] = w;
+        }
+        let ref_res = [Residue::A; 3];
+        let cols = evaluate_contrast_columns(&prof_a, &prof_b, &ref_res, 0.0);
+        assert_eq!(cols.len(), 3);
+        assert!((cols[0].jsd_bits - 1.0).abs() < 1e-5);
+        assert!((cols[1].jsd_bits - 1.0).abs() < 1e-5);
+        assert!((cols[2].jsd_bits - 1.0).abs() < 1e-5);
+        assert_eq!(
+            cols.iter().map(|c| c.col_1based).collect::<Vec<_>>(),
+            vec![2, 3, 1],
+            "Equal jsd_bits=1.0 columns must rank by descending Wilks g_statistic, not col_1based ASC"
+        );
+        assert!(cols[0].g_statistic > cols[1].g_statistic);
+        assert!(cols[1].g_statistic > cols[2].g_statistic);
+        assert!(cols[0].q_value <= cols[1].q_value);
+
+        // Verify fail-closed non-finite handling on the comparator helpers directly.
+        assert_eq!(
+            cmp_f32_desc_finite_first(0.5, f32::NAN),
+            core::cmp::Ordering::Less
+        );
+        assert_eq!(
+            cmp_f32_desc_finite_first(f32::INFINITY, 10.0),
+            core::cmp::Ordering::Greater
+        );
+        assert_eq!(
+            cmp_f64_asc_finite_first(0.05, f64::NAN),
+            core::cmp::Ordering::Less
+        );
+        assert_eq!(
+            cmp_f64_asc_finite_first(f64::NEG_INFINITY, 0.01),
+            core::cmp::Ordering::Greater
+        );
+    }
+
+    struct ContrastChainSpec<'a> {
+        acc: &'a str,
+        sec: &'a str,
+        seq_str: &'a str,
+        src: pvault_core::types::StructureSource,
+        res: u16,
+        cofs: &'a [&'a str],
+    }
+
+    fn write_contrast_test_pvtax(
+        dir: &std::path::Path,
+    ) -> std::sync::Arc<pvault_storage::taxonomy::TaxPvtaxView> {
+        use pvault_storage::taxonomy::{TaxPvtaxBuilder, TaxPvtaxView, TaxonomyInputSource};
+
+        let taxdump_dir = dir.join("taxdump");
+        std::fs::create_dir_all(&taxdump_dir).expect("mkdir");
+        std::fs::write(
+            taxdump_dir.join("nodes.dmp"),
+            "1\t|\t1\t|\tno rank\t|\n\
+             2759\t|\t1\t|\tsuperkingdom\t|\n\
+             2763\t|\t2759\t|\tphylum\t|\n\
+             130081\t|\t2763\t|\tspecies\t|\n\
+             33090\t|\t2759\t|\tkingdom\t|\n\
+             3562\t|\t33090\t|\tspecies\t|\n\
+             9606\t|\t2759\t|\tspecies\t|\n",
+        )
+        .expect("nodes");
+        std::fs::write(
+            taxdump_dir.join("names.dmp"),
+            "1\t|\troot\t|\t\t|\tscientific name\t|\n\
+             2759\t|\tEukaryota\t|\t\t|\tscientific name\t|\n\
+             2763\t|\tRhodophyta\t|\t\t|\tscientific name\t|\n\
+             130081\t|\tGaldieria sulphuraria\t|\t\t|\tscientific name\t|\n\
+             33090\t|\tViridiplantae\t|\t\t|\tscientific name\t|\n\
+             3562\t|\tSpinacia oleracea\t|\t\t|\tscientific name\t|\n\
+             9606\t|\tHomo sapiens\t|\t\t|\tscientific name\t|\n",
+        )
+        .expect("names");
+        let pvtax_path = dir.join("tax.pvtax");
+        let tax_src = TaxonomyInputSource::detect(&taxdump_dir).expect("detect");
+        TaxPvtaxBuilder::build_to_file(&tax_src, &pvtax_path, "2026_01").expect("pvtax");
+        std::sync::Arc::new(
+            TaxPvtaxView::open(
+                &pvtax_path,
+                pvault_storage::format::IntegrityPolicy::VerifyAllCrc32c,
+            )
+            .expect("tax view"),
+        )
+    }
+
+    fn write_contrast_test_p3d(
+        p3d_path: &std::path::Path,
+        specs: &[ContrastChainSpec<'_>],
+    ) -> std::sync::Arc<
+        pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
+    > {
+        use pvault_3d::state3di::extract_3di_sequence;
+        use pvault_core::types::{CanonicalSpan0, CofactorCode, ExperimentalResolution, TaxId};
+        use pvault_storage::p3d::{
+            LocalP3dMmapStorage, P3dChainInput, StructureVaultReader, StructureVaultWriter,
+        };
+
+        let mut p3d_w = StructureVaultWriter::new();
+        for s in specs {
+            let residues: Vec<Residue> = s
+                .seq_str
+                .bytes()
+                .map(|b| Residue::from_ascii(b).unwrap_or(Residue::A))
+                .collect();
+            let ens = crate::service::tests::build_test_ensemble(&residues, 0.20).expect("ens");
+            let atoms = ens.state0.reconstruct_full(&residues).expect("reconstruct");
+            let states_3di = extract_3di_sequence(&atoms);
+            let span = CanonicalSpan0::from_raw(0, u16::try_from(residues.len()).expect("len"))
+                .expect("span");
+            p3d_w
+                .add_chain(P3dChainInput {
+                    accession: s.acc.to_owned(),
+                    secondary_accession: Some(s.sec.to_owned()),
+                    description: s.acc.to_owned(),
+                    tax_id: TaxId::new(130_081),
+                    residues,
+                    span,
+                    resolution: ExperimentalResolution::from_hundredths(s.res),
+                    source: s.src,
+                    col0_quality_q: if s.src.is_experimental() { 40 } else { 95 },
+                    col1_worst_quality_q: if s.src.is_experimental() { 48 } else { 90 },
+                    states_3di,
+                    state0_frame: ens.state0,
+                    variants: Vec::new(),
+                    bound_cofactors: s
+                        .cofs
+                        .iter()
+                        .map(|c| CofactorCode::from_hetatm_comp_id(c).expect("cof"))
+                        .collect(),
+                    cofactor_contact_positions: if s.cofs.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![4, 8]
+                    },
+                })
+                .expect("add chain");
+        }
+        p3d_w.finish(p3d_path).expect("p3d");
+        std::sync::Arc::new(
+            StructureVaultReader::open(LocalP3dMmapStorage::open(p3d_path).expect("p3d"))
+                .expect("p3d reader"),
+        )
+    }
+
+    fn build_contrast_3d_tax_fixture(dir: &std::path::Path) -> VaultService<LocalMmapStorage> {
+        use pvault_core::types::StructureSource;
+        use std::sync::Arc;
+
+        let pvault_path = dir.join("contrast_3d.pvault");
+        let p3d_path = dir.join("contrast_3d.p3d");
+        let tax_view = write_contrast_test_pvtax(dir);
+
+        let seq_a = "MKVLCAIIVGKLTGVDACDE";
+        let seq_b = "MKVLWAIIVGKLTGVDACDE";
+        let sto = format!(
+            "# STOCKHOLM 1.0\n\
+             #=GF ID RubiscoContrast\n\
+             #=GF AC PF00016.1\n\
+             #=GS B0YPN8 OS Galdieria sulphuraria (OX=130081)\n\
+             #=GS O98949 OS Galdieria sulphuraria (OX=130081)\n\
+             #=GS P00875 OS Spinacia oleracea (OX=3562)\n\
+             #=GS P00876 OS Spinacia oleracea (OX=3562)\n\
+             B0YPN8 {seq_a}\n\
+             O98949 {seq_a}\n\
+             P00875 {seq_b}\n\
+             P00876 {seq_b}\n\
+             //\n"
+        );
+        let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+        parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))
+            .expect("parse");
+        writer.finish(&pvault_path).expect("finish");
+
+        let specs = [
+            ContrastChainSpec {
+                acc: "AF-B0YPN8-F1",
+                sec: "B0YPN8",
+                seq_str: seq_a,
+                src: StructureSource::AfdbSwissProt,
+                res: 0,
+                cofs: &[],
+            },
+            ContrastChainSpec {
+                acc: "1BWV_A",
+                sec: "O98949",
+                seq_str: seq_a,
+                src: StructureSource::WwPdb,
+                res: 240,
+                cofs: &["MG"],
+            },
+            ContrastChainSpec {
+                acc: "8RUC_A",
+                sec: "P00875",
+                seq_str: seq_b,
+                src: StructureSource::WwPdb,
+                res: 160,
+                cofs: &["MG"],
+            },
+        ];
+        let p3d_reader = write_contrast_test_p3d(&p3d_path, &specs);
+        let reader = Arc::new(
+            crate::reader::VaultReader::open(LocalMmapStorage::open(&pvault_path).expect("open"))
+                .expect("reader")
+                .with_taxonomy(tax_view),
+        );
+        VaultService::new(reader).with_structure_vault(p3d_reader)
+    }
+
+    #[test]
+    fn single_cluster_contrast_selects_best_holo_3d_in_union_and_emits_internal_tax_hint() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let svc = build_contrast_3d_tax_fixture(dir.path());
+
+        let bm_a = RoaringBitmap::from_iter([0u32, 1u32]);
+        let bm_b = RoaringBitmap::from_iter([2u32, 3u32]);
+        let outcome = svc
+            .contrast_single_cluster_with_full_sdps(&SingleClusterContrastRequest {
+                selector: ClusterSelector::ById(ClusterId::ZERO),
+                group_a_seqs: &bm_a,
+                group_b_seqs: &bm_b,
+                group_a_label: "clade = 2763",
+                group_b_label: "clade = 33090",
+                params: ContrastCladesParams::default(),
+            })
+            .expect("contrast");
+        assert_eq!(
+            outcome.report.spatial_3d.structure_accession.as_deref(),
+            Some("8RUC_A")
+        );
+        assert_eq!(
+            outcome.report.spatial_3d.cofactor_status,
+            ContrastCofactorStatus::Computed
+        );
+        assert_eq!(
+            outcome.report.spatial_3d.bound_cofactors,
+            vec!["MG".to_owned()]
+        );
+        assert!(outcome.report.top_sdps[0].nearest_cofactor_dist_a.is_some());
+
+        // Empty Group A with internal node `tax_id = 2763` appends clade=2763 hint.
+        let empty = RoaringBitmap::new();
+        let err_internal = svc
+            .contrast_single_cluster_with_full_sdps(&SingleClusterContrastRequest {
+                selector: ClusterSelector::ById(ClusterId::ZERO),
+                group_a_seqs: &empty,
+                group_b_seqs: &bm_b,
+                group_a_label: "tax_id = 2763",
+                group_b_label: "clade = 33090",
+                params: ContrastCladesParams::default(),
+            })
+            .expect_err("empty group A");
+        let msg_internal = err_internal.to_string();
+        assert!(
+            msg_internal.contains("TaxID 2763 (Rhodophyta)")
+                && msg_internal.contains("use clade=2763 instead of tax_id=2763"),
+            "Expected internal-node clade hint in error: {msg_internal}"
+        );
+
+        // Empty Group A with leaf species `tax_id = 9606` must NOT emit internal-node hint.
+        let err_leaf = svc
+            .contrast_single_cluster_with_full_sdps(&SingleClusterContrastRequest {
+                selector: ClusterSelector::ById(ClusterId::ZERO),
+                group_a_seqs: &empty,
+                group_b_seqs: &bm_b,
+                group_a_label: "tax_id = 9606",
+                group_b_label: "clade = 33090",
+                params: ContrastCladesParams::default(),
+            })
+            .expect_err("empty leaf group A");
+        assert!(
+            !err_leaf.to_string().contains("internal taxonomy node"),
+            "Species node 9606 must not trigger internal-node hint: {err_leaf}"
         );
     }
 }

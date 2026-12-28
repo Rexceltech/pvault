@@ -1473,7 +1473,7 @@ impl<S: VaultStorage> VaultService<S> {
         )
     }
 
-    fn try_load_join_entry(
+    pub(crate) fn try_load_join_entry(
         p3d: &pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
         entry: P3dJoinEntry,
         preserve_chimera: bool,
