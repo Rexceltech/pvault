@@ -1140,6 +1140,28 @@ fn assemble_contrast_outcome<S: VaultStorage>(
 /// `MAX_CROSS_CLUSTER_RECONCILED_CLUSTERS = 256` ranked by descending surviving member count)
 /// and performs metadata-only pre-stratification (`<= MAX_STRATIFY_METADATA_CANDIDATES` ->
 /// `<= max_group_rows`) strictly BEFORE any `.pvpack` delta decode (`INV-CONTRAST-SDP-BOUNDED-5`).
+/// Exact non-starving closed-form proportional floor for bounding per-cluster pre-stratification
+/// candidates across `n_clusters` reconciled clusters under `MAX_STRATIFY_METADATA_CANDIDATES`:
+/// `q_i = min(c_i, 1 + floor(c_i * (M - K) / T))` guarantees `1 <= q_i <= c_i` for every cluster
+/// and `sum(q_i) <= M` (zero tail starvation on skewed mega-handles).
+#[inline]
+fn compute_cross_cluster_candidate_cap(cnt: u64, total_surviving: u64, n_clusters: usize) -> usize {
+    let cnt_usize = usize::try_from(cnt).unwrap_or(MAX_STRATIFY_METADATA_CANDIDATES);
+    if total_surviving <= MAX_STRATIFY_METADATA_CANDIDATES as u64 {
+        return cnt_usize;
+    }
+    let k = n_clusters.max(1);
+    if k >= MAX_STRATIFY_METADATA_CANDIDATES {
+        return cnt_usize.min(1);
+    }
+    let surplus = MAX_STRATIFY_METADATA_CANDIDATES.saturating_sub(k);
+    let prop = u128::from(cnt).saturating_mul(surplus as u128) / u128::from(total_surviving.max(1));
+    usize::try_from(prop)
+        .unwrap_or(0)
+        .saturating_add(1)
+        .min(cnt_usize)
+}
+
 fn prestratify_cross_cluster_group<S: VaultStorage>(
     svc: &VaultService<S>,
     query_residues: &[Residue],
@@ -1209,15 +1231,7 @@ fn prestratify_cross_cluster_group<S: VaultStorage>(
             continue;
         };
         let cluster_bm: RoaringBitmap = group_bm.range(meta.seq_id_range()).collect();
-        let cluster_cap = if total_surviving <= MAX_STRATIFY_METADATA_CANDIDATES as u64 {
-            usize::try_from(*cnt).unwrap_or(MAX_STRATIFY_METADATA_CANDIDATES)
-        } else {
-            let prop = u128::from(*cnt).saturating_mul(MAX_STRATIFY_METADATA_CANDIDATES as u128)
-                / u128::from(total_surviving.max(1));
-            let base = usize::try_from(prop).unwrap_or(1).max(1);
-            let fair_min = (MAX_STRATIFY_METADATA_CANDIDATES / n_clusters).max(1);
-            base.max(fair_min.min(usize::try_from(*cnt).unwrap_or(fair_min)))
-        };
+        let cluster_cap = compute_cross_cluster_candidate_cap(*cnt, total_surviving, n_clusters);
         let rem = MAX_STRATIFY_METADATA_CANDIDATES.saturating_sub(all_candidates.len());
         if rem == 0 {
             break;
@@ -1982,5 +1996,27 @@ mod tests {
         assert_eq!(top.dominant_a, Residue::C);
         assert_eq!(top.dominant_b, Residue::W);
         assert!(top.nearest_cofactor_dist_a.is_none());
+    }
+
+    #[test]
+    fn cross_cluster_candidate_cap_never_starves_tail_clusters_on_skewed_mega_handle() {
+        // 1 mega-cluster (1,000,000 seqs) + 255 medium clusters (1,000 seqs each) = 1,255,000 total.
+        let mut counts = Vec::with_capacity(256);
+        counts.push(1_000_000u64);
+        counts.extend(std::iter::repeat_n(1_000u64, 255));
+        let total: u64 = counts.iter().sum();
+        let n_clusters = counts.len();
+
+        let mut allocated_sum = 0usize;
+        for &c in &counts {
+            let cap = compute_cross_cluster_candidate_cap(c, total, n_clusters);
+            assert!(cap >= 1, "Every reconciled cluster must receive >= 1 slot");
+            assert!(cap <= usize::try_from(c).unwrap_or(usize::MAX));
+            allocated_sum += cap;
+        }
+        assert!(
+            allocated_sum <= MAX_STRATIFY_METADATA_CANDIDATES,
+            "Sum of per-cluster caps ({allocated_sum}) must never exceed MAX_STRATIFY_METADATA_CANDIDATES ({MAX_STRATIFY_METADATA_CANDIDATES})"
+        );
     }
 }

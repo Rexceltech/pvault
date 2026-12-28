@@ -5505,32 +5505,134 @@ fn test_wave2_mcp_contrast_dispatch_matrix_and_frame_budget() -> anyhow::Result<
         )
         .is_err()
     );
+    Ok(())
+}
 
-    // 4. Provenance-backed cross-cluster @h_A vs @h_B contrast (from E59 multi-cluster fixture).
-    let (_tmp_e59, mut mcp_e59, q_e59) = build_e59_multi_cluster_mcp_fixture()?;
-    let sh_all = mcp_e59.call_tool(
+fn build_wave2_cross_cluster_contrast_mcp_fixture() -> anyhow::Result<(
+    tempfile::TempDir,
+    crate::McpServer<pvault_storage::backend::LocalMmapStorage>,
+    &'static str,
+)> {
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::reader::VaultReader;
+    use pvault_storage::writer::VaultWriter;
+    use pvault_test_utils::parse_stockholm_stream;
+    use std::io::Cursor;
+
+    // Two distinct clusters both sharing strong homology to the 40-aa query `q`, with a planted
+    // query-frame SDP at 1-based column 5 (`C` in OX=9606 vs `W` in OX=7227) across BOTH clusters.
+    let q = "MKVLCAIIVGACDEFGHIKLMNPQRSTVWYACDEFGHIKL";
+    let sto = concat!(
+        "# STOCKHOLM 1.0\n",
+        "#=GF ID CrossFamA\n",
+        "#=GF AC PF90001.1\n",
+        "#=GS CA1 OS Homo sapiens (OX=9606)\n",
+        "#=GS CA2 OS Homo sapiens (OX=9606)\n",
+        "#=GS CB1 OS Drosophila melanogaster (OX=7227)\n",
+        "#=GS CB2 OS Drosophila melanogaster (OX=7227)\n",
+        "CA1 MKVLCAIIVGACDEFGHIKLMNPQRSTVWYACDEFGHIKL\n",
+        "CA2 MKVLCAIIVGACDEFGHIKLMNPQRSTVWYACDEFGHIKM\n",
+        "CB1 MKVLWAIIVGACDEFGHIKLMNPQRSTVWYACDEFGHIKL\n",
+        "CB2 MKVLWAIIVGACDEFGHIKLMNPQRSTVWYACDEFGHIKM\n",
+        "//\n",
+        "# STOCKHOLM 1.0\n",
+        "#=GF ID CrossFamB\n",
+        "#=GF AC PF90002.1\n",
+        "#=GS DA1 OS Homo sapiens (OX=9606)\n",
+        "#=GS DA2 OS Homo sapiens (OX=9606)\n",
+        "#=GS DB1 OS Drosophila melanogaster (OX=7227)\n",
+        "#=GS DB2 OS Drosophila melanogaster (OX=7227)\n",
+        "DA1 MKVLCAIIVGACDEFGHIKLMNPQRSTVWYACDEFGHIKN\n",
+        "DA2 MKVLCAIIVGACDEFGHIKLMNPQRSTVWYACDEFGHIKP\n",
+        "DB1 MKVLWAIIVGACDEFGHIKLMNPQRSTVWYACDEFGHIKN\n",
+        "DB2 MKVLWAIIVGACDEFGHIKLMNPQRSTVWYACDEFGHIKP\n",
+        "//\n",
+    );
+    let tmp = tempfile::tempdir()?;
+    let vp = tmp.path().join("wave2_cross_contrast.pvault");
+    let mut writer = VaultWriter::new(pvault_core::types::TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))?;
+    writer.finish(&vp)?;
+    let reader = VaultReader::open(LocalMmapStorage::open(&vp)?)?;
+    Ok((tmp, crate::McpServer::new(reader), q))
+}
+
+#[test]
+fn test_wave2_mcp_cross_cluster_contrast_and_disjoint_handle_guard() -> anyhow::Result<()> {
+    use serde_json::json;
+
+    let (_tmp, mut mcp, q) = build_wave2_cross_cluster_contrast_mcp_fixture()?;
+
+    // 1. Homology search mints a multi-cluster handle with HandleQueryProvenance.
+    let sh_all = mcp.call_tool(
         "pvault_search_homologs",
-        &json!({ "query": q_e59, "mode": "homolog_align", "min_pct_id": 20, "min_cov": 20, "limit": 10 }),
+        &json!({ "query": q, "mode": "homolog_align", "min_pct_id": 20, "min_cov": 50, "limit": 20 }),
     )?;
     let h_all = sh_all["handle_id"].as_str().expect("h_all").to_owned();
-    let q_sub_a = mcp_e59.call_tool(
+    assert_eq!(sh_all["matched_cluster_count"].as_u64(), Some(2));
+
+    let q_sub_a = mcp.call_tool(
         "pvault_query",
-        &json!({ "query": format!("FROM default WHERE {h_all} AND tax_id = 9606 LIMIT 10") }),
+        &json!({ "query": format!("FROM default WHERE {h_all} AND tax_id = 9606 LIMIT 20") }),
     )?;
-    let q_sub_b = mcp_e59.call_tool(
+    let q_sub_b = mcp.call_tool(
         "pvault_query",
-        &json!({ "query": format!("FROM default WHERE {h_all} AND tax_id != 9606 LIMIT 10") }),
+        &json!({ "query": format!("FROM default WHERE {h_all} AND tax_id = 7227 LIMIT 20") }),
     )?;
-    if let (Some(h1), Some(h2)) = (q_sub_a["handle_id"].as_str(), q_sub_b["handle_id"].as_str()) {
-        let c_cross = mcp_e59.call_tool(
+    let h1 = q_sub_a["handle_id"].as_str().expect("h1").to_owned();
+    let h2 = q_sub_b["handle_id"].as_str().expect("h2").to_owned();
+    assert_eq!(q_sub_a["matched_cluster_count"].as_u64(), Some(2));
+    assert_eq!(q_sub_b["matched_cluster_count"].as_u64(), Some(2));
+
+    // 2. Provenance-backed cross-cluster @h_A vs @h_B contrast (`contrast_handle_against_handle`).
+    let c_cross = mcp.call_tool(
+        "pvault_inspect_cluster",
+        &json!({ "target": h1, "contrast_with": h2 }),
+    )?;
+    assert!(serde_json::to_vec(&c_cross)?.len() < MAX_MCP_RESPONSE_BYTES);
+    assert_eq!(
+        c_cross["alignment_frame"].as_str(),
+        Some("cross_cluster_query")
+    );
+    assert_eq!(c_cross["top_sdps"][0]["col_1based"].as_u64(), Some(5));
+    assert!(c_cross["top_sdps"][0]["jsd_bits"].as_f64().unwrap_or(0.0) > 0.99);
+    assert!(
+        c_cross["artifact_uri"]
+            .as_str()
+            .is_some_and(|u| u.starts_with("pvault://artifact/r_"))
+    );
+
+    // 3. Provenance-backed cross-cluster @h_A vs raw WHERE (`contrast_handle_against_where`).
+    let c_mixed = mcp.call_tool(
+        "pvault_inspect_cluster",
+        &json!({ "target": h1, "contrast_with": "tax_id = 7227" }),
+    )?;
+    assert!(serde_json::to_vec(&c_mixed)?.len() < MAX_MCP_RESPONSE_BYTES);
+    assert_eq!(
+        c_mixed["alignment_frame"].as_str(),
+        Some("cross_cluster_query")
+    );
+    assert_eq!(c_mixed["top_sdps"][0]["col_1based"].as_u64(), Some(5));
+    assert!(c_mixed["top_sdps"][0]["jsd_bits"].as_f64().unwrap_or(0.0) > 0.99);
+
+    // 4. Disjoint single-cluster handles without shared query provenance MUST fail closed.
+    let q_c0 = mcp.call_tool(
+        "pvault_query",
+        &json!({ "query": "FROM default WHERE cluster_id = 0 LIMIT 10" }),
+    )?;
+    let q_c1 = mcp.call_tool(
+        "pvault_query",
+        &json!({ "query": "FROM default WHERE cluster_id = 1 LIMIT 10" }),
+    )?;
+    let hc0 = q_c0["handle_id"].as_str().expect("hc0").to_owned();
+    let hc1 = q_c1["handle_id"].as_str().expect("hc1").to_owned();
+    assert!(
+        mcp.call_tool(
             "pvault_inspect_cluster",
-            &json!({ "target": h1, "contrast_with": h2 }),
-        )?;
-        assert!(serde_json::to_vec(&c_cross)?.len() < MAX_MCP_RESPONSE_BYTES);
-        assert_eq!(
-            c_cross["alignment_frame"].as_str(),
-            Some("cross_cluster_query_anchored")
-        );
-    }
+            &json!({ "target": hc0, "contrast_with": hc1 }),
+        )
+        .is_err(),
+        "Disjoint clusters without shared HandleQueryProvenance must fail closed"
+    );
     Ok(())
 }

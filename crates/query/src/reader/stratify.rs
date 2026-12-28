@@ -156,10 +156,69 @@ struct RankedCandidate {
 struct StratumSpan {
     start: usize,
     end: usize,
+    tax_bucket: u16,
     tax_vdc_rank: u32,
+    tax_sub_rank: u32,
     is_unclassified: bool,
     decile: u8,
     secondary_group_id: u32,
+}
+
+/// Orders stratum spans so Pass 0 sweeps one pick across every classified taxonomic DFS bucket
+/// (`tax_sub_rank = 0`) in dyadic van der Corput order before revisiting any taxonomic bucket
+/// (`INV-STRAT-TAX-DFS-1`). Within each `tax_bucket`, distinct `secondary_group_id`s are
+/// interleaved across `%id` deciles before repeating a `secondary_group_id`.
+fn order_strata_for_dfs_breadth(spans: &mut [StratumSpan]) {
+    // 1. Group by `(tax_bucket, secondary_group_id)` with `decile DESC` and stamp per-group
+    //    decile ordinal (`0, 1, ...`) into `tax_sub_rank`.
+    spans.sort_unstable_by(|a, b| {
+        a.tax_bucket
+            .cmp(&b.tax_bucket)
+            .then_with(|| a.secondary_group_id.cmp(&b.secondary_group_id))
+            .then_with(|| b.decile.cmp(&a.decile))
+    });
+    let mut i = 0usize;
+    while i < spans.len() {
+        let tb = spans[i].tax_bucket;
+        let sg = spans[i].secondary_group_id;
+        let mut ord = 0u32;
+        while i < spans.len() && spans[i].tax_bucket == tb && spans[i].secondary_group_id == sg {
+            spans[i].tax_sub_rank = ord;
+            ord = ord.saturating_add(1);
+            i += 1;
+        }
+    }
+
+    // 2. Within each `tax_bucket`, interleave distinct `secondary_group_id`s across decile
+    //    ordinals and assign the sequential `tax_sub_rank` (`0, 1, 2, ...`).
+    spans.sort_unstable_by(|a, b| {
+        a.tax_bucket
+            .cmp(&b.tax_bucket)
+            .then_with(|| a.tax_sub_rank.cmp(&b.tax_sub_rank))
+            .then_with(|| a.secondary_group_id.cmp(&b.secondary_group_id))
+            .then_with(|| b.decile.cmp(&a.decile))
+    });
+    let mut j = 0usize;
+    while j < spans.len() {
+        let tb = spans[j].tax_bucket;
+        let mut sub = 0u32;
+        while j < spans.len() && spans[j].tax_bucket == tb {
+            spans[j].tax_sub_rank = sub;
+            sub = sub.saturating_add(1);
+            j += 1;
+        }
+    }
+
+    // 3. Final Pass-0 order: classified before unclassified, then `tax_sub_rank` round-robin
+    //    across all `tax_bucket`s in dyadic van der Corput Euler-DFS order.
+    spans.sort_unstable_by(|a, b| {
+        a.is_unclassified
+            .cmp(&b.is_unclassified)
+            .then_with(|| a.tax_sub_rank.cmp(&b.tax_sub_rank))
+            .then_with(|| a.tax_vdc_rank.cmp(&b.tax_vdc_rank))
+            .then_with(|| a.secondary_group_id.cmp(&b.secondary_group_id))
+            .then_with(|| b.decile.cmp(&a.decile))
+    });
 }
 
 /// Builds the flat sorted candidate array and ordered 1D stratum CSR spans for round-robin
@@ -231,7 +290,9 @@ fn build_ranked_strata(
         spans.push(StratumSpan {
             start,
             end,
+            tax_bucket: first.tax_bucket,
             tax_vdc_rank: first.tax_vdc_rank,
+            tax_sub_rank: 0,
             is_unclassified: first.tax_bucket == unclassified_bucket,
             decile: first.decile,
             secondary_group_id: first.secondary_group_id,
@@ -239,13 +300,7 @@ fn build_ranked_strata(
         start = end;
     }
 
-    spans.sort_unstable_by(|a, b| {
-        a.is_unclassified
-            .cmp(&b.is_unclassified)
-            .then_with(|| a.tax_vdc_rank.cmp(&b.tax_vdc_rank))
-            .then_with(|| a.secondary_group_id.cmp(&b.secondary_group_id))
-            .then_with(|| b.decile.cmp(&a.decile))
-    });
+    order_strata_for_dfs_breadth(&mut spans);
     (ranked, spans)
 }
 
@@ -661,6 +716,51 @@ mod tests {
         assert!(
             elapsed.as_millis() < 500,
             "16,384->4,096 taxonomy-DFS stratification took {elapsed:?} (expected < 500 ms)"
+        );
+    }
+
+    #[test]
+    fn pass0_sweeps_all_tax_buckets_before_repeating_deciles_or_clusters() {
+        // (a) Single-cluster: 32 distinct taxa × 6 %id deciles = 192 occupied strata, budget = 32.
+        let mut single = Vec::new();
+        let mut seq_id = 1u32;
+        for t in 1..=32u32 {
+            for dec in 0..6u8 {
+                single.push(mk_cand(seq_id, t, t * 100, 35 + dec * 10, 95, 2));
+                seq_id += 1;
+            }
+        }
+        let picked_s = select_tax_stratified_indices(&single, StratifyConfig::new(32, None));
+        let taxa_s: HashSet<u32> = picked_s.iter().map(|&i| single[i].tax_id_raw).collect();
+        assert_eq!(
+            taxa_s.len(),
+            32,
+            "Pass 0 must hit all 32 distinct taxa despite 6 occupied deciles per taxon"
+        );
+
+        // (b) Cross-cluster: tax_bucket 0 spans 40 clusters × 4 deciles alongside 31 other taxa.
+        let mut cross = Vec::new();
+        let mut cid_seq = 1u32;
+        for cl in 0..40u32 {
+            for dec in 0..4u8 {
+                let mut c = mk_cand(cid_seq, 1, 10, 45 + dec * 10, 95, 2);
+                c.secondary_group_id = cl;
+                cross.push(c);
+                cid_seq += 1;
+            }
+        }
+        for t in 2..=32u32 {
+            let mut c = mk_cand(cid_seq, t, t * 100, 85, 95, 2);
+            c.secondary_group_id = t;
+            cross.push(c);
+            cid_seq += 1;
+        }
+        let picked_c = select_tax_stratified_indices(&cross, StratifyConfig::new(32, None));
+        let taxa_c: HashSet<u32> = picked_c.iter().map(|&i| cross[i].tax_id_raw).collect();
+        assert_eq!(
+            taxa_c.len(),
+            32,
+            "Cross-cluster tax_bucket 0 spanning 40 clusters must not starve the other 31 taxa"
         );
     }
 }
