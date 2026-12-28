@@ -269,6 +269,7 @@ struct PreparedClusterCandidate<'a> {
 struct PreparedClusterPlan<'a> {
     cluster_id: ClusterId,
     meta: RawClusterMeta,
+    hit_cov_query: u8,
     hit_pct_id: u8,
     hit_q_to_c: &'a SequenceDelta,
     domain_span: Option<ConstructSpan1>,
@@ -529,116 +530,159 @@ pub(super) struct DecodedStratifiedMembers {
 }
 
 /// Canonical `MMseqs2` / `ColabFold` final-MSA per-column `--diff` target depth
-/// (Steinegger & Söding 2017; Mirdita et al. 2022 `colabfold/msa.sh`: `result2msa --diff 3000`).
+/// (Remmert et al. 2012; Steinegger & Söding 2017; Mirdita et al. 2022 `colabfold/msa.sh`:
+/// `result2msa --diff 3000`).
 const MMSEQS_MSA_DIFF: u32 = 3_000;
 
-/// Minimum full-length cluster capacity required before non-deficit short (`hit_cov_query < 50`)
-/// barcode-fragment clusters are suppressed pre-decode under `ColabFoldFilterMode::Filtered`
-/// (`INV-MSA-DIFF-COLUMN-DEFICIT-2`).
-const FULL_LENGTH_CORE_SUPPRESS_MIN_CAP: usize = 256;
+struct WaterfillQuotaState<'a> {
+    spans: &'a [(usize, usize)],
+    quotas: Vec<usize>,
+    rem_cap: Vec<usize>,
+    col_depth: Vec<u32>,
+    rem_budget: usize,
+}
 
-/// Zeroes effective decode capacity on individual short (`hit_cov_query < 50`) clusters whose
-/// aligned query span exhibits zero column deficit relative to full-length (`hit_cov_query >= 50`)
-/// clusters under `ColabFoldFilterMode::Filtered` (`INV-MSA-DIFF-COLUMN-DEFICIT-2`).
-fn apply_filtered_short_cluster_deficit_suppression(
-    query_len: usize,
-    prepared: &[PreparedClusterCandidate<'_>],
-    spans: &[(usize, usize)],
-    effective_caps: &mut [usize],
-) {
-    if query_len == 0 {
-        return;
+impl<'a> WaterfillQuotaState<'a> {
+    fn new(
+        spans: &'a [(usize, usize)],
+        effective_caps: Vec<usize>,
+        query_len: usize,
+        max_total: usize,
+    ) -> Self {
+        Self {
+            spans,
+            quotas: vec![0usize; effective_caps.len()],
+            rem_cap: effective_caps,
+            col_depth: vec![0u32; query_len],
+            rem_budget: max_total,
+        }
     }
-    let mut full_len_total_cap = 0usize;
-    let mut full_len_col_cap = vec![0u32; query_len];
-    for (i, cand) in prepared.iter().enumerate() {
-        if cand.hit_cov_query >= 50 && effective_caps[i] > 0 {
-            let cap = effective_caps[i];
-            full_len_total_cap = full_len_total_cap.saturating_add(cap);
-            let cap_u32 = u32::try_from(cap).unwrap_or(u32::MAX);
-            let (s0, e0) = spans[i];
-            for slot in &mut full_len_col_cap[s0..e0] {
-                *slot = slot.saturating_add(cap_u32);
+
+    fn advance_level(
+        &self,
+        eligible_mask: &[bool],
+        level: u32,
+        step: u32,
+        diff_cap: u32,
+    ) -> Option<u32> {
+        if level >= diff_cap {
+            return None;
+        }
+        let mut next_min = u32::MAX;
+        for (i, &rc) in self.rem_cap.iter().enumerate() {
+            if rc == 0 || !eligible_mask[i] {
+                continue;
+            }
+            for &d in &self.col_depth[self.spans[i].0..self.spans[i].1] {
+                next_min = next_min.min(d);
             }
         }
+        if next_min >= diff_cap {
+            return None;
+        }
+        let bumped = next_min.saturating_add(step).min(diff_cap);
+        Some(if bumped <= level {
+            level.saturating_add(step).min(diff_cap)
+        } else {
+            bumped
+        })
     }
-    if full_len_total_cap < FULL_LENGTH_CORE_SUPPRESS_MIN_CAP {
-        return;
+
+    fn waterfill_pass(&mut self, eligible_mask: &[bool], diff_cap: u32) {
+        if self.rem_budget == 0 || diff_cap == 0 {
+            return;
+        }
+        let step = (diff_cap / 24).max(1);
+        let mut level = step;
+        let mut qual_idx = Vec::with_capacity(self.rem_cap.len());
+        let mut qual_caps = Vec::with_capacity(self.rem_cap.len());
+
+        while self.rem_budget > 0 {
+            qual_idx.clear();
+            qual_caps.clear();
+            for (i, &rc) in self.rem_cap.iter().enumerate() {
+                if rc > 0
+                    && eligible_mask[i]
+                    && span_has_column_deficit(
+                        &self.col_depth,
+                        self.spans[i].0,
+                        self.spans[i].1,
+                        level,
+                    )
+                {
+                    qual_idx.push(i);
+                    qual_caps.push(rc);
+                }
+            }
+            if qual_idx.is_empty() {
+                let Some(next_level) = self.advance_level(eligible_mask, level, step, diff_cap)
+                else {
+                    break;
+                };
+                level = next_level;
+                continue;
+            }
+            let pass_budget = (step as usize).min(self.rem_budget);
+            let pass_quotas = compute_stratified_cluster_quotas(&qual_caps, pass_budget);
+            let mut allocated = 0usize;
+            for (&ci, q) in qual_idx.iter().zip(pass_quotas) {
+                if q == 0 {
+                    continue;
+                }
+                self.quotas[ci] += q;
+                self.rem_cap[ci] -= q;
+                allocated += q;
+                let q_u32 = u32::try_from(q).unwrap_or(u32::MAX);
+                for slot in &mut self.col_depth[self.spans[ci].0..self.spans[ci].1] {
+                    *slot = slot.saturating_add(q_u32);
+                }
+            }
+            if allocated == 0 {
+                break;
+            }
+            self.rem_budget = self.rem_budget.saturating_sub(allocated);
+        }
     }
-    let deficit_target = u32::try_from((full_len_total_cap / 4).clamp(1, MMSEQS_MSA_DIFF as usize))
-        .unwrap_or(MMSEQS_MSA_DIFF);
-    for (i, cand) in prepared.iter().enumerate() {
-        if cand.hit_cov_query < 50
-            && effective_caps[i] > 0
-            && !span_has_column_deficit(&full_len_col_cap, spans[i].0, spans[i].1, deficit_target)
-        {
-            effective_caps[i] = 0;
+
+    fn allocate_surplus(&mut self, eligible_mask: &[bool]) {
+        if self.rem_budget == 0 {
+            return;
+        }
+        let masked_caps: Vec<usize> = self
+            .rem_cap
+            .iter()
+            .enumerate()
+            .map(|(i, &rc)| if eligible_mask[i] { rc } else { 0 })
+            .collect();
+        let tail_quotas = compute_stratified_cluster_quotas(&masked_caps, self.rem_budget);
+        for (i, q) in tail_quotas.into_iter().enumerate() {
+            if q == 0 {
+                continue;
+            }
+            self.quotas[i] += q;
+            self.rem_cap[i] -= q;
+            self.rem_budget = self.rem_budget.saturating_sub(q);
         }
     }
 }
 
-fn advance_waterfill_level(
-    rem_cap: &[usize],
-    spans: &[(usize, usize)],
-    col_depth: &[u32],
-    level: u32,
-    step: u32,
-    diff_cap: u32,
-) -> Option<u32> {
-    if level >= diff_cap {
-        return None;
-    }
-    let mut next_min = u32::MAX;
-    for (i, &rc) in rem_cap.iter().enumerate() {
-        if rc == 0 {
-            continue;
-        }
-        for &d in &col_depth[spans[i].0..spans[i].1] {
-            next_min = next_min.min(d);
-        }
-    }
-    if next_min >= diff_cap {
-        return None;
-    }
-    let bumped = next_min.saturating_add(step).min(diff_cap);
-    Some(if bumped <= level {
-        level.saturating_add(step).min(diff_cap)
-    } else {
-        bumped
-    })
-}
-
-/// Computes per-cluster decode quotas using canonical per-column water-filling on multi-domain
-/// queries while suppressing non-deficit short barcode clusters under `ColabFoldFilterMode::Filtered`
-/// and reducing bit-identically to [`compute_stratified_cluster_quotas`] when every active cluster
-/// covers `>= 50%` of the query (`INV-CF-PERCOL-DIFF-BALANCER-1`, `INV-MSA-DIFF-COLUMN-DEFICIT-2`).
+/// Computes per-cluster decode quotas using canonical per-column water-filling up to
+/// `diff_cap = (2 * MMSEQS_MSA_DIFF).min(decode_budget)` (`6,000` at `ColabFold` `10k`; `2,048` at
+/// MCP `1,024`). Under `ColabFoldFilterMode::Filtered`, full-length (`hit_cov_query >= 50`)
+/// clusters receive strict priority in both water-filling and surplus allocation so barcode floods
+/// can never starve full-length homologs while genuine standalone domain clusters (`BRAF_766`
+/// Kinase, `1YGY_A` `D2_Rare`/`D3_Small`) still receive full decode budget whenever columns or
+/// `decode_budget` remain unsaturated (`INV-CF-PERCOL-DIFF-BALANCER-1`,
+/// `INV-MSA-DIFF-COLUMN-DEFICIT-2`).
 fn compute_column_balanced_cluster_quotas(
     query_len: usize,
     prepared: &[PreparedClusterCandidate<'_>],
     max_total: usize,
     filter_mode: ColabFoldFilterMode,
 ) -> Vec<usize> {
-    let mut effective_caps: Vec<usize> = prepared.iter().map(|c| c.capacity).collect();
+    let effective_caps: Vec<usize> = prepared.iter().map(|c| c.capacity).collect();
     if max_total == 0 || prepared.is_empty() {
         return compute_stratified_cluster_quotas(&effective_caps, max_total);
-    }
-    let spans: Vec<(usize, usize)> = prepared
-        .iter()
-        .map(|c| match c.domain_span {
-            Some(s) => (
-                usize::from(s.start_1based() - 1).min(query_len),
-                usize::from(s.end_1based()).min(query_len),
-            ),
-            None => (0, query_len),
-        })
-        .collect();
-    if filter_mode == ColabFoldFilterMode::Filtered {
-        apply_filtered_short_cluster_deficit_suppression(
-            query_len,
-            prepared,
-            &spans,
-            &mut effective_caps,
-        );
     }
     let is_single_domain = query_len == 0
         || prepared.iter().enumerate().all(|(i, c)| {
@@ -649,68 +693,74 @@ fn compute_column_balanced_cluster_quotas(
         return compute_stratified_cluster_quotas(&effective_caps, max_total);
     }
 
-    let mut quotas = vec![0usize; prepared.len()];
-    let mut rem_cap = effective_caps;
-    let mut col_depth = vec![0u32; query_len];
-    let mut rem_budget = max_total;
-    // Cap pre-pruning decode water-filling at `2 * MMSEQS_MSA_DIFF` (`6_000`, matching
-    // `decode_budget = 2 * max_total` before ~2x within-cluster clone pruning & exact dedup) so
-    // every coverable domain yields full `--diff 3000` unique post-pruning depth without letting
-    // clonal minor-domain clusters starve large diverse superfamilies.
+    let spans: Vec<(usize, usize)> = prepared
+        .iter()
+        .map(|c| match c.domain_span {
+            Some(s) => (
+                usize::from(s.start_1based() - 1).min(query_len),
+                usize::from(s.end_1based()).min(query_len),
+            ),
+            None => (0, query_len),
+        })
+        .collect();
     let diff_cap = MMSEQS_MSA_DIFF
         .saturating_mul(2)
         .min(u32::try_from(max_total).unwrap_or(u32::MAX));
-    let step = (diff_cap / 24).max(1);
-    let mut level = step;
-    let mut qual_idx = Vec::with_capacity(prepared.len());
-    let mut qual_caps = Vec::with_capacity(prepared.len());
+    let mut state = WaterfillQuotaState::new(&spans, effective_caps, query_len, max_total);
 
-    while rem_budget > 0 {
-        qual_idx.clear();
-        qual_caps.clear();
-        for (i, &rc) in rem_cap.iter().enumerate() {
-            if rc > 0 && span_has_column_deficit(&col_depth, spans[i].0, spans[i].1, level) {
-                qual_idx.push(i);
-                qual_caps.push(rc);
-            }
+    if filter_mode == ColabFoldFilterMode::Filtered {
+        let full_mask: Vec<bool> = prepared.iter().map(|c| c.hit_cov_query >= 50).collect();
+        let short_mask: Vec<bool> = full_mask.iter().map(|&is_full| !is_full).collect();
+        state.waterfill_pass(&full_mask, diff_cap);
+        state.waterfill_pass(&short_mask, diff_cap);
+        state.allocate_surplus(&full_mask);
+        if state.rem_budget > 0 {
+            // Balance any residual decode budget across secondary domains (`RBD`, `CRD`, `Kinase`)
+            // over a fresh short-domain column depth before distributing leftover tail quota.
+            state.col_depth.fill(0);
+            state.waterfill_pass(&short_mask, diff_cap);
+            state.allocate_surplus(&short_mask);
         }
-        if qual_idx.is_empty() {
-            let Some(next_level) =
-                advance_waterfill_level(&rem_cap, &spans, &col_depth, level, step, diff_cap)
-            else {
-                break;
-            };
-            level = next_level;
-            continue;
-        }
-        let pass_budget = (step as usize).min(rem_budget);
-        let pass_quotas = compute_stratified_cluster_quotas(&qual_caps, pass_budget);
-        let mut allocated = 0usize;
-        for (&ci, q) in qual_idx.iter().zip(pass_quotas) {
-            if q == 0 {
-                continue;
-            }
-            quotas[ci] += q;
-            rem_cap[ci] -= q;
-            allocated += q;
-            let q_u32 = u32::try_from(q).unwrap_or(u32::MAX);
-            for slot in &mut col_depth[spans[ci].0..spans[ci].1] {
-                *slot = slot.saturating_add(q_u32);
-            }
-        }
-        if allocated == 0 {
-            break;
-        }
-        rem_budget = rem_budget.saturating_sub(allocated);
+    } else {
+        let all_mask = vec![true; prepared.len()];
+        state.waterfill_pass(&all_mask, diff_cap);
+        state.allocate_surplus(&all_mask);
     }
+    state.quotas
+}
 
-    if rem_budget > 0 {
-        let tail_quotas = compute_stratified_cluster_quotas(&rem_cap, rem_budget);
-        for (dst, q) in quotas.iter_mut().zip(tail_quotas) {
-            *dst += q;
-        }
-    }
-    quotas
+/// Test-only helper exposing [`compute_column_balanced_cluster_quotas`] directly over synthetic
+/// `(hit_cov_query, domain_span, capacity)` cluster descriptors without requiring vault I/O.
+#[cfg(test)]
+pub(super) fn compute_column_balanced_quotas_for_test(
+    query_len: usize,
+    specs: &[(u8, Option<ConstructSpan1>, usize)],
+    decode_budget: usize,
+    filter_mode: ColabFoldFilterMode,
+) -> Vec<usize> {
+    let empty_delta = SequenceDelta {
+        start_pos: 0,
+        ops: Vec::new(),
+    };
+    let prepared: Vec<PreparedClusterCandidate<'_>> = specs
+        .iter()
+        .enumerate()
+        .map(
+            |(i, &(hit_cov_query, domain_span, capacity))| PreparedClusterCandidate {
+                cluster_id: ClusterId::new(u32::try_from(i).unwrap_or(0))
+                    .unwrap_or(ClusterId::ZERO),
+                meta: bytemuck::Zeroable::zeroed(),
+                hit_cov_query,
+                hit_pct_id: 60,
+                hit_q_to_c: &empty_delta,
+                domain_span,
+                domain_group: u16::try_from(i).unwrap_or(0),
+                filtered_bitmap: None,
+                capacity,
+            },
+        )
+        .collect();
+    compute_column_balanced_cluster_quotas(query_len, &prepared, decode_budget, filter_mode)
 }
 
 fn collect_and_prefetch_plan_member_extents<S: VaultStorage>(
@@ -798,6 +848,7 @@ pub(super) fn select_and_decode_stratified_members<S: VaultStorage>(
         plans.push(PreparedClusterPlan {
             cluster_id: cand.cluster_id,
             meta: cand.meta,
+            hit_cov_query: cand.hit_cov_query,
             hit_pct_id: cand.hit_pct_id,
             hit_q_to_c: cand.hit_q_to_c,
             domain_span: cand.domain_span,
@@ -1108,41 +1159,278 @@ pub(crate) fn filter_and_stratify_projected_rows_with_ceiling(
         .collect()
 }
 
-/// Unified `HHblits --diff` column-deficit secondary-domain gate applied identically to both
-/// plan-backed (`domain_group.is_some()`) and plan-free (`domain_group.is_none()`) sub-`min_cov_floor`
-/// rows using the `X`-excluded [`NormalizedMatchSlab`] (`INV-MSA-DIFF-COLUMN-DEFICIT-2`).
-///
-/// Clears `domain_cov = 0` on any sub-floor row whose aligned span does NOT exhibit a genuine
-/// column deficit relative to `qcov >= min_cov_floor` rows, preventing barcode fragments from
-/// bypassing `min_cov_floor` while preserving genuine uncovered secondary domains.
-/// Returns `true` iff at least one sub-floor row passed the column-deficit gate.
-fn apply_column_deficit_secondary_domain_gate(
+fn assign_plan_free_domain_group(
+    group_spans: &mut Vec<ConstructSpan1>,
+    row_span: ConstructSpan1,
     query_len: usize,
+) -> Option<u16> {
+    let clamped_span = row_span.clamp_to_len(u16::try_from(query_len).unwrap_or(u16::MAX))?;
+    for (g_idx, ex) in group_spans.iter_mut().enumerate().skip(1) {
+        if spans1_overlap(clamped_span, *ex, 10) {
+            if let Some(merged) = ConstructSpan1::union_opt(Some(*ex), Some(clamped_span)) {
+                *ex = merged;
+            }
+            return u16::try_from(g_idx).ok();
+        }
+    }
+    let idx = group_spans.len();
+    group_spans.push(clamped_span);
+    Some(u16::try_from(idx).unwrap_or(1))
+}
+
+#[derive(Copy, Clone, Debug)]
+struct SecondaryDomainGateConfig {
+    query_len: usize,
+    min_cov_floor: u8,
+    max_total: usize,
+    pruned_full_for_floor: usize,
+}
+
+/// Collects exact-deduplicated, `qsc`-eligible full-length (`qcov >= min_cov_floor`) row indices
+/// so exact duplicates and `qsc`-failing junk alignments never inflate `global_col_depth` or
+/// phantom-shadow valid `qsc`-passing sub-floor domain homologs (`INV-MSA-DIFF-COLUMN-DEFICIT-2`).
+fn collect_eligible_full_length_rows(
+    scored_rows: &[ScoredProjectedRowSpan],
+    slab: &NormalizedMatchSlab,
+    cfg: SecondaryDomainGateConfig,
+) -> Vec<usize> {
+    let raw_full: Vec<usize> = scored_rows
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, r)| (r.qcov >= cfg.min_cov_floor).then_some(idx))
+        .collect();
+    if raw_full.is_empty() {
+        return raw_full;
+    }
+    let unique_full = dedup_exact_normalized_match_rows(scored_rows, slab, &raw_full).winners;
+    let qsc_active = unique_full.len().saturating_add(cfg.pruned_full_for_floor)
+        >= MemberQscFilterPolicy::UNPAIRED_DEFAULT.filter_min_enable;
+    if !qsc_active {
+        return unique_full;
+    }
+    unique_full
+        .into_iter()
+        .filter(|&idx| {
+            let r = scored_rows[idx];
+            MemberQscFilterPolicy::UNPAIRED_DEFAULT.passes(r.qsc_ungapped, r.qsc_gapped)
+        })
+        .collect()
+}
+
+/// Collects up to `max_reps` coverage-descending `< 90%`-ID diverse full-length representatives
+/// from `ordered_full`, terminating immediately once `max_reps` diverse representatives are found
+/// (never scanning trailing rows only to truncate).
+fn collect_bounded_diverse_full_reps(
+    ordered_full: &[(usize, usize, usize)],
+    slab: &NormalizedMatchSlab,
+    max_reps: usize,
+) -> Vec<(usize, usize, usize)> {
+    if ordered_full.len() <= max_reps {
+        return ordered_full.to_vec();
+    }
+    let min_shared_cols = 16.min(slab.query_len).max(1);
+    let mut reps: Vec<(usize, usize, usize)> = Vec::with_capacity(max_reps);
+    for &(cand_idx, cs0, ce0) in ordered_full {
+        if reps.len() >= max_reps {
+            break;
+        }
+        let cand_non_gap = slab.row_non_gap(cand_idx);
+        let cand_cols = slab.row_cols(cand_idx);
+        let mut is_near_dup = false;
+        for &(rep_idx, rs0, re0) in &reps {
+            let denom = cand_non_gap.min(slab.row_non_gap(rep_idx));
+            if denom < min_shared_cols {
+                continue;
+            }
+            let ov_s = cs0.max(rs0);
+            let ov_e = ce0.min(re0);
+            let min_matches = denom.saturating_mul(9).div_ceil(10);
+            if ov_e.saturating_sub(ov_s) < min_matches {
+                continue;
+            }
+            let (_, matches) = pvault_core::simd::count_shared_non_gap_and_matches(
+                &cand_cols[ov_s..ov_e],
+                &slab.row_cols(rep_idx)[ov_s..ov_e],
+            );
+            if NearDupThreshold::DEFAULT_90_AT_OR_ABOVE.is_near_dup(matches, denom) {
+                is_near_dup = true;
+                break;
+            }
+        }
+        if !is_near_dup {
+            reps.push((cand_idx, cs0, ce0));
+        }
+    }
+    reps
+}
+
+/// Prunes surviving sub-floor (`qcov < min_cov_floor`) rows subsumed by an existing full-length
+/// (`qcov >= min_cov_floor`) homolog under canonical `MMseqs2 --cov-mode 1 -c 0.8 --min-seq-id 0.8`
+/// (`Steinegger & Söding 2017`; `Suzek et al. 2015`; `Morcos et al. 2011` `Meff_80`):
+/// `shared >= 16 && 5 * shared >= 4 * cand_non_gap && 5 * matches >= 4 * shared`.
+///
+/// Uses a lossless $O(|sub| + |full| + L)$ sub-floor span-union prefix-sum pre-filter before
+/// sorting or `< 90%`-ID rep collection (guaranteeing `0` SIMD calls on disjoint two-domain
+/// queries and zero rep-slot starvation by non-overlapping `>= 50%` domains), early-terminating
+/// rep selection at `MAX_FRONT_LOADED_DIVERSE_REPS` (`1,024`), $O(1)$ per-pair span-overlap
+/// rejection, and intersection-window `[ov_s..ov_e)` SIMD scanning.
+fn prune_sub_floor_rows_shadowed_by_full_length(
     scored_rows: &mut [ScoredProjectedRowSpan],
     slab: &NormalizedMatchSlab,
+    eligible_full: &[usize],
     min_cov_floor: u8,
 ) -> bool {
-    let has_sub_floor = scored_rows.iter().any(|r| r.qcov < min_cov_floor);
-    if !has_sub_floor || query_len == 0 {
+    let q_len = slab.query_len;
+    if eligible_full.is_empty() || q_len == 0 {
+        return scored_rows
+            .iter()
+            .any(|r| r.qcov < min_cov_floor && r.domain_cov >= 50 && r.non_gap_cols >= 20);
+    }
+    let sub_indices: Vec<usize> = scored_rows
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, r)| {
+            (r.qcov < min_cov_floor && r.domain_cov >= 50 && r.non_gap_cols >= 20).then_some(idx)
+        })
+        .collect();
+    if sub_indices.is_empty() {
         return false;
     }
-    let mut global_col_depth = vec![0u32; query_len];
-    let mut count_global_pass = 0usize;
-    for (idx, r) in scored_rows.iter().enumerate() {
-        if r.qcov < min_cov_floor {
+
+    // Build 1D prefix sum over the column union U = union([cs0, ce0)) of surviving sub-floor rows
+    // and minimum required overlap min_req_ov = min_c max(16, ceil(0.8 * non_gap(c))).
+    let mut union_diff = vec![0i32; q_len + 1];
+    let mut min_req_ov = usize::MAX;
+    for &cand_idx in &sub_indices {
+        let cand_non_gap = slab.row_non_gap(cand_idx);
+        if cand_non_gap < 16 {
             continue;
         }
-        count_global_pass += 1;
+        let req = cand_non_gap.saturating_mul(4).div_ceil(5).max(16);
+        min_req_ov = min_req_ov.min(req);
+        let (cs0, ce0) = row_aligned_span0(&scored_rows[cand_idx], q_len);
+        if cs0 < ce0 {
+            union_diff[cs0] += 1;
+            union_diff[ce0] -= 1;
+        }
+    }
+    if min_req_ov == usize::MAX {
+        return true;
+    }
+    let mut union_prefix = vec![0usize; q_len + 1];
+    let mut active = 0i32;
+    for col in 0..q_len {
+        active += union_diff[col];
+        union_prefix[col + 1] = union_prefix[col] + usize::from(active > 0);
+    }
+
+    // Lossless O(1) pre-filter: discard every eligible_full row with |U ∩ [fs0, fe0)| < min_req_ov
+    // BEFORE sorting or <90%-ID rep clustering.
+    let mut overlapping_full: Vec<(usize, usize, usize)> = Vec::new();
+    for &idx in eligible_full {
+        let (fs0, fe0) = row_aligned_span0(&scored_rows[idx], q_len);
+        if union_prefix[fe0].saturating_sub(union_prefix[fs0]) >= min_req_ov {
+            overlapping_full.push((idx, fs0, fe0));
+        }
+    }
+    if overlapping_full.is_empty() {
+        return true;
+    }
+
+    overlapping_full.sort_unstable_by_key(|&(idx, _, _)| {
+        let r = scored_rows[idx];
+        (
+            core::cmp::Reverse(r.non_gap_cols),
+            core::cmp::Reverse(r.qsc_gapped),
+            r.x_cols,
+            idx,
+        )
+    });
+    let rep_spans =
+        collect_bounded_diverse_full_reps(&overlapping_full, slab, MAX_FRONT_LOADED_DIVERSE_REPS);
+
+    let shadowed: Vec<bool> = sub_indices
+        .par_iter()
+        .map(|&cand_idx| {
+            let cand_non_gap = slab.row_non_gap(cand_idx);
+            if cand_non_gap < 16 {
+                return false;
+            }
+            let min_shared = cand_non_gap.saturating_mul(4).div_ceil(5).max(16);
+            let (cs0, ce0) = row_aligned_span0(&scored_rows[cand_idx], q_len);
+            let cand_cols = slab.row_cols(cand_idx);
+            for &(full_idx, fs0, fe0) in &rep_spans {
+                let ov_s = cs0.max(fs0);
+                let ov_e = ce0.min(fe0);
+                if ov_e.saturating_sub(ov_s) < min_shared {
+                    continue;
+                }
+                let full_cols = slab.row_cols(full_idx);
+                let (shared, matches) = pvault_core::simd::count_shared_non_gap_and_matches(
+                    &cand_cols[ov_s..ov_e],
+                    &full_cols[ov_s..ov_e],
+                );
+                if shared >= min_shared && matches.saturating_mul(5) >= shared.saturating_mul(4) {
+                    return true;
+                }
+            }
+            false
+        })
+        .collect();
+
+    let mut any_kept = false;
+    for (&cand_idx, is_shadowed) in sub_indices.iter().zip(shadowed) {
+        if is_shadowed {
+            scored_rows[cand_idx].domain_cov = 0;
+        } else {
+            any_kept = true;
+        }
+    }
+    any_kept
+}
+
+/// Canonical `HHblits --diff` column-deficit secondary-domain gate over the `X`-excluded
+/// [`NormalizedMatchSlab`] (`INV-MSA-DIFF-COLUMN-DEFICIT-2`).
+///
+/// * **Exact-deduplicated, `qsc`-eligible full-length pool**: Accumulates `global_col_depth` and
+///   builds the shadow-pruning reference set strictly over exact-deduplicated, `qsc`-eligible
+///   `qcov >= min_cov_floor` rows so duplicates and `qsc`-failing alignments never inflate column
+///   depth or phantom-shadow valid sub-floor homologs.
+/// * **Plan-backed rows (`r.domain_group.is_some()`, all production cluster-decoded rows)**:
+///   Enforces strictly the cluster's real `r.domain_cov >= 50` (never overwriting from the
+///   member's own fragment span) and compares per-column `global_col_depth` directly against
+///   canonical `diff_target = MMSEQS_MSA_DIFF.min(max_total_u32)`.
+/// * **Plan-free rows (`r.domain_group.is_none()`, `#[cfg(test)]` synthetic helpers without
+///   cluster plans)**: Infers `effective_dom_cov` over `[s0..e0)` and requires columns to sit
+///   both below canonical `diff_target` and below the 50% majority of `count_global_pass`
+///   (`2 * d < count_global_pass`).
+/// * **Full-length subsumption pruning**: Prunes surviving sub-floor rows subsumed by an existing
+///   full-length homolog under `MMseqs2 --cov-mode 1 -c 0.8 --min-seq-id 0.8`.
+///
+/// Returns `true` iff at least one sub-floor row passed the column-deficit gate.
+fn apply_column_deficit_secondary_domain_gate(
+    scored_rows: &mut [ScoredProjectedRowSpan],
+    slab: &NormalizedMatchSlab,
+    cfg: SecondaryDomainGateConfig,
+) -> bool {
+    let has_sub_floor = scored_rows.iter().any(|r| r.qcov < cfg.min_cov_floor);
+    if !has_sub_floor || cfg.query_len == 0 || cfg.max_total == 0 {
+        return false;
+    }
+    let eligible_full = collect_eligible_full_length_rows(scored_rows, slab, cfg);
+    let count_global_pass = eligible_full.len();
+    let mut global_col_depth = vec![0u32; cfg.query_len];
+    for &idx in &eligible_full {
         add_row_match_cols_to_depth(slab, idx, &mut global_col_depth);
     }
 
-    let low_depth_thresh = u32::try_from((count_global_pass / 4).clamp(1, 512)).unwrap_or(512);
+    let diff_target = MMSEQS_MSA_DIFF.min(u32::try_from(cfg.max_total).unwrap_or(u32::MAX));
     let mut group_spans: Vec<ConstructSpan1> =
-        full_query_span1(query_len).map_or_else(Vec::new, |full| vec![full]);
+        full_query_span1(cfg.query_len).map_or_else(Vec::new, |full| vec![full]);
     let mut any_exempt = false;
 
     for r in scored_rows.iter_mut() {
-        if r.qcov >= min_cov_floor {
+        if r.qcov >= cfg.min_cov_floor {
             if r.domain_group.is_none() {
                 r.domain_group = Some(0);
             }
@@ -1152,60 +1440,65 @@ fn apply_column_deficit_secondary_domain_gate(
             r.domain_cov = 0;
             continue;
         };
-        if r.non_gap_cols < 20 {
+        let s0 = usize::from(row_span.start_1based() - 1).min(cfg.query_len);
+        let e0 = usize::from(row_span.end_1based()).min(cfg.query_len);
+        let span_len = e0.saturating_sub(s0);
+        if r.non_gap_cols < 20 || span_len < 20 {
             r.domain_cov = 0;
             continue;
         }
-        let s0 = usize::from(row_span.start_1based() - 1).min(query_len);
-        let e0 = usize::from(row_span.end_1based()).min(query_len);
-        let span_len = e0.saturating_sub(s0);
-        let effective_dom_cov = if r.domain_cov >= 50 {
-            r.domain_cov
-        } else if span_len >= 20 && usize::from(r.non_gap_cols) * 2 >= span_len {
+        if r.domain_group.is_some() {
+            let has_deficit = count_global_pass == 0
+                || global_col_depth[s0..e0]
+                    .iter()
+                    .filter(|&&d| d < diff_target)
+                    .count()
+                    * 2
+                    >= span_len;
+            if r.domain_cov < 50 || !has_deficit {
+                r.domain_cov = 0;
+                continue;
+            }
+            any_exempt = true;
+            continue;
+        }
+        let effective_dom_cov = if usize::from(r.non_gap_cols) * 2 >= span_len {
             u8::try_from(((usize::from(r.non_gap_cols) * 100) / span_len).min(100)).unwrap_or(100)
         } else {
             0
         };
-        if span_len < 20 || effective_dom_cov < 50 {
+        if effective_dom_cov < 50 {
             r.domain_cov = 0;
             continue;
         }
-        let has_deficit = if count_global_pass == 0 {
-            true
-        } else {
-            let low_cov_cols = global_col_depth[s0..e0]
+        let has_deficit = count_global_pass == 0
+            || global_col_depth[s0..e0]
                 .iter()
-                .filter(|&&d| d < low_depth_thresh)
-                .count();
-            low_cov_cols * 2 >= span_len
-        };
+                .filter(|&&d| {
+                    d < diff_target
+                        && usize::try_from(d).unwrap_or(usize::MAX).saturating_mul(2)
+                            < count_global_pass
+                })
+                .count()
+                * 2
+                >= span_len;
         if !has_deficit {
             r.domain_cov = 0;
             continue;
         }
         r.domain_cov = effective_dom_cov;
         any_exempt = true;
-        if r.domain_group.is_none()
-            && let Some(clamped_span) =
-                row_span.clamp_to_len(u16::try_from(query_len).unwrap_or(u16::MAX))
-        {
-            let mut matched_g: Option<u16> = None;
-            for (g_idx, ex) in group_spans.iter_mut().enumerate().skip(1) {
-                if spans1_overlap(clamped_span, *ex, 10) {
-                    if let Some(merged) = ConstructSpan1::union_opt(Some(*ex), Some(clamped_span)) {
-                        *ex = merged;
-                    }
-                    matched_g = u16::try_from(g_idx).ok();
-                    break;
-                }
-            }
-            let g = matched_g.unwrap_or_else(|| {
-                let idx = group_spans.len();
-                group_spans.push(clamped_span);
-                u16::try_from(idx).unwrap_or(1)
-            });
+        if let Some(g) = assign_plan_free_domain_group(&mut group_spans, row_span, cfg.query_len) {
             r.domain_group = Some(g);
         }
+    }
+    if any_exempt && count_global_pass > 0 {
+        return prune_sub_floor_rows_shadowed_by_full_length(
+            scored_rows,
+            slab,
+            &eligible_full,
+            cfg.min_cov_floor,
+        );
     }
     any_exempt
 }
@@ -1601,6 +1894,31 @@ fn prune_bucket_clones_coverage_descending(
     }
 }
 
+#[inline]
+fn compute_adaptive_min_cov_floor(
+    scored_rows: &[ScoredProjectedRowSpan],
+    within_cluster_prune: WithinClusterPruneStats,
+) -> u8 {
+    let eff_n_rows = scored_rows.len().saturating_add(within_cluster_prune.total);
+    let eff_count_ge_50 = scored_rows
+        .iter()
+        .filter(|r| r.qcov >= 50)
+        .count()
+        .saturating_add(within_cluster_prune.qcov_ge_50);
+    let eff_count_ge_35 = scored_rows
+        .iter()
+        .filter(|r| r.qcov >= 35)
+        .count()
+        .saturating_add(within_cluster_prune.qcov_ge_35);
+    if eff_count_ge_50 >= 64 || eff_count_ge_50 * 2 >= eff_n_rows {
+        50
+    } else if eff_count_ge_35 >= 32 || eff_count_ge_35 * 2 >= eff_n_rows {
+        35
+    } else {
+        20
+    }
+}
+
 pub(super) fn select_stratified_and_front_loaded_indices(
     query_len: usize,
     scored_rows: &mut [ScoredProjectedRowSpan],
@@ -1613,22 +1931,22 @@ pub(super) fn select_stratified_and_front_loaded_indices(
         return Vec::new();
     }
     let n_rows = scored_rows.len();
-    let count_ge_50 = scored_rows.iter().filter(|r| r.qcov >= 50).count();
-    let count_ge_35 = scored_rows.iter().filter(|r| r.qcov >= 35).count();
-    let eff_n_rows = n_rows.saturating_add(within_cluster_prune.total);
-    let eff_count_ge_50 = count_ge_50.saturating_add(within_cluster_prune.qcov_ge_50);
-    let eff_count_ge_35 = count_ge_35.saturating_add(within_cluster_prune.qcov_ge_35);
-    let min_cov_floor: u8 = if eff_count_ge_50 >= 64 || eff_count_ge_50 * 2 >= eff_n_rows {
-        50
-    } else if eff_count_ge_35 >= 32 || eff_count_ge_35 * 2 >= eff_n_rows {
-        35
-    } else {
-        20
-    };
+    let min_cov_floor = compute_adaptive_min_cov_floor(scored_rows, within_cluster_prune);
 
     let slab = NormalizedMatchSlab::from_rows(query_len, scored_rows, bufs);
-    let any_sub_floor_domain_exempt =
-        apply_column_deficit_secondary_domain_gate(query_len, scored_rows, &slab, min_cov_floor);
+    let pruned_full_for_floor = within_cluster_prune
+        .passing_counts_for_floor(min_cov_floor, false)
+        .0;
+    let any_sub_floor_domain_exempt = apply_column_deficit_secondary_domain_gate(
+        scored_rows,
+        &slab,
+        SecondaryDomainGateConfig {
+            query_len,
+            min_cov_floor,
+            max_total,
+            pruned_full_for_floor,
+        },
+    );
     let mut passing_raw: Vec<usize> = Vec::with_capacity(n_rows);
     let mut fallback_raw: Vec<usize> = Vec::new();
     for (idx, item) in scored_rows.iter().enumerate() {
@@ -2733,7 +3051,11 @@ fn decode_projected_cluster_members<S: VaultStorage>(
         tctx: &tctx,
         dctx,
         seq_dir: &seq_dir,
-        domain_span: plan.domain_span,
+        domain_span: if plan.hit_cov_query < 50 {
+            plan.domain_span
+        } else {
+            None
+        },
         domain_group: Some(plan.domain_group),
     };
     let cap_hint = dctx.q_res.len() + 32;
