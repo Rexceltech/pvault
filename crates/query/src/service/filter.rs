@@ -18,6 +18,7 @@ use crate::dsl::{
 use crate::p3d_join::{P3dJoinEntry, P3dJoinIndex};
 use bytes::Bytes;
 use pvault_core::biophysics::BiophysicsSummaryDto;
+use pvault_core::predicates::{PositiveCompOp, PositiveNumericPredicate};
 use pvault_core::sort::TopKU64Selector;
 use pvault_core::types::{
     CanonicalSpan0, CanonicalSpan1, ClusterId, LengthBucket, P3dChainId, Residue, SeqId, TaxId,
@@ -2163,4 +2164,229 @@ fn find_cluster_containing_seq_rev(
     }
     let r = clusters.seq_id_range(lo)?;
     (r.start <= raw_seq_id && raw_seq_id < r.end).then_some(lo)
+}
+
+/// Actionable diagnostic emitted strictly on zero-hit queries/filters when a positive `tax_id`
+/// equality or `IN (...)` predicate targets an internal supra-species NCBI taxonomy node
+/// (`INV-TAX-INTERNAL-NODE-HINT-ZERO-HOT-OVERHEAD-1`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InternalTaxonNodeHint {
+    pub tax_id: TaxId,
+    pub scientific_name: String,
+}
+
+impl InternalTaxonNodeHint {
+    /// Formats a standalone sentence suitable for JSON `"hint"` fields.
+    #[must_use]
+    pub fn format_json_hint(&self) -> String {
+        let tid = self.tax_id.get();
+        if self.scientific_name.is_empty() {
+            format!(
+                "TaxID {tid} is an internal taxonomy node; use clade={tid} instead of tax_id={tid} to match descendant species."
+            )
+        } else {
+            format!(
+                "TaxID {tid} ({}) is an internal taxonomy node; use clade={tid} instead of tax_id={tid} to match descendant species.",
+                self.scientific_name
+            )
+        }
+    }
+
+    /// Formats a leading `"; hint: ..."` suffix suitable for appending to zero-hit error messages.
+    #[must_use]
+    pub fn format_error_suffix(&self) -> String {
+        let tid = self.tax_id.get();
+        if self.scientific_name.is_empty() {
+            format!(
+                "; hint: TaxID {tid} is an internal taxonomy node — use clade={tid} instead of tax_id={tid} to match descendant species"
+            )
+        } else {
+            format!(
+                "; hint: TaxID {tid} ({}) is an internal taxonomy node — use clade={tid} instead of tax_id={tid} to match descendant species",
+                self.scientific_name
+            )
+        }
+    }
+}
+
+/// Inspects a parsed [`FilterExpr`] AST (strictly on cold zero-hit paths) for the first
+/// positive-polarity `tax_id = <id>` / `tax_id IN (...)` predicate targeting an internal
+/// supra-species NCBI taxonomy node (`euler.end > euler.start && species_tax_id.is_none()`).
+#[must_use]
+pub fn internal_taxon_node_clade_hint(
+    expr: &FilterExpr,
+    tax: &pvault_storage::taxonomy::TaxPvtaxView,
+) -> Option<InternalTaxonNodeHint> {
+    extract_internal_taxon_node_hint(expr, false, tax)
+}
+
+fn check_internal_taxon_node(
+    tid: TaxId,
+    tax: &pvault_storage::taxonomy::TaxPvtaxView,
+) -> Option<InternalTaxonNodeHint> {
+    let node = tax.resolve_tax_id(tid)?;
+    if node.euler.end.get() > node.euler.start.get() && node.species_tax_id.is_none() {
+        Some(InternalTaxonNodeHint {
+            tax_id: tid,
+            scientific_name: node.scientific_name.to_owned(),
+        })
+    } else {
+        None
+    }
+}
+
+fn extract_internal_taxon_node_hint(
+    expr: &FilterExpr,
+    negated: bool,
+    tax: &pvault_storage::taxonomy::TaxPvtaxView,
+) -> Option<InternalTaxonNodeHint> {
+    match expr {
+        FilterExpr::Pred(FieldPredicate::TaxId(np)) => {
+            if np.is_negated() != negated {
+                return None;
+            }
+            match &np.pred {
+                PositiveNumericPredicate::Compare {
+                    op: PositiveCompOp::Eq,
+                    val,
+                } => check_internal_taxon_node(*val, tax),
+                PositiveNumericPredicate::InSet { values } => values
+                    .iter()
+                    .find_map(|&tid| check_internal_taxon_node(tid, tax)),
+                PositiveNumericPredicate::Interval { lo, hi }
+                    if lo.is_included() && hi.is_included() && lo.value == hi.value =>
+                {
+                    check_internal_taxon_node(lo.value, tax)
+                }
+                PositiveNumericPredicate::Compare { .. }
+                | PositiveNumericPredicate::Interval { .. } => None,
+            }
+        }
+        FilterExpr::Not(inner) => extract_internal_taxon_node_hint(inner, !negated, tax),
+        FilterExpr::ClustersOf(inner) | FilterExpr::Chain(inner) | FilterExpr::Protein(inner) => {
+            extract_internal_taxon_node_hint(inner, negated, tax)
+        }
+        FilterExpr::And(children) | FilterExpr::Or(children) => children
+            .iter()
+            .find_map(|c| extract_internal_taxon_node_hint(c, negated, tax)),
+        FilterExpr::All
+        | FilterExpr::Empty
+        | FilterExpr::Handle(_)
+        | FilterExpr::Bitmap(_)
+        | FilterExpr::Abs(_)
+        | FilterExpr::Pred(_) => None,
+    }
+}
+
+impl<S: VaultStorage> VaultService<S> {
+    /// Cold-path zero-hit diagnostic: checks whether `expr` targets an internal supra-species
+    /// NCBI taxonomy node via `tax_id=` when `tax.pvtax` is attached.
+    #[must_use]
+    pub fn internal_taxon_node_clade_hint(
+        &self,
+        expr: &FilterExpr,
+    ) -> Option<InternalTaxonNodeHint> {
+        let tax = self.reader.metadata().taxonomy()?;
+        internal_taxon_node_clade_hint(expr, tax)
+    }
+
+    /// Cold-path zero-hit diagnostic parsing an optional raw `WHERE` clause string; returns
+    /// `None` gracefully if the string is empty, unparseable, or `tax.pvtax` is absent.
+    #[must_use]
+    pub fn internal_taxon_node_clade_hint_from_where(
+        &self,
+        where_clause: &str,
+    ) -> Option<InternalTaxonNodeHint> {
+        let tax = self.reader.metadata().taxonomy()?;
+        let expr = FilterExpr::parse_opt(Some(where_clause)).ok()?;
+        internal_taxon_node_clade_hint(&expr, tax)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pvault_storage::format::IntegrityPolicy;
+    use pvault_storage::taxonomy::{TaxPvtaxBuilder, TaxPvtaxView, TaxonomyInputSource};
+
+    fn build_test_tax_view(dir: &std::path::Path) -> TaxPvtaxView {
+        let taxdump_dir = dir.join("taxdump");
+        std::fs::create_dir_all(&taxdump_dir).expect("mkdir");
+        // Include species 9606 (Homo sapiens) WITH child subspecies 63221 (Neanderthal) to verify
+        // that species nodes with subspecies children are NOT misclassified as supra-species clades!
+        std::fs::write(
+            taxdump_dir.join("nodes.dmp"),
+            "1\t|\t1\t|\tno rank\t|\n\
+             2759\t|\t1\t|\tsuperkingdom\t|\n\
+             2763\t|\t2759\t|\tphylum\t|\n\
+             130081\t|\t2763\t|\tspecies\t|\n\
+             9606\t|\t2759\t|\tspecies\t|\n\
+             63221\t|\t9606\t|\tsubspecies\t|\n",
+        )
+        .expect("nodes");
+        std::fs::write(
+            taxdump_dir.join("names.dmp"),
+            "1\t|\troot\t|\t\t|\tscientific name\t|\n\
+             2759\t|\tEukaryota\t|\t\t|\tscientific name\t|\n\
+             2763\t|\tRhodophyta\t|\t\t|\tscientific name\t|\n\
+             130081\t|\tGaldieria sulphuraria\t|\t\t|\tscientific name\t|\n\
+             9606\t|\tHomo sapiens\t|\t\t|\tscientific name\t|\n\
+             63221\t|\tHomo sapiens neanderthalensis\t|\t\t|\tscientific name\t|\n",
+        )
+        .expect("names");
+        let pvtax_path = dir.join("tax.pvtax");
+        let src = TaxonomyInputSource::detect(&taxdump_dir).expect("detect");
+        TaxPvtaxBuilder::build_to_file(&src, &pvtax_path, "2026_01").expect("build");
+        TaxPvtaxView::open(&pvtax_path, IntegrityPolicy::VerifyAllCrc32c).expect("open")
+    }
+
+    #[test]
+    fn internal_taxon_node_clade_hint_respects_ast_polarity_and_species_rank() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let tax = build_test_tax_view(tmp.path());
+
+        // Positive equality on internal phylum 2763 -> hint emitted.
+        let expr_eq = FilterExpr::parse_opt(Some("cluster_id = 0 AND tax_id = 2763")).expect("eq");
+        let hint = internal_taxon_node_clade_hint(&expr_eq, &tax).expect("hint for 2763");
+        assert_eq!(hint.tax_id, TaxId::new(2763).expect("tid"));
+        assert_eq!(hint.scientific_name, "Rhodophyta");
+        assert_eq!(
+            hint.format_json_hint(),
+            "TaxID 2763 (Rhodophyta) is an internal taxonomy node; use clade=2763 instead of tax_id=2763 to match descendant species."
+        );
+
+        // Positive IN list mixing species + internal node -> detects 2763.
+        let expr_in = FilterExpr::parse_opt(Some("tax_id IN (9606, 2763)")).expect("in");
+        assert_eq!(
+            internal_taxon_node_clade_hint(&expr_in, &tax).map(|h| h.tax_id.get()),
+            Some(2763)
+        );
+
+        // Double negation NOT (tax_id != 2763) -> positive equality -> detects 2763.
+        let expr_dbl_neg = FilterExpr::parse_opt(Some("NOT (tax_id != 2763)")).expect("dbl neg");
+        assert_eq!(
+            internal_taxon_node_clade_hint(&expr_dbl_neg, &tax).map(|h| h.tax_id.get()),
+            Some(2763)
+        );
+
+        // Negated predicates must NOT trigger hint.
+        let expr_ne = FilterExpr::parse_opt(Some("tax_id != 2763")).expect("ne");
+        assert!(internal_taxon_node_clade_hint(&expr_ne, &tax).is_none());
+        let expr_not_eq = FilterExpr::parse_opt(Some("NOT (tax_id = 2763)")).expect("not eq");
+        assert!(internal_taxon_node_clade_hint(&expr_not_eq, &tax).is_none());
+
+        // Inequality range must NOT trigger hint.
+        let expr_gt = FilterExpr::parse_opt(Some("tax_id > 2763")).expect("gt");
+        assert!(internal_taxon_node_clade_hint(&expr_gt, &tax).is_none());
+
+        // Species node 9606 (even with subspecies 63221!) and leaf species 130081 must NOT trigger hint.
+        let expr_sp_with_sub = FilterExpr::parse_opt(Some("tax_id = 9606")).expect("9606");
+        assert!(internal_taxon_node_clade_hint(&expr_sp_with_sub, &tax).is_none());
+        let expr_leaf = FilterExpr::parse_opt(Some("tax_id = 130081")).expect("130081");
+        assert!(internal_taxon_node_clade_hint(&expr_leaf, &tax).is_none());
+
+        // Unknown TaxId must NOT trigger hint.
+        let expr_unknown = FilterExpr::parse_opt(Some("tax_id = 9999999")).expect("unknown");
+        assert!(internal_taxon_node_clade_hint(&expr_unknown, &tax).is_none());
+    }
 }

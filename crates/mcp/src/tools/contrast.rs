@@ -188,11 +188,11 @@ impl<S: VaultStorage> McpServer<S> {
         where_a_opt: Option<&str>,
         contrast_raw: &str,
     ) -> anyhow::Result<(String, CladeContrastOutcome)> {
-        let resolved_a = self.resolve_handle_target_for_vault(
-            params.vault.as_deref(),
-            target_handle,
-            where_a_opt,
-        )?;
+        let resolved_a = self
+            .resolve_handle_target_for_vault(params.vault.as_deref(), target_handle, where_a_opt)
+            .map_err(|err| {
+                self.enrich_empty_handle_where_error(params.vault.as_deref(), where_a_opt, err)
+            })?;
         let label_a = match where_a_opt {
             Some(w) => format!("{target_handle} AND ({w})"),
             None => target_handle.to_owned(),
@@ -331,9 +331,14 @@ impl<S: VaultStorage> McpServer<S> {
                 .unwrap_or_else(|| universe_bm.clone());
             let bm_b = &universe_bm & &where_b_bm;
             if bm_b.is_empty() {
+                let hint = resolved_a
+                    .svc
+                    .internal_taxon_node_clade_hint_from_where(contrast_raw)
+                    .map_or_default(|h| h.format_error_suffix());
                 anyhow::bail!(
-                    "contrast_with WHERE clause '{contrast_raw}' matched 0 sequences within {target_handle}'s {} matched clusters",
-                    prov_a.matched_clusters.len()
+                    "contrast_with WHERE clause '{contrast_raw}' matched 0 sequences within {target_handle}'s {} matched clusters{}",
+                    prov_a.matched_clusters.len(),
+                    hint
                 );
             }
             let cached_hits = prov_a.to_transitive_hits();
@@ -450,5 +455,99 @@ impl<S: VaultStorage> McpServer<S> {
             report.top_sdps.truncate(next_len);
             report.truncated = true;
         }
+    }
+}
+
+#[cfg(test)]
+mod zero_hit_tax_hint_tests {
+    use super::*;
+    use pvault_core::types::TopologyMode;
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::format::IntegrityPolicy;
+    use pvault_storage::reader::VaultReader;
+    use pvault_storage::taxonomy::{TaxPvtaxBuilder, TaxPvtaxView, TaxonomyInputSource};
+    use pvault_storage::writer::VaultWriter;
+    use pvault_test_utils::parse_stockholm_stream;
+    use std::io::Cursor;
+    use std::sync::Arc;
+
+    #[test]
+    fn mcp_contrast_empty_group_appends_internal_tax_hint_only_for_internal_nodes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let taxdump = dir.path().join("taxdump");
+        std::fs::create_dir_all(&taxdump).expect("mkdir");
+        std::fs::write(
+            taxdump.join("nodes.dmp"),
+            "1\t|\t1\t|\tno rank\t|\n\
+             2759\t|\t1\t|\tsuperkingdom\t|\n\
+             2763\t|\t2759\t|\tphylum\t|\n\
+             130081\t|\t2763\t|\tspecies\t|\n\
+             33090\t|\t2759\t|\tkingdom\t|\n\
+             3562\t|\t33090\t|\tspecies\t|\n\
+             9606\t|\t2759\t|\tspecies\t|\n",
+        )
+        .expect("nodes");
+        std::fs::write(
+            taxdump.join("names.dmp"),
+            "1\t|\troot\t|\t\t|\tscientific name\t|\n\
+             2759\t|\tEukaryota\t|\t\t|\tscientific name\t|\n\
+             2763\t|\tRhodophyta\t|\t\t|\tscientific name\t|\n\
+             130081\t|\tGaldieria sulphuraria\t|\t\t|\tscientific name\t|\n\
+             33090\t|\tViridiplantae\t|\t\t|\tscientific name\t|\n\
+             3562\t|\tSpinacia oleracea\t|\t\t|\tscientific name\t|\n\
+             9606\t|\tHomo sapiens\t|\t\t|\tscientific name\t|\n",
+        )
+        .expect("names");
+        let pvtax_path = dir.path().join("tax.pvtax");
+        let src = TaxonomyInputSource::detect(&taxdump).expect("detect");
+        TaxPvtaxBuilder::build_to_file(&src, &pvtax_path, "2026_01").expect("pvtax");
+        let tax_view = Arc::new(
+            TaxPvtaxView::open(&pvtax_path, IntegrityPolicy::VerifyAllCrc32c).expect("open tax"),
+        );
+
+        let sto = "# STOCKHOLM 1.0\n\
+                   #=GF ID TestContrast\n\
+                   #=GF AC PF00016.1\n\
+                   #=GS A1 OS Galdieria sulphuraria (OX=130081)\n\
+                   #=GS B1 OS Spinacia oleracea (OX=3562)\n\
+                   A1 MKVLCAIIVG\n\
+                   B1 MKVLWAIIVG\n\
+                   //\n";
+        let pvault_path = dir.path().join("contrast.pvault");
+        let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+        parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))
+            .expect("parse");
+        writer.finish(&pvault_path).expect("finish");
+        let reader = Arc::new(
+            VaultReader::open(LocalMmapStorage::open(&pvault_path).expect("open"))
+                .expect("reader")
+                .with_taxonomy(tax_view),
+        );
+        let mut srv = McpServer::with_shared(reader);
+
+        // Internal node tax_id=2763 in Group A -> empty-group error includes clade=2763 hint.
+        let err_int = srv
+            .tool_inspect_cluster(&json!({
+                "target": 0,
+                "where": "tax_id=2763",
+                "contrast_with": "clade=33090"
+            }))
+            .expect_err("empty group A");
+        let msg_int = err_int.to_string();
+        assert!(
+            msg_int.contains("TaxID 2763 (Rhodophyta)")
+                && msg_int.contains("use clade=2763 instead of tax_id=2763"),
+            "msg={msg_int}"
+        );
+
+        // Species leaf node tax_id=9606 in Group A -> NO spurious internal-node hint.
+        let err_leaf = srv
+            .tool_inspect_cluster(&json!({
+                "target": 0,
+                "where": "tax_id=9606",
+                "contrast_with": "clade=33090"
+            }))
+            .expect_err("empty leaf group A");
+        assert!(!err_leaf.to_string().contains("internal taxonomy node"));
     }
 }

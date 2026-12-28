@@ -494,9 +494,10 @@ impl<S: VaultStorage> McpServer<S> {
         if let Some(exp) = ctx.export_spec {
             return self.export_mcp_structures_query(&p3d, &report, ctx, exp);
         }
+        let is_empty_chain_match = chain_bm.is_empty();
         let (handle_id, handle_omitted_reason) = if let Some(existing_hid) = bare_handle_id {
             (Some(existing_hid), None)
-        } else if chain_bm.is_empty() {
+        } else if is_empty_chain_match {
             (None, None)
         } else {
             let matched_chains = chain_bm.len();
@@ -507,12 +508,27 @@ impl<S: VaultStorage> McpServer<S> {
                 }
             }
         };
-        Ok(format_mcp_structures_inline_envelope(
+        let mut out = format_mcp_structures_inline_envelope(
             &report,
             ctx,
             handle_id,
             handle_omitted_reason.as_deref(),
-        ))
+        );
+        if is_empty_chain_match
+            && let Some(tax) = p3d.companion_p1d().metadata().taxonomy().or_else(|| {
+                svc_refs
+                    .iter()
+                    .find_map(|s| s.reader().metadata().taxonomy())
+            })
+            && let Some(hint) = pvault_query::service::filter::internal_taxon_node_clade_hint(
+                &ctx.stmt.where_expr,
+                tax,
+            )
+            && let Some(obj) = out.as_object_mut()
+        {
+            obj.insert("hint".to_owned(), json!(hint.format_json_hint()));
+        }
+        Ok(out)
     }
 
     fn execute_mcp_vaults_query(
@@ -620,7 +636,7 @@ impl<S: VaultStorage> McpServer<S> {
             ),
         };
         stamp_query_envelope_meta(&mut out, "vaults", concrete_vname, ctx);
-        maybe_attach_non_pfam_family_hint(
+        maybe_attach_zero_hit_hints(
             &mut out,
             concrete_vname,
             std::iter::once(&svc_owned),
@@ -743,7 +759,7 @@ impl<S: VaultStorage> McpServer<S> {
             ctx,
         );
         stamp_query_envelope_meta(&mut out, "clusters", &entry.vault_name, ctx);
-        maybe_attach_non_pfam_family_hint(
+        maybe_attach_zero_hit_hints(
             &mut out,
             &entry.vault_name,
             std::iter::once(svc),
@@ -790,7 +806,7 @@ impl<S: VaultStorage> McpServer<S> {
                 ctx,
             );
             stamp_query_envelope_meta(&mut out, "clusters", &group.target_label, ctx);
-            maybe_attach_non_pfam_family_hint(
+            maybe_attach_zero_hit_hints(
                 &mut out,
                 &group.target_label,
                 group.targets.iter().map(|(_, s)| s),
@@ -803,7 +819,7 @@ impl<S: VaultStorage> McpServer<S> {
         let (mut out, matched_seq_count) =
             format_federated_inline_vault_records(&group.target_label, &group.targets, ctx)?;
         stamp_query_envelope_meta(&mut out, "vaults", &group.target_label, ctx);
-        maybe_attach_non_pfam_family_hint(
+        maybe_attach_zero_hit_hints(
             &mut out,
             &group.target_label,
             group.targets.iter().map(|(_, s)| s),
@@ -1366,7 +1382,7 @@ fn is_non_pfam_vault<S: VaultStorage>(svc: &VaultService<S>) -> bool {
     reader.domain_sidecar().is_none() && reader.metadata().family_count() == 0
 }
 
-fn maybe_attach_non_pfam_family_hint<'a, S: VaultStorage + 'a>(
+fn maybe_attach_zero_hit_hints<'a, S: VaultStorage + 'a>(
     out: &mut Value,
     target_label: &str,
     target_svcs: impl IntoIterator<Item = &'a VaultService<S>>,
@@ -1377,24 +1393,150 @@ fn maybe_attach_non_pfam_family_hint<'a, S: VaultStorage + 'a>(
         return;
     }
     let mut saw_target = false;
+    let mut all_non_pfam = true;
+    let mut tax_view: Option<&pvault_storage::taxonomy::TaxPvtaxView> = None;
     for svc in target_svcs {
         saw_target = true;
         if !is_non_pfam_vault(svc) {
-            return;
+            all_non_pfam = false;
+        }
+        if tax_view.is_none() {
+            tax_view = svc
+                .reader()
+                .metadata()
+                .taxonomy()
+                .map(std::sync::Arc::as_ref);
         }
     }
     if !saw_target {
         return;
     }
-    let Some(pfam_id) = where_expr.first_positive_pfam_pf5_family_literal() else {
-        return;
-    };
-    if let Some(obj) = out.as_object_mut() {
-        obj.insert(
-            "hint".to_owned(),
-            json!(format!(
-                "Vault '{target_label}' does not index Pfam family accessions (its 'family' field holds cluster centroid accessions); query Pfam families with: FROM pfam_a WHERE family = '{pfam_id}'"
-            )),
+    let mut hints: Vec<String> = Vec::new();
+    if all_non_pfam && let Some(pfam_id) = where_expr.first_positive_pfam_pf5_family_literal() {
+        hints.push(format!(
+            "Vault '{target_label}' does not index Pfam family accessions (its 'family' field holds cluster centroid accessions); query Pfam families with: FROM pfam_a WHERE family = '{pfam_id}'"
+        ));
+    }
+    if let Some(tax) = tax_view
+        && let Some(tax_hint) =
+            pvault_query::service::filter::internal_taxon_node_clade_hint(where_expr, tax)
+    {
+        hints.push(tax_hint.format_json_hint());
+    }
+    if !hints.is_empty()
+        && let Some(obj) = out.as_object_mut()
+    {
+        obj.insert("hint".to_owned(), json!(hints.join(" ")));
+    }
+}
+
+#[cfg(test)]
+mod zero_hit_tax_hint_tests {
+    use super::*;
+    use pvault_core::types::TopologyMode;
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::format::IntegrityPolicy;
+    use pvault_storage::reader::VaultReader;
+    use pvault_storage::taxonomy::{TaxPvtaxBuilder, TaxPvtaxView, TaxonomyInputSource};
+    use pvault_storage::writer::VaultWriter;
+    use pvault_test_utils::parse_stockholm_stream;
+    use std::io::Cursor;
+    use std::sync::Arc;
+
+    fn build_mcp_server_with_tax(dir: &std::path::Path) -> McpServer<LocalMmapStorage> {
+        let taxdump = dir.join("taxdump");
+        std::fs::create_dir_all(&taxdump).expect("mkdir");
+        std::fs::write(
+            taxdump.join("nodes.dmp"),
+            "1\t|\t1\t|\tno rank\t|\n\
+             2759\t|\t1\t|\tsuperkingdom\t|\n\
+             2763\t|\t2759\t|\tphylum\t|\n\
+             130081\t|\t2763\t|\tspecies\t|\n\
+             9606\t|\t2759\t|\tspecies\t|\n\
+             63221\t|\t9606\t|\tsubspecies\t|\n",
+        )
+        .expect("nodes");
+        std::fs::write(
+            taxdump.join("names.dmp"),
+            "1\t|\troot\t|\t\t|\tscientific name\t|\n\
+             2759\t|\tEukaryota\t|\t\t|\tscientific name\t|\n\
+             2763\t|\tRhodophyta\t|\t\t|\tscientific name\t|\n\
+             130081\t|\tGaldieria sulphuraria\t|\t\t|\tscientific name\t|\n\
+             9606\t|\tHomo sapiens\t|\t\t|\tscientific name\t|\n\
+             63221\t|\tHomo sapiens neanderthalensis\t|\t\t|\tscientific name\t|\n",
+        )
+        .expect("names");
+        let pvtax_path = dir.join("tax.pvtax");
+        let src = TaxonomyInputSource::detect(&taxdump).expect("detect");
+        TaxPvtaxBuilder::build_to_file(&src, &pvtax_path, "2026_01").expect("pvtax");
+        let tax_view = Arc::new(
+            TaxPvtaxView::open(&pvtax_path, IntegrityPolicy::VerifyAllCrc32c).expect("open tax"),
         );
+
+        let sto = "# STOCKHOLM 1.0\n\
+                   #=GF ID TestFam\n\
+                   #=GF AC PF00016.1\n\
+                   #=GS A1 OS Galdieria sulphuraria (OX=130081)\n\
+                   #=GS A2 OS Galdieria sulphuraria (OX=130081)\n\
+                   A1 MKVLCAIIVG\n\
+                   A2 MKILCAIIVG\n\
+                   //\n";
+        let pvault_path = dir.join("test.pvault");
+        let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+        parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))
+            .expect("parse");
+        writer.finish(&pvault_path).expect("finish");
+        let reader = Arc::new(
+            VaultReader::open(LocalMmapStorage::open(&pvault_path).expect("open"))
+                .expect("reader")
+                .with_taxonomy(tax_view),
+        );
+        McpServer::with_shared(reader)
+    }
+
+    #[test]
+    fn pvault_query_zero_hit_emits_internal_tax_hint_only_for_internal_nodes() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut srv = build_mcp_server_with_tax(tmp.path());
+
+        // 1. Internal node tax_id = 2763 -> 0 hits + actionable clade=2763 hint (< 16 KiB).
+        let res_internal = srv
+            .tool_query(&json!({
+                "query": "FROM default WHERE cluster_id = 0 AND tax_id = 2763"
+            }))
+            .expect("internal query");
+        assert_eq!(res_internal["matched_seq_count"], 0);
+        let hint = res_internal["hint"]
+            .as_str()
+            .expect("hint must be present for internal node 2763");
+        assert!(hint.contains("TaxID 2763 (Rhodophyta)"), "hint={hint}");
+        assert!(
+            hint.contains("use clade=2763 instead of tax_id=2763"),
+            "hint={hint}"
+        );
+        assert!(
+            serde_json::to_vec(&res_internal).expect("json").len() < crate::MAX_MCP_RESPONSE_BYTES
+        );
+
+        // 2. Leaf/species node tax_id = 9606 (0 hits) -> NO spurious internal-node hint.
+        let res_leaf = srv
+            .tool_query(&json!({
+                "query": "FROM default WHERE cluster_id = 0 AND tax_id = 9606"
+            }))
+            .expect("leaf query");
+        assert_eq!(res_leaf["matched_seq_count"], 0);
+        assert!(
+            res_leaf.get("hint").is_none(),
+            "species node 9606 must not emit internal-node hint: {res_leaf}"
+        );
+
+        // 3. Non-empty match (clade = 2763 or tax_id = 130081) -> NO hint.
+        let res_hit = srv
+            .tool_query(&json!({
+                "query": "FROM default WHERE cluster_id = 0 AND clade = 2763"
+            }))
+            .expect("clade query");
+        assert_eq!(res_hit["matched_seq_count"], 2);
+        assert!(res_hit.get("hint").is_none());
     }
 }
