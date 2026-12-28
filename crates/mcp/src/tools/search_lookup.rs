@@ -571,8 +571,9 @@ impl<S: VaultStorage> McpServer<S> {
         if let Some(exp) = export_spec {
             let exported_rows = outcome.hits.len();
             let payload_bytes = serialize_ranked_search_hits(&outcome.hits, exp.format)?;
-            let (output_path, download_url) =
-                self.write_or_sink_artifact(Some(&exp.path), payload_bytes)?;
+            let (output_path, download) = self
+                .write_or_sink_artifact(Some(&exp.path), payload_bytes)?
+                .into_parts();
             let mut out = json!({
                 "vault": env.vault_label,
                 "mode": env.mode.as_str(),
@@ -581,8 +582,10 @@ impl<S: VaultStorage> McpServer<S> {
                 "exported_rows": exported_rows,
                 "format": exp.format.as_str(),
                 "output_path": output_path,
-                "download_url": download_url,
             });
+            if let Some(obj) = out.as_object_mut() {
+                super::stamp_sunk_artifact_fields(obj, download.as_ref());
+            }
             if let Some(hid) = env.handle_id {
                 out["handle_id"] = json!(hid);
             } else if let Some(reason) = env.handle_omitted_reason {
@@ -1301,16 +1304,19 @@ impl<S: VaultStorage> McpServer<S> {
         meta: LookupExportMeta<'_>,
     ) -> anyhow::Result<Value> {
         let payload_bytes = serialize_wide_lookup_records(records, exp.format)?;
-        let (out_path, download_url) =
-            self.write_or_sink_artifact(Some(&exp.path), payload_bytes)?;
+        let (out_path, download) = self
+            .write_or_sink_artifact(Some(&exp.path), payload_bytes)?
+            .into_parts();
         let mut out = json!({
             "vault": meta.vault_label,
             "matched_count": records.len(),
             "exported_rows": records.len(),
             "format": exp.format.as_str(),
             "output_path": out_path,
-            "download_url": download_url,
         });
+        if let Some(obj) = out.as_object_mut() {
+            super::stamp_sunk_artifact_fields(obj, download.as_ref());
+        }
         if let Some(hid) = meta.handle_id {
             out["handle_id"] = json!(hid);
         }

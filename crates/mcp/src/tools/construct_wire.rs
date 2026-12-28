@@ -195,8 +195,8 @@ pub(crate) struct McpAuditInlineResponse {
     pub(crate) report_handle: Option<AuditReportHandleId>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) report_path: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) download_url: Option<String>,
+    #[serde(flatten)]
+    pub(crate) download: Option<crate::SunkArtifactReceipt>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) report_bytes: Option<usize>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -349,8 +349,8 @@ pub(crate) struct McpAuditExecutiveSummaryResponse {
     pub(crate) report_handle: Option<AuditReportHandleId>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) report_path: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) download_url: Option<String>,
+    #[serde(flatten)]
+    pub(crate) download: Option<crate::SunkArtifactReceipt>,
     pub(crate) report_bytes: usize,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) drill_down: BTreeMap<String, String>,
@@ -430,7 +430,7 @@ fn build_mass_spec_executive_summary(
 pub(crate) struct AuditSpillPointers {
     pub(crate) report_handle: Option<AuditReportHandleId>,
     pub(crate) report_path: Option<String>,
-    pub(crate) download_url: Option<String>,
+    pub(crate) download: Option<crate::SunkArtifactReceipt>,
     pub(crate) report_bytes: usize,
 }
 
@@ -957,7 +957,7 @@ pub(crate) fn build_executive_summary_under_budget(
         mass_spec_summary: build_mass_spec_executive_summary(report),
         report_handle: spill.report_handle,
         report_path: spill.report_path,
-        download_url: spill.download_url,
+        download: spill.download,
         report_bytes: spill.report_bytes,
         drill_down,
     };
@@ -1417,7 +1417,7 @@ mod tests {
             cluster_id: Some(10),
             report_handle: None,
             report_path: None,
-            download_url: None,
+            download: None,
             report_bytes: None,
             drill_down: BTreeMap::new(),
             report: rep,
@@ -1447,7 +1447,7 @@ mod tests {
             cluster_id: None,
             report_handle: None,
             report_path: None,
-            download_url: None,
+            download: None,
             report_bytes: None,
             drill_down: BTreeMap::new(),
             report: rep.clone(),
@@ -1477,7 +1477,7 @@ mod tests {
             AuditSpillPointers {
                 report_handle: Some(handle),
                 report_path: Some("/tmp/example/audit.json".to_owned()),
-                download_url: None,
+                download: None,
                 report_bytes: raw_json.len(),
             },
             &json!(2),
@@ -1565,7 +1565,7 @@ mod tests {
             cluster_id: Some(10),
             report_handle: None,
             report_path: None,
-            download_url: None,
+            download: None,
             report_bytes: None,
             drill_down: BTreeMap::new(),
             report: rep.clone(),
@@ -1670,7 +1670,7 @@ mod tests {
             cluster_id: Some(1),
             report_handle: None,
             report_path: None,
-            download_url: None,
+            download: None,
             report_bytes: None,
             drill_down: BTreeMap::new(),
             report: rep,
@@ -1793,7 +1793,7 @@ mod tests {
             AuditSpillPointers {
                 report_handle: Some(handle),
                 report_path: None,
-                download_url: None,
+                download: None,
                 report_bytes: 25_000,
             },
             &json!(1),
@@ -1873,7 +1873,7 @@ mod tests {
             cluster_id: Some(10),
             report_handle: None,
             report_path: None,
-            download_url: None,
+            download: None,
             report_bytes: None,
             drill_down: BTreeMap::new(),
             report,
@@ -1899,7 +1899,7 @@ mod tests {
             AuditSpillPointers {
                 report_handle: Some(handle),
                 report_path: None,
-                download_url: None,
+                download: None,
                 report_bytes: full_raw.len(),
             },
             &json!(11),
@@ -2005,7 +2005,7 @@ mod tests {
             cluster_id: Some(10),
             report_handle: None,
             report_path: None,
-            download_url: None,
+            download: None,
             report_bytes: None,
             drill_down: BTreeMap::new(),
             report: rep.clone(),
@@ -2028,7 +2028,7 @@ mod tests {
             AuditSpillPointers {
                 report_handle: Some(handle),
                 report_path: None,
-                download_url: None,
+                download: None,
                 report_bytes: full_raw.len(),
             },
             &json!(13),
@@ -2129,7 +2129,7 @@ mod tests {
             cluster_id: Some(10),
             report_handle: None,
             report_path: None,
-            download_url: None,
+            download: None,
             report_bytes: None,
             drill_down: BTreeMap::new(),
             report: rep.clone(),
@@ -2325,7 +2325,7 @@ mod tests {
             AuditSpillPointers {
                 report_handle: None,
                 report_path: Some("/tmp/audit.json".to_owned()),
-                download_url: None,
+                download: None,
                 report_bytes: 12_345,
             },
             &serde_json::json!(1),
@@ -2400,7 +2400,7 @@ mod tests {
             mass_spec_summary: None,
             report_handle: None,
             report_path: None,
-            download_url: None,
+            download: None,
             report_bytes: 12_000,
             drill_down: BTreeMap::new(),
         };
@@ -2546,7 +2546,7 @@ mod tests {
             cluster_id: Some(10),
             report_handle: None,
             report_path: None,
-            download_url: None,
+            download: None,
             report_bytes: None,
             drill_down: BTreeMap::new(),
             report: rep.clone(),
@@ -2570,7 +2570,7 @@ mod tests {
             AuditSpillPointers {
                 report_handle: Some(handle),
                 report_path: None,
-                download_url: None,
+                download: None,
                 report_bytes: canonical_raw.len(),
             },
             &json!(1),
@@ -2655,7 +2655,7 @@ mod tests {
             AuditSpillPointers {
                 report_handle: None,
                 report_path: None,
-                download_url: None,
+                download: None,
                 report_bytes: 30_000,
             },
             &json!(1),
@@ -2706,7 +2706,7 @@ mod tests {
             AuditSpillPointers {
                 report_handle: None,
                 report_path: None,
-                download_url: None,
+                download: None,
                 report_bytes: 30_000,
             },
             &json!(1),

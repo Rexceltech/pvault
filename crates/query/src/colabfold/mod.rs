@@ -1175,6 +1175,11 @@ impl SynthesizedPairedMsa {
 
     /// Serializes `M` `#`-free, `\x00`-terminated per-chain A3M sections (`pair.a3m` in `api.colabfold.com` `.tar.gz`),
     /// emitting unpadded `<Q_c>` and per-subunit accession headers in identical row order (`INV-COLABFOLD-TAR-NUL-1`).
+    ///
+    /// Non-`dummy` paired rows carrying a genuine positive NCBI `TaxId` (`0 < tax_id < SYNTHETIC_MNEMONIC_TAX_ID_BASE`)
+    /// append standard `UniProtKB` whitespace-separated `OX=<tax_id>` directly from `PairedOrthologRowSpan.tax_id`
+    /// (`INV-PAIR-TAR-OX-1`), keeping first-token parsers (`colabfold_batch`) 100% compatible while enabling
+    /// downstream taxonomy-keyed multimer pairing (e.g. Boltz-2).
     #[must_use]
     pub fn to_tar_nul_sections_bytes(&self, normalized_q_ids: &[u32]) -> Vec<u8> {
         let num_chains = self.chain_unpadded_queries.len();
@@ -1190,11 +1195,20 @@ impl SynthesizedPairedMsa {
             out.extend_from_slice(q_ascii);
             out.push(b'\n');
 
-            for row_idx in 0..self.slab.len() {
+            for (row_idx, span) in self.slab.rows.iter().enumerate() {
                 let full_hdr = self.slab.row_header(row_idx);
                 let sub_hdr = full_hdr.split('\t').nth(c_idx).unwrap_or(full_hdr);
+                let tax_id = span.tax_id.get();
                 out.push(b'>');
                 out.extend_from_slice(sub_hdr.as_bytes());
+                if !sub_hdr.is_empty()
+                    && sub_hdr != "dummy"
+                    && tax_id != 0
+                    && tax_id < pvault_storage::metadata::SYNTHETIC_MNEMONIC_TAX_ID_BASE
+                {
+                    out.extend_from_slice(b" OX=");
+                    multimer::write_u32_decimal_into(tax_id, &mut out);
+                }
                 out.push(b'\n');
                 out.extend_from_slice(self.slab.row_chain_seq(row_idx, c_idx));
                 out.push(b'\n');

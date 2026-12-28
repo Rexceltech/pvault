@@ -306,12 +306,58 @@ impl<S: VaultStorage> McpServer<S> {
             .map_or(end, |nl| nl + 1);
         (text[..cut].to_owned(), true)
     }
+}
 
+/// Closed outcome of [`McpServer::write_or_sink_artifact`] eliminating parallel-option blindness
+/// between local `stdio` filesystem writes and remote HTTP artifact spills
+/// (`INV-MCP-REMOTE-ARTIFACT-ISOLATION-1`, `INV-MCP-ARTIFACT-RECEIPT-PARITY-5`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum ArtifactDestination {
+    /// Written to a local host path over `stdio`.
+    LocalPath(String),
+    /// Sunk into the remote HTTP artifact store with URL and optional TTL/expiry metadata.
+    Remote(crate::SunkArtifactReceipt),
+    /// Remote HTTP sink declined or failed to persist (e.g. oversize payload handled by turn guard).
+    Unavailable,
+}
+
+impl ArtifactDestination {
+    /// Splits this destination into `(output_path, remote_receipt)` for DTO/envelope assembly.
+    #[must_use]
+    pub(super) fn into_parts(self) -> (Option<String>, Option<crate::SunkArtifactReceipt>) {
+        match self {
+            Self::LocalPath(path) => (Some(path), None),
+            Self::Remote(receipt) => (None, Some(receipt)),
+            Self::Unavailable => (None, None),
+        }
+    }
+}
+
+/// Atomically stamps `"download_url"`, `"ttl_seconds"`, and `"expires_at"` onto `obj` iff a remote
+/// [`crate::SunkArtifactReceipt`] is present; omits all three keys when `None` (`0 B` bloat on
+/// `stdio` or non-spilled inline responses; `INV-MCP-ARTIFACT-RECEIPT-PARITY-5`).
+pub(super) fn stamp_sunk_artifact_fields(
+    obj: &mut serde_json::Map<String, serde_json::Value>,
+    receipt: Option<&crate::SunkArtifactReceipt>,
+) {
+    let Some(r) = receipt else {
+        return;
+    };
+    obj.insert("download_url".to_owned(), serde_json::json!(r.url));
+    if let Some(ttl) = r.ttl_seconds {
+        obj.insert("ttl_seconds".to_owned(), serde_json::json!(ttl));
+    }
+    if let Some(ref exp) = r.expires_at {
+        obj.insert("expires_at".to_owned(), serde_json::json!(exp));
+    }
+}
+
+impl<S: VaultStorage> McpServer<S> {
     pub(super) fn write_or_sink_artifact(
         &self,
         output_path: Option<&str>,
         bytes: Vec<u8>,
-    ) -> anyhow::Result<(Option<String>, Option<String>)> {
+    ) -> anyhow::Result<ArtifactDestination> {
         let trimmed_path = output_path.map(str::trim).filter(|s| !s.is_empty());
         match &self.artifact_transport {
             crate::ArtifactTransport::RemoteHttpSink { sink, base_origin } => {
@@ -320,12 +366,15 @@ impl<S: VaultStorage> McpServer<S> {
                         "Client-supplied output_path ('{path_str}') is not supported over remote HTTP MCP because the server cannot write to your local filesystem. Omit output_path to receive a downloadable download_url (and bounded inline preview where supported)."
                     );
                 }
-                let raw_url = sink(bytes);
-                let resolved_url = match base_origin {
-                    Some(origin) if raw_url.starts_with('/') => format!("{origin}{raw_url}"),
-                    _ => raw_url,
+                let Some(receipt) = sink(bytes) else {
+                    return Ok(ArtifactDestination::Unavailable);
                 };
-                Ok((None, Some(resolved_url)))
+                if receipt.url.is_empty() {
+                    return Ok(ArtifactDestination::Unavailable);
+                }
+                Ok(ArtifactDestination::Remote(
+                    receipt.with_resolved_origin(base_origin.as_deref()),
+                ))
             }
             crate::ArtifactTransport::LocalFilesystem => {
                 let Some(path_str) = trimmed_path else {
@@ -342,7 +391,7 @@ impl<S: VaultStorage> McpServer<S> {
                 let mut out_writer = BufWriter::with_capacity(256 * 1024, file);
                 out_writer.write_all(&bytes)?;
                 out_writer.flush()?;
-                Ok((Some(path_str.to_string()), None))
+                Ok(ArtifactDestination::LocalPath(path_str.to_string()))
             }
         }
     }

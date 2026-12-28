@@ -611,8 +611,12 @@ mod tests {
         assert!(err_acc.to_string().contains("not accessible"));
 
         // RemoteHttp transport rejects local .pdb paths pre-dispatch.
-        let mut remote_mcp = build_tiny_vault_with_vep(dir.path(), false)
-            .with_artifact_sink(Arc::new(|_| "/result/download/unused".to_owned()));
+        let mut remote_mcp =
+            build_tiny_vault_with_vep(dir.path(), false).with_artifact_sink(Arc::new(|_| {
+                Some(crate::SunkArtifactReceipt::from_url(
+                    "/result/download/unused",
+                ))
+            }));
         let err_path = remote_mcp
             .call_tool(
                 "pvault_optimize_construct",

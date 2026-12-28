@@ -55,9 +55,63 @@ use std::collections::HashMap;
 use std::io::{BufRead, Write};
 use std::sync::Arc;
 
+/// Compact metadata receipt returned by a remote HTTP [`ArtifactUrlSink`] after persisting a
+/// spilled MCP artifact (`INV-CF-MCP-ARTIFACT-SPLIT-3`, `INV-MCP-ARTIFACT-TTL-4`,
+/// `INV-MCP-ARTIFACT-RECEIPT-PARITY-5`).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct SunkArtifactReceipt {
+    /// Relative (`/result/download/mcp_...`) or absolute HTTP(S) download URL.
+    #[serde(rename = "download_url")]
+    pub url: String,
+    /// Configured wall-clock time-to-live in whole seconds when enforced by the backing store.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ttl_seconds: Option<u64>,
+    /// RFC-3339 UTC expiration timestamp (`YYYY-MM-DDTHH:MM:SSZ`) when enforced by the backing store.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
+}
+
+impl SunkArtifactReceipt {
+    /// Constructs a receipt carrying only a download URL (omitting optional TTL/expiry metadata).
+    #[must_use]
+    pub fn from_url(url: impl Into<String>) -> Self {
+        Self {
+            url: url.into(),
+            ttl_seconds: None,
+            expires_at: None,
+        }
+    }
+
+    /// Constructs a receipt carrying a download URL together with its wall-clock TTL and RFC-3339
+    /// UTC expiry timestamp.
+    #[must_use]
+    pub fn with_ttl(
+        url: impl Into<String>,
+        ttl_seconds: u64,
+        expires_at: impl Into<String>,
+    ) -> Self {
+        Self {
+            url: url.into(),
+            ttl_seconds: Some(ttl_seconds),
+            expires_at: Some(expires_at.into()),
+        }
+    }
+
+    /// Qualifies a relative `/...` URL with `base_origin` when provided.
+    #[must_use]
+    pub fn with_resolved_origin(mut self, base_origin: Option<&str>) -> Self {
+        if let Some(origin) = base_origin
+            && self.url.starts_with('/')
+        {
+            self.url = format!("{origin}{}", self.url);
+        }
+        self
+    }
+}
+
 /// Callback invoked when an MCP tool sinks a downloadable artifact over remote Streamable HTTP MCP,
-/// returning a relative download path (`/result/download/{ticket_id}`).
-pub type ArtifactUrlSink = Arc<dyn Fn(Vec<u8>) -> String + Send + Sync>;
+/// returning `Some(SunkArtifactReceipt)` on success or `None` when persistence fails closed.
+pub type ArtifactUrlSink = Arc<dyn Fn(Vec<u8>) -> Option<SunkArtifactReceipt> + Send + Sync>;
 
 /// Closed domain ADT separating local `stdio` filesystem exports from remote Streamable HTTP MCP
 /// artifact downloads (`INV-MCP-REMOTE-ARTIFACT-ISOLATION-1`).

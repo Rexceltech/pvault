@@ -485,7 +485,7 @@ impl<S: VaultStorage> McpServer<S> {
             tsv_payload.clone(),
         );
         let raw_out = output_path.map(str::trim).filter(|s| !s.is_empty());
-        let (out_path, download_url, exported_bytes) =
+        let (out_path, download, exported_bytes) =
             if raw_out.is_some() || self.is_remote_http_transport() {
                 let is_json = raw_out
                     .and_then(|p| std::path::Path::new(p).extension())
@@ -500,8 +500,8 @@ impl<S: VaultStorage> McpServer<S> {
                     tsv_payload.into_bytes()
                 };
                 let n = bytes.len();
-                let (p, url) = self.write_or_sink_artifact(raw_out, bytes)?;
-                (p, url, Some(n))
+                let (p, receipt) = self.write_or_sink_artifact(raw_out, bytes)?.into_parts();
+                (p, receipt, Some(n))
             } else {
                 (None, None, None)
             };
@@ -522,9 +522,7 @@ impl<S: VaultStorage> McpServer<S> {
                 if let Some(ref p) = out_path {
                     obj.insert("output_path".to_owned(), json!(p));
                 }
-                if let Some(ref url) = download_url {
-                    obj.insert("download_url".to_owned(), json!(url));
-                }
+                super::stamp_sunk_artifact_fields(obj, download.as_ref());
                 if let Some(n) = exported_bytes {
                     obj.insert("exported_bytes".to_owned(), json!(n));
                 }

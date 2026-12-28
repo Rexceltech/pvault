@@ -1017,6 +1017,43 @@ fn rca2_and_rca7_mcp_full_disulfides_homomer_and_constellation_visibility() -> a
     Ok(())
 }
 
+fn assert_remote_receipt_fields(val: &serde_json::Value, url: &str, ttl: u64, exp: &str) {
+    assert_eq!(val["download_url"].as_str(), Some(url));
+    assert_eq!(val["ttl_seconds"].as_u64(), Some(ttl));
+    assert_eq!(val["expires_at"].as_str(), Some(exp));
+}
+
+fn assert_remote_output_path_rejected(
+    remote_mcp: &mut crate::McpServer<pvault_storage::backend::LocalMmapStorage>,
+    forbidden_path: &std::path::Path,
+) {
+    use serde_json::json;
+    let reject_err = remote_mcp
+        .call_tool(
+            "pvault_materialize_msa",
+            &json!({ "target": "0", "output_path": forbidden_path.to_string_lossy() }),
+        )
+        .expect_err("remote HTTP MCP must fail-closed reject client output_path");
+    assert!(reject_err.to_string().contains("output_path"));
+    assert!(!forbidden_path.exists());
+    assert!(
+        remote_mcp
+            .call_tool(
+                "pvault_inspect_cluster",
+                &json!({ "target": 0, "slice_subclade": false, "output_path": forbidden_path.to_string_lossy() }),
+            )
+            .is_err()
+    );
+    assert!(
+        remote_mcp
+            .call_tool(
+                "pvault_lookup_accession",
+                &json!({ "query": "TRYP_BOVIN", "mode": "domain_architecture", "output_path": forbidden_path.to_string_lossy() }),
+            )
+            .is_err()
+    );
+}
+
 #[test]
 fn rca3_and_rca10a_mcp_remote_artifact_and_subclade_export() -> anyhow::Result<()> {
     use crate::McpServer;
@@ -1050,53 +1087,22 @@ fn rca3_and_rca10a_mcp_remote_artifact_and_subclade_export() -> anyhow::Result<(
     let mut remote_mcp = McpServer::with_shared(reader)
         .with_structure_vault(p3d)
         .with_artifact_sink(Arc::new(|_bytes: Vec<u8>| {
-            "/result/download/tok_test_123".to_owned()
+            Some(crate::SunkArtifactReceipt::with_ttl(
+                "/result/download/tok_test_123",
+                1_800,
+                "2026-12-28T19:00:00Z",
+            ))
         }));
     remote_mcp.set_artifact_base_origin(Some("https://pvault.example.org".to_owned()));
     let forbidden_path = tmp.path().join("must_not_exist.a3m");
-    let reject_err = remote_mcp
-        .call_tool(
-            "pvault_materialize_msa",
-            &json!({
-                "target": "0",
-                "output_path": forbidden_path.to_string_lossy()
-            }),
-        )
-        .expect_err("remote HTTP MCP must fail-closed reject client output_path");
-    assert!(reject_err.to_string().contains("output_path"));
-    assert!(!forbidden_path.exists());
-
-    // Centralized pre-dispatch HTTP output_path rejection covers ALL tools/modes even when
-    // slice_subclade=false or mode="domain_architecture" (INV-MCP-TRANSPORT-SCOPED-SCHEMA-2).
-    assert!(
-        remote_mcp
-            .call_tool(
-                "pvault_inspect_cluster",
-                &json!({
-                    "target": 0,
-                    "slice_subclade": false,
-                    "output_path": forbidden_path.to_string_lossy()
-                }),
-            )
-            .is_err()
-    );
-    assert!(
-        remote_mcp
-            .call_tool(
-                "pvault_lookup_accession",
-                &json!({
-                    "query": "TRYP_BOVIN",
-                    "mode": "domain_architecture",
-                    "output_path": forbidden_path.to_string_lossy()
-                }),
-            )
-            .is_err()
-    );
+    assert_remote_output_path_rejected(&mut remote_mcp, &forbidden_path);
 
     let msa_remote = remote_mcp.call_tool("pvault_materialize_msa", &json!({ "target": "0" }))?;
-    assert_eq!(
-        msa_remote["download_url"].as_str(),
-        Some("https://pvault.example.org/result/download/tok_test_123")
+    assert_remote_receipt_fields(
+        &msa_remote,
+        "https://pvault.example.org/result/download/tok_test_123",
+        1_800,
+        "2026-12-28T19:00:00Z",
     );
     assert!(
         msa_remote["a3m_preview"]
@@ -1114,9 +1120,11 @@ fn rca3_and_rca10a_mcp_remote_artifact_and_subclade_export() -> anyhow::Result<(
         "pvault_inspect_cluster",
         &json!({ "target": 0, "slice_subclade": true }),
     )?;
-    assert_eq!(
-        sub_remote["download_url"].as_str(),
-        Some("https://pvault.example.org/result/download/tok_test_123")
+    assert_remote_receipt_fields(
+        &sub_remote,
+        "https://pvault.example.org/result/download/tok_test_123",
+        1_800,
+        "2026-12-28T19:00:00Z",
     );
     assert!(
         crate::compaction::fit_tool_call_response(json!(202), sub_remote)?.len()
@@ -1911,7 +1919,11 @@ fn test_p0_4_remote_http_evaluate_construct_auto_mints_download_url_only_when_co
     let mut mcp = base_mcp.with_artifact_sink(Arc::new(move |bytes: Vec<u8>| {
         let idx = calls_cl.fetch_add(1, Ordering::SeqCst);
         payloads_cl.lock().expect("lock payloads").push(bytes);
-        format!("/result/download/ticket_{idx}")
+        Some(crate::SunkArtifactReceipt::with_ttl(
+            format!("/result/download/ticket_{idx}"),
+            1_800,
+            "2026-12-28T19:00:00Z",
+        ))
     }));
     mcp.set_artifact_base_origin(Some("https://pvault.example.com".to_owned()));
 
@@ -1926,6 +1938,8 @@ fn test_p0_4_remote_http_evaluate_construct_auto_mints_download_url_only_when_co
             .get("download_url")
             .is_none_or(serde_json::Value::is_null)
     );
+    assert!(small_payload.get("ttl_seconds").is_none());
+    assert!(small_payload.get("expires_at").is_none());
     assert!(
         small_payload["chains"][0]["buffer_audit"]
             .get("charge_curve_ph55_95")
@@ -1960,9 +1974,11 @@ fn test_p0_4_remote_http_evaluate_construct_auto_mints_download_url_only_when_co
         large_payload["summary_reason"].as_str(),
         Some("payload_exceeded_budget")
     );
-    assert_eq!(
-        large_payload["download_url"].as_str(),
-        Some("https://pvault.example.com/result/download/ticket_0")
+    assert_remote_receipt_fields(
+        &large_payload,
+        "https://pvault.example.com/result/download/ticket_0",
+        1_800,
+        "2026-12-28T19:00:00Z",
     );
     assert!(large_payload["report_bytes"].as_u64().unwrap_or(0) > 8_192);
     assert!(
@@ -4503,7 +4519,7 @@ fn test_evaluate_construct_mass_spec_opt_in_compaction_and_hints() -> anyhow::Re
         AuditSpillPointers {
             report_handle: enabled_handle,
             report_path: None,
-            download_url: None,
+            download: None,
             report_bytes: 24_000,
         },
         &json!(1),
@@ -5876,5 +5892,128 @@ fn test_e64_mcp_union_handle_slice_and_contrast() -> anyhow::Result<()> {
         u_contrast["alignment_frame"].as_str(),
         Some("cross_cluster_union_anchor")
     );
+    Ok(())
+}
+
+#[test]
+fn test_artifact_receipt_ttl_and_expires_at_consistent_across_all_download_url_tools()
+-> anyhow::Result<()> {
+    use crate::SunkArtifactReceipt;
+    use crate::compaction::fit_tool_call_response;
+    use serde_json::json;
+    use std::sync::Arc;
+
+    let (_tmp, base_mcp) = build_e64_mcp_3di_server()?;
+
+    // 1. Local stdio transport: download_url, ttl_seconds, and expires_at are strictly omitted.
+    let mut stdio_mcp = base_mcp;
+    let stdio_msa = stdio_mcp.call_tool(
+        "pvault_materialize_msa",
+        &json!({ "vault": "joined", "target": 0 }),
+    )?;
+    assert!(stdio_msa.get("download_url").is_none());
+    assert!(stdio_msa.get("ttl_seconds").is_none());
+    assert!(stdio_msa.get("expires_at").is_none());
+
+    let stdio_contrast = stdio_mcp.call_tool(
+        "pvault_inspect_cluster",
+        &json!({ "vault": "joined", "target": 0, "where": "tax_id = 9606", "contrast_with": "tax_id = 7227" }),
+    )?;
+    assert!(stdio_contrast.get("download_url").is_none());
+    assert!(stdio_contrast.get("ttl_seconds").is_none());
+    assert!(stdio_contrast.get("expires_at").is_none());
+
+    // 2. Remote HTTP transport: EVERY tool emitting download_url emits ttl_seconds + expires_at
+    //    atomically and fits strictly under INV-5.1 (< 16,384 B).
+    let expected_ttl = 1_800u64;
+    let expected_exp = "2026-12-28T19:00:00Z";
+    let (_tmp2, base_remote) = build_e64_mcp_3di_server()?;
+    let mut remote = base_remote.with_artifact_sink(Arc::new(move |_bytes| {
+        Some(SunkArtifactReceipt::with_ttl(
+            "/result/download/mcp_test_receipt",
+            expected_ttl,
+            expected_exp,
+        ))
+    }));
+    remote.set_artifact_base_origin(Some("https://pvault.example.org".to_owned()));
+
+    let assert_receipt = |name: &str, val: &serde_json::Value| {
+        assert_eq!(
+            val["download_url"].as_str(),
+            Some("https://pvault.example.org/result/download/mcp_test_receipt"),
+            "{name}: missing or wrong download_url: {val}"
+        );
+        assert_eq!(
+            val["ttl_seconds"].as_u64(),
+            Some(expected_ttl),
+            "{name}: missing or wrong ttl_seconds: {val}"
+        );
+        assert_eq!(
+            val["expires_at"].as_str(),
+            Some(expected_exp),
+            "{name}: missing or wrong expires_at: {val}"
+        );
+        let frame = fit_tool_call_response(json!(1), val.clone()).expect("fit frame");
+        assert!(
+            frame.len() < MAX_MCP_RESPONSE_BYTES,
+            "{name}: frame {} B >= {}",
+            frame.len(),
+            MAX_MCP_RESPONSE_BYTES
+        );
+    };
+
+    // (a) pvault_materialize_msa (monomer)
+    let msa_mono = remote.call_tool(
+        "pvault_materialize_msa",
+        &json!({ "vault": "joined", "target": 0 }),
+    )?;
+    assert_receipt("materialize_msa_monomer", &msa_mono);
+
+    // (b) pvault_materialize_msa (ColabFold multimer tar.gz)
+    let msa_multi = remote.call_tool(
+        "pvault_materialize_msa",
+        &json!({
+            "vault": "joined",
+            "target": ">A\nMKKLLVVAAGGGTTTSSSQQ\n>B\nACDEFGHIKLMNPQRSTVWY\n",
+            "mode": "all"
+        }),
+    )?;
+    assert_receipt("materialize_msa_multimer", &msa_multi);
+
+    // (c) pvault_inspect_cluster (slice_subclade=true)
+    let sub = remote.call_tool(
+        "pvault_inspect_cluster",
+        &json!({ "vault": "joined", "target": 0, "slice_subclade": true }),
+    )?;
+    assert_receipt("inspect_cluster_subclade", &sub);
+
+    // (d) pvault_inspect_cluster (contrast_with)
+    let contrast = remote.call_tool(
+        "pvault_inspect_cluster",
+        &json!({ "vault": "joined", "target": 0, "where": "tax_id = 9606", "contrast_with": "tax_id = 7227" }),
+    )?;
+    assert_receipt("inspect_cluster_contrast", &contrast);
+
+    // (e) Direct write_or_sink_artifact helper paths used by exportable query/search/lookup envelopes
+    let dest = remote.write_or_sink_artifact(None, b"col1\tcol2\n1\t2\n".to_vec())?;
+    let (out_p, rec) = dest.into_parts();
+    assert!(out_p.is_none());
+    let mut obj = serde_json::Map::new();
+    super::stamp_sunk_artifact_fields(&mut obj, rec.as_ref());
+    assert_receipt(
+        "stamp_sunk_artifact_fields",
+        &serde_json::Value::Object(obj),
+    );
+
+    // (f) Unavailable / empty-URL sink fails closed with zero empty download_url or ttl_seconds
+    let (_tmp3, base_fail) = build_e64_mcp_3di_server()?;
+    let fail_remote = base_fail.with_artifact_sink(Arc::new(|_| None));
+    let fail_dest = fail_remote.write_or_sink_artifact(None, b"data".to_vec())?;
+    assert_eq!(fail_dest, super::ArtifactDestination::Unavailable);
+    let mut empty_obj = serde_json::Map::new();
+    let (_, none_rec) = fail_dest.into_parts();
+    super::stamp_sunk_artifact_fields(&mut empty_obj, none_rec.as_ref());
+    assert!(empty_obj.is_empty());
+
     Ok(())
 }

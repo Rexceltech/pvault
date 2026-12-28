@@ -2310,3 +2310,113 @@ fn test_pair_a3m_sparse_fallback_non_poisoning_and_cap_zero() {
     assert!(sparse.member_seq_ids.is_empty());
     assert!(sparse.row_chain_seq_ends.is_empty());
 }
+
+#[test]
+fn tar_nul_sections_emits_uniprot_ox_only_on_real_non_dummy_paired_rows() {
+    use super::super::{PairedRowSpanInput, SynthesizedPairedMsa};
+    use pvault_storage::metadata::SYNTHETIC_MNEMONIC_TAX_ID_BASE;
+
+    let mut slab = PairedMsaSlab::with_num_chains(2);
+    let push_row =
+        |slab: &mut PairedMsaSlab, raw_tax: u32, hdr: &str, seq_a: &[u8], seq_b: &[u8]| {
+            let seq_start = slab.buf.len();
+            slab.buf.extend_from_slice(seq_a);
+            let rel_end_a = u32::try_from(slab.buf.len() - seq_start).expect("u32");
+            slab.row_chain_seq_ends.push(rel_end_a);
+            slab.buf.extend_from_slice(seq_b);
+            let rel_end_b = u32::try_from(slab.buf.len() - seq_start).expect("u32");
+            slab.row_chain_seq_ends.push(rel_end_b);
+            let seq_len = slab.buf.len() - seq_start;
+            let header_start = slab.buf.len();
+            slab.buf.extend_from_slice(hdr.as_bytes());
+            let header_len = slab.buf.len() - header_start;
+            slab.member_seq_ids.extend_from_slice(&[None, None]);
+            slab.push_checked_span(PairedRowSpanInput {
+                tax_id: TaxId::new(raw_tax).expect("valid TaxId"),
+                mean_pct_id: Percentage::new(85).expect("pct"),
+                present_chains: 2,
+                present_chain_mask: 0b11,
+                header_start,
+                header_len,
+                seq_start,
+                seq_len,
+            })
+            .expect("push row");
+        };
+
+    // Row 0: real NCBI TaxId (9606), both chains present -> both get ` OX=9606`.
+    push_row(
+        &mut slab,
+        9606,
+        "UniRef100_P11111/1-6\tUniRef100_Q22222/1-6\tTaxID=9606",
+        b"ACDEFG",
+        b"HIKLMN",
+    );
+    // Row 1: real NCBI TaxId (562), chain 1 is `dummy` (`pairgreedy`) -> chain 0 gets ` OX=562`, chain 1 omits `OX=`.
+    push_row(
+        &mut slab,
+        562,
+        "UniRef100_P33333/1-6\tdummy\tTaxID=562",
+        b"ACDEFG",
+        b"------",
+    );
+    // Row 2: synthetic mnemonic TaxId (>= SYNTHETIC_MNEMONIC_TAX_ID_BASE) -> omit `OX=`.
+    push_row(
+        &mut slab,
+        SYNTHETIC_MNEMONIC_TAX_ID_BASE + 42,
+        "UniRef100_P44444/1-6\tUniRef100_Q55555/1-6\tTaxID=100000042",
+        b"ACDEFG",
+        b"HIKLMN",
+    );
+    // Row 3: unknown TaxId == 0 -> omit `OX=`.
+    push_row(
+        &mut slab,
+        0,
+        "UniRef100_P66666/1-6\tUniRef100_Q77777/1-6\tTaxID=0",
+        b"ACDEFG",
+        b"HIKLMN",
+    );
+
+    let paired = SynthesizedPairedMsa {
+        cardinality_header: "#6,6\t1,1".to_owned(),
+        chain_query_rows: vec![
+            ("101".to_owned(), b"ACDEFG------".to_vec()),
+            ("102".to_owned(), b"------HIKLMN".to_vec()),
+        ],
+        chain_unpadded_queries: vec![b"ACDEFG".to_vec(), b"HIKLMN".to_vec()],
+        disjoint_query_ids: vec![101, 102],
+        chain_unique_seq_indices: vec![0, 1],
+        slab,
+    };
+
+    let bytes = paired.to_tar_nul_sections_bytes(&[101, 102]);
+    let sections: Vec<&str> = bytes
+        .split(|&b| b == 0)
+        .filter(|s| !s.is_empty())
+        .map(|s| std::str::from_utf8(s).expect("utf8"))
+        .collect();
+    assert_eq!(sections.len(), 2);
+
+    let hdrs_0: Vec<&str> = sections[0].lines().filter(|l| l.starts_with('>')).collect();
+    let hdrs_1: Vec<&str> = sections[1].lines().filter(|l| l.starts_with('>')).collect();
+    assert_eq!(
+        hdrs_0,
+        vec![
+            ">101",
+            ">UniRef100_P11111/1-6 OX=9606",
+            ">UniRef100_P33333/1-6 OX=562",
+            ">UniRef100_P44444/1-6",
+            ">UniRef100_P66666/1-6",
+        ]
+    );
+    assert_eq!(
+        hdrs_1,
+        vec![
+            ">102",
+            ">UniRef100_Q22222/1-6 OX=9606",
+            ">dummy",
+            ">UniRef100_Q55555/1-6",
+            ">UniRef100_Q77777/1-6",
+        ]
+    );
+}

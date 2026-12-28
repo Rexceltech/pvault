@@ -147,9 +147,11 @@ fn build_mcp_fixture(
         .with_vep_model(vep);
     match transport {
         McpTransportKind::LocalStdio => srv,
-        McpTransportKind::RemoteHttp => {
-            srv.with_artifact_sink(Arc::new(|_bytes| "/result/download/test".to_owned()))
-        }
+        McpTransportKind::RemoteHttp => srv.with_artifact_sink(Arc::new(|_bytes| {
+            Some(pvault_mcp::SunkArtifactReceipt::from_url(
+                "/result/download/test",
+            ))
+        })),
     }
 }
 

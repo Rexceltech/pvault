@@ -715,7 +715,11 @@ fn test_pass2_mcp_audit_handle_lru_eviction_and_remote_sink_isolation() -> anyho
     let mut remote = McpServer::with_shared(std::sync::Arc::clone(&server.reader))
         .with_artifact_sink(std::sync::Arc::new(move |_bytes| {
             sink_flag.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            "/result/download/ticket-pass2".to_owned()
+            Some(pvault_mcp::SunkArtifactReceipt::with_ttl(
+                "/result/download/ticket-pass2",
+                1_800,
+                "2026-12-28T19:00:00Z",
+            ))
         }));
     remote.set_artifact_base_origin(Some("https://pvault.example.org".to_owned()));
     remote.set_audit_handle_policy(pvault_mcp::AuditHandlePolicy::Disabled);
@@ -727,35 +731,29 @@ fn test_pass2_mcp_audit_handle_lru_eviction_and_remote_sink_isolation() -> anyho
         method: "tools/call".to_owned(),
         params: json!({
             "name": "pvault_evaluate_construct",
-            "arguments": {
-                "cluster": 0,
-                "sequence": seq0,
-                "output_path": forbidden_path.to_string_lossy()
-            }
+            "arguments": { "cluster": 0, "sequence": seq0, "output_path": forbidden_path.to_string_lossy() }
         }),
     })?)?;
     assert_eq!(reject_rpc["error"]["code"].as_i64(), Some(-32000));
     assert!(
         reject_rpc["error"]["message"]
             .as_str()
-            .is_some_and(|m| m.contains("output_path")),
-        "expected output_path rejection message: {reject_rpc}"
+            .is_some_and(|m| m.contains("output_path"))
     );
     assert!(!forbidden_path.exists());
 
     let remote_val = remote.call_tool(
         "pvault_evaluate_construct",
-        &json!({
-            "cluster": 0,
-            "sequence": seq0,
-            "mutations": muts_64,
-            "scan_mutagenesis_span": [1, 20],
-            "include_epistasis": true
-        }),
+        &json!({ "cluster": 0, "sequence": seq0, "mutations": muts_64, "scan_mutagenesis_span": [1, 20], "include_epistasis": true }),
     )?;
     assert_eq!(
         remote_val["download_url"].as_str(),
         Some("https://pvault.example.org/result/download/ticket-pass2")
+    );
+    assert_eq!(remote_val["ttl_seconds"].as_u64(), Some(1_800));
+    assert_eq!(
+        remote_val["expires_at"].as_str(),
+        Some("2026-12-28T19:00:00Z")
     );
     assert!(remote_val.get("report_handle").is_none());
     assert_eq!(sink_called.load(std::sync::atomic::Ordering::SeqCst), 1);
@@ -978,7 +976,11 @@ fn test_wave2_pr6_mcp_dna_remote_disabled_handle_spill_under_16k() -> anyhow::Re
 
     let mut remote = McpServer::with_shared(std::sync::Arc::clone(&server.reader))
         .with_artifact_sink(std::sync::Arc::new(|_bytes| {
-            "/result/download/dna-spill-ticket".to_owned()
+            Some(pvault_mcp::SunkArtifactReceipt::with_ttl(
+                "/result/download/dna-spill-ticket",
+                1_800,
+                "2026-12-28T19:00:00Z",
+            ))
         }));
     remote.set_artifact_base_origin(Some("https://pvault.example.org".to_owned()));
     remote.set_audit_handle_policy(pvault_mcp::AuditHandlePolicy::Disabled);

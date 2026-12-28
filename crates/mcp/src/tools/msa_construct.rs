@@ -118,9 +118,11 @@ impl<S: VaultStorage> McpServer<S> {
         );
         let has_output_path = output_path.map(str::trim).is_some_and(|s| !s.is_empty());
         if has_output_path {
-            let (out_path, download_url) = self.write_or_sink_artifact(output_path, a3m_bytes)?;
+            let (out_path, download) = self
+                .write_or_sink_artifact(output_path, a3m_bytes)?
+                .into_parts();
             payload.insert("output_path".to_owned(), json!(out_path));
-            payload.insert("download_url".to_owned(), json!(download_url));
+            super::stamp_sunk_artifact_fields(&mut payload, download.as_ref());
             if let Some(uri) = artifact_uri {
                 payload.insert("artifact_uri".to_owned(), json!(uri));
             }
@@ -130,13 +132,13 @@ impl<S: VaultStorage> McpServer<S> {
 
         let (a3m_preview, preview_truncated) =
             Self::truncate_utf8_preview(&a3m_bytes, MAX_INLINE_A3M_PREVIEW_BYTES);
-        let (out_path, download_url) = if self.is_remote_http_transport() {
-            self.write_or_sink_artifact(None, a3m_bytes)?
+        let (out_path, download) = if self.is_remote_http_transport() {
+            self.write_or_sink_artifact(None, a3m_bytes)?.into_parts()
         } else {
             (None, None)
         };
         payload.insert("output_path".to_owned(), json!(out_path));
-        payload.insert("download_url".to_owned(), json!(download_url));
+        super::stamp_sunk_artifact_fields(&mut payload, download.as_ref());
         if let Some(uri) = artifact_uri {
             payload.insert("artifact_uri".to_owned(), json!(uri));
         }
@@ -194,12 +196,12 @@ impl<S: VaultStorage> McpServer<S> {
             .count()
             .saturating_sub(1);
         let template_cif_count = bundle.template_cifs.len();
-        let (out_path, download_url) =
-            self.write_or_sink_artifact(params.output_path.as_deref(), tar_gz)?;
+        let (out_path, download) = self
+            .write_or_sink_artifact(params.output_path.as_deref(), tar_gz)?
+            .into_parts();
 
         let mut out = json!({
             "output_path": out_path,
-            "download_url": download_url,
             "chain_count": bundle.num_chains,
             "paired_bytes": paired_bytes,
             "template_hits": template_lines,
@@ -208,6 +210,9 @@ impl<S: VaultStorage> McpServer<S> {
             "msa_qc": bundle.msa_qc,
             "elapsed_ms": start.elapsed().as_secs_f64() * 1000.0,
         });
+        if let Some(obj) = out.as_object_mut() {
+            super::stamp_sunk_artifact_fields(obj, download.as_ref());
+        }
         if let Some(uri) = artifact_uri {
             out["artifact_uri"] = json!(uri);
         }
@@ -907,7 +912,7 @@ impl<S: VaultStorage> McpServer<S> {
             cluster_id: spec.resolved_cid,
             report_handle: None,
             report_path: None,
-            download_url: None,
+            download: None,
             report_bytes: None,
             drill_down: std::collections::BTreeMap::new(),
             report,
@@ -946,9 +951,11 @@ impl<S: VaultStorage> McpServer<S> {
         } else {
             AuditSummaryReason::PayloadExceededBudget
         };
-        let (report_path, download_url) = if self.is_remote_http_transport() {
-            let (_, url) = self.write_or_sink_artifact(None, canonical_raw.as_bytes().to_vec())?;
-            (None, url)
+        let (report_path, download) = if self.is_remote_http_transport() {
+            let (_, receipt) = self
+                .write_or_sink_artifact(None, canonical_raw.as_bytes().to_vec())?
+                .into_parts();
+            (None, receipt)
         } else if let Some(existing) = pre_written_path {
             (Some(existing), None)
         } else {
@@ -965,7 +972,7 @@ impl<S: VaultStorage> McpServer<S> {
         let spill = AuditSpillPointers {
             report_handle,
             report_path,
-            download_url,
+            download,
             report_bytes,
         };
         if spec.requested_detail != pvault_audit::AuditDetailLevel::Summary
@@ -1262,7 +1269,7 @@ fn try_stage1_and_stage2_inline_compaction(
     let mut compacted = inline_resp.clone();
     compacted.set_report_handle_with_drilldown(spill.report_handle, canonical_report);
     compacted.report_path.clone_from(&spill.report_path);
-    compacted.download_url.clone_from(&spill.download_url);
+    compacted.download.clone_from(&spill.download);
     compacted.report_bytes = Some(spill.report_bytes);
 
     // Stage-1 (`INV-5.1` / `RM-128` Phase 2B): strip `evidence_terms` FIRST while keeping every
@@ -1648,7 +1655,7 @@ mod pass1_batch_tests {
             cluster_id: Some(7),
             report_handle: None,
             report_path: None,
-            download_url: None,
+            download: None,
             report_bytes: None,
             drill_down: std::collections::BTreeMap::new(),
             report,
@@ -1675,7 +1682,7 @@ mod pass1_batch_tests {
         let spill = AuditSpillPointers {
             report_handle: Some(handle),
             report_path: Some("/tmp/example/audit-8k.json".to_owned()),
-            download_url: None,
+            download: None,
             report_bytes: 12_000,
         };
 
@@ -1761,7 +1768,7 @@ mod pass1_batch_tests {
         let spill = AuditSpillPointers {
             report_handle: Some(handle),
             report_path: Some("/tmp/example/audit-dna.json".to_owned()),
-            download_url: None,
+            download: None,
             report_bytes: 24_000,
         };
 
@@ -1823,7 +1830,7 @@ mod pass1_batch_tests {
         let spill = AuditSpillPointers {
             report_handle: None,
             report_path: Some("/tmp/example/audit-disabled-handle.json".to_owned()),
-            download_url: None,
+            download: None,
             report_bytes: 12_000,
         };
 

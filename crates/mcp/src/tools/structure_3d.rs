@@ -20,7 +20,7 @@ use std::sync::Arc;
 struct SubcladeExportArtifacts {
     artifact_uri: Option<String>,
     output_path: Option<String>,
-    download_url: Option<String>,
+    download: Option<crate::SunkArtifactReceipt>,
     exported_bytes: Option<usize>,
 }
 
@@ -537,18 +537,20 @@ impl<S: VaultStorage> McpServer<S> {
                 )?
             };
             let exported_bytes = payload_bytes.len();
-            let (out_path, download_url) = self.write_or_sink_artifact(raw_out, payload_bytes)?;
+            let (out_path, download) = self
+                .write_or_sink_artifact(raw_out, payload_bytes)?
+                .into_parts();
             Ok(SubcladeExportArtifacts {
                 artifact_uri,
                 output_path: out_path,
-                download_url,
+                download,
                 exported_bytes: Some(exported_bytes),
             })
         } else {
             Ok(SubcladeExportArtifacts {
                 artifact_uri,
                 output_path: None,
-                download_url: None,
+                download: None,
                 exported_bytes: None,
             })
         }
@@ -862,9 +864,7 @@ fn stamp_subclade_fields(obj: &mut serde_json::Map<String, Value>, f: &SubcladeR
     if let Some(ref p) = f.exported.output_path {
         obj.insert("output_path".to_owned(), json!(p));
     }
-    if let Some(ref url) = f.exported.download_url {
-        obj.insert("download_url".to_owned(), json!(url));
-    }
+    super::stamp_sunk_artifact_fields(obj, f.exported.download.as_ref());
     if let Some(n) = f.exported.exported_bytes {
         obj.insert("exported_bytes".to_owned(), json!(n));
     }

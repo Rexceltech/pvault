@@ -425,8 +425,9 @@ impl<S: VaultStorage> McpServer<S> {
             exp.format,
             select_cols_slice(&ctx.stmt.select),
         )?;
-        let (out_path, download_url) =
-            self.write_or_sink_artifact(Some(&exp.path), payload_bytes)?;
+        let (out_path, download) = self
+            .write_or_sink_artifact(Some(&exp.path), payload_bytes)?
+            .into_parts();
         let mut out = json!({
             "kind": "structures",
             "target": "structures",
@@ -435,8 +436,10 @@ impl<S: VaultStorage> McpServer<S> {
             "exported_rows": report.chains.len(),
             "format": exp.format.as_str(),
             "output_path": out_path,
-            "download_url": download_url,
         });
+        if let Some(obj) = out.as_object_mut() {
+            super::stamp_sunk_artifact_fields(obj, download.as_ref());
+        }
         if let Some(clamped_from) = ctx.limit_clamped_from {
             out["limit_clamped_from"] = json!(clamped_from);
         }
@@ -673,8 +676,9 @@ impl<S: VaultStorage> McpServer<S> {
             let exported_rows = clusters.len();
             let payload_bytes =
                 serialize_wide_cluster_records(&single_target, &clusters, exp.format, select_cols)?;
-            let (out_path, download_url) =
-                self.write_or_sink_artifact(Some(&exp.path), payload_bytes)?;
+            let (out_path, download) = self
+                .write_or_sink_artifact(Some(&exp.path), payload_bytes)?
+                .into_parts();
             return Ok(build_export_envelope_json(&QueryExportEnvelopeMeta {
                 kind: "clusters",
                 target: concrete_vname,
@@ -682,7 +686,7 @@ impl<S: VaultStorage> McpServer<S> {
                 exported_rows,
                 exp,
                 out_path: out_path.as_deref(),
-                download_url: download_url.as_deref(),
+                download: download.as_ref(),
                 limit_clamped_from: ctx.limit_clamped_from,
             }));
         }
@@ -702,8 +706,9 @@ impl<S: VaultStorage> McpServer<S> {
             exp.format,
             select_cols,
         )?;
-        let (out_path, download_url) =
-            self.write_or_sink_artifact(Some(&exp.path), payload_bytes)?;
+        let (out_path, download) = self
+            .write_or_sink_artifact(Some(&exp.path), payload_bytes)?
+            .into_parts();
         Ok(build_export_envelope_json(&QueryExportEnvelopeMeta {
             kind: "vaults",
             target: concrete_vname,
@@ -711,7 +716,7 @@ impl<S: VaultStorage> McpServer<S> {
             exported_rows,
             exp,
             out_path: out_path.as_deref(),
-            download_url: download_url.as_deref(),
+            download: download.as_ref(),
             limit_clamped_from: ctx.limit_clamped_from,
         }))
     }
@@ -853,8 +858,9 @@ impl<S: VaultStorage> McpServer<S> {
             let exported_rows = clusters.len();
             let payload_bytes =
                 serialize_wide_cluster_records(&group.targets, &clusters, exp.format, select_cols)?;
-            let (out_path, download_url) =
-                self.write_or_sink_artifact(Some(&exp.path), payload_bytes)?;
+            let (out_path, download) = self
+                .write_or_sink_artifact(Some(&exp.path), payload_bytes)?
+                .into_parts();
             return Ok(build_export_envelope_json(&QueryExportEnvelopeMeta {
                 kind: "clusters",
                 target: &group.target_label,
@@ -862,7 +868,7 @@ impl<S: VaultStorage> McpServer<S> {
                 exported_rows,
                 exp,
                 out_path: out_path.as_deref(),
-                download_url: download_url.as_deref(),
+                download: download.as_ref(),
                 limit_clamped_from: ctx.limit_clamped_from,
             }));
         }
@@ -878,8 +884,9 @@ impl<S: VaultStorage> McpServer<S> {
             exp.format,
             select_cols,
         )?;
-        let (out_path, download_url) =
-            self.write_or_sink_artifact(Some(&exp.path), payload_bytes)?;
+        let (out_path, download) = self
+            .write_or_sink_artifact(Some(&exp.path), payload_bytes)?
+            .into_parts();
         Ok(build_export_envelope_json(&QueryExportEnvelopeMeta {
             kind: "vaults",
             target: &group.target_label,
@@ -887,7 +894,7 @@ impl<S: VaultStorage> McpServer<S> {
             exported_rows,
             exp,
             out_path: out_path.as_deref(),
-            download_url: download_url.as_deref(),
+            download: download.as_ref(),
             limit_clamped_from: ctx.limit_clamped_from,
         }))
     }
@@ -1086,7 +1093,7 @@ struct QueryExportEnvelopeMeta<'a> {
     exported_rows: usize,
     exp: &'a McpExportSpec,
     out_path: Option<&'a str>,
-    download_url: Option<&'a str>,
+    download: Option<&'a crate::SunkArtifactReceipt>,
     limit_clamped_from: Option<u32>,
 }
 
@@ -1099,8 +1106,10 @@ fn build_export_envelope_json(meta: &QueryExportEnvelopeMeta<'_>) -> Value {
         "exported_rows": meta.exported_rows,
         "format": meta.exp.format.as_str(),
         "output_path": meta.out_path,
-        "download_url": meta.download_url,
     });
+    if let Some(obj) = out.as_object_mut() {
+        super::stamp_sunk_artifact_fields(obj, meta.download);
+    }
     if let Some(clamped_from) = meta.limit_clamped_from {
         out["limit_clamped_from"] = json!(clamped_from);
     }

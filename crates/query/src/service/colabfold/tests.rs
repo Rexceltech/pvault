@@ -852,6 +852,32 @@ fn colabfold_tarball_batch_py_simulation_paired_only_and_zero_nul_in_standalone_
         assert!(
             std::str::from_utf8(sections[1])?.starts_with(">102\nMNPQRSTVWYACDEFGHIKLMNPQRSTVWY\n")
         );
+        if key == "pair.a3m" {
+            for sec in &sections {
+                let text = std::str::from_utf8(sec)?;
+                let mut hdrs = text.lines().filter(|l| l.starts_with('>'));
+                let query_hdr = hdrs.next().expect("query header");
+                assert!(
+                    !query_hdr.contains("OX="),
+                    "query header must not carry OX=: {query_hdr}"
+                );
+                let paired_hdrs: Vec<&str> = hdrs.collect();
+                assert!(
+                    !paired_hdrs.is_empty(),
+                    "expected paired rows in tar pair.a3m"
+                );
+                for h in paired_hdrs {
+                    if h == ">dummy" {
+                        assert!(!h.contains("OX="));
+                    } else {
+                        assert!(
+                            h.contains(" OX="),
+                            "real paired tar pair.a3m header must carry UniProtKB OX=<tax_id>: {h}"
+                        );
+                    }
+                }
+            }
+        }
     }
     let m8_qids: HashSet<&str> = std::str::from_utf8(tar_map.get("pdb70.m8").expect("m8"))?
         .lines()
