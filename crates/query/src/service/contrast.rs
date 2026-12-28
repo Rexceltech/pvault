@@ -1781,7 +1781,10 @@ impl<S: VaultStorage> VaultService<S> {
             (!req.query_label.trim().is_empty()).then(|| req.query_label.trim().to_owned());
         let ctx_3d = req
             .anchor_cluster_id
-            .and_then(|cid| self.resolve_single_cluster_contrast_3d(cid))
+            .and_then(|cid| {
+                let union_bm = req.group_a_seqs | req.group_b_seqs;
+                self.resolve_single_cluster_contrast_3d(cid, Some(&union_bm))
+            })
             .or_else(|| self.resolve_cross_cluster_contrast_3d(req.query_residues));
         let alignment_frame = match req.anchor_origin {
             CrossClusterAnchorOrigin::ProvenanceQuery => ContrastAlignmentFrame::CrossClusterQuery,

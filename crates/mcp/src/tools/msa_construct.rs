@@ -313,6 +313,7 @@ impl<S: VaultStorage> McpServer<S> {
                 clone_prune_ceiling,
                 sdp_constraints: spec.sdp_constraints,
                 query_filter,
+                where_cov_expr,
                 where_references_centroid_similarity,
                 start,
             });

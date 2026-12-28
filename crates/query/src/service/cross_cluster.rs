@@ -1853,21 +1853,79 @@ impl<S: VaultStorage> VaultService<S> {
         Ok(outcome)
     }
 
+    fn project_and_filter_cross_cluster_members(
+        &self,
+        spec: &CrossClusterQueryFilteredSpec<'_>,
+        prefilter_budget: NonZeroU32,
+    ) -> anyhow::Result<FilteredMemberSlabOutcome> {
+        let initial_mode = if spec.reconciled.has_joint_3di {
+            ColabFoldFilterMode::NoFilter
+        } else {
+            ColabFoldFilterMode::Filtered
+        };
+        let filtered_raw = project_cross_cluster_a3m_slab_with_mode(
+            self,
+            spec.ctx,
+            &spec.reconciled.hits,
+            CrossClusterProjectSpec {
+                max_total_rows: prefilter_budget,
+                subsampling: MsaSubsamplingMode::TopIdentity,
+                clone_prune_ceiling: spec.opts.clone_prune_ceiling,
+                header_format: spec.opts.header_format,
+                filter_mode: initial_mode,
+                disable_1d_pssm_realign: spec.reconciled.has_joint_3di,
+            },
+        )?;
+        let mut filtered = self.filter_cross_cluster_pass_slab(
+            &filtered_raw,
+            spec.ctx.query_residues,
+            spec.query_filter,
+            spec.cov_reverify,
+            spec.opts.sdp_constraints,
+        )?;
+        // Fallback to `NoFilter` only when the `Filtered` pass yielded 0 passing rows and joint
+        // 3Di framing was not already run unfiltered (e.g., fragment-only handles with explicit
+        // `min_query_cov < 50` or `WHERE cov` on fragments).
+        if filtered.member_slab.is_empty() && !spec.reconciled.has_joint_3di {
+            let nofilter_raw = project_cross_cluster_a3m_slab_with_mode(
+                self,
+                spec.ctx,
+                &spec.reconciled.hits,
+                CrossClusterProjectSpec {
+                    max_total_rows: prefilter_budget,
+                    subsampling: MsaSubsamplingMode::TopIdentity,
+                    clone_prune_ceiling: ClonePruneCeiling::Disabled,
+                    header_format: spec.opts.header_format,
+                    filter_mode: ColabFoldFilterMode::NoFilter,
+                    disable_1d_pssm_realign: false,
+                },
+            )?;
+            let fallback = self.filter_cross_cluster_pass_slab(
+                &nofilter_raw,
+                spec.ctx.query_residues,
+                spec.query_filter,
+                spec.cov_reverify,
+                spec.opts.sdp_constraints,
+            )?;
+            if !fallback.member_slab.is_empty()
+                || fallback.query_filter_dropped_count > filtered.query_filter_dropped_count
+                || fallback.sdp_dropped_count > filtered.sdp_dropped_count
+            {
+                filtered = fallback;
+            }
+        }
+        Ok(filtered)
+    }
+
     fn materialize_cross_cluster_msa_query_filtered(
         &self,
         spec: CrossClusterQueryFilteredSpec<'_>,
         mut out_chunk: crate::reader::A3mChunkSlab,
     ) -> anyhow::Result<CrossClusterMsaOutcome> {
-        let ctx = spec.ctx;
-        let opts = spec.opts;
-        let query_filter = spec.query_filter;
-        let cov_reverify = spec.cov_reverify;
-        let reconciled = spec.reconciled;
-        let candidate_seq_count = spec.candidate_seq_count;
-        let q_len = ctx.query_residues.len();
-        let max_total_inclusive = opts.max_sequences.get() as usize;
+        let q_len = spec.ctx.query_residues.len();
+        let max_total_inclusive = spec.opts.max_sequences.get() as usize;
         let max_member_rows = max_total_inclusive.saturating_sub(1);
-        let prefilter_rows = if cov_reverify.is_active() {
+        let prefilter_rows = if spec.cov_reverify.is_active() {
             // Bound multi-million-row handles strictly <= MAX_COLABFOLD_MSA_ROWS without
             // shrinking caller requests in 4,097..=MAX_COLABFOLD_MSA_ROWS (`INV-MSA-IUPAC-X-UNOBSERVED-1`).
             max_member_rows
@@ -1880,62 +1938,14 @@ impl<S: VaultStorage> VaultService<S> {
         let prefilter_budget = NonZeroU32::new(u32::try_from(prefilter_rows).unwrap_or(u32::MAX))
             .unwrap_or(NonZeroU32::MIN);
 
-        let initial_mode = if reconciled.has_joint_3di {
-            ColabFoldFilterMode::NoFilter
-        } else {
-            ColabFoldFilterMode::Filtered
-        };
-        let filtered_raw = project_cross_cluster_a3m_slab_with_mode(
-            self,
+        let filtered = self.project_and_filter_cross_cluster_members(&spec, prefilter_budget)?;
+        let CrossClusterQueryFilteredSpec {
             ctx,
-            &reconciled.hits,
-            CrossClusterProjectSpec {
-                max_total_rows: prefilter_budget,
-                subsampling: MsaSubsamplingMode::TopIdentity,
-                clone_prune_ceiling: opts.clone_prune_ceiling,
-                header_format: opts.header_format,
-                filter_mode: initial_mode,
-                disable_1d_pssm_realign: reconciled.has_joint_3di,
-            },
-        )?;
-        let mut filtered = self.filter_cross_cluster_pass_slab(
-            &filtered_raw,
-            ctx.query_residues,
-            query_filter,
-            cov_reverify,
-            opts.sdp_constraints,
-        )?;
-        // Fallback to `NoFilter` only when the `Filtered` pass yielded 0 passing rows and joint
-        // 3Di framing was not already run unfiltered (e.g., fragment-only handles with explicit
-        // `min_query_cov < 50` or `WHERE cov` on fragments).
-        if filtered.member_slab.is_empty() && !reconciled.has_joint_3di {
-            let nofilter_raw = project_cross_cluster_a3m_slab_with_mode(
-                self,
-                ctx,
-                &reconciled.hits,
-                CrossClusterProjectSpec {
-                    max_total_rows: prefilter_budget,
-                    subsampling: MsaSubsamplingMode::TopIdentity,
-                    clone_prune_ceiling: ClonePruneCeiling::Disabled,
-                    header_format: opts.header_format,
-                    filter_mode: ColabFoldFilterMode::NoFilter,
-                    disable_1d_pssm_realign: false,
-                },
-            )?;
-            let fallback = self.filter_cross_cluster_pass_slab(
-                &nofilter_raw,
-                ctx.query_residues,
-                query_filter,
-                cov_reverify,
-                opts.sdp_constraints,
-            )?;
-            if !fallback.member_slab.is_empty()
-                || fallback.query_filter_dropped_count > filtered.query_filter_dropped_count
-                || fallback.sdp_dropped_count > filtered.sdp_dropped_count
-            {
-                filtered = fallback;
-            }
-        }
+            opts,
+            reconciled,
+            candidate_seq_count,
+            ..
+        } = spec;
 
         if !opts.sdp_constraints.is_empty()
             && !filtered.sdp_matched_any
@@ -2663,12 +2673,7 @@ mod tests {
         for sid in 0..3u32 {
             bm.insert(sid);
         }
-        let ctx = CrossClusterQueryContext {
-            query_residues: &cent,
-            query_label: "Q_CC",
-            matched_clusters: &hits,
-            candidate_seqs: Some(&bm),
-        };
+        let ctx = CrossClusterQueryContext::provenance_query(&cent, "Q_CC", &hits, Some(&bm), None);
         let where_cov = FilterExpr::parse("cov >= 80")?;
         let res = svc.materialize_cross_cluster_msa_with_cov_reverify(
             &ctx,
