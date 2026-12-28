@@ -620,6 +620,10 @@ impl<S: VaultStorage> VaultService<S> {
             saturated_pair_fraction: None,
             cluster_count: None,
             clusters_evaluated: None,
+            anchor_cluster_id: None,
+            anchor_origin: None,
+            cluster_alignments: Vec::new(),
+            abstained_clusters: None,
         };
         Ok(ClusterInspectionWithColumns {
             dto,

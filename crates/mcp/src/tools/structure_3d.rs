@@ -5,12 +5,13 @@ use crate::handle_store::{HandleQueryProvenance, ResultSetHandleId};
 use crate::protocol::{InspectClusterParams, Measure3dGeometryParams, deserialize_mcp_params};
 use pvault_core::types::ClusterId;
 use pvault_query::reader::{
-    ClusterSelector, EvolutionaryDistanceMetric, PhylogeneticTree, TreeAlignmentBasis,
-    TreeBuildQuery, TreeNodeId, TreeNodeKind, VaultTreeExt,
+    ClusterSelector, EvolutionaryDistanceMetric, PhylogeneticTree, TreeBuildQuery, TreeNodeId,
+    TreeNodeKind, VaultTreeExt,
 };
 use pvault_query::service::{
-    ClusterColumnConservationRow, CrossClusterInspectOptions, CrossClusterQueryContext,
-    Geometry3dQuery, Measure3dGeometryReportWireDto, PartnerGeometrySpec, ResidueContactQuery,
+    ClusterColumnConservationRow, CrossClusterInspectOptions, CrossClusterInspectionOutcome,
+    CrossClusterQueryContext, CrossClusterUnionAnchorSpec, Geometry3dQuery,
+    Measure3dGeometryReportWireDto, PartnerGeometrySpec, ResidueContactQuery,
 };
 use pvault_storage::backend::VaultStorage;
 use serde_json::{Value, json};
@@ -74,13 +75,13 @@ impl<S: VaultStorage> McpServer<S> {
                 );
             }
             if resolved.effective_cluster_bitmap.len() > 1 {
-                return Err(Self::format_multi_cluster_no_provenance_error(
-                    resolved.svc.reader(),
-                    target_str,
-                    "pvault_inspect_cluster",
+                return self.inspect_union_anchored_handle(
+                    &resolved.svc,
+                    &resolved.vault_name,
                     &resolved.effective_seq_bitmap,
-                    &resolved.effective_cluster_bitmap,
-                ));
+                    phy_opt.as_ref(),
+                    params.output_path.as_deref(),
+                );
             }
             let raw_cid = resolved
                 .effective_cluster_bitmap
@@ -194,16 +195,68 @@ impl<S: VaultStorage> McpServer<S> {
         output_path: Option<&str>,
     ) -> anyhow::Result<Value> {
         let cached_hits = prov.to_transitive_hits();
-        let ctx = CrossClusterQueryContext {
-            query_residues: &prov.query_residues,
-            query_label: prov.query_label(),
-            matched_clusters: &cached_hits,
-            candidate_seqs: Some(effective_seq_bm),
-        };
+        let anchor_3d_owned = prov.build_anchor_3d();
+        let anchor_3d = anchor_3d_owned
+            .as_ref()
+            .map(crate::handle_store::ProvenanceAnchor3d::as_anchor_3d);
+        let ctx = CrossClusterQueryContext::provenance_query(
+            &prov.query_residues,
+            prov.query_label(),
+            &cached_hits,
+            Some(effective_seq_bm),
+            anchor_3d,
+        );
         let opts = Self::build_cross_cluster_inspect_options(phy_opt);
-        let mut outcome = svc
+        let outcome = svc
             .inspect_cross_cluster_query(&ctx, &opts)
             .map_err(|e| map_cross_cluster_sdp_error(e, phy_opt))?;
+        self.finalize_cross_cluster_inspect_response(
+            svc,
+            concrete_vname,
+            Some(prov),
+            phy_opt,
+            output_path,
+            outcome,
+        )
+    }
+
+    fn inspect_union_anchored_handle(
+        &mut self,
+        svc: &pvault_query::service::VaultService<S>,
+        concrete_vname: &str,
+        effective_seq_bm: &roaring::RoaringBitmap,
+        phy_opt: Option<&crate::protocol::PhylogenySliceSpec>,
+        output_path: Option<&str>,
+    ) -> anyhow::Result<Value> {
+        let opts = Self::build_cross_cluster_inspect_options(phy_opt);
+        let outcome = svc
+            .inspect_union_clusters(
+                &CrossClusterUnionAnchorSpec {
+                    candidate_seqs: effective_seq_bm,
+                    explicit_anchor: None,
+                },
+                &opts,
+            )
+            .map_err(|e| map_cross_cluster_sdp_error(e, phy_opt))?;
+        self.finalize_cross_cluster_inspect_response(
+            svc,
+            concrete_vname,
+            None,
+            phy_opt,
+            output_path,
+            outcome,
+        )
+    }
+
+    fn finalize_cross_cluster_inspect_response(
+        &mut self,
+        svc: &pvault_query::service::VaultService<S>,
+        concrete_vname: &str,
+        prov: Option<&Arc<HandleQueryProvenance>>,
+        phy_opt: Option<&crate::protocol::PhylogenySliceSpec>,
+        output_path: Option<&str>,
+        mut outcome: CrossClusterInspectionOutcome,
+    ) -> anyhow::Result<Value> {
         let limit_tax = if phy_opt.is_some() { 3 } else { 5 };
         outcome.dto.top_superkingdoms.truncate(4);
         outcome.dto.top_clades.truncate(limit_tax);
@@ -211,6 +264,10 @@ impl<S: VaultStorage> McpServer<S> {
         if phy_opt.is_some() {
             outcome.dto.most_conserved_columns.truncate(3);
         }
+        Self::truncate_cross_cluster_telemetry_for_mcp(
+            &mut outcome.dto.cluster_alignments,
+            &mut outcome.dto.abstained_clusters,
+        );
 
         let conservation_uri =
             self.register_cluster_conservation_artifact(&outcome.column_conservation, false);
@@ -224,7 +281,7 @@ impl<S: VaultStorage> McpServer<S> {
         }
         obj.insert(
             "alignment_basis".to_owned(),
-            json!(TreeAlignmentBasis::QueryAnchoredCrossClusterA3m.as_str()),
+            json!(outcome.tree.alignment_basis.as_str()),
         );
         obj.insert("metric".to_owned(), json!(outcome.tree.metric.as_str()));
         obj.insert(
@@ -247,7 +304,7 @@ impl<S: VaultStorage> McpServer<S> {
                 svc,
                 Some(concrete_vname),
                 clade_bm.clone(),
-                Some(Arc::clone(prov)),
+                prov.cloned(),
             );
             let (handle_id, subclade_seq_count) = match minted {
                 crate::HandleMintOutcome::Minted(e) => (

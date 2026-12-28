@@ -211,6 +211,67 @@ pub(crate) fn cmd_lookup(
     write_lookup_records(&records, args.format, &mut out)
 }
 
+fn run_union_asr(
+    service: &pvault_query::service::VaultService<pvault_storage::backend::LocalMmapStorage>,
+    args: &AsrArgs,
+    where_spec: &MetadataFilterSpec,
+    algorithm: TreeAlgorithm,
+    node_id: Option<TreeNodeId>,
+    max_leaves: TreeLeafLimit,
+    model: AsrSubstitutionModel,
+) -> anyhow::Result<(
+    pvault_query::reader::AncestralNodeReconstruction,
+    &'static str,
+    &'static str,
+    Option<f32>,
+)> {
+    let cand_bm = service
+        .resolve_candidate_bitmap(where_spec)?
+        .ok_or_else(|| {
+            anyhow::anyhow!("--where must narrow sequences for multi-cluster union ASR/phylogeny")
+        })?;
+    let explicit_anchor = args
+        .anchor
+        .as_deref()
+        .map(|raw| {
+            let sel = super::contrast::parse_target_selector(raw)?;
+            service.reader().resolve_cluster(sel)
+        })
+        .transpose()?;
+    let metric = args
+        .metric
+        .as_deref()
+        .map_or(EvolutionaryDistanceMetric::LgGamma4Ml, |m| {
+            EvolutionaryDistanceMetric::parse(Some(m))
+        });
+    let opts = CrossClusterInspectOptions {
+        top_k_cols: 8,
+        algorithm,
+        metric,
+        max_leaves,
+        node_id,
+        asr_model: Some(model),
+        slice_subclade: true,
+        ..CrossClusterInspectOptions::default()
+    };
+    let outcome = service.inspect_union_clusters(
+        &pvault_query::service::CrossClusterUnionAnchorSpec {
+            candidate_seqs: &cand_bm,
+            explicit_anchor,
+        },
+        &opts,
+    )?;
+    let asr = outcome
+        .asr
+        .ok_or_else(|| anyhow::anyhow!("Failed to reconstruct ancestral node"))?;
+    Ok((
+        asr,
+        outcome.tree.alignment_basis.as_str(),
+        outcome.tree.metric.as_str(),
+        outcome.tree.saturated_pair_fraction,
+    ))
+}
+
 pub(crate) fn cmd_asr(
     args: &AsrArgs,
     explicit_p3d: Option<&std::path::Path>,
@@ -222,67 +283,106 @@ pub(crate) fn cmd_asr(
     let max_leaves = TreeLeafLimit::new_clamped(args.max_leaves);
     let where_spec = MetadataFilterSpec::parse_where(args.where_clause.as_deref())?;
 
-    let (asr, alignment_basis, metric, saturated_pair_fraction) =
-        if let Some(ref query_seq) = args.query {
-            if args.target.cluster_id.is_some() || args.target.family.is_some() {
-                anyhow::bail!("Specify either --query or --cluster-id/--family, not both");
-            }
-            let metric = args
-                .metric
-                .as_deref()
-                .map_or(EvolutionaryDistanceMetric::LgGamma4Ml, |m| {
-                    EvolutionaryDistanceMetric::parse(Some(m))
-                });
-            let (residues, hits, cand_bm) =
-                service.resolve_cross_cluster_search_context(query_seq, &where_spec)?;
-            let ctx = CrossClusterQueryContext {
-                query_residues: &residues,
-                query_label: "query",
-                matched_clusters: &hits,
-                candidate_seqs: Some(&cand_bm),
-            };
-            let opts = CrossClusterInspectOptions {
-                top_k_cols: 8,
-                algorithm,
-                metric,
-                max_leaves,
-                node_id,
-                asr_model: Some(model),
-                slice_subclade: true,
-                ..CrossClusterInspectOptions::default()
-            };
-            let outcome = service.inspect_cross_cluster_query(&ctx, &opts)?;
-            let asr = outcome
-                .asr
-                .ok_or_else(|| anyhow::anyhow!("Failed to reconstruct ancestral node"))?;
-            (
-                asr,
-                outcome.tree.alignment_basis.as_str(),
-                outcome.tree.metric.as_str(),
-                outcome.tree.saturated_pair_fraction,
-            )
-        } else {
-            let selector = args.target.to_selector()?;
-            let candidate_bm = service.resolve_candidate_bitmap(&where_spec)?;
-            let metric = EvolutionaryDistanceMetric::parse(args.metric.as_deref());
-            let asr = service.reconstruct_ancestral_node_with_spec(&AncestralNodeRequest {
-                selector,
-                filtered_seqs: candidate_bm.as_ref(),
-                node_id,
-                algorithm,
-                metric,
-                max_leaves,
-                model,
-            })?;
-            (
-                asr,
-                pvault_query::reader::TreeAlignmentBasis::SingleClusterMsa.as_str(),
-                metric.as_str(),
-                None,
-            )
+    let (asr, alignment_basis, metric, saturated_pair_fraction) = if let Some(ref query_seq) =
+        args.query
+    {
+        if args.target.cluster_id.is_some() || args.target.family.is_some() || args.anchor.is_some()
+        {
+            anyhow::bail!("Specify either --query or --cluster-id/--family/--anchor, not both");
+        }
+        let metric = args
+            .metric
+            .as_deref()
+            .map_or(EvolutionaryDistanceMetric::LgGamma4Ml, |m| {
+                EvolutionaryDistanceMetric::parse(Some(m))
+            });
+        let (residues, hits, cand_bm) =
+            service.resolve_cross_cluster_search_context(query_seq, &where_spec)?;
+        let ctx = CrossClusterQueryContext::provenance_query(
+            &residues,
+            "query",
+            &hits,
+            Some(&cand_bm),
+            None,
+        );
+        let opts = CrossClusterInspectOptions {
+            top_k_cols: 8,
+            algorithm,
+            metric,
+            max_leaves,
+            node_id,
+            asr_model: Some(model),
+            slice_subclade: true,
+            ..CrossClusterInspectOptions::default()
         };
+        let outcome = service.inspect_cross_cluster_query(&ctx, &opts)?;
+        let asr = outcome
+            .asr
+            .ok_or_else(|| anyhow::anyhow!("Failed to reconstruct ancestral node"))?;
+        (
+            asr,
+            outcome.tree.alignment_basis.as_str(),
+            outcome.tree.metric.as_str(),
+            outcome.tree.saturated_pair_fraction,
+        )
+    } else if args.target.cluster_id.is_none()
+        && args.target.family.is_none()
+        && args
+            .where_clause
+            .as_deref()
+            .is_some_and(|w| !w.trim().is_empty())
+    {
+        run_union_asr(
+            &service,
+            args,
+            &where_spec,
+            algorithm,
+            node_id,
+            max_leaves,
+            model,
+        )?
+    } else {
+        anyhow::ensure!(
+            args.anchor.is_none(),
+            "--anchor applies only to multi-cluster union --where ASR (omit --cluster-id/--family)"
+        );
+        let selector = args.target.to_selector()?;
+        let candidate_bm = service.resolve_candidate_bitmap(&where_spec)?;
+        let metric = EvolutionaryDistanceMetric::parse(args.metric.as_deref());
+        let asr = service.reconstruct_ancestral_node_with_spec(&AncestralNodeRequest {
+            selector,
+            filtered_seqs: candidate_bm.as_ref(),
+            node_id,
+            algorithm,
+            metric,
+            max_leaves,
+            model,
+        })?;
+        (
+            asr,
+            pvault_query::reader::TreeAlignmentBasis::SingleClusterMsa.as_str(),
+            metric.as_str(),
+            None,
+        )
+    };
 
-    if args.json {
+    write_asr_output(
+        &asr,
+        alignment_basis,
+        metric,
+        saturated_pair_fraction,
+        args.json,
+    )
+}
+
+fn write_asr_output(
+    asr: &pvault_query::reader::AncestralNodeReconstruction,
+    alignment_basis: &str,
+    metric: &str,
+    saturated_pair_fraction: Option<f32>,
+    as_json: bool,
+) -> anyhow::Result<()> {
+    if as_json {
         let ambiguous_columns = asr.ambiguous_columns();
         let mut val = serde_json::json!({
             "node_id": asr.node_id.get(),
@@ -375,12 +475,13 @@ fn cmd_msa_cross_cluster(
         .max_seqs
         .unwrap_or_else(|| std::num::NonZeroU32::new(512).unwrap_or(std::num::NonZeroU32::MIN));
     let outcome = service.materialize_cross_cluster_msa(
-        &CrossClusterQueryContext {
-            query_residues: &residues,
-            query_label: "query",
-            matched_clusters: &hits,
-            candidate_seqs: Some(&cand_bm),
-        },
+        &CrossClusterQueryContext::provenance_query(
+            &residues,
+            "query",
+            &hits,
+            Some(&cand_bm),
+            None,
+        ),
         &CrossClusterMsaOptions {
             max_sequences,
             subsampling,
@@ -455,6 +556,77 @@ fn cmd_msa_single_cluster_query_filtered(
     )
 }
 
+fn cmd_msa_union(
+    service: &pvault_query::service::VaultService<pvault_storage::backend::LocalMmapStorage>,
+    args: &MsaArgs,
+    where_spec: &MetadataFilterSpec,
+    subsampling: MsaSubsamplingMode,
+    sdp_rules: &[ColumnConstraint],
+    query_filter: QueryFrameMsaFilter,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !query_filter.is_active(),
+        "--min-query-pct-id / --min-query-cov require --query <SEQ>"
+    );
+    anyhow::ensure!(
+        args.cols.is_none(),
+        "--cols is not supported on multi-cluster union `pvault msa`"
+    );
+    let cand_bm = service
+        .resolve_candidate_bitmap(where_spec)?
+        .ok_or_else(|| {
+            anyhow::anyhow!("--where must narrow sequences for multi-cluster union `pvault msa`")
+        })?;
+    let explicit_anchor = args
+        .anchor
+        .as_deref()
+        .map(|raw| {
+            let sel = super::contrast::parse_target_selector(raw)?;
+            service.reader().resolve_cluster(sel)
+        })
+        .transpose()?;
+    let clone_prune_ceiling = match subsampling {
+        MsaSubsamplingMode::TopIdentity => ClonePruneCeiling::Disabled,
+        MsaSubsamplingMode::MaxDiversityHhfilter {
+            max_seq_identity, ..
+        } => ClonePruneCeiling::from_max_id(max_seq_identity.get()),
+        MsaSubsamplingMode::SubCladeAfCluster { .. } => ClonePruneCeiling::Default90Within95Bucket,
+    };
+    let max_sequences = args
+        .max_seqs
+        .unwrap_or_else(|| std::num::NonZeroU32::new(512).unwrap_or(std::num::NonZeroU32::MIN));
+    let outcome = service.materialize_union_msa(
+        &pvault_query::service::CrossClusterUnionAnchorSpec {
+            candidate_seqs: &cand_bm,
+            explicit_anchor,
+        },
+        &CrossClusterMsaOptions {
+            max_sequences,
+            subsampling,
+            clone_prune_ceiling,
+            header_format: args.headers.into(),
+            sdp_constraints: sdp_rules,
+            min_query_pct_id: None,
+            min_query_cov: None,
+        },
+    )?;
+    let abstained_note = outcome
+        .abstained_clusters
+        .as_ref()
+        .map_or_else(String::new, |a| {
+            format!(", {} abstained", a.total_abstained_clusters)
+        });
+    let detail = format!(
+        "union anchor={}, {} clusters ({} evaluated{abstained_note})",
+        outcome
+            .anchor_cluster_id
+            .map_or_else(|| "-".to_owned(), |c| c.to_string()),
+        outcome.cluster_count,
+        outcome.clusters_evaluated
+    );
+    write_msa_slab_output(&args.output, &outcome.slab, &detail)
+}
+
 pub(crate) fn cmd_msa(
     args: &MsaArgs,
     explicit_p3d: Option<&std::path::Path>,
@@ -462,7 +634,6 @@ pub(crate) fn cmd_msa(
     let query_filter =
         QueryFrameMsaFilter::try_from_raw(args.min_query_pct_id, args.min_query_cov)?;
     let service = open_vault_service(&args.vault, explicit_p3d)?;
-    let reader = service.reader();
 
     let where_spec = MetadataFilterSpec::parse_where(args.where_clause.as_deref())?;
     let subsampling = args
@@ -482,6 +653,10 @@ pub(crate) fn cmd_msa(
         && let Some(ref query_seq) = args.query
     {
         anyhow::ensure!(
+            args.anchor.is_none(),
+            "--anchor cannot be combined with --query on `pvault msa`"
+        );
+        anyhow::ensure!(
             !(query_filter.is_active() && args.cols.is_some()),
             "--min-query-pct-id / --min-query-cov require full-query projection and cannot be combined with --cols"
         );
@@ -496,15 +671,57 @@ pub(crate) fn cmd_msa(
         );
     }
 
+    // Multi-cluster union MSA when `--where` is supplied without `--cluster-id`/`--family`/`--query`.
+    if args.target.cluster_id.is_none()
+        && args.target.family.is_none()
+        && args.query.is_none()
+        && args
+            .where_clause
+            .as_deref()
+            .is_some_and(|w| !w.trim().is_empty())
+    {
+        return cmd_msa_union(
+            &service,
+            args,
+            &where_spec,
+            subsampling,
+            &sdp_rules,
+            query_filter,
+        );
+    }
+
+    anyhow::ensure!(
+        args.anchor.is_none(),
+        "--anchor applies only to multi-cluster union --where `pvault msa` (omit --cluster-id/--family)"
+    );
+    cmd_msa_single_cluster(
+        &service,
+        args,
+        &where_spec,
+        subsampling,
+        &sdp_rules,
+        query_filter,
+    )
+}
+
+fn cmd_msa_single_cluster(
+    service: &pvault_query::service::VaultService<pvault_storage::backend::LocalMmapStorage>,
+    args: &MsaArgs,
+    where_spec: &MetadataFilterSpec,
+    subsampling: MsaSubsamplingMode,
+    sdp_rules: &[ColumnConstraint],
+    query_filter: QueryFrameMsaFilter,
+) -> anyhow::Result<()> {
+    let reader = service.reader();
     let selector = args.target.to_selector()?;
     let cluster_id = reader.resolve_cluster(selector)?;
-    let candidate_bm = service.resolve_candidate_bitmap(&where_spec)?;
+    let candidate_bm = service.resolve_candidate_bitmap(where_spec)?;
     let q_res: Vec<Residue> = args.query.as_deref().map_or_else(Vec::new, |q| {
         q.bytes().filter_map(Residue::from_ascii).collect()
     });
     if query_filter.is_active() {
         return cmd_msa_single_cluster_query_filtered(
-            &service,
+            service,
             &args.output,
             args.cols.is_some(),
             &SingleClusterQueryMsaRequest {
@@ -514,7 +731,7 @@ pub(crate) fn cmd_msa(
                     candidate_seqs: candidate_bm.as_ref(),
                     ..Default::default()
                 },
-                sdp_constraints: &sdp_rules,
+                sdp_constraints: sdp_rules,
                 max_rows: args.max_seqs,
                 header_format: args.headers.into(),
                 subsampling,
@@ -549,7 +766,7 @@ pub(crate) fn cmd_msa(
             ..Default::default()
         },
         prosite_pattern: None,
-        sdp_constraints: &sdp_rules,
+        sdp_constraints: sdp_rules,
         max_rows: args.max_seqs,
         header_format: args.headers.into(),
     };

@@ -6,14 +6,14 @@ use pvault_core::types::ClusterId;
 use pvault_query::reader::{ClusterSelector, ColumnOccupancyThreshold};
 use pvault_query::service::{
     CladeContrastReportDto, ContrastCladesParams, MetadataFilterSpec, SingleClusterContrastRequest,
-    format_clade_contrast_tsv,
+    UnionClusterContrastRequest, format_clade_contrast_tsv,
 };
 use std::io::Write;
 
-fn parse_target_selector(raw: &str) -> anyhow::Result<ClusterSelector<'_>> {
+pub(crate) fn parse_target_selector(raw: &str) -> anyhow::Result<ClusterSelector<'_>> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        anyhow::bail!("--target must specify a numeric cluster_id or family name");
+        anyhow::bail!("Cluster selector must specify a numeric cluster_id or family name");
     }
     if trimmed.bytes().all(|b| b.is_ascii_digit()) {
         let raw_id: u32 = trimmed
@@ -143,7 +143,6 @@ pub(crate) fn cmd_contrast(
     );
 
     let service = open_vault_service(&args.vault, explicit_p3d)?;
-    let selector = parse_target_selector(&args.target)?;
     let spec_a = MetadataFilterSpec::parse_where(Some(where_a))?;
     let spec_b = MetadataFilterSpec::parse_where(Some(where_b))?;
     let bm_a = service.resolve_candidate_bitmap(&spec_a)?.ok_or_else(|| {
@@ -158,7 +157,36 @@ pub(crate) fn cmd_contrast(
         min_occupancy: ColumnOccupancyThreshold::new_clamped(args.min_occupancy),
         ..ContrastCladesParams::default()
     };
-    let outcome =
+    let target_trimmed = args
+        .target
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let is_union_target = target_trimmed.is_none_or(|t| t.eq_ignore_ascii_case("union"));
+
+    let outcome = if is_union_target {
+        let explicit_anchor = args
+            .anchor
+            .as_deref()
+            .map(|raw| {
+                let sel = parse_target_selector(raw)?;
+                service.reader().resolve_cluster(sel)
+            })
+            .transpose()?;
+        service.contrast_union_clusters_with_full_sdps(&UnionClusterContrastRequest {
+            group_a_seqs: &bm_a,
+            group_b_seqs: &bm_b,
+            group_a_label: where_a,
+            group_b_label: where_b,
+            explicit_anchor,
+            params,
+        })?
+    } else {
+        anyhow::ensure!(
+            args.anchor.is_none(),
+            "--anchor cannot be combined with a single-cluster --target (omit --target or pass --target union for multi-cluster union contrast)"
+        );
+        let selector = parse_target_selector(target_trimmed.unwrap_or_default())?;
         service.contrast_single_cluster_with_full_sdps(&SingleClusterContrastRequest {
             selector,
             group_a_seqs: &bm_a,
@@ -166,7 +194,8 @@ pub(crate) fn cmd_contrast(
             group_a_label: where_a,
             group_b_label: where_b,
             params,
-        })?;
+        })?
+    };
 
     let mut out = std::io::stdout().lock();
     match args.format {

@@ -2,7 +2,8 @@
 //! (`pvault_query::service::cross_cluster`, `E59` Part 2, `INV-E59-CROSS-CLUSTER-BOUNDS-4`).
 
 use crate::colabfold::{
-    ClonePruneCeiling, ColabFoldFilterMode, MultiClusterMsaQuery, VaultColabFoldExt,
+    ClonePruneCeiling, ColabFoldFilterMode, MultiClusterMsaQuery, PrecomputedPssm,
+    synthesize_query_msa_from_clusters_with_pssm,
 };
 use crate::dsl::TaxonCountDto;
 use crate::reader::export::ExportedA3mSlab;
@@ -13,6 +14,13 @@ use crate::reader::{
     MsaHeaderFormat, MsaSubsamplingMode, PhylogeneticTree, TreeAlgorithm, TreeAlignmentBasis,
     TreeLeafLimit, TreeLeafMeta, TreeNode, TreeNodeId, TreeNodeKind,
     build_phylogeny_from_aligned_matrix, compute_conservation_profile_from_flat_matrix,
+};
+use crate::service::cross_cluster_3di::{
+    CrossClusterAnchor3d, CrossClusterUnionAnchorSpec, ReconciledClusters,
+    ResolvedUnionAnchorFrame, reconcile_clusters_with_3di_gate, resolve_union_anchor_frame,
+};
+use crate::service::dto::{
+    CrossClusterAbstentionSummaryDto, CrossClusterAnchorOrigin, CrossClusterClusterAlignmentDto,
 };
 use crate::service::{ClusterInspectionDto, VaultService};
 use pvault_codec::delta_codec::CENTROID_GAP_BYTE;
@@ -49,14 +57,72 @@ pub struct AncestralNodeRequest<'a> {
     pub model: AsrSubstitutionModel,
 }
 
-/// Originating-query provenance context for cross-cluster inspection, phylogeny/ASR, and MSA
-/// materialization (`INV-E59-CROSS-CLUSTER-BOUNDS-4`).
+/// Originating-query or union-anchor provenance context for cross-cluster inspection,
+/// phylogeny/ASR, and MSA materialization (`INV-E59-CROSS-CLUSTER-BOUNDS-4`, `E64`).
 #[derive(Clone, Debug)]
 pub struct CrossClusterQueryContext<'a> {
     pub query_residues: &'a [Residue],
     pub query_label: &'a str,
     pub matched_clusters: &'a [TransitiveClusterHit],
     pub candidate_seqs: Option<&'a RoaringBitmap>,
+    pub anchor_cluster_id: Option<ClusterId>,
+    pub anchor_origin: CrossClusterAnchorOrigin,
+    pub anchor_3d: Option<CrossClusterAnchor3d<'a>>,
+}
+
+impl<'a> CrossClusterQueryContext<'a> {
+    /// Builds a query-provenance context (`ProvenanceQuery`, optional 3D query anchor).
+    #[inline]
+    #[must_use]
+    pub const fn provenance_query(
+        query_residues: &'a [Residue],
+        query_label: &'a str,
+        matched_clusters: &'a [TransitiveClusterHit],
+        candidate_seqs: Option<&'a RoaringBitmap>,
+        anchor_3d: Option<CrossClusterAnchor3d<'a>>,
+    ) -> Self {
+        Self {
+            query_residues,
+            query_label,
+            matched_clusters,
+            candidate_seqs,
+            anchor_cluster_id: None,
+            anchor_origin: CrossClusterAnchorOrigin::ProvenanceQuery,
+            anchor_3d,
+        }
+    }
+
+    /// Builds a union-anchored cross-cluster context from a resolved [`ResolvedUnionAnchorFrame`].
+    #[inline]
+    #[must_use]
+    pub fn from_union_anchor(
+        anchor: &'a ResolvedUnionAnchorFrame,
+        candidate_seqs: &'a RoaringBitmap,
+    ) -> Self {
+        Self {
+            query_residues: &anchor.residues,
+            query_label: &anchor.label,
+            matched_clusters: &[],
+            candidate_seqs: Some(candidate_seqs),
+            anchor_cluster_id: Some(anchor.anchor_cluster_id),
+            anchor_origin: anchor.anchor_origin,
+            anchor_3d: anchor.rep_3d.as_ref().map(|r| r.as_anchor_3d()),
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) const fn tree_alignment_basis(&self) -> TreeAlignmentBasis {
+        match self.anchor_origin {
+            CrossClusterAnchorOrigin::ProvenanceQuery => {
+                TreeAlignmentBasis::QueryAnchoredCrossClusterA3m
+            }
+            CrossClusterAnchorOrigin::AutoLargestCluster
+            | CrossClusterAnchorOrigin::ExplicitAnchorCluster => {
+                TreeAlignmentBasis::UnionAnchoredCrossClusterA3m
+            }
+        }
+    }
 }
 
 /// Cohesive options for [`VaultService::inspect_cross_cluster_query`].
@@ -193,17 +259,16 @@ pub struct CrossClusterInspectionOutcome {
 pub struct CrossClusterMsaOutcome {
     pub slab: ExportedA3mSlab,
     pub query_len: usize,
+    pub alignment_basis: TreeAlignmentBasis,
+    pub anchor_cluster_id: Option<u32>,
+    pub anchor_origin: CrossClusterAnchorOrigin,
     pub cluster_count: u32,
     pub clusters_evaluated: u32,
     pub candidate_seq_count: u32,
     pub sdp_dropped_count: u32,
     pub query_filter_dropped_count: u32,
-}
-
-struct ReconciledClusters {
-    hits: Vec<TransitiveClusterHit>,
-    cluster_count: u32,
-    clusters_evaluated: u32,
+    pub cluster_alignments: Vec<CrossClusterClusterAlignmentDto>,
+    pub abstained_clusters: Option<CrossClusterAbstentionSummaryDto>,
 }
 
 struct DecodedQueryRow {
@@ -415,95 +480,6 @@ pub(crate) fn build_on_demand_cluster_hit<S: VaultStorage>(
     })
 }
 
-fn reconcile_surviving_clusters<S: VaultStorage>(
-    svc: &VaultService<S>,
-    ctx: &CrossClusterQueryContext<'_>,
-) -> anyhow::Result<ReconciledClusters> {
-    let reader = svc.reader();
-    let cached_map: HashMap<u32, &TransitiveClusterHit> = ctx
-        .matched_clusters
-        .iter()
-        .map(|h| (h.cluster_id.get(), h))
-        .collect();
-
-    let Some(cand_bm) = ctx.candidate_seqs else {
-        let mut hits: Vec<TransitiveClusterHit> = ctx
-            .matched_clusters
-            .iter()
-            .take(MAX_CROSS_CLUSTER_RECONCILED_CLUSTERS)
-            .cloned()
-            .collect();
-        if hits.is_empty() {
-            anyhow::bail!("No matched clusters available for cross-cluster query projection");
-        }
-        let cluster_count = u32::try_from(ctx.matched_clusters.len()).unwrap_or(u32::MAX);
-        let clusters_evaluated = u32::try_from(hits.len()).unwrap_or(u32::MAX);
-        hits.shrink_to_fit();
-        return Ok(ReconciledClusters {
-            hits,
-            cluster_count,
-            clusters_evaluated,
-        });
-    };
-
-    if cand_bm.is_empty() {
-        anyhow::bail!("No surviving sequences match the handle/WHERE filter");
-    }
-
-    let surviving_clusters = reader.clusters_for_bitmap(cand_bm);
-    let cluster_count = u32::try_from(surviving_clusters.len()).unwrap_or(u32::MAX);
-    if cluster_count == 0 {
-        anyhow::bail!("No surviving clusters match the handle/WHERE filter");
-    }
-
-    // Prioritize clusters by descending surviving member count so the bounded top-256 projection
-    // always covers the highest-mass surviving clusters, reconciling any uncovered clusters beyond
-    // the 256-cluster provenance cache on demand (`INV-E59-CROSS-CLUSTER-BOUNDS-4`).
-    let mut ranked: Vec<(u64, bool, u32)> = Vec::with_capacity(
-        usize::try_from(surviving_clusters.len()).unwrap_or(MAX_CROSS_CLUSTER_RECONCILED_CLUSTERS),
-    );
-    for raw_cid in &surviving_clusters {
-        let Some(cid) = ClusterId::new(raw_cid) else {
-            continue;
-        };
-        let surviving_cnt = reader
-            .cluster_meta(cid)
-            .map_or(0, |m| cand_bm.range_cardinality(m.seq_id_range()));
-        if surviving_cnt == 0 {
-            continue;
-        }
-        ranked.push((surviving_cnt, cached_map.contains_key(&raw_cid), raw_cid));
-    }
-    ranked.sort_unstable_by(|a, b| {
-        b.0.cmp(&a.0)
-            .then_with(|| b.1.cmp(&a.1))
-            .then_with(|| a.2.cmp(&b.2))
-    });
-    ranked.truncate(MAX_CROSS_CLUSTER_RECONCILED_CLUSTERS);
-
-    let mut hits = Vec::with_capacity(ranked.len());
-    let mut align_scratch = AlignerScratch::default();
-    for (_, _, raw_cid) in ranked {
-        if let Some(hit) = cached_map.get(&raw_cid) {
-            hits.push((*hit).clone());
-        } else if let Some(cid) = ClusterId::new(raw_cid)
-            && let Some(reconciled) =
-                build_on_demand_cluster_hit(svc, ctx.query_residues, cid, &mut align_scratch)
-        {
-            hits.push(reconciled);
-        }
-    }
-    if hits.is_empty() {
-        anyhow::bail!("No surviving clusters could be aligned to the originating query sequence");
-    }
-    let clusters_evaluated = u32::try_from(hits.len()).unwrap_or(u32::MAX);
-    Ok(ReconciledClusters {
-        hits,
-        cluster_count,
-        clusters_evaluated,
-    })
-}
-
 /// Maximum pre-filter candidate pool size for query-frame filtered MSA synthesis, matching
 /// `HHFILTER_MAX_POOL_ROWS = 2_048` (`INV-MSA-QUERY-FILTER-ZERO-OVERHEAD-3`).
 const MAX_QUERY_FILTER_PREFILTER_ROWS: usize = 2_048;
@@ -612,6 +588,10 @@ pub(crate) struct CrossClusterProjectSpec {
     pub(crate) clone_prune_ceiling: ClonePruneCeiling,
     pub(crate) header_format: MsaHeaderFormat,
     pub(crate) filter_mode: ColabFoldFilterMode,
+    /// When `true` (`Joint1d3di`-anchored clusters present), bypasses 1D PSSM realignment via
+    /// `PrecomputedPssm::Cached(None)` so 1D Gotoh never overwrites structurally verified 3Di
+    /// alignments (`INV-E64-TWILIGHT-3DI-FOLD-GATE-3`).
+    pub(crate) disable_1d_pssm_realign: bool,
 }
 
 pub(crate) fn project_cross_cluster_a3m_slab_with_mode<S: VaultStorage>(
@@ -636,9 +616,17 @@ pub(crate) fn project_cross_cluster_a3m_slab_with_mode<S: VaultStorage>(
     msa_q.filter_mode = spec.filter_mode;
     msa_q.clone_prune_ceiling = spec.clone_prune_ceiling;
 
-    let bundle = svc
-        .reader()
-        .synthesize_query_msa_from_clusters(&msa_q, active_hits.to_vec())?;
+    let pssm_policy = if spec.disable_1d_pssm_realign {
+        PrecomputedPssm::Cached(None)
+    } else {
+        PrecomputedPssm::Compute
+    };
+    let bundle = synthesize_query_msa_from_clusters_with_pssm(
+        svc.reader(),
+        &msa_q,
+        active_hits.to_vec(),
+        pssm_policy,
+    )?;
     Ok(bundle.member_slab)
 }
 
@@ -646,19 +634,28 @@ fn project_cross_cluster_a3m_slab<S: VaultStorage>(
     svc: &VaultService<S>,
     ctx: &CrossClusterQueryContext<'_>,
     active_hits: &[TransitiveClusterHit],
-    max_total_rows: NonZeroU32,
-    subsampling: MsaSubsamplingMode,
-    clone_prune_ceiling: ClonePruneCeiling,
-    header_format: MsaHeaderFormat,
+    spec: CrossClusterProjectSpec,
 ) -> anyhow::Result<ExportedA3mSlab> {
-    let base_spec = CrossClusterProjectSpec {
-        max_total_rows,
-        subsampling,
-        clone_prune_ceiling,
-        header_format,
-        filter_mode: ColabFoldFilterMode::Filtered,
-    };
-    let slab = project_cross_cluster_a3m_slab_with_mode(svc, ctx, active_hits, base_spec)?;
+    if spec.disable_1d_pssm_realign {
+        // Structurally verified Joint1d3di cohorts must bypass 1D BLOSUM62 qsc filtering and 1D
+        // PSSM realignment so twilight-zone (< 30% ID) homologs are never silently evicted or
+        // misaligned (`INV-E64-TWILIGHT-3DI-FOLD-GATE-3`).
+        let raw_slab = project_cross_cluster_a3m_slab_with_mode(
+            svc,
+            ctx,
+            active_hits,
+            CrossClusterProjectSpec {
+                filter_mode: ColabFoldFilterMode::NoFilter,
+                ..spec
+            },
+        )?;
+        return Ok(crate::reader::subsample_exported_a3m_slab(
+            raw_slab,
+            spec.subsampling,
+        ));
+    }
+
+    let slab = project_cross_cluster_a3m_slab_with_mode(svc, ctx, active_hits, spec)?;
     if !slab.is_empty() {
         return Ok(slab);
     }
@@ -672,12 +669,12 @@ fn project_cross_cluster_a3m_slab<S: VaultStorage>(
         active_hits,
         CrossClusterProjectSpec {
             filter_mode: ColabFoldFilterMode::NoFilter,
-            ..base_spec
+            ..spec
         },
     )?;
     Ok(crate::reader::subsample_exported_a3m_slab(
         fallback_slab,
-        subsampling,
+        spec.subsampling,
     ))
 }
 
@@ -1388,10 +1385,35 @@ pub fn materialize_single_cluster_query_filtered_msa_with_reader<S: VaultStorage
 }
 
 impl<S: VaultStorage> VaultService<S> {
-    /// Inspects a query-anchored cross-cluster (or provenance-backed single-cluster) handle,
-    /// building a bounded `<= 4 MiB` query-projected A3M, `BioNJ`/UPGMA tree (`LgGamma4Ml` default),
-    /// query-frame conservation/Neff profile, and optional LG+Γ4 ASR subclade slice
-    /// (`INV-E59-CROSS-CLUSTER-BOUNDS-4`).
+    /// Inspects a provenance-free multi-cluster union bitmap (auto-anchored on the largest
+    /// surviving cluster, tie-broken by `.p3d` availability then lowest `ClusterId`, or pinned via
+    /// `spec.explicit_anchor`, `INV-E64-UNION-AUTO-ANCHOR-4`).
+    pub fn inspect_union_clusters(
+        &self,
+        spec: &CrossClusterUnionAnchorSpec<'_>,
+        opts: &CrossClusterInspectOptions<'_>,
+    ) -> anyhow::Result<CrossClusterInspectionOutcome> {
+        let anchor = resolve_union_anchor_frame(self, spec)?;
+        let ctx = CrossClusterQueryContext::from_union_anchor(&anchor, spec.candidate_seqs);
+        self.inspect_cross_cluster_query(&ctx, opts)
+    }
+
+    /// Materializes a transitive `.a3m` MSA across a provenance-free multi-cluster union bitmap
+    /// (`INV-E64-UNION-AUTO-ANCHOR-4`).
+    pub fn materialize_union_msa(
+        &self,
+        spec: &CrossClusterUnionAnchorSpec<'_>,
+        opts: &CrossClusterMsaOptions<'_>,
+    ) -> anyhow::Result<CrossClusterMsaOutcome> {
+        let anchor = resolve_union_anchor_frame(self, spec)?;
+        let ctx = CrossClusterQueryContext::from_union_anchor(&anchor, spec.candidate_seqs);
+        self.materialize_cross_cluster_msa(&ctx, opts)
+    }
+
+    /// Inspects a query-anchored or union-anchored cross-cluster handle, building a bounded
+    /// `<= 4 MiB` projected A3M, `BioNJ`/UPGMA tree (`LgGamma4Ml` default), conservation/Neff
+    /// profile, per-cluster 3Di/1D alignment & abstention telemetry, and optional LG+Γ4 ASR
+    /// subclade slice (`INV-E59-CROSS-CLUSTER-BOUNDS-4`, `INV-E64-TWILIGHT-3DI-FOLD-GATE-3`).
     pub fn inspect_cross_cluster_query(
         &self,
         ctx: &CrossClusterQueryContext<'_>,
@@ -1401,7 +1423,7 @@ impl<S: VaultStorage> VaultService<S> {
         anyhow::ensure!(q_len > 0, "Originating query sequence cannot be empty");
         validate_query_frame_sdp_constraints(q_len, opts.sdp_constraints)?;
 
-        let reconciled = reconcile_surviving_clusters(self, ctx)?;
+        let reconciled = reconcile_clusters_with_3di_gate(self, ctx)?;
         let bytes_per_row = q_len.saturating_add(96).max(128);
         let max_rows_by_mem = (MAX_CROSS_CLUSTER_INSPECT_A3M_BYTES / bytes_per_row)
             .clamp(opts.max_leaves.as_usize(), 2_048);
@@ -1412,10 +1434,14 @@ impl<S: VaultStorage> VaultService<S> {
             self,
             ctx,
             &reconciled.hits,
-            max_total_u32,
-            MsaSubsamplingMode::TopIdentity,
-            ClonePruneCeiling::Disabled,
-            MsaHeaderFormat::AccessionOnly,
+            CrossClusterProjectSpec {
+                max_total_rows: max_total_u32,
+                subsampling: MsaSubsamplingMode::TopIdentity,
+                clone_prune_ceiling: ClonePruneCeiling::Disabled,
+                header_format: MsaHeaderFormat::AccessionOnly,
+                filter_mode: ColabFoldFilterMode::Filtered,
+                disable_1d_pssm_realign: reconciled.has_joint_3di,
+            },
         )?;
         let pool = decode_projected_member_pool(
             self,
@@ -1452,14 +1478,14 @@ impl<S: VaultStorage> VaultService<S> {
             &rep_indices,
             &partition,
         );
-        let primary_cid = reconciled
-            .hits
-            .first()
-            .map_or(ClusterId::ZERO, |h| h.cluster_id);
+        let primary_cid = ctx
+            .anchor_cluster_id
+            .or_else(|| reconciled.hits.first().map(|h| h.cluster_id))
+            .unwrap_or(ClusterId::ZERO);
 
         let tree = build_phylogeny_from_aligned_matrix(AlignedMatrixTreeInput {
             cluster_id: primary_cid,
-            alignment_basis: TreeAlignmentBasis::QueryAnchoredCrossClusterA3m,
+            alignment_basis: ctx.tree_alignment_basis(),
             algorithm: opts.algorithm,
             metric: opts.metric,
             min_col_occupancy: opts.min_col_occupancy,
@@ -1563,19 +1589,23 @@ impl<S: VaultStorage> VaultService<S> {
             spatial_conservation: None,
             bound_cofactors: Vec::new(),
             cofactor_contact_positions: Vec::new(),
-            alignment_basis: Some(TreeAlignmentBasis::QueryAnchoredCrossClusterA3m),
+            alignment_basis: Some(ctx.tree_alignment_basis()),
             saturated_pair_fraction: tree.saturated_pair_fraction,
             cluster_count: Some(reconciled.cluster_count),
             clusters_evaluated: (reconciled.clusters_evaluated < reconciled.cluster_count)
                 .then_some(reconciled.clusters_evaluated),
+            anchor_cluster_id: ctx.anchor_cluster_id.map(ClusterId::get),
+            anchor_origin: Some(ctx.anchor_origin),
+            cluster_alignments: reconciled.cluster_alignments.clone(),
+            abstained_clusters: reconciled.abstained_clusters.clone(),
         };
         (dto, column_conservation)
     }
 
-    /// Materializes a query-anchored `.a3m` MSA across a provenance-backed handle's surviving
-    /// clusters using the shared `synthesize_query_msa_from_clusters` + `MsaSubsamplingMode` +
-    /// `ClonePruneCeiling` pipeline (`INV-E59-CROSS-CLUSTER-BOUNDS-4`, `INV-E59-MAX-ID-MONOTONIC-5`,
-    /// `INV-MSA-QUERY-FILTER-ZERO-OVERHEAD-3`).
+    /// Materializes a query-anchored or union-anchored `.a3m` MSA across surviving clusters using
+    /// the shared 3Di-gated reconciler and `synthesize_query_msa_from_clusters_with_pssm` pipeline
+    /// (`INV-E59-CROSS-CLUSTER-BOUNDS-4`, `INV-E59-MAX-ID-MONOTONIC-5`,
+    /// `INV-MSA-QUERY-FILTER-ZERO-OVERHEAD-3`, `INV-E64-TWILIGHT-3DI-FOLD-GATE-3`).
     pub fn materialize_cross_cluster_msa(
         &self,
         ctx: &CrossClusterQueryContext<'_>,
@@ -1587,7 +1617,7 @@ impl<S: VaultStorage> VaultService<S> {
             QueryFrameMsaFilter::try_from_raw(opts.min_query_pct_id, opts.min_query_cov)?;
         validate_query_frame_sdp_constraints(q_len, opts.sdp_constraints)?;
 
-        let reconciled = reconcile_surviving_clusters(self, ctx)?;
+        let reconciled = reconcile_clusters_with_3di_gate(self, ctx)?;
         let candidate_seq_count = ctx.candidate_seqs.map_or_else(
             || {
                 reconciled
@@ -1618,11 +1648,16 @@ impl<S: VaultStorage> VaultService<S> {
             return Ok(CrossClusterMsaOutcome {
                 slab: ExportedA3mSlab::from_single_chunk(out_chunk),
                 query_len: q_len,
+                alignment_basis: ctx.tree_alignment_basis(),
+                anchor_cluster_id: ctx.anchor_cluster_id.map(ClusterId::get),
+                anchor_origin: ctx.anchor_origin,
                 cluster_count: reconciled.cluster_count,
                 clusters_evaluated: reconciled.clusters_evaluated,
                 candidate_seq_count,
                 sdp_dropped_count: 0,
                 query_filter_dropped_count: 0,
+                cluster_alignments: reconciled.cluster_alignments,
+                abstained_clusters: reconciled.abstained_clusters,
             });
         }
 
@@ -1631,7 +1666,7 @@ impl<S: VaultStorage> VaultService<S> {
                 ctx,
                 opts,
                 query_filter,
-                &reconciled,
+                reconciled,
                 candidate_seq_count,
                 out_chunk,
             );
@@ -1640,7 +1675,7 @@ impl<S: VaultStorage> VaultService<S> {
         self.materialize_cross_cluster_msa_default(
             ctx,
             opts,
-            &reconciled,
+            reconciled,
             candidate_seq_count,
             out_chunk,
         )
@@ -1650,7 +1685,7 @@ impl<S: VaultStorage> VaultService<S> {
         &self,
         ctx: &CrossClusterQueryContext<'_>,
         opts: &CrossClusterMsaOptions<'_>,
-        reconciled: &ReconciledClusters,
+        reconciled: ReconciledClusters,
         candidate_seq_count: u32,
         mut out_chunk: crate::reader::A3mChunkSlab,
     ) -> anyhow::Result<CrossClusterMsaOutcome> {
@@ -1664,10 +1699,14 @@ impl<S: VaultStorage> VaultService<S> {
             self,
             ctx,
             &reconciled.hits,
-            member_budget,
-            opts.subsampling,
-            opts.clone_prune_ceiling,
-            opts.header_format,
+            CrossClusterProjectSpec {
+                max_total_rows: member_budget,
+                subsampling: opts.subsampling,
+                clone_prune_ceiling: opts.clone_prune_ceiling,
+                header_format: opts.header_format,
+                filter_mode: ColabFoldFilterMode::Filtered,
+                disable_1d_pssm_realign: reconciled.has_joint_3di,
+            },
         )?;
 
         let mut sdp_dropped_count = 0u32;
@@ -1717,11 +1756,16 @@ impl<S: VaultStorage> VaultService<S> {
         Ok(CrossClusterMsaOutcome {
             slab: ExportedA3mSlab::from_single_chunk(out_chunk),
             query_len: q_len,
+            alignment_basis: ctx.tree_alignment_basis(),
+            anchor_cluster_id: ctx.anchor_cluster_id.map(ClusterId::get),
+            anchor_origin: ctx.anchor_origin,
             cluster_count: reconciled.cluster_count,
             clusters_evaluated: reconciled.clusters_evaluated,
             candidate_seq_count,
             sdp_dropped_count,
             query_filter_dropped_count: 0,
+            cluster_alignments: reconciled.cluster_alignments,
+            abstained_clusters: reconciled.abstained_clusters,
         })
     }
 
@@ -1730,7 +1774,7 @@ impl<S: VaultStorage> VaultService<S> {
         ctx: &CrossClusterQueryContext<'_>,
         opts: &CrossClusterMsaOptions<'_>,
         query_filter: QueryFrameMsaFilter,
-        reconciled: &ReconciledClusters,
+        reconciled: ReconciledClusters,
         candidate_seq_count: u32,
         mut out_chunk: crate::reader::A3mChunkSlab,
     ) -> anyhow::Result<CrossClusterMsaOutcome> {
@@ -1741,8 +1785,11 @@ impl<S: VaultStorage> VaultService<S> {
         let prefilter_budget = NonZeroU32::new(u32::try_from(prefilter_rows).unwrap_or(u32::MAX))
             .unwrap_or(NonZeroU32::MIN);
 
-        // Quality-preserving `Filtered`-first pre-filter pool preserving BLOSUM62 `qsc`, dedup,
-        // `clone_prune_ceiling`, and 10-bucket stratification (`INV-MSA-QUERY-FILTER-ZERO-OVERHEAD-3`).
+        let initial_mode = if reconciled.has_joint_3di {
+            ColabFoldFilterMode::NoFilter
+        } else {
+            ColabFoldFilterMode::Filtered
+        };
         let filtered_raw = project_cross_cluster_a3m_slab_with_mode(
             self,
             ctx,
@@ -1752,7 +1799,8 @@ impl<S: VaultStorage> VaultService<S> {
                 subsampling: MsaSubsamplingMode::TopIdentity,
                 clone_prune_ceiling: opts.clone_prune_ceiling,
                 header_format: opts.header_format,
-                filter_mode: ColabFoldFilterMode::Filtered,
+                filter_mode: initial_mode,
+                disable_1d_pssm_realign: reconciled.has_joint_3di,
             },
         )?;
         let mut filtered = filter_member_slab_by_query_and_sdp(
@@ -1761,9 +1809,7 @@ impl<S: VaultStorage> VaultService<S> {
             query_filter,
             opts.sdp_constraints,
         )?;
-        // Fallback to `NoFilter` only when the `Filtered` pass yielded 0 passing rows (e.g.,
-        // fragment-only handles with explicit `min_query_cov < 50`).
-        if filtered.member_slab.is_empty() {
+        if filtered.member_slab.is_empty() && !reconciled.has_joint_3di {
             let nofilter_raw = project_cross_cluster_a3m_slab_with_mode(
                 self,
                 ctx,
@@ -1774,6 +1820,7 @@ impl<S: VaultStorage> VaultService<S> {
                     clone_prune_ceiling: ClonePruneCeiling::Disabled,
                     header_format: opts.header_format,
                     filter_mode: ColabFoldFilterMode::NoFilter,
+                    disable_1d_pssm_realign: false,
                 },
             )?;
             let fallback = filter_member_slab_by_query_and_sdp(
@@ -1800,8 +1847,6 @@ impl<S: VaultStorage> VaultService<S> {
             );
         }
 
-        // Member-only subsampling (excluding row 0 `>query`) so `min_query_pct_id > max_id`
-        // never prunes surviving biological homologs against `>query`.
         let member_subsampling =
             clamp_subsampling_for_member_slab(opts.subsampling, max_member_rows.max(1));
         let subsampled_members = if filtered.member_slab.is_empty() {
@@ -1819,11 +1864,16 @@ impl<S: VaultStorage> VaultService<S> {
         Ok(CrossClusterMsaOutcome {
             slab: ExportedA3mSlab::from_single_chunk(out_chunk),
             query_len: q_len,
+            alignment_basis: ctx.tree_alignment_basis(),
+            anchor_cluster_id: ctx.anchor_cluster_id.map(ClusterId::get),
+            anchor_origin: ctx.anchor_origin,
             cluster_count: reconciled.cluster_count,
             clusters_evaluated: reconciled.clusters_evaluated,
             candidate_seq_count,
             sdp_dropped_count: filtered.sdp_dropped_count,
             query_filter_dropped_count: filtered.query_filter_dropped_count,
+            cluster_alignments: reconciled.cluster_alignments,
+            abstained_clusters: reconciled.abstained_clusters,
         })
     }
 
@@ -1953,12 +2003,13 @@ mod tests {
             .lookup_accession("CL2_CENT/1-60")
             .expect("CL2_CENT/1-60 seq_id");
 
-        let ctx = CrossClusterQueryContext {
-            query_residues: &residues,
-            query_label: "MY_QUERY_ACC",
-            matched_clusters: &partial_hits,
-            candidate_seqs: Some(&cand_bm),
-        };
+        let ctx = CrossClusterQueryContext::provenance_query(
+            &residues,
+            "MY_QUERY_ACC",
+            &partial_hits,
+            Some(&cand_bm),
+            None,
+        );
         let out = svc.inspect_cross_cluster_query(
             &ctx,
             &CrossClusterInspectOptions {
@@ -2030,12 +2081,13 @@ mod tests {
             col: CentroidCol0::new(1).expect("col1"),
             allowed_mask: 1u32 << Residue::K.as_u8(),
         }];
-        let ctx = CrossClusterQueryContext {
-            query_residues: &residues,
-            query_label: "MY_QUERY_ACC",
-            matched_clusters: &all_hits,
-            candidate_seqs: Some(&cand_bm),
-        };
+        let ctx = CrossClusterQueryContext::provenance_query(
+            &residues,
+            "MY_QUERY_ACC",
+            &all_hits,
+            Some(&cand_bm),
+            None,
+        );
         let msa_100 = svc.materialize_cross_cluster_msa(
             &ctx,
             &CrossClusterMsaOptions {
@@ -2149,12 +2201,13 @@ mod tests {
         let (_tmp, svc) = build_cross_cluster_test_service()?;
         let (residues, all_hits, cand_bm) = svc
             .resolve_cross_cluster_search_context(E59_TEST_QUERY, &MetadataFilterSpec::default())?;
-        let ctx = CrossClusterQueryContext {
-            query_residues: &residues,
-            query_label: "ANCHOR_Q",
-            matched_clusters: &all_hits,
-            candidate_seqs: Some(&cand_bm),
-        };
+        let ctx = CrossClusterQueryContext::provenance_query(
+            &residues,
+            "ANCHOR_Q",
+            &all_hits,
+            Some(&cand_bm),
+            None,
+        );
         for cap in [1u32, 2u32, 3u32] {
             let msa = svc.materialize_cross_cluster_msa(
                 &ctx,
@@ -2254,12 +2307,13 @@ mod tests {
     #[test]
     fn test_query_frame_filter_default_bit_identical_and_paralog_filter() -> anyhow::Result<()> {
         let fx = build_query_frame_filter_test_fixture()?;
-        let ctx = CrossClusterQueryContext {
-            query_residues: &fx.residues,
-            query_label: "KRAS_QUERY",
-            matched_clusters: &fx.hits,
-            candidate_seqs: Some(&fx.pct90_bm),
-        };
+        let ctx = CrossClusterQueryContext::provenance_query(
+            &fx.residues,
+            "KRAS_QUERY",
+            &fx.hits,
+            Some(&fx.pct90_bm),
+            None,
+        );
         let default_sub = MsaSubsamplingMode::MaxDiversityHhfilter {
             max_seq_identity: Percentage::clamped(90),
             target_depth: NonZeroU16::new(32).expect("32"),
@@ -2311,12 +2365,13 @@ mod tests {
     #[test]
     fn test_query_frame_filter_max_id_boundary_cov_single_cluster_and_ast() -> anyhow::Result<()> {
         let fx = build_query_frame_filter_test_fixture()?;
-        let ctx = CrossClusterQueryContext {
-            query_residues: &fx.residues,
-            query_label: "KRAS_QUERY",
-            matched_clusters: &fx.hits,
-            candidate_seqs: Some(&fx.pct90_bm),
-        };
+        let ctx = CrossClusterQueryContext::provenance_query(
+            &fx.residues,
+            "KRAS_QUERY",
+            &fx.hits,
+            Some(&fx.pct90_bm),
+            None,
+        );
         let hh90 = MsaSubsamplingMode::MaxDiversityHhfilter {
             max_seq_identity: Percentage::clamped(90),
             target_depth: NonZeroU16::new(32).expect("32"),
@@ -2409,12 +2464,13 @@ mod tests {
     #[test]
     fn test_query_frame_filter_large_and_unbounded_limits_never_panic() -> anyhow::Result<()> {
         let fx = build_query_frame_filter_test_fixture()?;
-        let ctx = CrossClusterQueryContext {
-            query_residues: &fx.residues,
-            query_label: "KRAS_QUERY",
-            matched_clusters: &fx.hits,
-            candidate_seqs: Some(&fx.pct90_bm),
-        };
+        let ctx = CrossClusterQueryContext::provenance_query(
+            &fx.residues,
+            "KRAS_QUERY",
+            &fx.hits,
+            Some(&fx.pct90_bm),
+            None,
+        );
         let qf = QueryFrameMsaFilter::try_from_raw(Some(50), Some(70))?;
 
         // 1. Single-cluster CLI default (`max_rows: None` -> `usize::MAX`) and REST default (`5_000`).

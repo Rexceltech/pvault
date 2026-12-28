@@ -3063,15 +3063,20 @@ fn test_lane_a_mcp_materialize_msa_guards_and_lookup_omission() -> anyhow::Resul
         &json!({ "query": "FROM pfam WHERE len >= 10" }),
     )?;
     let multi_h = q_multi["handle_id"].as_str().expect("handle").to_owned();
-    let multi_err = mcp
-        .call_tool("pvault_materialize_msa", &json!({ "target": multi_h }))
-        .expect_err("multi-cluster handle must fail closed in materialize_msa");
-    let multi_msg = multi_err.to_string();
-    assert!(
-        multi_msg.contains("spans 2 clusters")
-            && multi_msg.contains("PF13738")
-            && multi_msg.contains("PF32047")
+    // E64: provenance-free multi-cluster union handle auto-anchors on cluster 0 and aligns the
+    // >= 30%-ID secondary cluster via sequence_1d_gotoh (both sequences share 20/30 aa = 66% ID).
+    let multi_msa = mcp.call_tool("pvault_materialize_msa", &json!({ "target": multi_h }))?;
+    assert_eq!(
+        multi_msa["alignment_basis"].as_str(),
+        Some("union_anchored_cross_cluster_a3m")
     );
+    assert_eq!(
+        multi_msa["anchor_origin"].as_str(),
+        Some("auto_largest_cluster")
+    );
+    assert_eq!(multi_msa["anchor_cluster_id"].as_u64(), Some(0));
+    assert_eq!(multi_msa["cluster_count"].as_u64(), Some(2));
+    assert!(multi_msa["abstained_clusters"].is_null());
 
     let lk_pf = mcp.call_tool(
         "pvault_lookup_accession",
@@ -4273,16 +4278,28 @@ fn test_e59_mcp_end_to_end_multi_cluster_handle_continuity_and_max_id() -> anyho
     )?;
     let h_and = q_and["handle_id"].as_str().expect("h_and").to_owned();
 
-    // 2b. OR query drops query provenance -> inspect_cluster on multi-cluster handle fails closed.
+    // 2b. OR query drops query provenance -> E64 union handle auto-anchors on FamAlpha (largest
+    //     surviving cluster = 3 seqs), admits FamBeta (>= 30% ID via sequence_1d_gotoh), and
+    //     abstains FamUnrelated (< 30% ID without .p3d -> twilight_zone_no_3d_anchor).
     let q_or = mcp.call_tool(
         "pvault_query",
         &json!({ "query": format!("FROM default WHERE {h_search} OR len >= 50 LIMIT 5") }),
     )?;
     let h_or = q_or["handle_id"].as_str().expect("h_or").to_owned();
-    let or_err = mcp
-        .call_tool("pvault_inspect_cluster", &json!({ "target": h_or }))
-        .expect_err("multi-cluster OR handle without provenance must fail closed");
-    assert!(or_err.to_string().contains("spans 3 clusters"));
+    let or_inspect = mcp.call_tool("pvault_inspect_cluster", &json!({ "target": h_or }))?;
+    assert_eq!(
+        or_inspect["alignment_basis"].as_str(),
+        Some("union_anchored_cross_cluster_a3m")
+    );
+    assert_eq!(or_inspect["anchor_cluster_id"].as_u64(), Some(0));
+    assert_eq!(
+        or_inspect["anchor_origin"].as_str(),
+        Some("auto_largest_cluster")
+    );
+    assert_eq!(
+        or_inspect["abstained_clusters"]["twilight_zone_no_3d_anchor_count"].as_u64(),
+        Some(1)
+    );
 
     // 3. Cross-cluster inspect_cluster with slice_subclade=true uses query frame + LgGamma4Ml
     //    and mints a subclade handle preserving query provenance.
@@ -5615,7 +5632,8 @@ fn test_wave2_mcp_cross_cluster_contrast_and_disjoint_handle_guard() -> anyhow::
     assert_eq!(c_mixed["top_sdps"][0]["col_1based"].as_u64(), Some(5));
     assert!(c_mixed["top_sdps"][0]["jsd_bits"].as_f64().unwrap_or(0.0) > 0.99);
 
-    // 4. Disjoint single-cluster handles without shared query provenance MUST fail closed.
+    // 4. E64: Disjoint homologous single-cluster handles (>= 30% ID) auto-anchor symmetrically
+    //    into a unified cross_cluster_union_anchor contrast frame.
     let q_c0 = mcp.call_tool(
         "pvault_query",
         &json!({ "query": "FROM default WHERE cluster_id = 0 LIMIT 10" }),
@@ -5626,13 +5644,237 @@ fn test_wave2_mcp_cross_cluster_contrast_and_disjoint_handle_guard() -> anyhow::
     )?;
     let hc0 = q_c0["handle_id"].as_str().expect("hc0").to_owned();
     let hc1 = q_c1["handle_id"].as_str().expect("hc1").to_owned();
+    let c_union = mcp.call_tool(
+        "pvault_inspect_cluster",
+        &json!({ "target": hc0, "contrast_with": hc1 }),
+    )?;
+    assert_eq!(
+        c_union["alignment_frame"].as_str(),
+        Some("cross_cluster_union_anchor")
+    );
+    assert_eq!(c_union["anchor_cluster_id"].as_u64(), Some(0));
+    assert_eq!(
+        c_union["anchor_origin"].as_str(),
+        Some("auto_largest_cluster")
+    );
+    Ok(())
+}
+
+fn build_e64_mcp_3di_server() -> anyhow::Result<(
+    tempfile::TempDir,
+    crate::McpServer<pvault_storage::backend::LocalMmapStorage>,
+)> {
+    use pvault_3d::nerf::{AnchoredTorsionFrame, synthesize_ideal_backbone};
+    use pvault_3d::state3di::extract_3di_sequence;
+    use pvault_core::types::{CanonicalSpan0, StructureSource, TaxId, TopologyMode};
+    use pvault_query::service::VaultService;
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::p3d::{
+        LocalP3dMmapStorage, P3dChainInput, StructureVaultReader, StructureVaultWriter,
+    };
+    use pvault_storage::reader::VaultReader;
+    use pvault_storage::writer::VaultWriter;
+    use pvault_test_utils::parse_stockholm_stream;
+    use std::f32::consts::PI;
+    use std::io::Cursor;
+    use std::sync::Arc;
+
+    let cl0_a = "MKTAYIAKQAQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNL";
+    let cl0_b = "MKTAYIAKQWQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNV";
+    let cl1_a = "WFHNPCDEMAHPWTGNRDGYKWVFFKMEPMQDWCNVMRKWFHNPCEKW";
+    let cl1_b = "WFHNPCDEMWHPWTGNRDGYKWVFFKMEPMQDWCNVMRKWFHNPCEKR";
+    let sto_joined = format!(
+        "# STOCKHOLM 1.0\n#=GF ID FormI\n#=GF AC PF95001.1\n\
+         #=GS P95001 OS Homo sapiens (OX=9606)\n#=GS P95002 OS Drosophila melanogaster (OX=7227)\n\
+         P95001 {cl0_a}\nP95002 {cl0_b}\n//\n\
+         # STOCKHOLM 1.0\n#=GF ID FormII\n#=GF AC PF95002.1\n\
+         #=GS P95003 OS Homo sapiens (OX=9606)\n#=GS P95004 OS Drosophila melanogaster (OX=7227)\n\
+         P95003 {cl1_a}\nP95004 {cl1_b}\n//\n"
+    );
+    let sto_unjoined = "# STOCKHOLM 1.0\n#=GF ID UnjoinedFam\n#=GF AC PF95999.1\nUNJOINED_1 AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n//\n";
+
+    let tmp = tempfile::tempdir()?;
+    let vp_joined = tmp.path().join("e64_joined.pvault");
+    let vp_unjoined = tmp.path().join("e64_unjoined.pvault");
+    let mut w1 = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto_joined.as_bytes()), |c| w1.add_cluster(c))?;
+    w1.finish(&vp_joined)?;
+    let mut w2 = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto_unjoined.as_bytes()), |c| w2.add_cluster(c))?;
+    w2.finish(&vp_unjoined)?;
+
+    let p3d_path = tmp.path().join("e64_mcp.p3d");
+    let mut pw = StructureVaultWriter::new();
+    let angles: Vec<(f32, f32, f32)> = (0..48)
+        .map(|i| {
+            if (22..=26).contains(&i) {
+                (-90.0 * PI / 180.0, 120.0 * PI / 180.0, PI)
+            } else {
+                (-60.0 * PI / 180.0, -45.0 * PI / 180.0, PI)
+            }
+        })
+        .collect();
+    for (acc, seq_str, tax) in [("P95001", cl0_a, 9606u32), ("P95003", cl1_a, 9606u32)] {
+        let res: Vec<pvault_core::types::Residue> = seq_str
+            .bytes()
+            .filter_map(pvault_core::types::Residue::from_ascii)
+            .collect();
+        let atoms = synthesize_ideal_backbone(&res, &angles);
+        let frame0 = AnchoredTorsionFrame::from_cartesian(&res, &atoms, None)?;
+        let states_3di = extract_3di_sequence(&atoms);
+        pw.add_chain(P3dChainInput {
+            accession: acc.to_owned(),
+            secondary_accession: None,
+            description: format!("Fold {acc}"),
+            tax_id: TaxId::new(tax),
+            span: CanonicalSpan0::from_raw(0, 48).expect("span48"),
+            resolution: None,
+            source: StructureSource::AfdbSwissProt,
+            col0_quality_q: 92,
+            col1_worst_quality_q: 88,
+            residues: res,
+            states_3di,
+            state0_frame: frame0,
+            variants: Vec::new(),
+            bound_cofactors: Vec::new(),
+            cofactor_contact_positions: Vec::new(),
+        })?;
+    }
+    pw.finish(&p3d_path)?;
+
+    let r_joined = Arc::new(VaultReader::open(LocalMmapStorage::open(&vp_joined)?)?);
+    let r_unjoined = Arc::new(VaultReader::open(LocalMmapStorage::open(&vp_unjoined)?)?);
+    let p3d = Arc::new(StructureVaultReader::open(LocalP3dMmapStorage::open(
+        &p3d_path,
+    )?)?);
+    let svc_joined =
+        VaultService::new(Arc::clone(&r_joined)).with_structure_vault(Arc::clone(&p3d));
+    let svc_unjoined = VaultService::new(Arc::clone(&r_unjoined)).with_structure_vault(p3d);
+    let mcp = crate::McpServer::with_shared(Arc::clone(&r_joined))
+        .with_default_vault_name("joined")
+        .with_named_vault("joined", svc_joined)
+        .with_named_vault("unjoined", svc_unjoined);
+    Ok((tmp, mcp))
+}
+
+#[test]
+fn test_e64_mcp_structural_3di_dual_provenance_and_structure_only_guard() -> anyhow::Result<()> {
+    use serde_json::json;
+    let (_tmp, mut mcp) = build_e64_mcp_3di_server()?;
+
+    let sh_3di = mcp.call_tool(
+        "pvault_search_homologs",
+        &json!({ "vault": "joined", "mode": "structural_3di", "query": "P95001", "limit": 10 }),
+    )?;
+    let h_3di = sh_3di["handle_id"]
+        .as_str()
+        .expect("Dual 3Di handle")
+        .to_owned();
+    let q_narrow = mcp.call_tool(
+        "pvault_query",
+        &json!({ "query": format!("FROM joined WHERE {h_3di} AND len >= 40 LIMIT 10") }),
+    )?;
+    let h_narrow = q_narrow["handle_id"]
+        .as_str()
+        .expect("narrowed 3Di handle")
+        .to_owned();
+
+    let insp_3di = mcp.call_tool(
+        "pvault_inspect_cluster",
+        &json!({ "vault": "joined", "target": h_narrow }),
+    )?;
+    assert!(serde_json::to_vec(&insp_3di)?.len() < MAX_MCP_RESPONSE_BYTES);
+    assert_eq!(
+        insp_3di["alignment_basis"].as_str(),
+        Some("query_anchored_cross_cluster_a3m")
+    );
+    assert!(
+        insp_3di["cluster_alignments"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|a| a["alignment_method"] == "joint_1d_3di"))
+    );
+
+    let msa_3di = mcp.call_tool(
+        "pvault_materialize_msa",
+        &json!({ "vault": "joined", "target": h_narrow, "max_sequences": 16 }),
+    )?;
+    assert!(serde_json::to_vec(&msa_3di)?.len() < MAX_MCP_RESPONSE_BYTES);
+    assert_eq!(
+        msa_3di["alignment_basis"].as_str(),
+        Some("query_anchored_cross_cluster_a3m")
+    );
+
+    let contrast_3di = mcp.call_tool(
+        "pvault_inspect_cluster",
+        &json!({ "vault": "joined", "target": h_narrow, "contrast_with": "tax_id = 7227" }),
+    )?;
+    assert!(serde_json::to_vec(&contrast_3di)?.len() < MAX_MCP_RESPONSE_BYTES);
+    assert_eq!(
+        contrast_3di["alignment_frame"].as_str(),
+        Some("cross_cluster_query")
+    );
+
+    let sh_unjoined = mcp.call_tool(
+        "pvault_search_homologs",
+        &json!({ "vault": "unjoined", "mode": "structural_3di", "query": "P95001", "limit": 10 }),
+    )?;
+    let h_struct_only = sh_unjoined["handle_id"]
+        .as_str()
+        .expect("StructureOnly handle")
+        .to_owned();
     assert!(
         mcp.call_tool(
             "pvault_inspect_cluster",
-            &json!({ "target": hc0, "contrast_with": hc1 }),
+            &json!({ "vault": "unjoined", "target": h_struct_only }),
         )
-        .is_err(),
-        "Disjoint clusters without shared HandleQueryProvenance must fail closed"
+        .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn test_e64_mcp_union_handle_slice_and_contrast() -> anyhow::Result<()> {
+    use serde_json::json;
+    let (_tmp, mut mcp) = build_e64_mcp_3di_server()?;
+
+    let hc0 = mcp.call_tool(
+        "pvault_query",
+        &json!({ "query": "FROM joined WHERE cluster_id = 0 LIMIT 10" }),
+    )?["handle_id"]
+        .as_str()
+        .expect("hc0")
+        .to_owned();
+    let hc1 = mcp.call_tool(
+        "pvault_query",
+        &json!({ "query": "FROM joined WHERE cluster_id = 1 LIMIT 10" }),
+    )?["handle_id"]
+        .as_str()
+        .expect("hc1")
+        .to_owned();
+    let h_union = mcp.call_tool(
+        "pvault_query",
+        &json!({ "query": format!("FROM joined WHERE {hc0} OR {hc1} LIMIT 10") }),
+    )?["handle_id"]
+        .as_str()
+        .expect("h_union")
+        .to_owned();
+    let u_slice = mcp.call_tool(
+        "pvault_inspect_cluster",
+        &json!({ "vault": "joined", "target": h_union, "slice_subclade": true }),
+    )?;
+    assert_eq!(
+        u_slice["alignment_basis"].as_str(),
+        Some("union_anchored_cross_cluster_a3m")
+    );
+    assert!(u_slice["newick_preview"].is_string());
+    assert!(u_slice["handle_id"].is_string());
+    let u_contrast = mcp.call_tool(
+        "pvault_inspect_cluster",
+        &json!({ "vault": "joined", "target": h_union, "contrast_with": "tax_id = 7227" }),
+    )?;
+    assert_eq!(
+        u_contrast["alignment_frame"].as_str(),
+        Some("cross_cluster_union_anchor")
     );
     Ok(())
 }

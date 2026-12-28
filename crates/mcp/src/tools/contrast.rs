@@ -7,8 +7,9 @@ use crate::{MAX_MCP_RESPONSE_BYTES, McpServer};
 use pvault_core::types::ClusterId;
 use pvault_query::reader::{ClusterSelector, TransitiveClusterHit};
 use pvault_query::service::{
-    CladeContrastOutcome, ContrastCladesParams, CrossClusterContrastRequest,
-    SingleClusterContrastRequest, VaultService, format_clade_contrast_tsv,
+    CladeContrastOutcome, ContrastCladesParams, CrossClusterAnchorOrigin,
+    CrossClusterContrastRequest, SingleClusterContrastRequest, UnionClusterContrastRequest,
+    VaultService, format_clade_contrast_tsv,
 };
 use pvault_storage::backend::VaultStorage;
 use roaring::RoaringBitmap;
@@ -51,12 +52,32 @@ fn merge_provenance_cluster_hits(
     merged
 }
 
-fn build_provenance_cluster_universe_bitmap<S: VaultStorage>(
+fn build_cluster_bitmap_universe<S: VaultStorage>(
     svc: &VaultService<S>,
-    prov: &HandleQueryProvenance,
+    cluster_bitmap: &RoaringBitmap,
 ) -> RoaringBitmap {
     let reader = svc.reader();
     let mut universe = RoaringBitmap::new();
+    for raw_cid in cluster_bitmap {
+        if let Some(cid) = ClusterId::new(raw_cid)
+            && let Some(meta) = reader.cluster_meta(cid)
+        {
+            universe.insert_range(meta.seq_id_range());
+        }
+    }
+    if let Some(umask) = svc.universe_mask() {
+        universe &= umask;
+    }
+    universe
+}
+
+fn build_provenance_cluster_universe_bitmap<S: VaultStorage>(
+    svc: &VaultService<S>,
+    prov: &HandleQueryProvenance,
+    effective_cluster_bitmap: &RoaringBitmap,
+) -> RoaringBitmap {
+    let reader = svc.reader();
+    let mut universe = build_cluster_bitmap_universe(svc, effective_cluster_bitmap);
     for hit in prov.matched_clusters.iter() {
         if let Some(meta) = reader.cluster_meta(hit.cluster_id) {
             universe.insert_range(meta.seq_id_range());
@@ -239,13 +260,14 @@ impl<S: VaultStorage> McpServer<S> {
         if let (Some(prov_a), Some(prov_b)) = (
             resolved_a.query_provenance.as_ref(),
             resolved_b.query_provenance.as_ref(),
-        ) {
-            if prov_a.query_residues != prov_b.query_residues {
-                anyhow::bail!(
-                    "Cannot contrast cross-cluster handles {target_handle} and {contrast_raw}: originating query sequences differ (mismatched alignment coordinate frames)"
-                );
-            }
+        ) && prov_a.query_residues == prov_b.query_residues
+            && prov_a.query_states_3di.as_deref() == prov_b.query_states_3di.as_deref()
+        {
             let merged_hits = merge_provenance_cluster_hits(prov_a, prov_b);
+            let anchor_3d_owned = prov_a.build_anchor_3d();
+            let anchor_3d = anchor_3d_owned
+                .as_ref()
+                .map(crate::handle_store::ProvenanceAnchor3d::as_anchor_3d);
             let outcome = resolved_a.svc.contrast_cross_cluster_with_full_sdps(
                 &CrossClusterContrastRequest {
                     query_residues: &prov_a.query_residues,
@@ -256,60 +278,110 @@ impl<S: VaultStorage> McpServer<S> {
                     group_a_label: label_a,
                     group_b_label: contrast_raw,
                     params: ContrastCladesParams::default(),
+                    anchor_cluster_id: None,
+                    anchor_origin: CrossClusterAnchorOrigin::ProvenanceQuery,
+                    anchor_3d,
                 },
             )?;
             return Ok((resolved_a.vault_name, outcome));
         }
 
-        // Without shared query provenance, both handles must resolve to the exact same single cluster.
-        if resolved_a.effective_cluster_bitmap.len() > 1 {
-            return Err(Self::format_multi_cluster_no_provenance_error(
-                resolved_a.svc.reader(),
-                target_handle,
-                "pvault_inspect_cluster(contrast_with)",
-                &resolved_a.effective_seq_bitmap,
-                &resolved_a.effective_cluster_bitmap,
-            ));
+        // Fast path: both handles map strictly to the exact same single cluster.
+        if resolved_a.effective_cluster_bitmap.len() == 1
+            && resolved_b.effective_cluster_bitmap.len() == 1
+            && let (Some(cid_a), Some(cid_b)) = (
+                resolved_a
+                    .effective_cluster_bitmap
+                    .iter()
+                    .next()
+                    .and_then(ClusterId::new),
+                resolved_b
+                    .effective_cluster_bitmap
+                    .iter()
+                    .next()
+                    .and_then(ClusterId::new),
+            )
+            && cid_a == cid_b
+        {
+            let outcome = resolved_a.svc.contrast_single_cluster_with_full_sdps(
+                &SingleClusterContrastRequest {
+                    selector: ClusterSelector::ById(cid_a),
+                    group_a_seqs: &resolved_a.effective_seq_bitmap,
+                    group_b_seqs: &resolved_b.effective_seq_bitmap,
+                    group_a_label: label_a,
+                    group_b_label: contrast_raw,
+                    params: ContrastCladesParams::default(),
+                },
+            )?;
+            return Ok((resolved_a.vault_name, outcome));
         }
-        if resolved_b.effective_cluster_bitmap.len() > 1 {
-            return Err(Self::format_multi_cluster_no_provenance_error(
-                resolved_b.svc.reader(),
-                contrast_raw,
-                "pvault_inspect_cluster(contrast_with)",
-                &resolved_b.effective_seq_bitmap,
-                &resolved_b.effective_cluster_bitmap,
-            ));
-        }
-        let cid_a = resolved_a
-            .effective_cluster_bitmap
-            .iter()
-            .next()
-            .and_then(ClusterId::new)
-            .ok_or_else(|| anyhow::anyhow!("Handle {target_handle} has no valid cluster_id"))?;
-        let cid_b = resolved_b
-            .effective_cluster_bitmap
-            .iter()
-            .next()
-            .and_then(ClusterId::new)
-            .ok_or_else(|| anyhow::anyhow!("Handle {contrast_raw} has no valid cluster_id"))?;
-        if cid_a != cid_b {
-            anyhow::bail!(
-                "Cannot contrast disjoint single-cluster handles {target_handle} (cluster {}) and {contrast_raw} (cluster {}) without shared originating-query provenance; run pvault_search_homologs first to obtain provenance-backed handles in a shared query frame",
-                cid_a.get(),
-                cid_b.get()
-            );
-        }
-        let outcome = resolved_a.svc.contrast_single_cluster_with_full_sdps(
-            &SingleClusterContrastRequest {
-                selector: ClusterSelector::ById(cid_a),
+
+        // Multi-cluster union or disjoint handles (or mixed/mismatched provenance): auto-anchor
+        // symmetrically over `group_a_seqs | group_b_seqs` with strict twilight-zone 3Di gating
+        // (`INV-E64-UNION-AUTO-ANCHOR-4`, failing closed if either group has 0 admitted sequences).
+        let outcome = resolved_a.svc.contrast_union_clusters_with_full_sdps(
+            &UnionClusterContrastRequest {
                 group_a_seqs: &resolved_a.effective_seq_bitmap,
                 group_b_seqs: &resolved_b.effective_seq_bitmap,
                 group_a_label: label_a,
                 group_b_label: contrast_raw,
+                explicit_anchor: None,
                 params: ContrastCladesParams::default(),
             },
         )?;
         Ok((resolved_a.vault_name, outcome))
+    }
+
+    fn contrast_provenance_handle_against_where(
+        &self,
+        resolved_a: &super::ResolvedHandleTarget<S>,
+        prov_a: &HandleQueryProvenance,
+        target_handle: &str,
+        label_a: &str,
+        contrast_raw: &str,
+    ) -> anyhow::Result<(String, CladeContrastOutcome)> {
+        let universe_bm = build_provenance_cluster_universe_bitmap(
+            &resolved_a.svc,
+            prov_a,
+            &resolved_a.effective_cluster_bitmap,
+        );
+        let where_b_bm = self
+            .resolve_optional_where_bitmap(
+                Some(contrast_raw),
+                &resolved_a.svc,
+                Some(resolved_a.vault_name.as_str()),
+            )?
+            .unwrap_or_else(|| universe_bm.clone());
+        let bm_b = &universe_bm & &where_b_bm;
+        if bm_b.is_empty() {
+            let n_clusters = (prov_a.matched_clusters.len() as u64)
+                .max(resolved_a.effective_cluster_bitmap.len());
+            anyhow::bail!(
+                "contrast_with WHERE clause '{contrast_raw}' matched 0 sequences within {target_handle}'s {n_clusters} matched clusters"
+            );
+        }
+        let cached_hits = prov_a.to_transitive_hits();
+        let anchor_3d_owned = prov_a.build_anchor_3d();
+        let anchor_3d = anchor_3d_owned
+            .as_ref()
+            .map(crate::handle_store::ProvenanceAnchor3d::as_anchor_3d);
+        let outcome =
+            resolved_a
+                .svc
+                .contrast_cross_cluster_with_full_sdps(&CrossClusterContrastRequest {
+                    query_residues: &prov_a.query_residues,
+                    query_label: prov_a.query_label(),
+                    matched_clusters: &cached_hits,
+                    group_a_seqs: &resolved_a.effective_seq_bitmap,
+                    group_b_seqs: &bm_b,
+                    group_a_label: label_a,
+                    group_b_label: contrast_raw,
+                    params: ContrastCladesParams::default(),
+                    anchor_cluster_id: None,
+                    anchor_origin: CrossClusterAnchorOrigin::ProvenanceQuery,
+                    anchor_3d,
+                })?;
+        Ok((resolved_a.vault_name.clone(), outcome))
     }
 
     fn contrast_handle_against_where(
@@ -321,7 +393,23 @@ impl<S: VaultStorage> McpServer<S> {
     ) -> anyhow::Result<(String, CladeContrastOutcome)> {
         // Unambiguous provenance precedence (`resolved_a.query_provenance.is_some()`).
         if let Some(prov_a) = resolved_a.query_provenance.as_ref() {
-            let universe_bm = build_provenance_cluster_universe_bitmap(&resolved_a.svc, prov_a);
+            return self.contrast_provenance_handle_against_where(
+                &resolved_a,
+                prov_a,
+                target_handle,
+                label_a,
+                contrast_raw,
+            );
+        }
+
+        if resolved_a.effective_cluster_bitmap.len() > 1 {
+            // Scope Group B strictly to the union of `@h_A`'s clusters (masked by `universe_mask`)
+            // so raw `WHERE` contrast never leaks unrelated clusters from across the vault
+            // (`INV-E64-UNION-AUTO-ANCHOR-4`).
+            let universe_bm = build_cluster_bitmap_universe(
+                &resolved_a.svc,
+                &resolved_a.effective_cluster_bitmap,
+            );
             let where_b_bm = self
                 .resolve_optional_where_bitmap(
                     Some(contrast_raw),
@@ -332,34 +420,21 @@ impl<S: VaultStorage> McpServer<S> {
             let bm_b = &universe_bm & &where_b_bm;
             if bm_b.is_empty() {
                 anyhow::bail!(
-                    "contrast_with WHERE clause '{contrast_raw}' matched 0 sequences within {target_handle}'s {} matched clusters",
-                    prov_a.matched_clusters.len()
+                    "contrast_with WHERE clause '{contrast_raw}' matched 0 sequences within {target_handle}'s {} clusters",
+                    resolved_a.effective_cluster_bitmap.len()
                 );
             }
-            let cached_hits = prov_a.to_transitive_hits();
-            let outcome = resolved_a.svc.contrast_cross_cluster_with_full_sdps(
-                &CrossClusterContrastRequest {
-                    query_residues: &prov_a.query_residues,
-                    query_label: prov_a.query_label(),
-                    matched_clusters: &cached_hits,
+            let outcome = resolved_a.svc.contrast_union_clusters_with_full_sdps(
+                &UnionClusterContrastRequest {
                     group_a_seqs: &resolved_a.effective_seq_bitmap,
                     group_b_seqs: &bm_b,
                     group_a_label: label_a,
                     group_b_label: contrast_raw,
+                    explicit_anchor: None,
                     params: ContrastCladesParams::default(),
                 },
             )?;
             return Ok((resolved_a.vault_name, outcome));
-        }
-
-        if resolved_a.effective_cluster_bitmap.len() > 1 {
-            return Err(Self::format_multi_cluster_no_provenance_error(
-                resolved_a.svc.reader(),
-                target_handle,
-                "pvault_inspect_cluster(contrast_with)",
-                &resolved_a.effective_seq_bitmap,
-                &resolved_a.effective_cluster_bitmap,
-            ));
         }
         let cid_a = resolved_a
             .effective_cluster_bitmap
@@ -424,6 +499,10 @@ impl<S: VaultStorage> McpServer<S> {
             };
 
         let mut report = outcome.report;
+        Self::truncate_cross_cluster_telemetry_for_mcp(
+            &mut report.cluster_alignments,
+            &mut report.abstained_clusters,
+        );
         let wire_limit = MAX_MCP_RESPONSE_BYTES.saturating_sub(256);
         loop {
             let mut val = serde_json::to_value(&report)?;

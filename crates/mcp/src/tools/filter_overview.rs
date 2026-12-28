@@ -972,7 +972,9 @@ impl<S: VaultStorage> McpServer<S> {
             match &canonical_prov {
                 None => canonical_prov = Some(std::sync::Arc::clone(prov)),
                 Some(prev) => {
-                    if prev.query_residues.as_ref() != prov.query_residues.as_ref() {
+                    if prev.query_residues.as_ref() != prov.query_residues.as_ref()
+                        || prev.query_states_3di.as_deref() != prov.query_states_3di.as_deref()
+                    {
                         return None;
                     }
                 }

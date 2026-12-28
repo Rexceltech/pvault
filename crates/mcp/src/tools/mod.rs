@@ -19,7 +19,7 @@ mod tests;
 
 use crate::McpServer;
 use crate::protocol::MAX_INLINE_SEQ_CHARS;
-use pvault_core::types::{ClusterId, SeqId};
+use pvault_core::types::SeqId;
 use pvault_query::dsl::FilterExpr;
 use pvault_query::service::{MetadataFilterSpec, VaultService};
 use pvault_storage::backend::VaultStorage;
@@ -266,55 +266,18 @@ impl<S: VaultStorage> McpServer<S> {
         resolved_group.into_primary_service_with_env()
     }
 
-    /// Formats a bounded $O(1)$-memory fail-closed error listing the top-5 matched clusters when a
-    /// non-provenance multi-cluster handle is passed to `pvault_inspect_cluster` or
-    /// `pvault_materialize_msa` (`INV-LANE-A-5`, `INV-E59-CROSS-CLUSTER-BOUNDS-4`).
-    pub(super) fn format_multi_cluster_no_provenance_error(
-        reader: &pvault_storage::reader::VaultReader<S>,
-        target: &str,
-        tool_name: &str,
-        effective_seq_bm: &RoaringBitmap,
-        cluster_bm: &RoaringBitmap,
-    ) -> anyhow::Error {
-        const MAX_MULTI_CLUSTER_HINT_SCAN: usize = 4_096;
-        const MAX_MULTI_CLUSTER_HINT_TOP_K: usize = 5;
-
-        let total_clusters = cluster_bm.len();
-        let mut top_k: Vec<(u64, u32)> = Vec::with_capacity(MAX_MULTI_CLUSTER_HINT_TOP_K + 1);
-        for raw_cid in cluster_bm.iter().take(MAX_MULTI_CLUSTER_HINT_SCAN) {
-            let count = ClusterId::new(raw_cid)
-                .and_then(|cid| reader.cluster_meta(cid))
-                .map_or(0, |meta| {
-                    effective_seq_bm.range_cardinality(meta.seq_id_range())
-                });
-            let qualifies = top_k.len() < MAX_MULTI_CLUSTER_HINT_TOP_K
-                || top_k.last().is_some_and(|&(min_c, max_id)| {
-                    (count, std::cmp::Reverse(raw_cid)) > (min_c, std::cmp::Reverse(max_id))
-                });
-            if qualifies {
-                top_k.push((count, raw_cid));
-                top_k.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-                top_k.truncate(MAX_MULTI_CLUSTER_HINT_TOP_K);
-            }
+    /// Bounds inline per-cluster alignment & abstention detail arrays to `8` entries on MCP
+    /// responses while preserving exact aggregate abstention counts (`INV-5.1`,
+    /// `INV-E64-MCP-ZERO-PARAM-CEILING-6`).
+    pub(super) fn truncate_cross_cluster_telemetry_for_mcp(
+        alignments: &mut Vec<pvault_query::service::CrossClusterClusterAlignmentDto>,
+        abstained: &mut Option<pvault_query::service::CrossClusterAbstentionSummaryDto>,
+    ) {
+        const MAX_MCP_INLINE_CLUSTER_TELEMETRY: usize = 8;
+        alignments.truncate(MAX_MCP_INLINE_CLUSTER_TELEMETRY);
+        if let Some(summary) = abstained.as_mut() {
+            *summary = summary.truncated_for_wire(MAX_MCP_INLINE_CLUSTER_TELEMETRY);
         }
-        let preview: Vec<String> = top_k
-            .into_iter()
-            .map(|(count, raw_cid)| {
-                let fam = ClusterId::new(raw_cid)
-                    .and_then(|cid| reader.explicit_family_for_cluster(cid))
-                    .map_or_default(|(_, fname)| format!(" ({fname})"));
-                format!("{raw_cid}{fam} [{count} seqs]")
-            })
-            .collect();
-        let sampled_note = if total_clusters > MAX_MULTI_CLUSTER_HINT_SCAN as u64 {
-            format!(" (top-5 sampled from first {MAX_MULTI_CLUSTER_HINT_SCAN} clusters)")
-        } else {
-            String::new()
-        };
-        anyhow::anyhow!(
-            "Handle {target} spans {total_clusters} clusters without originating query alignment provenance, so {tool_name} cannot project unrelated clusters into a shared coordinate frame. Top matched clusters{sampled_note}: {}. Pass an explicit single cluster_id or family name as target (optionally with where='{target}'), or start from pvault_search_homologs(mode='homolog_align') to enable cross-cluster query-anchored phylogeny/MSA.",
-            preview.join(", ")
-        )
     }
 
     #[inline]

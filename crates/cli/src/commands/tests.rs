@@ -364,6 +364,7 @@ fn cmd_inspect_surfaces_section6_biophys_algo_fingerprint() {
             family: None,
             query: None,
             where_clause: None,
+            anchor: None,
             metric: None,
             max_leaves: 64,
             epistasis: false,
@@ -779,6 +780,7 @@ fn rm176_cli_audit_fail_closed_vep_topo_and_inspect_diagnostic() {
         family: None,
         query: None,
         where_clause: None,
+        anchor: None,
         metric: None,
         max_leaves: 64,
         epistasis: false,
@@ -1601,4 +1603,171 @@ fn score_dms_vep_v5_end_to_end_indels() {
         parse_two_col_scores_csv(&ind_3d.out_dir.join("CLI_IND.csv")).len(),
         3
     );
+}
+
+fn write_e64_cli_union_vault() -> (tempfile::TempDir, PathBuf) {
+    use pvault_test_utils::parse_stockholm_stream;
+    use std::io::Cursor;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let vault_path = tmp.path().join("e64_cli_union.pvault");
+    let c0_a = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVK";
+    let c0_b = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVR";
+    let c1_a = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKLK";
+    let c1_b = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKLQ";
+    let sto = format!(
+        "# STOCKHOLM 1.0\n#=GF ID FormOne\n#=GF AC PF81001.1\nC0A/1-60 {c0_a}\nC0B/1-60 {c0_b}\n//\n\
+         # STOCKHOLM 1.0\n#=GF ID FormTwo\n#=GF AC PF81002.1\nC1A/1-60 {c1_a}\nC1B/1-60 {c1_b}\n//\n"
+    );
+    let mut w = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| w.add_cluster(c)).expect("parse");
+    w.finish(&vault_path).expect("finish");
+    (tmp, vault_path)
+}
+
+#[test]
+fn e64_cli_union_clap_parsing() {
+    use crate::Cli;
+    use clap::Parser;
+
+    for argv in [
+        vec![
+            "pvault",
+            "inspect",
+            "--vault",
+            "v.pvault",
+            "--where",
+            "len >= 50",
+            "--anchor",
+            "1",
+            "--json",
+        ],
+        vec![
+            "pvault",
+            "msa",
+            "--vault",
+            "v.pvault",
+            "--where",
+            "len >= 50",
+            "--anchor",
+            "1",
+            "--output",
+            "u.a3m",
+        ],
+        vec![
+            "pvault",
+            "asr",
+            "--vault",
+            "v.pvault",
+            "--where",
+            "len >= 50",
+            "--anchor",
+            "1",
+            "--json",
+        ],
+        vec![
+            "pvault",
+            "contrast",
+            "--vault",
+            "v.pvault",
+            "--where-a",
+            "cluster_id = 0",
+            "--where-b",
+            "cluster_id = 1",
+            "--anchor",
+            "1",
+        ],
+    ] {
+        assert!(Cli::try_parse_from(argv).is_ok());
+    }
+}
+
+#[test]
+fn e64_cli_union_inspect_msa_asr_and_contrast() {
+    use crate::{
+        AsrArgs, CliContrastFormat, CliMsaHeaderFormat, ContrastArgs, InspectArgs, MsaArgs,
+    };
+
+    let (tmp, vault_path) = write_e64_cli_union_vault();
+    let out_msa = tmp.path().join("union.a3m");
+
+    super::cmd_inspect(
+        &InspectArgs {
+            vault: vault_path.clone(),
+            cluster_id: None,
+            family: None,
+            query: None,
+            where_clause: Some("len >= 50".to_owned()),
+            anchor: Some("1".to_owned()),
+            metric: None,
+            max_leaves: 64,
+            epistasis: false,
+            construct_seq: None,
+            batch_fasta: None,
+            dms_window: None,
+            json: true,
+        },
+        crate::CliModelOverrides::default(),
+    )
+    .expect("union cmd_inspect");
+
+    super::cmd_msa(
+        &MsaArgs {
+            vault: vault_path.clone(),
+            target: crate::CliClusterTarget {
+                cluster_id: None,
+                family: None,
+            },
+            output: out_msa.clone(),
+            query: None,
+            where_clause: Some("len >= 50".to_owned()),
+            anchor: Some("1".to_owned()),
+            cols: None,
+            max_seqs: None,
+            headers: CliMsaHeaderFormat::Accession,
+            subsample: None,
+            sdp: None,
+            min_query_pct_id: None,
+            min_query_cov: None,
+        },
+        None,
+    )
+    .expect("union cmd_msa");
+    let a3m_body = std::fs::read_to_string(&out_msa).expect("read union a3m");
+    assert!(a3m_body.contains("C0A") && a3m_body.contains("C1A"));
+
+    super::cmd_asr(
+        &AsrArgs {
+            vault: vault_path.clone(),
+            target: crate::CliClusterTarget {
+                cluster_id: None,
+                family: None,
+            },
+            query: None,
+            where_clause: Some("len >= 50".to_owned()),
+            anchor: Some("1".to_owned()),
+            node: None,
+            model: "lg".to_owned(),
+            algorithm: "nj".to_owned(),
+            metric: None,
+            max_leaves: 64,
+            json: true,
+        },
+        None,
+    )
+    .expect("union cmd_asr");
+
+    let mut contrast = ContrastArgs {
+        vault: vault_path,
+        target: None,
+        anchor: Some("1".to_owned()),
+        where_a: "cluster_id = 0".to_owned(),
+        where_b: "cluster_id = 1".to_owned(),
+        top_k: 8,
+        min_occupancy: 0.5,
+        format: CliContrastFormat::Json,
+    };
+    super::cmd_contrast(&contrast, None).expect("union cmd_contrast");
+    contrast.target = Some("0".to_owned());
+    assert!(super::cmd_contrast(&contrast, None).is_err());
 }

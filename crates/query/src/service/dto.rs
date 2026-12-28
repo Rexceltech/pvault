@@ -101,6 +101,184 @@ pub struct ConservedColumnDto {
     pub shannon_entropy_bits: f32,
 }
 
+/// Closed 1-byte alignment method discriminator for cross-cluster centroid reconciliation
+/// (`E64`, `INV-E64-TWILIGHT-3DI-FOLD-GATE-3`, `size_of::<Option<_>>() == 1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub enum CrossClusterAlignmentMethod {
+    /// Identity alignment for the anchor cluster itself (zero DP).
+    #[serde(rename = "anchor_self")]
+    AnchorSelf = 1,
+    /// Foldseek joint `1 * BLOSUM62 + 2 * State3Di-v2` affine-gap SW verified by Kabsch
+    /// `TM-score >= 0.50` and `core_cov >= 50%`.
+    #[serde(rename = "joint_1d_3di")]
+    Joint1d3di = 2,
+    /// 1D BLOSUM62 affine-gap Gotoh alignment passing `pct_id_aligned >= 30%` and `core_cov >= 50%`.
+    #[default]
+    #[serde(rename = "sequence_1d_gotoh")]
+    Sequence1dGotoh = 3,
+}
+
+impl CrossClusterAlignmentMethod {
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AnchorSelf => "anchor_self",
+            Self::Joint1d3di => "joint_1d_3di",
+            Self::Sequence1dGotoh => "sequence_1d_gotoh",
+        }
+    }
+}
+
+/// Closed 1-byte abstention reason discriminator when a secondary cluster is excluded from a
+/// cross-cluster alignment frame (`E64`, `INV-E64-TWILIGHT-3DI-FOLD-GATE-3`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub enum CrossClusterAbstentionReason {
+    /// Secondary cluster fell in the `< 30%`-ID twilight zone (or `< 50%` 1D core coverage) and
+    /// lacked a `.p3d` structural anchor on either the anchor or secondary cluster.
+    #[default]
+    #[serde(rename = "twilight_zone_no_3d_anchor")]
+    TwilightZoneNo3dAnchor = 1,
+    /// Both anchor and secondary had `.p3d` structures, secondary fell below the `>= 30%`-ID 1D
+    /// gate, and joint `1D+3Di` failed Kabsch `TM-score >= 0.50` or `core_cov >= 50%`.
+    #[serde(rename = "fold_mismatch_below_tm_threshold")]
+    FoldMismatchBelowTmThreshold = 2,
+    /// Degenerate empty centroid or zero aligned columns.
+    #[serde(rename = "no_valid_alignment")]
+    NoValidAlignment = 3,
+}
+
+impl CrossClusterAbstentionReason {
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::TwilightZoneNo3dAnchor => "twilight_zone_no_3d_anchor",
+            Self::FoldMismatchBelowTmThreshold => "fold_mismatch_below_tm_threshold",
+            Self::NoValidAlignment => "no_valid_alignment",
+        }
+    }
+}
+
+/// Closed 1-byte anchor-frame provenance discriminator for cross-cluster operations
+/// (`E64`, `INV-E64-UNION-AUTO-ANCHOR-4`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum CrossClusterAnchorOrigin {
+    /// Anchored on an originating `homolog_align` or `structural_3di` query sequence/structure.
+    #[default]
+    ProvenanceQuery = 1,
+    /// Provenance-free union handle auto-anchored on the largest surviving cluster (tie-broken by
+    /// `.p3d` availability, then lowest `ClusterId`).
+    AutoLargestCluster = 2,
+    /// Explicitly pinned via CLI `--anchor`, REST `anchor_cluster`, or Python SDK `anchor_cluster`.
+    ExplicitAnchorCluster = 3,
+}
+
+impl CrossClusterAnchorOrigin {
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ProvenanceQuery => "provenance_query",
+            Self::AutoLargestCluster => "auto_largest_cluster",
+            Self::ExplicitAnchorCluster => "explicit_anchor_cluster",
+        }
+    }
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<CrossClusterAlignmentMethod>() == 1);
+    assert!(core::mem::size_of::<Option<CrossClusterAlignmentMethod>>() == 1);
+    assert!(core::mem::size_of::<CrossClusterAbstentionReason>() == 1);
+    assert!(core::mem::size_of::<Option<CrossClusterAbstentionReason>>() == 1);
+    assert!(core::mem::size_of::<CrossClusterAnchorOrigin>() == 1);
+    assert!(core::mem::size_of::<Option<CrossClusterAnchorOrigin>>() == 1);
+};
+
+/// Per-cluster structural/sequence alignment telemetry emitted by cross-cluster inspect, MSA,
+/// and contrast endpoints (`E64`, `INV-E64-TWILIGHT-3DI-FOLD-GATE-3`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct CrossClusterClusterAlignmentDto {
+    pub cluster_id: u32,
+    pub alignment_method: CrossClusterAlignmentMethod,
+    pub pct_id_1d: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tm_score: Option<f32>,
+    pub aligned_core_cols: u16,
+    pub core_cov_pct: u8,
+}
+
+/// Per-cluster abstention telemetry when a secondary cluster fails the twilight-zone 3Di fold
+/// gate (`E64`, `INV-E64-TWILIGHT-3DI-FOLD-GATE-3`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct CrossClusterAbstainedClusterDto {
+    pub cluster_id: u32,
+    pub reason: CrossClusterAbstentionReason,
+    pub pct_id_1d: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tm_score: Option<f32>,
+    pub aligned_core_cols: u16,
+    pub core_cov_pct: u8,
+}
+
+/// Aggregate abstention summary surfaced alongside cross-cluster inspect, MSA, and contrast
+/// outputs whenever `>= 1` secondary cluster is excluded by the twilight-zone 3Di fold gate (`E64`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct CrossClusterAbstentionSummaryDto {
+    pub total_abstained_clusters: u32,
+    pub twilight_zone_no_3d_anchor_count: u32,
+    pub fold_mismatch_below_tm_threshold_count: u32,
+    pub no_valid_alignment_count: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clusters: Vec<CrossClusterAbstainedClusterDto>,
+}
+
+impl CrossClusterAbstentionSummaryDto {
+    /// Returns a bounded copy retaining exact aggregate counts while capping `clusters` to
+    /// `max_inline` rows for MCP `INV-5.1` `< 16,384 B` wire safety.
+    #[must_use]
+    pub fn truncated_for_wire(&self, max_inline: usize) -> Self {
+        Self {
+            total_abstained_clusters: self.total_abstained_clusters,
+            twilight_zone_no_3d_anchor_count: self.twilight_zone_no_3d_anchor_count,
+            fold_mismatch_below_tm_threshold_count: self.fold_mismatch_below_tm_threshold_count,
+            no_valid_alignment_count: self.no_valid_alignment_count,
+            clusters: self.clusters.iter().take(max_inline).cloned().collect(),
+        }
+    }
+}
+
+/// Structured JSON envelope returned by `GET /api/v1/cluster/union/export.a3m?format=json`
+/// (`E64`, preserving 4-surface alignment & abstention telemetry parity with MCP & Python SDK).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct UnionMsaResponseDto {
+    pub alignment_basis: crate::reader::TreeAlignmentBasis,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor_cluster_id: Option<u32>,
+    pub anchor_origin: CrossClusterAnchorOrigin,
+    pub cluster_count: u32,
+    pub clusters_evaluated: u32,
+    pub sequences_written: usize,
+    pub candidate_seq_count: u32,
+    pub query_columns: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cluster_alignments: Vec<CrossClusterClusterAlignmentDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub abstained_clusters: Option<CrossClusterAbstentionSummaryDto>,
+    pub a3m: String,
+}
+
 /// Cluster inspection report returned by `VaultService::inspect_cluster`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -165,6 +343,14 @@ pub struct ClusterInspectionDto {
     pub cluster_count: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clusters_evaluated: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor_cluster_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor_origin: Option<CrossClusterAnchorOrigin>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cluster_alignments: Vec<CrossClusterClusterAlignmentDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub abstained_clusters: Option<CrossClusterAbstentionSummaryDto>,
 }
 
 /// Summary of additional domain bricks omitted when `LookupQuery::ExactAccession` falls back to

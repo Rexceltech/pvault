@@ -7,6 +7,7 @@ pub mod catalog;
 pub mod colabfold;
 pub mod contrast;
 pub mod cross_cluster;
+pub mod cross_cluster_3di;
 pub mod discovery;
 pub mod dto;
 pub mod filter;
@@ -49,7 +50,7 @@ pub use contrast::{
     ContrastGroupSummaryDto, ContrastSpatial3dSummaryDto, ContrastiveSdpColumnDto,
     CrossClusterContrastRequest, DEFAULT_CONTRAST_MAX_GROUP_ROWS, DEFAULT_CONTRAST_TOP_K,
     MAX_CONTRAST_GROUP_ROWS, MAX_CONTRAST_TOP_K, SingleClusterContrastRequest,
-    format_clade_contrast_tsv,
+    UnionClusterContrastRequest, format_clade_contrast_tsv,
 };
 pub use cross_cluster::{
     AncestralNodeRequest, CrossClusterInspectOptions, CrossClusterInspectionOutcome,
@@ -57,6 +58,12 @@ pub use cross_cluster::{
     MAX_CROSS_CLUSTER_INSPECT_A3M_BYTES, MAX_CROSS_CLUSTER_RECONCILED_CLUSTERS,
     QueryFrameMsaFilter, SingleClusterQueryMsaRequest,
     materialize_single_cluster_query_filtered_msa_with_reader,
+};
+pub use cross_cluster_3di::{
+    CROSS_CLUSTER_MIN_3DI_TM_SCORE, CROSS_CLUSTER_MIN_CORE_COV_PCT, CrossClusterAnchor3d,
+    CrossClusterUnionAnchorSpec, MAX_CLUSTER_3D_REP_CANDIDATES, OwnedCluster3dRep,
+    ResolvedUnionAnchorFrame, TWILIGHT_ZONE_MIN_1D_PCT_ID, resolve_best_cluster_3d_representative,
+    resolve_union_anchor_frame,
 };
 pub use discovery::{
     EvaluatedFederatedVaults, FederatedClusterFilterPageRequest, HoistedEpistasisBuildOptions,
@@ -81,16 +88,18 @@ pub use dto::{
     BufferZoneVerdict, CleavageMatureProfileDto, ClusterColumn3dContext,
     ClusterColumnConservationRow, ClusterInspectionDto, ClusterInspectionWithColumns,
     ConformationComparisonDto, ConformationFilter, ConservedColumnDto, ConstructCompartmentIntent,
-    ConstructDiagnosticCategory, ExactFallbackDomainOmission, FederatedDedupMode, Geometry3dQuery,
-    Geometry3dReportDto, GeometryCoordinateFrame, HomologClusterHitDto, HomologSearchDto,
-    HomologSortOrder, HostNDegronOutcomeDto, InterDomainLinkerAuditDto, IsoelectricBufferAuditDto,
-    LinkerClass, LookupBiophysicsWire, LookupEnrichment, MapExcisionOutcome,
-    Measure3dGeometryReportWireDto, Measure3dTarget, MetadataFilterSpec, MetadataFilterSummaryDto,
-    NDegronAuditDto, NDegronPathway, NDegronStabilityTier, PartnerGeometrySpec,
-    PartnerSelectorKind, ResidueContactMeasurementDto, ResidueContactQuery,
+    ConstructDiagnosticCategory, CrossClusterAbstainedClusterDto, CrossClusterAbstentionReason,
+    CrossClusterAbstentionSummaryDto, CrossClusterAlignmentMethod, CrossClusterAnchorOrigin,
+    CrossClusterClusterAlignmentDto, ExactFallbackDomainOmission, FederatedDedupMode,
+    Geometry3dQuery, Geometry3dReportDto, GeometryCoordinateFrame, HomologClusterHitDto,
+    HomologSearchDto, HomologSortOrder, HostNDegronOutcomeDto, InterDomainLinkerAuditDto,
+    IsoelectricBufferAuditDto, LinkerClass, LookupBiophysicsWire, LookupEnrichment,
+    MapExcisionOutcome, Measure3dGeometryReportWireDto, Measure3dTarget, MetadataFilterSpec,
+    MetadataFilterSummaryDto, NDegronAuditDto, NDegronPathway, NDegronStabilityTier,
+    PartnerGeometrySpec, PartnerSelectorKind, ResidueContactMeasurementDto, ResidueContactQuery,
     ResidueEvolutionaryPrior, SequenceLookupRecordDto, StoredEnsemble3D, SurfaceGeometry3dDto,
-    TaxonCountDto, TerminalBoundaryCapAuditDto, TerminiFlagsDto, VaultOverviewDto, VaultSectionDto,
-    classify_buffer_zone_ph74, evaluate_n_degron_audit,
+    TaxonCountDto, TerminalBoundaryCapAuditDto, TerminiFlagsDto, UnionMsaResponseDto,
+    VaultOverviewDto, VaultSectionDto, classify_buffer_zone_ph74, evaluate_n_degron_audit,
 };
 pub(crate) use dto::{
     MetadataFilterReport, PrositeSampleHitDto, PrositeSearchDto, SearchResultWithBitmap,

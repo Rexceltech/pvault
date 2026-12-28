@@ -168,12 +168,10 @@ fn verify_inspect_and_geometry_turns(
     Ok(())
 }
 
-fn verify_materialization_and_lookup_turns(
+fn verify_union_handle_auto_anchor_turn(
     server: &mut McpServer<LocalMmapStorage>,
-    tmp_dir: &std::path::Path,
     handle_2: &str,
 ) -> anyhow::Result<()> {
-    // [P2-24]: Multi-cluster handles fail closed in pvault_materialize_msa with top clusters listed.
     let multi_str = server.handle_jsonrpc(JsonRpcRequest {
         jsonrpc: "2.0".to_string(),
         id: json!(70),
@@ -185,13 +183,32 @@ fn verify_materialization_and_lookup_turns(
             }
         }),
     })?;
-    let multi_val: Value = serde_json::from_str(&multi_str)?;
     assert!(
-        multi_val["error"]["message"]
-            .as_str()
-            .is_some_and(|m| m.contains("spans 3 clusters") && m.contains("PF00001")),
-        "multi-cluster handle must fail closed in materialize_msa, got: {multi_str}"
+        multi_str.len() < pvault_mcp::MAX_MCP_RESPONSE_BYTES,
+        "multi-cluster union materialize_msa must stay < 16384 B"
     );
+    let multi_val: Value = serde_json::from_str(&multi_str)?;
+    let multi_sc = &multi_val["result"]["structuredContent"];
+    assert_eq!(
+        multi_sc["alignment_basis"].as_str(),
+        Some("union_anchored_cross_cluster_a3m"),
+        "expected union_anchored_cross_cluster_a3m, got: {multi_str}"
+    );
+    assert_eq!(multi_sc["anchor_cluster_id"].as_u64(), Some(0));
+    assert_eq!(multi_sc["cluster_count"].as_u64(), Some(3));
+    assert_eq!(
+        multi_sc["cluster_alignments"][1]["alignment_method"].as_str(),
+        Some("joint_1d_3di")
+    );
+    Ok(())
+}
+
+fn verify_materialization_and_lookup_turns(
+    server: &mut McpServer<LocalMmapStorage>,
+    tmp_dir: &std::path::Path,
+    handle_2: &str,
+) -> anyhow::Result<()> {
+    verify_union_handle_auto_anchor_turn(server, handle_2)?;
 
     // Narrow to a single cluster before materializing .a3m.
     let single_q = server.call_tool(

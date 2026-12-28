@@ -5,8 +5,8 @@
 //! - Retains at most `MAX_ACTIVE_HANDLES = 256` active handles, evicting the oldest handle in $O(1)$ time.
 
 use pvault_core::types::{
-    ByteBudget, CentroidColSpan1, ClusterId, ConstructSpan1, DeltaOp, ItemCountCeiling, Residue,
-    SeqId, SequenceDelta,
+    ByteBudget, CentroidColSpan1, ClusterId, ConstructSpan1, DeltaOp, ItemCountCeiling, P3dChainId,
+    Residue, SeqId, SequenceDelta, State3Di,
 };
 use pvault_query::reader::TransitiveClusterHit;
 use pvault_storage::backend::VaultStorage;
@@ -994,18 +994,41 @@ impl HandleClusterHitSummary {
     }
 }
 
-/// Bounded originating-query provenance carried across `pvault_search_homologs` ->
-/// `pvault_query` -> `pvault_inspect_cluster` -> `pvault_materialize_msa`
-/// (`INV-E59-HANDLE-PROVENANCE-3`).
+/// Cohesive borrowed + finite-checked `Cα` view built from [`HandleQueryProvenance`] for
+/// zero-duplication 3Di cross-cluster anchoring (`INV-E64-STRUCTURAL-3DI-PROVENANCE-5`).
+#[derive(Clone, Debug)]
+pub struct ProvenanceAnchor3d<'a> {
+    pub states_3di: &'a [State3Di],
+    pub ca_coords: Vec<Option<[f32; 3]>>,
+}
+
+impl ProvenanceAnchor3d<'_> {
+    #[inline]
+    #[must_use]
+    pub fn as_anchor_3d(&self) -> pvault_query::service::CrossClusterAnchor3d<'_> {
+        pvault_query::service::CrossClusterAnchor3d {
+            states_3di: self.states_3di,
+            ca_coords: &self.ca_coords,
+        }
+    }
+}
+
+/// Bounded originating-query provenance carried across `pvault_search_homologs`
+/// (`homolog_align` & `structural_3di` `Dual` handles) -> `pvault_query` ->
+/// `pvault_inspect_cluster` -> `pvault_materialize_msa` (`INV-E59-HANDLE-PROVENANCE-3`,
+/// `INV-E64-STRUCTURAL-3DI-PROVENANCE-5`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct HandleQueryProvenance {
     pub query_residues: Arc<[Residue]>,
     pub query_accession: Option<Arc<str>>,
+    pub query_states_3di: Option<Arc<[State3Di]>>,
+    pub query_ca_coords: Option<Arc<[[f32; 3]]>>,
+    pub query_p3d_chain_id: Option<P3dChainId>,
     pub matched_clusters: Arc<[HandleClusterHitSummary]>,
 }
 
 impl HandleQueryProvenance {
-    /// Constructs a bounded [`HandleQueryProvenance`], returning `None` if `query_residues` is
+    /// Constructs a bounded 1D [`HandleQueryProvenance`], returning `None` if `query_residues` is
     /// empty or exceeds [`MAX_HANDLE_PROVENANCE_QUERY_LEN`], and capping cached cluster alignments
     /// to [`MAX_HANDLE_PROVENANCE_CLUSTERS`] and [`MAX_HANDLE_PROVENANCE_BYTES`].
     #[must_use]
@@ -1014,16 +1037,46 @@ impl HandleQueryProvenance {
         query_accession: Option<&str>,
         hits: &[TransitiveClusterHit],
     ) -> Option<Self> {
-        if query_residues.is_empty() || query_residues.len() > MAX_HANDLE_PROVENANCE_QUERY_LEN {
+        Self::try_new_with_3d(query_residues, query_accession, None, None, None, hits)
+    }
+
+    /// Constructs a bounded [`HandleQueryProvenance`] optionally carrying 3D `State3Di-v2` and
+    /// compact `12 B/res` `Cα` coordinates (`INV-E64-STRUCTURAL-3DI-PROVENANCE-5`), enforcing
+    /// `MAX_HANDLE_PROVENANCE_QUERY_LEN`, `MAX_HANDLE_PROVENANCE_CLUSTERS`, and
+    /// `MAX_HANDLE_PROVENANCE_BYTES` (`256 KiB`) strictly before returning `Some`.
+    #[must_use]
+    pub fn try_new_with_3d(
+        query_residues: Vec<Residue>,
+        query_accession: Option<&str>,
+        query_states_3di: Option<Vec<State3Di>>,
+        query_ca_coords: Option<Vec<[f32; 3]>>,
+        query_p3d_chain_id: Option<P3dChainId>,
+        hits: &[TransitiveClusterHit],
+    ) -> Option<Self> {
+        let q_len = query_residues.len();
+        if q_len == 0 || q_len > MAX_HANDLE_PROVENANCE_QUERY_LEN {
             return None;
         }
         let acc_arc = query_accession
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(Arc::<str>::from);
-        let mut budget_used = 64u64
-            .saturating_add(query_residues.len() as u64)
-            .saturating_add(acc_arc.as_deref().map_or(0, |s| s.len() as u64));
+        let (states_arc, ca_arc) = match (query_states_3di, query_ca_coords) {
+            (Some(st), Some(ca)) if st.len() == q_len && ca.len() == q_len => (
+                Some(Arc::<[State3Di]>::from(st)),
+                Some(Arc::<[[f32; 3]]>::from(ca)),
+            ),
+            _ => (None, None),
+        };
+        let states_bytes = states_arc.as_ref().map_or(0u64, |s| s.len() as u64);
+        let ca_bytes = ca_arc
+            .as_ref()
+            .map_or(0u64, |c| (c.len() as u64).saturating_mul(12));
+        let mut budget_used = 96u64
+            .saturating_add(q_len as u64)
+            .saturating_add(acc_arc.as_deref().map_or(0, |s| s.len() as u64))
+            .saturating_add(states_bytes)
+            .saturating_add(ca_bytes);
         if budget_used > MAX_HANDLE_PROVENANCE_BYTES {
             return None;
         }
@@ -1040,7 +1093,35 @@ impl HandleQueryProvenance {
         Some(Self {
             query_residues: Arc::from(query_residues),
             query_accession: acc_arc,
+            query_states_3di: states_arc,
+            query_ca_coords: ca_arc,
+            query_p3d_chain_id: if states_bytes > 0 {
+                query_p3d_chain_id
+            } else {
+                None
+            },
             matched_clusters: Arc::from(kept),
+        })
+    }
+
+    /// Returns a cohesive 3D query anchor view when this provenance carries a valid 3D
+    /// structural query anchor (`INV-E64-STRUCTURAL-3DI-PROVENANCE-5`).
+    #[must_use]
+    pub fn build_anchor_3d(&self) -> Option<ProvenanceAnchor3d<'_>> {
+        let states = self.query_states_3di.as_deref()?;
+        let ca = self.query_ca_coords.as_deref()?;
+        if states.len() != self.query_residues.len() || ca.len() != self.query_residues.len() {
+            return None;
+        }
+        let ca_coords: Vec<Option<[f32; 3]>> = ca
+            .iter()
+            .map(|&xyz| {
+                (xyz[0].is_finite() && xyz[1].is_finite() && xyz[2].is_finite()).then_some(xyz)
+            })
+            .collect();
+        Some(ProvenanceAnchor3d {
+            states_3di: states,
+            ca_coords,
         })
     }
 
@@ -1061,13 +1142,23 @@ impl HandleQueryProvenance {
     #[inline]
     #[must_use]
     pub fn estimated_bytes(&self) -> u64 {
-        let mut bytes = 64u64
+        let states_bytes = self
+            .query_states_3di
+            .as_ref()
+            .map_or(0u64, |s| s.len() as u64);
+        let ca_bytes = self
+            .query_ca_coords
+            .as_ref()
+            .map_or(0u64, |c| (c.len() as u64).saturating_mul(12));
+        let mut bytes = 96u64
             .saturating_add(self.query_residues.len() as u64)
             .saturating_add(
                 self.query_accession
                     .as_deref()
                     .map_or(0, |s| s.len() as u64),
-            );
+            )
+            .saturating_add(states_bytes)
+            .saturating_add(ca_bytes);
         for hit in self.matched_clusters.iter() {
             bytes = bytes.saturating_add(hit.estimated_bytes());
         }

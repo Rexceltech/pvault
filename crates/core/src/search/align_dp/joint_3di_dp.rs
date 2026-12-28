@@ -7,6 +7,7 @@ use super::{
     pack_trace_byte,
 };
 use crate::blosum::{BLOSUM62_SCORES, FOLDSEEK_3DI_SCORES};
+use crate::delta::{AlignedCol, extract_delta};
 use crate::search::stats::{
     CompositionBiasMode, compute_3di_local_composition_bias, compute_local_composition_bias,
 };
@@ -14,7 +15,7 @@ use crate::simd::{
     JointLocalSwScratch, JointLocalSwSimdParams, score_local_sw_joint_1d_3di_simd, select_max_i32,
     try_fill_local_sw_joint_trace_simd,
 };
-use crate::types::{Construct, ModelAtom, Residue, Span1, State3Di};
+use crate::types::{Construct, ModelAtom, Residue, SequenceDelta, Span1, State3Di};
 use core::fmt::Write as _;
 use core::num::NonZeroU32;
 
@@ -590,6 +591,69 @@ pub fn align_joint_1d_3di_with_scores_and_bias_into_scratch(
         w_3di: weights.w_3di,
     };
     finalize_joint_alignment(peak.score, aligned_pairs, clipped_cigar, &inputs)
+}
+
+/// Converts a strictly monotone sequence of 0-based `(anchor_idx, target_idx)` aligned pairs
+/// (such as [`Joint3DiAlignment::aligned_pairs`]) into a lossless [`SequenceDelta`] encoding
+/// `anchor_aa -> target_aa` (`Decode(anchor_aa, Delta) == target_aa`, `INV-CIGAR-MMSEQS-BIJECTION-1`,
+/// `INV-COLABFOLD-EXPANDALN-1`, `INV-E64-TWILIGHT-3DI-FOLD-GATE-3`).
+///
+/// Leading unaligned anchor residues become `SequenceDelta::start_pos`, leading/trailing target
+/// overhangs become `DeltaOp::Insert`, and internal gaps between consecutive aligned pairs become
+/// `DeltaOp::Delete` / `DeltaOp::Insert`. Returns `None` iff `aligned_pairs` is empty or any index
+/// is out of bounds or non-monotone.
+#[must_use]
+pub fn build_sequence_delta_from_aligned_pairs(
+    anchor_aa: &[Residue],
+    target_aa: &[Residue],
+    aligned_pairs: &[(u16, u16)],
+) -> Option<SequenceDelta> {
+    let &(first_q, first_t) = aligned_pairs.first()?;
+    let q_start = usize::from(first_q);
+    let t_start = usize::from(first_t);
+    if q_start >= anchor_aa.len() || t_start >= target_aa.len() {
+        return None;
+    }
+
+    let mut cols = Vec::with_capacity(anchor_aa.len().saturating_add(target_aa.len()));
+    for &q_res in &anchor_aa[..q_start] {
+        cols.push(AlignedCol::Delete { ref_aa: q_res });
+    }
+    for &t_res in &target_aa[..t_start] {
+        cols.push(AlignedCol::Insert { target_aa: t_res });
+    }
+
+    let mut prev_q = q_start;
+    let mut prev_t = t_start;
+    cols.push(AlignedCol::MatchOrSub {
+        ref_aa: anchor_aa[q_start],
+        target_aa: target_aa[t_start],
+    });
+
+    for &(q_u16, t_u16) in &aligned_pairs[1..] {
+        let q = usize::from(q_u16);
+        let t = usize::from(t_u16);
+        if q <= prev_q || t <= prev_t || q >= anchor_aa.len() || t >= target_aa.len() {
+            return None;
+        }
+        for &q_res in &anchor_aa[prev_q + 1..q] {
+            cols.push(AlignedCol::Delete { ref_aa: q_res });
+        }
+        for &t_res in &target_aa[prev_t + 1..t] {
+            cols.push(AlignedCol::Insert { target_aa: t_res });
+        }
+        cols.push(AlignedCol::MatchOrSub {
+            ref_aa: anchor_aa[q],
+            target_aa: target_aa[t],
+        });
+        prev_q = q;
+        prev_t = t;
+    }
+
+    for &t_res in &target_aa[prev_t + 1..] {
+        cols.push(AlignedCol::Insert { target_aa: t_res });
+    }
+    Some(extract_delta(cols))
 }
 
 #[inline]
@@ -1586,5 +1650,52 @@ mod tests {
             sc_10_1 < 1_500 && sc_10_1 <= sc_10_0.saturating_mul(3),
             "random 250x250 decoy score at (10,1) must stay in Gumbel log phase: sc_10_1={sc_10_1}, sc_10_0={sc_10_0}"
         );
+    }
+
+    #[test]
+    fn build_sequence_delta_from_aligned_pairs_is_lossless_bijection() {
+        use super::build_sequence_delta_from_aligned_pairs;
+        use crate::delta::decode_sequence;
+        let anchor: Vec<Residue> = b"MKTAYIAKQRQISFVKSHFS"
+            .iter()
+            .filter_map(|&b| Residue::from_ascii(b))
+            .collect();
+        let target: Vec<Residue> = b"GGAYVAKQRRRSFVKSHFSTT"
+            .iter()
+            .filter_map(|&b| Residue::from_ascii(b))
+            .collect();
+        // Leading q overhang (0..3), leading t overhang (0..2), internal gap in q (col 10) & t (col 9), trailing t overhang.
+        let pairs: Vec<(u16, u16)> = vec![
+            (3, 2),
+            (4, 3),
+            (5, 4),
+            (6, 5),
+            (7, 6),
+            (8, 7),
+            (9, 8),
+            (11, 10),
+            (12, 11),
+            (13, 12),
+            (14, 13),
+            (15, 14),
+            (16, 15),
+            (17, 16),
+            (18, 17),
+            (19, 18),
+        ];
+        let delta =
+            build_sequence_delta_from_aligned_pairs(&anchor, &target, &pairs).expect("valid delta");
+        assert_eq!(delta.start_pos, 3);
+        let decoded = decode_sequence(&anchor, &delta).expect("decode bijection");
+        assert_eq!(
+            decoded, target,
+            "Decode(anchor, delta) must match target bit-for-bit"
+        );
+        // Rejects empty, out-of-bounds, and non-monotone pairs fail-closed.
+        assert!(build_sequence_delta_from_aligned_pairs(&anchor, &target, &[]).is_none());
+        assert!(
+            build_sequence_delta_from_aligned_pairs(&anchor, &target, &[(5, 5), (5, 6)]).is_none()
+        );
+        assert!(build_sequence_delta_from_aligned_pairs(&anchor, &target, &[(99, 0)]).is_none());
     }
 }

@@ -155,7 +155,7 @@ pub(crate) struct CliLookupTarget {
 }
 
 #[derive(Args, Debug)]
-#[group(required = true, multiple = false)]
+#[group(required = false, multiple = false)]
 pub(crate) struct CliClusterTarget {
     /// 0-based Cluster ID (`0..total_clusters`)
     #[arg(short, long)]
@@ -240,6 +240,7 @@ pub(crate) enum InspectScope<'a> {
     VaultOverview,
     SingleCluster(ClusterSelector<'a>),
     CrossClusterQuery(&'a str),
+    UnionClusters(&'a str),
 }
 
 #[repr(u8)]
@@ -618,9 +619,12 @@ pub(crate) struct InspectArgs {
     /// Optional query sequence for cross-cluster query-anchored inspection & LG+Γ4 phylogeny
     #[arg(short, long, conflicts_with_all = ["cluster_id", "family"])]
     pub(crate) query: Option<String>,
-    /// Optional SQL-style 4-tier `WHERE` expression to scope cross-cluster `--query` members
+    /// Optional SQL-style 4-tier `WHERE` expression to scope cross-cluster `--query` or multi-cluster union inspection
     #[arg(short = 'w', long = "where")]
     pub(crate) where_clause: Option<String>,
+    /// Optional explicit anchor `cluster_id` or family name for multi-cluster union `--where` inspection
+    #[arg(long, conflicts_with_all = ["cluster_id", "family", "query"])]
+    pub(crate) anchor: Option<String>,
     /// Pairwise evolutionary distance metric (`kimura`, `pdist`, or `lg_gamma4_ml`; defaults to `lg_gamma4_ml` on `--query`)
     #[arg(long)]
     pub(crate) metric: Option<String>,
@@ -782,7 +786,22 @@ impl InspectArgs {
                 Ok(InspectScope::SingleCluster(ClusterSelector::ByFamily(fam)))
             }
             (None, None, Some(q)) => Ok(InspectScope::CrossClusterQuery(q)),
-            (None, None, None) => Ok(InspectScope::VaultOverview),
+            (None, None, None) => {
+                if let Some(w) = self
+                    .where_clause
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Ok(InspectScope::UnionClusters(w))
+                } else if self.anchor.is_some() {
+                    anyhow::bail!(
+                        "--anchor requires --where '<EXPR>' for multi-cluster union inspection"
+                    );
+                } else {
+                    Ok(InspectScope::VaultOverview)
+                }
+            }
             _ => anyhow::bail!("Specify at most one of --cluster-id, --family, or --query"),
         }
     }
@@ -843,9 +862,12 @@ pub(crate) struct AsrArgs {
     /// Optional query sequence for cross-cluster query-anchored phylogeny & LG+Γ4 ASR
     #[arg(short, long)]
     pub(crate) query: Option<String>,
-    /// Optional SQL-style 4-tier `WHERE` expression to scope members before tree/ASR reconstruction
+    /// Optional SQL-style 4-tier `WHERE` expression to scope members (or define a multi-cluster union when `--cluster-id`/`--family`/`--query` are omitted)
     #[arg(short = 'w', long = "where")]
     pub(crate) where_clause: Option<String>,
+    /// Optional explicit anchor `cluster_id` or family name for multi-cluster union `--where` ASR/phylogeny
+    #[arg(long)]
+    pub(crate) anchor: Option<String>,
     /// Optional internal or leaf `TreeNodeId` (defaults to the root node)
     #[arg(long)]
     pub(crate) node: Option<u16>,
@@ -879,9 +901,12 @@ pub(crate) struct MsaArgs {
     /// Optional query sequence to project transitively onto the cluster (`Delta(Q -> C_k) o Delta(C_k -> S_i)`)
     #[arg(short, long)]
     pub(crate) query: Option<String>,
-    /// Optional SQL-style 4-tier `WHERE` expression to filter cluster members (e.g. `"pct_id >= 40 AND cov >= 70 AND tax_id = 9606"`)
+    /// Optional SQL-style 4-tier `WHERE` expression to filter cluster members (or define a multi-cluster union when `--cluster-id`/`--family`/`--query` are omitted)
     #[arg(short = 'w', long = "where")]
     pub(crate) where_clause: Option<String>,
+    /// Optional explicit anchor `cluster_id` or family name for multi-cluster union `--where` MSA export
+    #[arg(long)]
+    pub(crate) anchor: Option<String>,
     /// Optional reference column window `START..END` (0-based, end-exclusive) or `START:LEN`
     #[arg(long)]
     pub(crate) cols: Option<String>,
@@ -2115,19 +2140,22 @@ pub(crate) enum CliContrastFormat {
 
 const _: () = assert!(core::mem::size_of::<Option<CliContrastFormat>>() == 1);
 
-/// CLI arguments for two-group contrastive SDP discovery (`pvault contrast`, Wave 2).
+/// CLI arguments for two-group contrastive SDP discovery (`pvault contrast`, Wave 2 + E64).
 #[derive(Args, Debug)]
 pub(crate) struct ContrastArgs {
     /// Path to a `.pvault` sequence database
     #[arg(long)]
     pub(crate) vault: PathBuf,
-    /// Target cluster ID or Pfam family name
+    /// Optional target cluster ID, Pfam family name, or `"union"` (omit for multi-cluster union contrast across `--where-a` and `--where-b`)
     #[arg(long)]
-    pub(crate) target: String,
-    /// `WHERE` predicate selecting Group A sequences within `--target`
+    pub(crate) target: Option<String>,
+    /// Optional explicit anchor `cluster_id` or family name for multi-cluster union contrast
+    #[arg(long)]
+    pub(crate) anchor: Option<String>,
+    /// `WHERE` predicate selecting Group A sequences
     #[arg(long = "where-a")]
     pub(crate) where_a: String,
-    /// `WHERE` predicate selecting Group B sequences within `--target`
+    /// `WHERE` predicate selecting Group B sequences
     #[arg(long = "where-b")]
     pub(crate) where_b: String,
     /// Maximum ranked SDP columns returned (`1..=256`, default `20`)

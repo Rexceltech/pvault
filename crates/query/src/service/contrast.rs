@@ -30,14 +30,19 @@ use crate::reader::{
 use crate::service::VaultService;
 use crate::service::cross_cluster::{
     CrossClusterProjectSpec, CrossClusterQueryContext, MAX_CROSS_CLUSTER_INSPECT_A3M_BYTES,
-    MAX_CROSS_CLUSTER_RECONCILED_CLUSTERS, build_on_demand_cluster_hit,
     parse_a3m_row_to_query_columns, project_cross_cluster_a3m_slab_with_mode,
+};
+use crate::service::cross_cluster_3di::{
+    CrossClusterAnchor3d, CrossClusterUnionAnchorSpec, format_abstention_summary_clause,
+    reconcile_clusters_with_3di_gate, resolve_union_anchor_frame,
+};
+use crate::service::dto::{
+    CrossClusterAbstentionSummaryDto, CrossClusterAnchorOrigin, CrossClusterClusterAlignmentDto,
 };
 use pvault_3d::nerf::BackboneResidueAtoms;
 use pvault_codec::delta_codec::{
     CENTROID_GAP_BYTE, DeltaDecodeContext, decode_record_to_centroid_columns_with_lut_into,
 };
-use pvault_core::search::AlignerScratch;
 use pvault_core::types::{
     CentroidCol, CentroidCol0, ClusterId, ClusterMemberRole, CofactorCode, FrameProjection,
     ModelAtom, NeffBasisKind, P3dChainId, Residue, SeqHash64, SeqId, TaxId,
@@ -78,6 +83,8 @@ pub enum ContrastAlignmentFrame {
     SingleClusterCentroid = 1,
     /// Two provenance-backed handles evaluated in 1-based originating query column space.
     CrossClusterQuery = 2,
+    /// Two groups anchored onto a unified multi-cluster structural/centroid frame (`E64`).
+    CrossClusterUnionAnchor = 3,
 }
 
 impl ContrastAlignmentFrame {
@@ -87,6 +94,7 @@ impl ContrastAlignmentFrame {
         match self {
             Self::SingleClusterCentroid => "single_cluster_centroid",
             Self::CrossClusterQuery => "cross_cluster_query",
+            Self::CrossClusterUnionAnchor => "cross_cluster_union_anchor",
         }
     }
 }
@@ -191,7 +199,7 @@ pub struct SingleClusterContrastRequest<'a> {
     pub params: ContrastCladesParams,
 }
 
-/// Request specification for provenance-backed cross-cluster contrastive SDP discovery.
+/// Request specification for provenance-backed or union-anchored cross-cluster contrastive SDP discovery.
 #[derive(Clone, Debug)]
 pub struct CrossClusterContrastRequest<'a> {
     pub query_residues: &'a [Residue],
@@ -201,6 +209,20 @@ pub struct CrossClusterContrastRequest<'a> {
     pub group_b_seqs: &'a RoaringBitmap,
     pub group_a_label: &'a str,
     pub group_b_label: &'a str,
+    pub params: ContrastCladesParams,
+    pub anchor_cluster_id: Option<ClusterId>,
+    pub anchor_origin: CrossClusterAnchorOrigin,
+    pub anchor_3d: Option<CrossClusterAnchor3d<'a>>,
+}
+
+/// Request specification for symmetric union-anchored multi-cluster contrastive SDP discovery (`E64`).
+#[derive(Clone, Debug)]
+pub struct UnionClusterContrastRequest<'a> {
+    pub group_a_seqs: &'a RoaringBitmap,
+    pub group_b_seqs: &'a RoaringBitmap,
+    pub group_a_label: &'a str,
+    pub group_b_label: &'a str,
+    pub explicit_anchor: Option<ClusterId>,
     pub params: ContrastCladesParams,
 }
 
@@ -289,6 +311,14 @@ pub struct CladeContrastReportDto {
     pub top_sdps: Vec<ContrastiveSdpColumnDto>,
     pub total_ranked_sdps: u16,
     pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor_cluster_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor_origin: Option<CrossClusterAnchorOrigin>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cluster_alignments: Vec<CrossClusterClusterAlignmentDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub abstained_clusters: Option<CrossClusterAbstentionSummaryDto>,
 }
 
 /// Full outcome returned by `VaultService::contrast_*_with_full_sdps` so MCP can emit a bounded
@@ -299,7 +329,7 @@ pub struct CladeContrastOutcome {
     pub all_ranked_sdps: Vec<ContrastiveSdpColumnDto>,
 }
 
-/// REST POST request body for `POST /api/v1/cluster/{id}/contrast`.
+/// REST POST request body for `POST /api/v1/cluster/{id}/contrast` and `/api/v1/cluster/union/contrast`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ClusterContrastRequestDto {
@@ -309,6 +339,8 @@ pub struct ClusterContrastRequestDto {
     pub where_a: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub where_b: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor_cluster: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub top_k: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1066,6 +1098,10 @@ struct ContrastBuildMeta<'a> {
     raw_count_b: u32,
     overlap_seq_count: u32,
     params: ContrastCladesParams,
+    anchor_cluster_id: Option<u32>,
+    anchor_origin: Option<CrossClusterAnchorOrigin>,
+    cluster_alignments: Vec<CrossClusterClusterAlignmentDto>,
+    abstained_clusters: Option<CrossClusterAbstentionSummaryDto>,
 }
 
 #[expect(
@@ -1129,6 +1165,10 @@ fn assemble_contrast_outcome<S: VaultStorage>(
         top_sdps,
         total_ranked_sdps,
         truncated,
+        anchor_cluster_id: meta.anchor_cluster_id,
+        anchor_origin: meta.anchor_origin,
+        cluster_alignments: meta.cluster_alignments.clone(),
+        abstained_clusters: meta.abstained_clusters.clone(),
     };
     CladeContrastOutcome {
         report,
@@ -1136,10 +1176,6 @@ fn assemble_contrast_outcome<S: VaultStorage>(
     }
 }
 
-/// Reconciles surviving clusters for one cross-cluster contrast group (capped at
-/// `MAX_CROSS_CLUSTER_RECONCILED_CLUSTERS = 256` ranked by descending surviving member count)
-/// and performs metadata-only pre-stratification (`<= MAX_STRATIFY_METADATA_CANDIDATES` ->
-/// `<= max_group_rows`) strictly BEFORE any `.pvpack` delta decode (`INV-CONTRAST-SDP-BOUNDED-5`).
 /// Exact non-starving closed-form proportional floor for bounding per-cluster pre-stratification
 /// candidates across `n_clusters` reconciled clusters under `MAX_STRATIFY_METADATA_CANDIDATES`:
 /// `q_i = min(c_i, 1 + floor(c_i * (M - K) / T))` guarantees `1 <= q_i <= c_i` for every cluster
@@ -1162,64 +1198,35 @@ fn compute_cross_cluster_candidate_cap(cnt: u64, total_surviving: u64, n_cluster
         .min(cnt_usize)
 }
 
-fn prestratify_cross_cluster_group<S: VaultStorage>(
+/// Pre-stratifies a contrast group strictly over the already-admitted clusters from the single
+/// shared 3Di-gated reconciliation pass (`INV-CONTRAST-SDP-BOUNDED-5`,
+/// `INV-E64-UNION-AUTO-ANCHOR-4`).
+fn prestratify_admitted_cross_cluster_group<S: VaultStorage>(
     svc: &VaultService<S>,
-    query_residues: &[Residue],
-    cached_hits: &[TransitiveClusterHit],
+    admitted_hits: &[TransitiveClusterHit],
     group_bm: &RoaringBitmap,
     max_group_rows: usize,
-) -> anyhow::Result<(Vec<TransitiveClusterHit>, Vec<u32>)> {
+) -> (Vec<TransitiveClusterHit>, Vec<u32>) {
     let reader = svc.reader();
-    let cached_map: HashMap<u32, &TransitiveClusterHit> = cached_hits
-        .iter()
-        .map(|h| (h.cluster_id.get(), h))
-        .collect();
-    let surviving_clusters = reader.clusters_for_bitmap(group_bm);
-    let mut ranked: Vec<(u64, bool, u32)> = Vec::new();
-    for raw_cid in &surviving_clusters {
-        let Some(cid) = ClusterId::new(raw_cid) else {
-            continue;
-        };
-        let cnt = reader
-            .cluster_meta(cid)
-            .map_or(0, |m| group_bm.range_cardinality(m.seq_id_range()));
-        if cnt > 0 {
-            ranked.push((cnt, cached_map.contains_key(&raw_cid), raw_cid));
-        }
-    }
-    ranked.sort_unstable_by(|a, b| {
-        b.0.cmp(&a.0)
-            .then_with(|| b.1.cmp(&a.1))
-            .then_with(|| a.2.cmp(&b.2))
-    });
-    ranked.truncate(MAX_CROSS_CLUSTER_RECONCILED_CLUSTERS);
-
-    let mut hits = Vec::with_capacity(ranked.len());
-    let mut cluster_counts: Vec<(ClusterId, u64)> = Vec::with_capacity(ranked.len());
+    let mut group_hits = Vec::new();
+    let mut cluster_counts: Vec<(ClusterId, u64)> = Vec::new();
     let mut total_surviving = 0u64;
-    let mut align_scratch = AlignerScratch::default();
-    for (cnt, _, raw_cid) in ranked {
-        let Some(cid) = ClusterId::new(raw_cid) else {
+
+    for hit in admitted_hits {
+        let Some(meta) = reader.cluster_meta(hit.cluster_id) else {
             continue;
         };
-        if let Some(hit) = cached_map.get(&raw_cid) {
-            hits.push((*hit).clone());
-            cluster_counts.push((cid, cnt));
-            total_surviving = total_surviving.saturating_add(cnt);
-        } else if let Some(reconciled) =
-            build_on_demand_cluster_hit(svc, query_residues, cid, &mut align_scratch)
-        {
-            hits.push(reconciled);
-            cluster_counts.push((cid, cnt));
+        let cnt = group_bm.range_cardinality(meta.seq_id_range());
+        if cnt > 0 {
+            group_hits.push(hit.clone());
+            cluster_counts.push((hit.cluster_id, cnt));
             total_surviving = total_surviving.saturating_add(cnt);
         }
     }
-    anyhow::ensure!(
-        !hits.is_empty(),
-        "Zero surviving clusters could be aligned to the originating query sequence"
-    );
+    if group_hits.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
 
-    // Collect metadata-only StratifyCandidates bounded strictly at MAX_STRATIFY_METADATA_CANDIDATES.
     let mut all_candidates: Vec<StratifyCandidate> = Vec::with_capacity(
         usize::try_from(total_surviving)
             .unwrap_or(MAX_STRATIFY_METADATA_CANDIDATES)
@@ -1255,39 +1262,57 @@ fn prestratify_cross_cluster_group<S: VaultStorage>(
         .collect();
     selected_ids.sort_unstable();
     selected_ids.dedup();
-    Ok((hits, selected_ids))
+    (group_hits, selected_ids)
+}
+
+struct ContrastProjectionInput<'a> {
+    query_residues: &'a [Residue],
+    query_label: &'a str,
+    anchor_cluster_id: Option<ClusterId>,
+    anchor_origin: CrossClusterAnchorOrigin,
+    hits: &'a [TransitiveClusterHit],
+    selected_ids: &'a [u32],
+    disable_1d_pssm_realign: bool,
+}
+
+struct PrestratifiedContrastGroups<'a> {
+    hits_a: &'a [TransitiveClusterHit],
+    selected_a: &'a [u32],
+    hits_b: &'a [TransitiveClusterHit],
+    selected_b: &'a [u32],
 }
 
 fn project_selected_cross_cluster_group<S: VaultStorage>(
     svc: &VaultService<S>,
-    query_residues: &[Residue],
-    query_label: &str,
-    hits: &[TransitiveClusterHit],
-    selected_ids: &[u32],
+    input: &ContrastProjectionInput<'_>,
 ) -> anyhow::Result<(Vec<u32>, Vec<u8>)> {
     let selected_bm =
-        RoaringBitmap::from_sorted_iter(selected_ids.iter().copied()).unwrap_or_default();
-    let q_len = query_residues.len();
+        RoaringBitmap::from_sorted_iter(input.selected_ids.iter().copied()).unwrap_or_default();
+    let q_len = input.query_residues.len();
     let max_rows_by_mem = (MAX_CROSS_CLUSTER_INSPECT_A3M_BYTES / q_len.saturating_add(96).max(128))
-        .clamp(1, selected_ids.len().max(1));
+        .clamp(1, input.selected_ids.len().max(1));
     let max_total_rows =
         NonZeroU32::new(u32::try_from(max_rows_by_mem).unwrap_or(1)).unwrap_or(NonZeroU32::MIN);
     let ctx = CrossClusterQueryContext {
-        query_residues,
-        query_label,
-        matched_clusters: hits,
+        query_residues: input.query_residues,
+        query_label: input.query_label,
+        matched_clusters: input.hits,
         candidate_seqs: Some(&selected_bm),
+        anchor_cluster_id: input.anchor_cluster_id,
+        anchor_origin: input.anchor_origin,
+        anchor_3d: None,
     };
     let slab = project_cross_cluster_a3m_slab_with_mode(
         svc,
         &ctx,
-        hits,
+        input.hits,
         CrossClusterProjectSpec {
             max_total_rows,
             subsampling: MsaSubsamplingMode::TopIdentity,
             clone_prune_ceiling: ClonePruneCeiling::Disabled,
             header_format: MsaHeaderFormat::AccessionOnly,
             filter_mode: ColabFoldFilterMode::NoFilter,
+            disable_1d_pssm_realign: input.disable_1d_pssm_realign,
         },
     )?;
 
@@ -1534,6 +1559,10 @@ impl<S: VaultStorage> VaultService<S> {
                 raw_count_b,
                 overlap_seq_count,
                 params,
+                anchor_cluster_id: None,
+                anchor_origin: None,
+                cluster_alignments: Vec::new(),
+                abstained_clusters: None,
             },
             &strat_a,
             &strat_b,
@@ -1551,8 +1580,52 @@ impl<S: VaultStorage> VaultService<S> {
         Ok(self.contrast_single_cluster_with_full_sdps(req)?.report)
     }
 
-    /// Executes provenance-backed cross-cluster contrastive SDP discovery in originating query
-    /// column space (`INV-CONTRAST-SDP-BOUNDED-5`).
+    /// Executes symmetric union-anchored multi-cluster contrastive SDP discovery over
+    /// `group_a_seqs | group_b_seqs` (auto-anchoring on the largest surviving cluster in the
+    /// symmetric union, or pinning via `req.explicit_anchor`, `INV-E64-UNION-AUTO-ANCHOR-4`).
+    pub fn contrast_union_clusters_with_full_sdps(
+        &self,
+        req: &UnionClusterContrastRequest<'_>,
+    ) -> anyhow::Result<CladeContrastOutcome> {
+        if req.group_a_seqs.is_empty() {
+            anyhow::bail!(
+                "Contrast Group A ('{}') matched 0 sequences",
+                req.group_a_label
+            );
+        }
+        if req.group_b_seqs.is_empty() {
+            anyhow::bail!(
+                "Contrast Group B ('{}') matched 0 sequences",
+                req.group_b_label
+            );
+        }
+        let union_bm = req.group_a_seqs | req.group_b_seqs;
+        let anchor = resolve_union_anchor_frame(
+            self,
+            &CrossClusterUnionAnchorSpec {
+                candidate_seqs: &union_bm,
+                explicit_anchor: req.explicit_anchor,
+            },
+        )?;
+        self.contrast_cross_cluster_with_full_sdps(&CrossClusterContrastRequest {
+            query_residues: &anchor.residues,
+            query_label: &anchor.label,
+            matched_clusters: &[],
+            group_a_seqs: req.group_a_seqs,
+            group_b_seqs: req.group_b_seqs,
+            group_a_label: req.group_a_label,
+            group_b_label: req.group_b_label,
+            params: req.params,
+            anchor_cluster_id: Some(anchor.anchor_cluster_id),
+            anchor_origin: anchor.anchor_origin,
+            anchor_3d: anchor.rep_3d.as_ref().map(|r| r.as_anchor_3d()),
+        })
+    }
+
+    /// Executes provenance-backed or union-anchored cross-cluster contrastive SDP discovery using
+    /// a single shared 3Di-gated reconciliation pass over `group_a_seqs | group_b_seqs`
+    /// (`INV-CONTRAST-SDP-BOUNDED-5`, `INV-E64-TWILIGHT-3DI-FOLD-GATE-3`,
+    /// `INV-E64-UNION-AUTO-ANCHOR-4`).
     pub fn contrast_cross_cluster_with_full_sdps(
         &self,
         req: &CrossClusterContrastRequest<'_>,
@@ -1562,71 +1635,132 @@ impl<S: VaultStorage> VaultService<S> {
             !req.query_residues.is_empty(),
             "Originating query sequence cannot be empty for cross-cluster contrast"
         );
-        if req.group_a_seqs.is_empty() {
-            anyhow::bail!(
-                "Contrast Group A ('{}') matched 0 sequences across query-anchored clusters",
-                req.group_a_label
-            );
-        }
-        if req.group_b_seqs.is_empty() {
-            anyhow::bail!(
-                "Contrast Group B ('{}') matched 0 sequences across query-anchored clusters",
-                req.group_b_label
-            );
-        }
+        anyhow::ensure!(
+            !req.group_a_seqs.is_empty(),
+            "Contrast Group A ('{}') matched 0 sequences across query-anchored clusters",
+            req.group_a_label
+        );
+        anyhow::ensure!(
+            !req.group_b_seqs.is_empty(),
+            "Contrast Group B ('{}') matched 0 sequences across query-anchored clusters",
+            req.group_b_label
+        );
 
+        let union_bm = req.group_a_seqs | req.group_b_seqs;
+        let union_ctx = CrossClusterQueryContext {
+            query_residues: req.query_residues,
+            query_label: req.query_label,
+            matched_clusters: req.matched_clusters,
+            candidate_seqs: Some(&union_bm),
+            anchor_cluster_id: req.anchor_cluster_id,
+            anchor_origin: req.anchor_origin,
+            anchor_3d: req.anchor_3d,
+        };
+        let reconciled = reconcile_clusters_with_3di_gate(self, &union_ctx)?;
+        let (hits_a, selected_a) = prestratify_admitted_cross_cluster_group(
+            self,
+            &reconciled.hits,
+            req.group_a_seqs,
+            params.max_group_rows,
+        );
+        let (hits_b, selected_b) = prestratify_admitted_cross_cluster_group(
+            self,
+            &reconciled.hits,
+            req.group_b_seqs,
+            params.max_group_rows,
+        );
+        anyhow::ensure!(
+            !selected_a.is_empty(),
+            "Contrast Group A ('{}') has 0 surviving aligned sequences after twilight-zone 3Di fold gating ({})",
+            req.group_a_label,
+            format_abstention_summary_clause(reconciled.abstained_clusters.as_ref())
+        );
+        anyhow::ensure!(
+            !selected_b.is_empty(),
+            "Contrast Group B ('{}') has 0 surviving aligned sequences after twilight-zone 3Di fold gating ({})",
+            req.group_b_label,
+            format_abstention_summary_clause(reconciled.abstained_clusters.as_ref())
+        );
+        self.project_and_assemble_cross_cluster_contrast(
+            req,
+            params,
+            reconciled,
+            &PrestratifiedContrastGroups {
+                hits_a: &hits_a,
+                selected_a: &selected_a,
+                hits_b: &hits_b,
+                selected_b: &selected_b,
+            },
+        )
+    }
+
+    fn project_and_assemble_cross_cluster_contrast(
+        &self,
+        req: &CrossClusterContrastRequest<'_>,
+        params: ContrastCladesParams,
+        reconciled: crate::service::cross_cluster_3di::ReconciledClusters,
+        groups: &PrestratifiedContrastGroups<'_>,
+    ) -> anyhow::Result<CladeContrastOutcome> {
         let overlap_seq_count =
             u32::try_from((req.group_a_seqs & req.group_b_seqs).len()).unwrap_or(u32::MAX);
         let raw_count_a = u32::try_from(req.group_a_seqs.len()).unwrap_or(u32::MAX);
         let raw_count_b = u32::try_from(req.group_b_seqs.len()).unwrap_or(u32::MAX);
 
-        let (hits_a, selected_a) = prestratify_cross_cluster_group(
-            self,
-            req.query_residues,
-            req.matched_clusters,
-            req.group_a_seqs,
-            params.max_group_rows,
-        )?;
-        let (hits_b, selected_b) = prestratify_cross_cluster_group(
-            self,
-            req.query_residues,
-            req.matched_clusters,
-            req.group_b_seqs,
-            params.max_group_rows,
-        )?;
-
         let (proj_a_ids, matrix_a) = project_selected_cross_cluster_group(
             self,
-            req.query_residues,
-            req.query_label,
-            &hits_a,
-            &selected_a,
+            &ContrastProjectionInput {
+                query_residues: req.query_residues,
+                query_label: req.query_label,
+                anchor_cluster_id: req.anchor_cluster_id,
+                anchor_origin: req.anchor_origin,
+                hits: groups.hits_a,
+                selected_ids: groups.selected_a,
+                disable_1d_pssm_realign: reconciled.has_joint_3di,
+            },
         )?;
         let (proj_b_ids, matrix_b) = project_selected_cross_cluster_group(
             self,
-            req.query_residues,
-            req.query_label,
-            &hits_b,
-            &selected_b,
+            &ContrastProjectionInput {
+                query_residues: req.query_residues,
+                query_label: req.query_label,
+                anchor_cluster_id: req.anchor_cluster_id,
+                anchor_origin: req.anchor_origin,
+                hits: groups.hits_b,
+                selected_ids: groups.selected_b,
+                disable_1d_pssm_realign: reconciled.has_joint_3di,
+            },
         )?;
         anyhow::ensure!(
             !proj_a_ids.is_empty(),
-            "Zero Group A sequences projected onto the originating query frame"
+            "Zero Group A sequences projected onto the cross-cluster alignment frame"
         );
         anyhow::ensure!(
             !proj_b_ids.is_empty(),
-            "Zero Group B sequences projected onto the originating query frame"
+            "Zero Group B sequences projected onto the cross-cluster alignment frame"
         );
 
         let ref_acc =
             (!req.query_label.trim().is_empty()).then(|| req.query_label.trim().to_owned());
-        let ctx_3d = self.resolve_cross_cluster_contrast_3d(req.query_residues);
+        let ctx_3d = req
+            .anchor_cluster_id
+            .and_then(|cid| self.resolve_single_cluster_contrast_3d(cid))
+            .or_else(|| self.resolve_cross_cluster_contrast_3d(req.query_residues));
+        let alignment_frame = match req.anchor_origin {
+            CrossClusterAnchorOrigin::ProvenanceQuery => ContrastAlignmentFrame::CrossClusterQuery,
+            CrossClusterAnchorOrigin::AutoLargestCluster
+            | CrossClusterAnchorOrigin::ExplicitAnchorCluster => {
+                ContrastAlignmentFrame::CrossClusterUnionAnchor
+            }
+        };
 
         Ok(assemble_contrast_outcome(
             self,
             &ContrastBuildMeta {
-                alignment_frame: ContrastAlignmentFrame::CrossClusterQuery,
-                cluster_id: hits_a.first().map(|h| h.cluster_id.get()),
+                alignment_frame,
+                cluster_id: req
+                    .anchor_cluster_id
+                    .or_else(|| groups.hits_a.first().map(|h| h.cluster_id))
+                    .map(ClusterId::get),
                 family_name: None,
                 reference_accession: ref_acc,
                 reference_residues: req.query_residues,
@@ -1636,6 +1770,10 @@ impl<S: VaultStorage> VaultService<S> {
                 raw_count_b,
                 overlap_seq_count,
                 params,
+                anchor_cluster_id: req.anchor_cluster_id.map(ClusterId::get),
+                anchor_origin: Some(req.anchor_origin),
+                cluster_alignments: reconciled.cluster_alignments,
+                abstained_clusters: reconciled.abstained_clusters,
             },
             &proj_a_ids,
             &proj_b_ids,

@@ -11,7 +11,7 @@ use pvault_3d::pdb_ingest::{
     encode_inline_structure_query_for_chain, looks_like_staged_structure_handle,
     parse_staged_structure_ref,
 };
-use pvault_core::types::{P3dChainId, Residue, SeqId};
+use pvault_core::types::{P3dChainId, Residue, SeqId, State3Di};
 use pvault_storage::backend::VaultStorage;
 use pvault_storage::p3d::{
     AccessionDomainQuery, AfdbModelSelector, P3dChainSelector, P3dStructuralQueryInput,
@@ -49,8 +49,57 @@ impl Structural3DiEffectiveMode {
     }
 }
 
+/// Compact query-structure anchor returned alongside [`Structural3DiSearchOutcome`] so downstream
+/// `Dual` handle provenance minting (`INV-E64-STRUCTURAL-3DI-PROVENANCE-5`) reuses the exact
+/// query residues, `State3Di-v2` trajectory, and State-0 `Cα` coordinates without re-decoding.
+///
+/// Under [`Structural3DiEffectiveMode::Sequence1dFallback`], `query_states_3di`, `query_ca_coords`,
+/// and `query_p3d_chain_id` are strictly `None`.
+#[derive(Clone, Debug)]
+pub struct Resolved3DiQueryAnchor {
+    pub query_residues: Vec<Residue>,
+    pub query_label: Option<String>,
+    pub query_states_3di: Option<Vec<State3Di>>,
+    pub query_ca_coords: Option<Vec<[f32; 3]>>,
+    pub query_p3d_chain_id: Option<P3dChainId>,
+}
+
+impl Resolved3DiQueryAnchor {
+    fn from_3d_frame(
+        residues: &[Residue],
+        states_3di: &[State3Di],
+        frame: &pvault_3d::nerf::AnchoredTorsionFrame,
+        label: Option<String>,
+        chain_id: Option<P3dChainId>,
+    ) -> Self {
+        let ca_coords = frame.reconstruct_full(residues).ok().and_then(|atoms| {
+            (atoms.len() == residues.len())
+                .then(|| atoms.into_iter().map(|a| a.ca).collect::<Vec<[f32; 3]>>())
+        });
+        let has_matching_3di = states_3di.len() == residues.len();
+        Self {
+            query_residues: residues.to_vec(),
+            query_label: label.filter(|s| !s.trim().is_empty()),
+            query_states_3di: (has_matching_3di && ca_coords.is_some())
+                .then(|| states_3di.to_vec()),
+            query_ca_coords: if has_matching_3di { ca_coords } else { None },
+            query_p3d_chain_id: chain_id,
+        }
+    }
+
+    fn from_1d_fallback(residues: &[Residue], label: Option<String>) -> Self {
+        Self {
+            query_residues: residues.to_vec(),
+            query_label: label.filter(|s| !s.trim().is_empty()),
+            query_states_3di: None,
+            query_ca_coords: None,
+            query_p3d_chain_id: None,
+        }
+    }
+}
+
 /// Canonical `structural_3di` search outcome pairing ranked hits with execution-mode provenance
-/// (`INV-MCP-FID-3`).
+/// (`INV-MCP-FID-3`, `INV-E64-STRUCTURAL-3DI-PROVENANCE-5`).
 #[derive(Clone, Debug, Default)]
 pub struct Structural3DiSearchOutcome {
     pub hits: Vec<P3dStructuralSearchHitDto>,
@@ -60,6 +109,9 @@ pub struct Structural3DiSearchOutcome {
     /// actually executed; `false` on pre-dispatch short-circuits (empty query or empty `WHERE`
     /// candidate chain bitmap) so federated merges ignore non-dispatched groups.
     pub dispatched: bool,
+    /// Optional resolved query anchor (`residues`, `State3Di-v2`, `Cα` coordinates) populated when
+    /// hits are non-empty for lazy `Dual` handle provenance propagation.
+    pub query_anchor: Option<Resolved3DiQueryAnchor>,
 }
 
 impl Structural3DiSearchOutcome {
@@ -71,31 +123,38 @@ impl Structural3DiSearchOutcome {
             effective_mode: Structural3DiEffectiveMode::Structural3di,
             fallback_reason: None,
             dispatched: false,
+            query_anchor: None,
         }
     }
 
     #[inline]
     #[must_use]
-    pub(crate) const fn structural_3di(hits: Vec<P3dStructuralSearchHitDto>) -> Self {
+    pub(crate) const fn structural_3di_with_anchor(
+        hits: Vec<P3dStructuralSearchHitDto>,
+        query_anchor: Option<Resolved3DiQueryAnchor>,
+    ) -> Self {
         Self {
             hits,
             effective_mode: Structural3DiEffectiveMode::Structural3di,
             fallback_reason: None,
             dispatched: true,
+            query_anchor,
         }
     }
 
     #[inline]
     #[must_use]
-    pub(crate) fn sequence_1d_fallback(
+    pub(crate) fn sequence_1d_fallback_with_anchor(
         hits: Vec<P3dStructuralSearchHitDto>,
         reason: impl Into<String>,
+        query_anchor: Option<Resolved3DiQueryAnchor>,
     ) -> Self {
         Self {
             hits,
             effective_mode: Structural3DiEffectiveMode::Sequence1dFallback,
             fallback_reason: Some(reason.into()),
             dispatched: true,
+            query_anchor,
         }
     }
 }
@@ -372,16 +431,28 @@ fn dispatch_classified_3di_query<S: VaultStorage>(
             })?;
             let bundle = resolver.resolve_staged_structure(parsed_ref.handle)?;
             let chain = bundle.select_chain(effective_chain)?;
+            let active_res = chain.precomputed_3d.active_3d_residues();
             let hits = p3d.search_3di_homologs_with_params(
                 P3dStructuralQueryInput::BySequenceAnd3Di {
-                    residues: chain.precomputed_3d.active_3d_residues(),
+                    residues: active_res,
                     states_3di: &chain.states_3di,
                     query_frame: Some(&chain.precomputed_3d.resolved_3d.ensemble.state0),
                 },
                 params,
                 filter_ctx,
             )?;
-            Ok(Structural3DiSearchOutcome::structural_3di(hits))
+            let anchor = (!hits.is_empty()).then(|| {
+                Resolved3DiQueryAnchor::from_3d_frame(
+                    active_res,
+                    &chain.states_3di,
+                    &chain.precomputed_3d.resolved_3d.ensemble.state0,
+                    Some(parsed_ref.handle.to_owned()),
+                    None,
+                )
+            });
+            Ok(Structural3DiSearchOutcome::structural_3di_with_anchor(
+                hits, anchor,
+            ))
         }
         Query3DiClassification::InlineStructureText(inline_text) => {
             let clean_chain = merge_chain_selectors(options.query_chain, None)?;
@@ -395,7 +466,18 @@ fn dispatch_classified_3di_query<S: VaultStorage>(
                 params,
                 filter_ctx,
             )?;
-            Ok(Structural3DiSearchOutcome::structural_3di(hits))
+            let anchor = (!hits.is_empty()).then(|| {
+                Resolved3DiQueryAnchor::from_3d_frame(
+                    &inline.residues,
+                    &inline.states_3di,
+                    &inline.frame,
+                    Some("inline_structure".to_owned()),
+                    None,
+                )
+            });
+            Ok(Structural3DiSearchOutcome::structural_3di_with_anchor(
+                hits, anchor,
+            ))
         }
         Query3DiClassification::LocalStructurePath(raw_path) => {
             anyhow::bail!(
@@ -425,6 +507,39 @@ fn dispatch_classified_3di_query<S: VaultStorage>(
     }
 }
 
+fn run_3di_search_for_resolved_chain(
+    p3d: &pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
+    resolved: &pvault_storage::p3d::ResolvedP3dChain,
+    fallback_label: Option<&str>,
+    params: &crate::reader::Structural3DiSearchParams,
+    filter_ctx: crate::reader::P3dSearchFilterCtx<'_>,
+) -> anyhow::Result<Structural3DiSearchOutcome> {
+    let hits = p3d.search_3di_homologs_with_params(
+        P3dStructuralQueryInput::BySequenceAnd3Di {
+            residues: &resolved.residues,
+            states_3di: &resolved.states_3di,
+            query_frame: Some(&resolved.ensemble.state0),
+        },
+        params,
+        filter_ctx,
+    )?;
+    let anchor = (!hits.is_empty()).then(|| {
+        let label = (!resolved.accession.is_empty())
+            .then(|| resolved.accession.clone())
+            .or_else(|| fallback_label.map(str::to_owned));
+        Resolved3DiQueryAnchor::from_3d_frame(
+            &resolved.residues,
+            &resolved.states_3di,
+            &resolved.ensemble.state0,
+            label,
+            Some(resolved.chain_id),
+        )
+    });
+    Ok(Structural3DiSearchOutcome::structural_3di_with_anchor(
+        hits, anchor,
+    ))
+}
+
 fn execute_explicit_chain_3di_query<S: VaultStorage>(
     p3d: &pvault_storage::p3d::StructureVaultReader<pvault_storage::p3d::LocalP3dMmapStorage>,
     ordered_resolution_services: &[&VaultService<S>],
@@ -437,45 +552,24 @@ fn execute_explicit_chain_3di_query<S: VaultStorage>(
         ExplicitChain3DiKind::ChainId(cid) => {
             let resolved =
                 p3d.resolve_and_load_chain_by_p3d_selector(P3dChainSelector::ByChainId(cid))?;
-            let hits = p3d.search_3di_homologs_with_params(
-                P3dStructuralQueryInput::BySequenceAnd3Di {
-                    residues: &resolved.residues,
-                    states_3di: &resolved.states_3di,
-                    query_frame: Some(&resolved.ensemble.state0),
-                },
-                params,
-                filter_ctx,
-            )?;
-            Ok(Structural3DiSearchOutcome::structural_3di(hits))
+            run_3di_search_for_resolved_chain(p3d, &resolved, None, params, filter_ctx)
         }
         ExplicitChain3DiKind::ExperimentalPdbChain(raw_sel) => {
             let resolved =
                 p3d.resolve_and_load_chain_by_p3d_selector(P3dChainSelector::ByAccession(raw_sel))?;
-            let hits = p3d.search_3di_homologs_with_params(
-                P3dStructuralQueryInput::BySequenceAnd3Di {
-                    residues: &resolved.residues,
-                    states_3di: &resolved.states_3di,
-                    query_frame: Some(&resolved.ensemble.state0),
-                },
-                params,
-                filter_ctx,
-            )?;
-            Ok(Structural3DiSearchOutcome::structural_3di(hits))
+            run_3di_search_for_resolved_chain(p3d, &resolved, Some(raw_sel), params, filter_ctx)
         }
         ExplicitChain3DiKind::AfdbModel(af) => {
             if let Ok(resolved) =
                 p3d.resolve_and_load_chain_by_p3d_selector(P3dChainSelector::ByAccession(trimmed))
             {
-                let hits = p3d.search_3di_homologs_with_params(
-                    P3dStructuralQueryInput::BySequenceAnd3Di {
-                        residues: &resolved.residues,
-                        states_3di: &resolved.states_3di,
-                        query_frame: Some(&resolved.ensemble.state0),
-                    },
+                return run_3di_search_for_resolved_chain(
+                    p3d,
+                    &resolved,
+                    Some(trimmed),
                     params,
                     filter_ctx,
-                )?;
-                return Ok(Structural3DiSearchOutcome::structural_3di(hits));
+                );
             }
             if p3d.has_non_experimental_afdb_chain_for_ac(af.ac) {
                 anyhow::bail!(
@@ -492,10 +586,16 @@ fn execute_explicit_chain_3di_query<S: VaultStorage>(
                         params,
                         filter_ctx,
                     )?;
-                    return Ok(Structural3DiSearchOutcome::sequence_1d_fallback(
-                        hits,
-                        FALLBACK_REASON_UNMODELED_ACCESSION,
-                    ));
+                    let anchor = (!hits.is_empty()).then(|| {
+                        Resolved3DiQueryAnchor::from_1d_fallback(slice, Some(trimmed.to_owned()))
+                    });
+                    return Ok(
+                        Structural3DiSearchOutcome::sequence_1d_fallback_with_anchor(
+                            hits,
+                            FALLBACK_REASON_UNMODELED_ACCESSION,
+                            anchor,
+                        ),
+                    );
                 }
             }
             anyhow::bail!(
@@ -583,7 +683,22 @@ fn try_run_joined_3di_for_seq<S: VaultStorage>(
         params,
         filter_ctx,
     )?;
-    Ok(Some(Structural3DiSearchOutcome::structural_3di(hits)))
+    let anchor = (!hits.is_empty()).then(|| {
+        let label = resolved_3d
+            .primary_accession
+            .clone()
+            .or_else(|| svc.reader.metadata().get_accession(seq_id).ok());
+        Resolved3DiQueryAnchor::from_3d_frame(
+            active_residues,
+            &states_3di,
+            &resolved_3d.ensemble.state0,
+            label,
+            svc.resolve_p3d_chain_for_seq(seq_id).map(|e| e.chain_id),
+        )
+    });
+    Ok(Some(
+        Structural3DiSearchOutcome::structural_3di_with_anchor(hits, anchor),
+    ))
 }
 
 fn execute_accession_or_fallback_3di_query<S: VaultStorage>(
@@ -613,16 +728,13 @@ fn execute_accession_or_fallback_3di_query<S: VaultStorage>(
     if let Some(sel) = P3dChainSelector::parse(trimmed)
         && let Ok(resolved) = p3d.resolve_and_load_chain_by_p3d_selector(sel)
     {
-        let hits = p3d.search_3di_homologs_with_params(
-            P3dStructuralQueryInput::BySequenceAnd3Di {
-                residues: &resolved.residues,
-                states_3di: &resolved.states_3di,
-                query_frame: Some(&resolved.ensemble.state0),
-            },
+        return run_3di_search_for_resolved_chain(
+            p3d,
+            &resolved,
+            Some(trimmed),
             params,
             filter_ctx,
-        )?;
-        return Ok(Structural3DiSearchOutcome::structural_3di(hits));
+        );
     }
 
     // Tier 3c: `.pvault` fallback (`allow_ranged_on_unranged_query = true` or `BySequenceOnly`)
@@ -635,10 +747,15 @@ fn execute_accession_or_fallback_3di_query<S: VaultStorage>(
             params,
             filter_ctx,
         )?;
-        return Ok(Structural3DiSearchOutcome::sequence_1d_fallback(
-            hits,
-            FALLBACK_REASON_UNMODELED_ACCESSION,
-        ));
+        let anchor = (!hits.is_empty())
+            .then(|| Resolved3DiQueryAnchor::from_1d_fallback(&residues, Some(trimmed.to_owned())));
+        return Ok(
+            Structural3DiSearchOutcome::sequence_1d_fallback_with_anchor(
+                hits,
+                FALLBACK_REASON_UNMODELED_ACCESSION,
+                anchor,
+            ),
+        );
     }
     for &svc in ordered_resolution_services {
         if let Some(seq_id) = svc.lookup_first_masked_pvault_seq(trimmed, true) {
@@ -655,23 +772,34 @@ fn execute_accession_or_fallback_3di_query<S: VaultStorage>(
                 params,
                 filter_ctx,
             )?;
-            return Ok(Structural3DiSearchOutcome::sequence_1d_fallback(
-                hits,
-                FALLBACK_REASON_UNMODELED_ACCESSION,
-            ));
+            let anchor = (!hits.is_empty()).then(|| {
+                Resolved3DiQueryAnchor::from_1d_fallback(&residues, Some(trimmed.to_owned()))
+            });
+            return Ok(
+                Structural3DiSearchOutcome::sequence_1d_fallback_with_anchor(
+                    hits,
+                    FALLBACK_REASON_UNMODELED_ACCESSION,
+                    anchor,
+                ),
+            );
         }
     }
-    if let Some(hits) = try_tier3c_ranged_full_length_1d_slice(
+    if let Some((hits, slice)) = try_tier3c_ranged_full_length_1d_slice(
         p3d,
         ordered_resolution_services,
         trimmed,
         params,
         filter_ctx,
     )? {
-        return Ok(Structural3DiSearchOutcome::sequence_1d_fallback(
-            hits,
-            FALLBACK_REASON_UNMODELED_ACCESSION,
-        ));
+        let anchor = (!hits.is_empty())
+            .then(|| Resolved3DiQueryAnchor::from_1d_fallback(&slice, Some(trimmed.to_owned())));
+        return Ok(
+            Structural3DiSearchOutcome::sequence_1d_fallback_with_anchor(
+                hits,
+                FALLBACK_REASON_UNMODELED_ACCESSION,
+                anchor,
+            ),
+        );
     }
 
     execute_raw_sequence_or_fasta_3di_query(p3d, trimmed, params, filter_ctx)
@@ -683,7 +811,7 @@ fn try_tier3c_ranged_full_length_1d_slice<S: VaultStorage>(
     trimmed: &str,
     params: &crate::reader::Structural3DiSearchParams,
     filter_ctx: crate::reader::P3dSearchFilterCtx<'_>,
-) -> anyhow::Result<Option<Vec<P3dStructuralSearchHitDto>>> {
+) -> anyhow::Result<Option<(Vec<P3dStructuralSearchHitDto>, Vec<Residue>)>> {
     let parsed = AccessionDomainQuery::parse(trimmed);
     let Some((s1, e1)) = parsed.domain_range_1based else {
         return Ok(None);
@@ -722,7 +850,7 @@ fn try_tier3c_ranged_full_length_1d_slice<S: VaultStorage>(
                 params,
                 filter_ctx,
             )?;
-            return Ok(Some(hits));
+            return Ok(Some((hits, slice.to_vec())));
         }
     }
     Ok(None)
@@ -768,15 +896,30 @@ fn execute_raw_sequence_or_fasta_3di_query(
             params,
             filter_ctx,
         )?;
-        return Ok(Structural3DiSearchOutcome::sequence_1d_fallback(
-            hits,
-            FALLBACK_REASON_RAW_SEQ,
-        ));
+        let anchor =
+            (!hits.is_empty()).then(|| Resolved3DiQueryAnchor::from_1d_fallback(&residues, None));
+        return Ok(
+            Structural3DiSearchOutcome::sequence_1d_fallback_with_anchor(
+                hits,
+                FALLBACK_REASON_RAW_SEQ,
+                anchor,
+            ),
+        );
     }
 
     let mut residues = Vec::new();
+    let mut fasta_label: Option<String> = None;
     for line in trimmed.lines() {
-        if !line.trim_start().starts_with('>') {
+        let lt = line.trim_start();
+        if let Some(hdr) = lt.strip_prefix('>') {
+            if fasta_label.is_none() {
+                fasta_label = hdr
+                    .split_whitespace()
+                    .next()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+            }
+        } else {
             residues.extend(line.bytes().filter_map(Residue::from_ascii));
         }
     }
@@ -792,8 +935,13 @@ fn execute_raw_sequence_or_fasta_3di_query(
         params,
         filter_ctx,
     )?;
-    Ok(Structural3DiSearchOutcome::sequence_1d_fallback(
-        hits,
-        FALLBACK_REASON_RAW_SEQ,
-    ))
+    let anchor = (!hits.is_empty())
+        .then(|| Resolved3DiQueryAnchor::from_1d_fallback(&residues, fasta_label));
+    Ok(
+        Structural3DiSearchOutcome::sequence_1d_fallback_with_anchor(
+            hits,
+            FALLBACK_REASON_RAW_SEQ,
+            anchor,
+        ),
+    )
 }

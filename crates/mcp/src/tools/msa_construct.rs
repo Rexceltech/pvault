@@ -25,8 +25,9 @@ use pvault_query::reader::{
     MsaExportQuery, MsaHeaderFormat, MsaProjectionMode, MsaSubsamplingMode, VaultExportExt,
 };
 use pvault_query::service::{
-    AuditRequestSelector, CrossClusterMsaOptions, CrossClusterQueryContext, LookupEnrichment,
-    QueryFrameMsaFilter, VaultService, parse_audit_request_selector,
+    AuditRequestSelector, CrossClusterMsaOptions, CrossClusterMsaOutcome, CrossClusterQueryContext,
+    CrossClusterUnionAnchorSpec, LookupEnrichment, QueryFrameMsaFilter, VaultService,
+    parse_audit_request_selector,
 };
 use pvault_storage::backend::VaultStorage;
 use roaring::RoaringBitmap;
@@ -53,7 +54,7 @@ struct CrossClusterHandleMsaInput<'a, S: VaultStorage> {
     svc: &'a VaultService<S>,
     output_path: Option<&'a str>,
     effective_seq_bm: &'a RoaringBitmap,
-    prov: &'a crate::handle_store::HandleQueryProvenance,
+    prov: Option<&'a crate::handle_store::HandleQueryProvenance>,
     raw_max: usize,
     subsampling: MsaSubsamplingMode,
     clone_prune_ceiling: ClonePruneCeiling,
@@ -278,7 +279,7 @@ impl<S: VaultStorage> McpServer<S> {
                 svc: &resolved.svc,
                 output_path: params.output_path.as_deref(),
                 effective_seq_bm: &resolved.effective_seq_bitmap,
-                prov: &prov,
+                prov: Some(&prov),
                 raw_max,
                 subsampling,
                 clone_prune_ceiling,
@@ -293,13 +294,19 @@ impl<S: VaultStorage> McpServer<S> {
             "min_query_pct_id / min_query_cov require a query-anchored @h_xxxx handle from pvault_search_homologs; for centroid-anchored single-cluster exports use where='pct_id >= ... AND cov >= ...' instead"
         );
         if resolved.effective_cluster_bitmap.len() > 1 {
-            return Err(Self::format_multi_cluster_no_provenance_error(
-                resolved.svc.reader(),
-                target_trimmed,
-                "pvault_materialize_msa",
-                &resolved.effective_seq_bitmap,
-                &resolved.effective_cluster_bitmap,
-            ));
+            return self.materialize_query_anchored_handle_msa(&CrossClusterHandleMsaInput {
+                svc: &resolved.svc,
+                output_path: params.output_path.as_deref(),
+                effective_seq_bm: &resolved.effective_seq_bitmap,
+                prov: None,
+                raw_max,
+                subsampling,
+                clone_prune_ceiling,
+                sdp_constraints: spec.sdp_constraints,
+                query_filter,
+                where_references_centroid_similarity,
+                start,
+            });
         }
         let cluster_id = resolved
             .effective_cluster_bitmap
@@ -386,48 +393,39 @@ impl<S: VaultStorage> McpServer<S> {
         self.materialize_single_cluster_msa(&ctx, cluster_id)
     }
 
-    fn materialize_query_anchored_handle_msa(
-        &mut self,
+    fn build_cross_cluster_msa_payload_map(
+        outcome: &CrossClusterMsaOutcome,
         input: &CrossClusterHandleMsaInput<'_, S>,
-    ) -> anyhow::Result<Value> {
-        let cached_hits = input.prov.to_transitive_hits();
-        let ctx = CrossClusterQueryContext {
-            query_residues: &input.prov.query_residues,
-            query_label: input.prov.query_label(),
-            matched_clusters: &cached_hits,
-            candidate_seqs: Some(input.effective_seq_bm),
-        };
-        let max_seqs = NonZeroU32::new(u32::try_from(input.raw_max.max(1)).unwrap_or(128))
-            .unwrap_or(NonZeroU32::MIN);
-        let outcome = input.svc.materialize_cross_cluster_msa(
-            &ctx,
-            &CrossClusterMsaOptions {
-                max_sequences: max_seqs,
-                subsampling: input.subsampling,
-                clone_prune_ceiling: input.clone_prune_ceiling,
-                header_format: MsaHeaderFormat::Accession,
-                sdp_constraints: input.sdp_constraints,
-                min_query_pct_id: input
-                    .query_filter
-                    .min_query_pct_id
-                    .map(pvault_core::types::Percentage::get),
-                min_query_cov: input
-                    .query_filter
-                    .min_query_cov
-                    .map(pvault_core::types::Percentage::get),
-            },
-        )?;
-        let buf = pvault_query::reader::format_exported_a3m_slab_bytes(&outcome.slab, None);
+    ) -> anyhow::Result<serde_json::Map<String, Value>> {
         let mut payload = serde_json::Map::new();
         payload.insert(
             "alignment_basis".to_owned(),
-            json!(pvault_query::reader::TreeAlignmentBasis::QueryAnchoredCrossClusterA3m.as_str()),
+            json!(outcome.alignment_basis.as_str()),
+        );
+        if let Some(anchor_cid) = outcome.anchor_cluster_id {
+            payload.insert("anchor_cluster_id".to_owned(), json!(anchor_cid));
+        }
+        payload.insert(
+            "anchor_origin".to_owned(),
+            json!(outcome.anchor_origin.as_str()),
         );
         payload.insert("cluster_count".to_owned(), json!(outcome.cluster_count));
         if outcome.clusters_evaluated < outcome.cluster_count {
             payload.insert(
                 "clusters_evaluated".to_owned(),
                 json!(outcome.clusters_evaluated),
+            );
+        }
+        if !outcome.cluster_alignments.is_empty() {
+            payload.insert(
+                "cluster_alignments".to_owned(),
+                serde_json::to_value(&outcome.cluster_alignments)?,
+            );
+        }
+        if let Some(ref abstained) = outcome.abstained_clusters {
+            payload.insert(
+                "abstained_clusters".to_owned(),
+                serde_json::to_value(abstained)?,
             );
         }
         payload.insert("sequences_written".to_owned(), json!(outcome.slab.len()));
@@ -452,6 +450,59 @@ impl<S: VaultStorage> McpServer<S> {
             "elapsed_ms".to_owned(),
             json!(input.start.elapsed().as_secs_f64() * 1000.0),
         );
+        Ok(payload)
+    }
+
+    fn materialize_query_anchored_handle_msa(
+        &mut self,
+        input: &CrossClusterHandleMsaInput<'_, S>,
+    ) -> anyhow::Result<Value> {
+        let max_seqs = NonZeroU32::new(u32::try_from(input.raw_max.max(1)).unwrap_or(128))
+            .unwrap_or(NonZeroU32::MIN);
+        let msa_opts = CrossClusterMsaOptions {
+            max_sequences: max_seqs,
+            subsampling: input.subsampling,
+            clone_prune_ceiling: input.clone_prune_ceiling,
+            header_format: MsaHeaderFormat::Accession,
+            sdp_constraints: input.sdp_constraints,
+            min_query_pct_id: input
+                .query_filter
+                .min_query_pct_id
+                .map(pvault_core::types::Percentage::get),
+            min_query_cov: input
+                .query_filter
+                .min_query_cov
+                .map(pvault_core::types::Percentage::get),
+        };
+        let mut outcome = if let Some(prov) = input.prov {
+            let cached_hits = prov.to_transitive_hits();
+            let anchor_3d_owned = prov.build_anchor_3d();
+            let anchor_3d = anchor_3d_owned
+                .as_ref()
+                .map(crate::handle_store::ProvenanceAnchor3d::as_anchor_3d);
+            let ctx = CrossClusterQueryContext::provenance_query(
+                &prov.query_residues,
+                prov.query_label(),
+                &cached_hits,
+                Some(input.effective_seq_bm),
+                anchor_3d,
+            );
+            input.svc.materialize_cross_cluster_msa(&ctx, &msa_opts)?
+        } else {
+            input.svc.materialize_union_msa(
+                &CrossClusterUnionAnchorSpec {
+                    candidate_seqs: input.effective_seq_bm,
+                    explicit_anchor: None,
+                },
+                &msa_opts,
+            )?
+        };
+        Self::truncate_cross_cluster_telemetry_for_mcp(
+            &mut outcome.cluster_alignments,
+            &mut outcome.abstained_clusters,
+        );
+        let buf = pvault_query::reader::format_exported_a3m_slab_bytes(&outcome.slab, None);
+        let payload = Self::build_cross_cluster_msa_payload_map(&outcome, input)?;
         self.finalize_monomer_a3m_payload(input.output_path, buf, payload)
     }
 

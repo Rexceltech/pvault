@@ -160,6 +160,9 @@ pub enum TreeAlignmentBasis {
     /// Multi-cluster (or query-anchored handle) transitive A3M projected onto an originating query frame.
     #[serde(rename = "query_anchored_cross_cluster_a3m")]
     QueryAnchoredCrossClusterA3m = 2,
+    /// Provenance-free multi-cluster union transitive A3M projected onto a deterministic anchor cluster frame (`E64`).
+    #[serde(rename = "union_anchored_cross_cluster_a3m")]
+    UnionAnchoredCrossClusterA3m = 3,
 }
 
 impl TreeAlignmentBasis {
@@ -169,6 +172,7 @@ impl TreeAlignmentBasis {
         match self {
             Self::SingleClusterMsa => "single_cluster_msa",
             Self::QueryAnchoredCrossClusterA3m => "query_anchored_cross_cluster_a3m",
+            Self::UnionAnchoredCrossClusterA3m => "union_anchored_cross_cluster_a3m",
         }
     }
 }

@@ -387,6 +387,25 @@ fn run_mcp_search_3di_with_siblings<S: VaultStorage>(
     let matched_structure_chains =
         (!chain_bm.is_empty()).then_some((std::sync::Arc::as_ptr(p3d) as usize, chain_bm));
     let bm = materialize_3di_matched_seqs(ctx.svc, &surviving, ctx.filter);
+    // Lazy Dual-handle provenance propagation (`INV-E64-STRUCTURAL-3DI-PROVENANCE-5`):
+    // populate strictly when `!bm.is_empty()` (`Dual` handle), persisting only the bounded query
+    // structure anchor (`<= 56 KiB` at `4,096 aa`) with `matched_clusters = []` so search pays
+    // zero eager 256-cluster `.p3d` decode cost. `StructureOnly` handles keep `None`.
+    let query_provenance = if !bm.is_empty()
+        && let Some(anchor) = outcome_3di.query_anchor
+    {
+        HandleQueryProvenance::try_new_with_3d(
+            anchor.query_residues,
+            anchor.query_label.as_deref(),
+            anchor.query_states_3di,
+            anchor.query_ca_coords,
+            anchor.query_p3d_chain_id,
+            &[],
+        )
+        .map(std::sync::Arc::new)
+    } else {
+        None
+    };
     let items: Vec<Ranked3DiHit> = surviving
         .into_iter()
         .map(|dto| {
@@ -409,7 +428,7 @@ fn run_mcp_search_3di_with_siblings<S: VaultStorage>(
         resolved_query_accession: None,
         effective_mode: Some(outcome_3di.effective_mode),
         fallback_reason: outcome_3di.fallback_reason,
-        query_provenance: None,
+        query_provenance,
     })
 }
 

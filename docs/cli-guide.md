@@ -14,6 +14,11 @@ pvault inspect --vault pfam_seed.pvault --json
 pvault inspect --vault pfam_seed.pvault --cluster-id 0
 pvault inspect --vault pfam_seed.pvault --family PF00001
 
+# Inspect a multi-cluster union filtered by WHERE (3Di-anchored in the <30%-ID twilight zone;
+# auto-anchors on largest surviving cluster or honors optional --anchor <cluster_id|family>)
+pvault inspect --vault uniref30.pvault --p3d structures.p3d \
+  --where "cluster_id IN (10, 42)" --anchor 10 --json
+
 # Include top APC-corrected Mutual Information (MI_APC) epistatic couplings
 # and evaluate mutational fitness (Delta E) for a candidate construct
 pvault inspect \
@@ -145,6 +150,14 @@ pvault msa \
   --sdp "189D, 216G, !226A" \
   --headers accession \
   --output pf00001_human.a3m
+# Export a 3Di-anchored multi-cluster union .a3m (omit --cluster-id/--family; optional --anchor)
+pvault msa \
+  --vault uniref30.pvault \
+  --p3d structures.p3d \
+  --where "cluster_id IN (10, 42)" \
+  --anchor 10 \
+  --headers accession \
+  --output union_forms.a3m
 ```
 
 ---
@@ -154,7 +167,8 @@ pvault msa \
 ```bash
 # Compute Neighbor-Joining / UPGMA phylogeny (standard N<id> Newick labels) and
 # reconstruct ancestral sequence at node 0 (--json includes ambiguous_columns and
-# Eick et al. 2017 AltAll sequence at p_top1 < 0.80 && p_alt >= 0.20)
+# Eick et al. 2017 AltAll sequence at p_top1 < 0.80 && p_alt >= 0.20; omit --family
+# and pass --where [--anchor] for 3Di-anchored multi-cluster union phylogeny/ASR)
 pvault asr \
   --vault pfam_seed.pvault \
   --family PF00001 \
@@ -163,7 +177,8 @@ pvault asr \
   --node 0 \
   --json
 
-# Contrast two clades within a cluster for Specificity-Determining Positions (SDPs):
+# Contrast two clades within a cluster (or across a multi-cluster union by omitting
+# --target and optionally passing --anchor <cluster_id|family>) for SDPs:
 # taxonomy-DFS + intact-termini stratified sampling, Ekeberg 80%-ID reweighted JSD/MI,
 # Neff-calibrated Wilks G-test + Benjamini-Hochberg FDR, and optional 3D Moran's I /
 # PV3DCOF2 active-site proximity when --p3d is provided

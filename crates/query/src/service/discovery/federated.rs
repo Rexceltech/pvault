@@ -848,6 +848,7 @@ fn merge_federated_3di_outcomes(
         effective_mode,
         fallback_reason,
         dispatched: any_dispatched,
+        query_anchor: None,
     }
 }
 
