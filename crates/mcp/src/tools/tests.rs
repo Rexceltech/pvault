@@ -32,7 +32,9 @@ const EXPECTED_TOOL_SCHEMAS: &[(&str, &[&str])] = &[
             "where",
             "slice_subclade",
             "node_id",
+            "max_leaves",
             "sdp_rules",
+            "contrast_with",
             "output_path",
         ],
     ),
@@ -5323,5 +5325,212 @@ fn test_w2a_measure_3d_site_context_and_buried_cys_wire_cap() -> anyhow::Result<
             .map(Vec::len),
         Some(32)
     );
+    Ok(())
+}
+
+fn build_wave12_contrast_mcp_fixture() -> anyhow::Result<(
+    tempfile::TempDir,
+    crate::McpServer<pvault_storage::backend::LocalMmapStorage>,
+)> {
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::reader::VaultReader;
+    use pvault_storage::writer::VaultWriter;
+    use pvault_test_utils::parse_stockholm_stream;
+    use std::io::Cursor;
+
+    let sto = concat!(
+        "# STOCKHOLM 1.0\n",
+        "#=GF ID ContrastTestFam\n",
+        "#=GF AC PF99998.1\n",
+        "#=GS A1 OS Homo sapiens (OX=9606)\n",
+        "#=GS A2 OS Homo sapiens (OX=9606)\n",
+        "#=GS A3 OS Homo sapiens (OX=9606)\n",
+        "#=GS A4 OS Homo sapiens (OX=9606)\n",
+        "#=GS B1 OS Drosophila melanogaster (OX=7227)\n",
+        "#=GS B2 OS Drosophila melanogaster (OX=7227)\n",
+        "#=GS B3 OS Drosophila melanogaster (OX=7227)\n",
+        "#=GS B4 OS Drosophila melanogaster (OX=7227)\n",
+        "A1 ACDEFGHIKLMNPQRSTVWYACDEFGHIKL\n",
+        "A2 ACDEFGHIKLMNPQRSTVWYACDEFGHIKM\n",
+        "A3 ACDEFGHIKLMNPQRSTVWYACDEFGHIKN\n",
+        "A4 ACDEFGHIKLMNPQRSTVWYACDEFGHIKP\n",
+        "B1 WWDEFGHIKLMNPQRSTVWYACDEFGHIKL\n",
+        "B2 WWDEFGHIKLMNPQRSTVWYACDEFGHIKM\n",
+        "B3 WWDEFGHIKLMNPQRSTVWYACDEFGHIKN\n",
+        "B4 WWDEFGHIKLMNPQRSTVWYACDEFGHIKP\n",
+        "//\n",
+    );
+    let tmp = tempfile::tempdir()?;
+    let vp = tmp.path().join("wave12_mcp.pvault");
+    let mut writer = VaultWriter::new(pvault_core::types::TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))?;
+    writer.finish(&vp)?;
+    let reader = VaultReader::open(LocalMmapStorage::open(&vp)?)?;
+    Ok((tmp, crate::McpServer::new(reader)))
+}
+
+#[test]
+fn test_wave1_mcp_phylogeny_lg_max_leaves_altall_and_neff_basis() -> anyhow::Result<()> {
+    use serde_json::json;
+
+    let (_tmp, mut mcp) = build_wave12_contrast_mcp_fixture()?;
+
+    // 1. Cluster inspect exposes cluster_neff + horvitz_thompson_cluster neff_basis.
+    let insp = mcp.call_tool("pvault_inspect_cluster", &json!({ "target": 0 }))?;
+    assert!(insp["cluster_neff"].is_number());
+    assert_eq!(
+        insp["neff_basis"].as_str(),
+        Some("horvitz_thompson_cluster")
+    );
+
+    // 2. Single-cluster slice_subclade defaults to LgGamma4Ml, honors max_leaves, emits N<id>
+    //    Newick, and spills internal_nodes + ambiguous_columns + Eick (2017) AltAll to artifact_uri.
+    let slice = mcp.call_tool(
+        "pvault_inspect_cluster",
+        &json!({ "target": 0, "slice_subclade": true, "max_leaves": 4 }),
+    )?;
+    assert!(serde_json::to_vec(&slice)?.len() < MAX_MCP_RESPONSE_BYTES);
+    assert_eq!(slice["metric"].as_str(), Some("lg_gamma4_ml"));
+    assert!(slice["sampled_leaf_count"].as_u64().unwrap_or(0) <= 4);
+    let nwk = slice["newick_preview"].as_str().expect("newick_preview");
+    assert!(
+        nwk.contains(")N"),
+        "Expected alphanumeric N<id> internal Newick labels: {nwk}"
+    );
+    assert!(
+        slice["ancestral_reconstruction"]
+            .get("alt_all_fasta_sequence")
+            .is_none(),
+        "AltAll must spill to artifact_uri (0 B added to MCP inline wire)"
+    );
+
+    let art_uri = slice["artifact_uri"].as_str().expect("artifact_uri");
+    let art_res = crate::resources::read_artifact_resource_payload_with_policy(
+        &mut mcp.artifact_handles,
+        mcp.audit_handle_policy,
+        art_uri,
+    )?;
+    let art_env: serde_json::Value =
+        serde_json::from_str(art_res["contents"][0]["text"].as_str().expect("text"))?;
+    let bundle: serde_json::Value =
+        serde_json::from_str(art_env["text"].as_str().expect("bundle json"))?;
+    assert!(
+        !bundle["internal_nodes"]
+            .as_array()
+            .expect("internal_nodes")
+            .is_empty(),
+        "spilled bundle must contain internal_nodes"
+    );
+    let asr_obj = &bundle["ancestral_reconstruction"];
+    assert!(asr_obj["alt_all_fasta_sequence"].is_string());
+    assert!(asr_obj["alt_all_substituted_count"].is_u64());
+    assert!(
+        asr_obj["alt_all_criterion"]
+            .as_str()
+            .is_some_and(|s| s.contains("Eick et al. 2017"))
+    );
+    assert!(asr_obj["ambiguous_columns"].is_array());
+    Ok(())
+}
+
+#[test]
+fn test_wave2_mcp_contrast_dispatch_matrix_and_frame_budget() -> anyhow::Result<()> {
+    use serde_json::json;
+
+    let (_tmp, mut mcp) = build_wave12_contrast_mcp_fixture()?;
+
+    // 1. Single-cluster WHERE vs WHERE.
+    let c_where = mcp.call_tool(
+        "pvault_inspect_cluster",
+        &json!({
+            "target": 0,
+            "where": "tax_id = 9606",
+            "contrast_with": "tax_id = 7227"
+        }),
+    )?;
+    assert!(serde_json::to_vec(&c_where)?.len() < MAX_MCP_RESPONSE_BYTES);
+    assert_eq!(
+        c_where["alignment_frame"].as_str(),
+        Some("single_cluster_centroid")
+    );
+    assert!(
+        c_where["top_sdps"][0]["jsd_bits"].as_f64().unwrap_or(0.0) > 0.99,
+        "Columns 1-2 (A/C vs W/W) must achieve JSD ~ 1.0 bit"
+    );
+    assert!(
+        c_where["artifact_uri"]
+            .as_str()
+            .is_some_and(|u| u.starts_with("pvault://artifact/r_"))
+    );
+
+    // 2. @h_A vs @h_B and @h_A vs WHERE.
+    let qa = mcp.call_tool(
+        "pvault_query",
+        &json!({ "query": "FROM default WHERE tax_id = 9606 LIMIT 10" }),
+    )?;
+    let qb = mcp.call_tool(
+        "pvault_query",
+        &json!({ "query": "FROM default WHERE tax_id = 7227 LIMIT 10" }),
+    )?;
+    let ha = qa["handle_id"].as_str().expect("ha").to_owned();
+    let hb = qb["handle_id"].as_str().expect("hb").to_owned();
+
+    let c_handles = mcp.call_tool(
+        "pvault_inspect_cluster",
+        &json!({ "target": ha, "contrast_with": hb }),
+    )?;
+    assert!(serde_json::to_vec(&c_handles)?.len() < MAX_MCP_RESPONSE_BYTES);
+    assert_eq!(c_handles["group_a"]["raw_count"].as_u64(), Some(4));
+    assert_eq!(c_handles["group_b"]["raw_count"].as_u64(), Some(4));
+    assert!(c_handles["top_sdps"][0]["jsd_bits"].as_f64().unwrap_or(0.0) > 0.99);
+
+    let c_mixed = mcp.call_tool(
+        "pvault_inspect_cluster",
+        &json!({ "target": ha, "contrast_with": "tax_id = 7227" }),
+    )?;
+    assert!(c_mixed["top_sdps"][0]["jsd_bits"].as_f64().unwrap_or(0.0) > 0.99);
+
+    // 3. Fail-closed dispatch guards.
+    assert!(
+        mcp.call_tool(
+            "pvault_inspect_cluster",
+            &json!({ "target": 0, "where": "tax_id = 9606", "contrast_with": "tax_id = 7227", "slice_subclade": true }),
+        )
+        .is_err()
+    );
+    assert!(
+        mcp.call_tool(
+            "pvault_inspect_cluster",
+            &json!({ "target": 0, "contrast_with": "tax_id = 7227" }),
+        )
+        .is_err()
+    );
+
+    // 4. Provenance-backed cross-cluster @h_A vs @h_B contrast (from E59 multi-cluster fixture).
+    let (_tmp_e59, mut mcp_e59, q_e59) = build_e59_multi_cluster_mcp_fixture()?;
+    let sh_all = mcp_e59.call_tool(
+        "pvault_search_homologs",
+        &json!({ "query": q_e59, "mode": "homolog_align", "min_pct_id": 20, "min_cov": 20, "limit": 10 }),
+    )?;
+    let h_all = sh_all["handle_id"].as_str().expect("h_all").to_owned();
+    let q_sub_a = mcp_e59.call_tool(
+        "pvault_query",
+        &json!({ "query": format!("FROM default WHERE {h_all} AND tax_id = 9606 LIMIT 10") }),
+    )?;
+    let q_sub_b = mcp_e59.call_tool(
+        "pvault_query",
+        &json!({ "query": format!("FROM default WHERE {h_all} AND tax_id != 9606 LIMIT 10") }),
+    )?;
+    if let (Some(h1), Some(h2)) = (q_sub_a["handle_id"].as_str(), q_sub_b["handle_id"].as_str()) {
+        let c_cross = mcp_e59.call_tool(
+            "pvault_inspect_cluster",
+            &json!({ "target": h1, "contrast_with": h2 }),
+        )?;
+        assert!(serde_json::to_vec(&c_cross)?.len() < MAX_MCP_RESPONSE_BYTES);
+        assert_eq!(
+            c_cross["alignment_frame"].as_str(),
+            Some("cross_cluster_query_anchored")
+        );
+    }
     Ok(())
 }

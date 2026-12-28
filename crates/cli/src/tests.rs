@@ -451,7 +451,7 @@ fn test_all_cli_subcommands_documented_in_oss_docs() {
             "CLI subcommand '{name}' is missing from both pvault/docs/cli-guide.md and pvault/docs/ingestion.md (INV-DOC-SURFACE-SYNC-5)"
         );
     }
-    assert_eq!(count, 26, "Expected 26 canonical pvault CLI subcommands");
+    assert_eq!(count, 27, "Expected 27 canonical pvault CLI subcommands");
 
     let topo_parsed = Cli::try_parse_from([
         "pvault",
@@ -1331,6 +1331,63 @@ fn test_cli_ms_subcommand_and_audit_mass_spec_flags() -> anyhow::Result<()> {
             assert_eq!(a.digest.as_deref(), Some("cn_br"));
         }
         other => panic!("expected Commands::Audit, got {other:?}"),
+    }
+    Ok(())
+}
+
+#[test]
+fn test_cli_contrast_subcommand_parses_and_executes_all_formats() -> anyhow::Result<()> {
+    use pvault_ingest::parse_a3m_stream;
+    use pvault_storage::writer::VaultWriter;
+    use std::io::Cursor;
+
+    let a3m = "\
+#ContrastFam
+>A1 OX=9606
+ACDEFGHIKLMNPQRSTVWY
+>A2 OX=9606
+ACDEFGHIKLMNPQRSTVWY
+>A3 OX=9606
+ACDEFGHIKLMNPQRSTVWY
+>B1 OX=7227
+WWDEFGHIKLMNPQRSTVWY
+>B2 OX=7227
+WWDEFGHIKLMNPQRSTVWY
+>B3 OX=7227
+WWDEFGHIKLMNPQRSTVWY
+";
+    let dir = tempfile::tempdir()?;
+    let vp = dir.path().join("cli_contrast.pvault");
+    let mut writer = VaultWriter::new(pvault_core::types::TopologyMode::Monolithic);
+    parse_a3m_stream(Cursor::new(a3m.as_bytes()), "ContrastFam", |c| {
+        writer.add_cluster(c)
+    })?;
+    writer.finish(&vp)?;
+    let vp_str = vp.to_string_lossy().to_string();
+
+    for fmt in ["text", "tsv", "json"] {
+        let parsed = Cli::try_parse_from([
+            "pvault",
+            "contrast",
+            "--vault",
+            &vp_str,
+            "--target",
+            "0",
+            "--where-a",
+            "tax_id = 9606",
+            "--where-b",
+            "tax_id = 7227",
+            "--top-k",
+            "10",
+            "--min-occupancy",
+            "0.5",
+            "--format",
+            fmt,
+        ])?;
+        let Commands::Contrast(args) = parsed.command else {
+            panic!("expected Commands::Contrast");
+        };
+        crate::commands::cmd_contrast(&args, None)?;
     }
     Ok(())
 }

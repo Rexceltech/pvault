@@ -362,6 +362,7 @@ pub(super) struct ChainViabilityBuildParts<'a> {
     pub(super) neff: f32,
     pub(super) cluster_neff: Option<f32>,
     pub(super) msa_neff: Option<f32>,
+    pub(super) msa_pool_rows: Option<u32>,
     pub(super) msa_source: Option<crate::dto::MsaSourceKind>,
     pub(super) homolog_count: usize,
     pub(super) liability_motifs: Vec<StructuredLiabilityMotif>,
@@ -3208,6 +3209,7 @@ struct Stage4EpistasisAndMsaProvenance {
     epistasis_contact_template: Option<String>,
     epistasis: Option<pvault_core::epistasis::ColumnEpistasisReport>,
     msa_neff: Option<f32>,
+    msa_pool_rows: Option<u32>,
     msa_source: crate::dto::MsaSourceKind,
 }
 
@@ -3233,7 +3235,7 @@ fn resolve_stage4_epistasis_and_msa_provenance(
             primary_3d.as_deref(),
             p3d_reader,
         );
-    let (msa_neff, msa_source) = resolve_chain_msa_neff_and_source(
+    let (msa_neff, msa_pool_rows, msa_source) = resolve_chain_msa_neff_and_source(
         input,
         stage2,
         bundle.buf_state.neff,
@@ -3247,6 +3249,7 @@ fn resolve_stage4_epistasis_and_msa_provenance(
         epistasis_contact_template,
         epistasis,
         msa_neff,
+        msa_pool_rows,
         msa_source,
     }
 }
@@ -3348,27 +3351,35 @@ fn reconcile_stage4_explicit_parent_fitness(
     );
 }
 
-fn assemble_stage4_chain_output(
+struct Stage4PreparedContext {
+    biology: ChainBiologyClass,
+    domains: Vec<ConstructDomainSpanDto>,
+    redox_scope: crate::cys_partition::RedoxCxxcScope,
+    epi_msa: Stage4EpistasisAndMsaProvenance,
+    expressed_cofactor_pocket_mask: Option<Vec<bool>>,
+}
+
+fn prepare_stage4_chain_context(
     input: &SingleChainAuditInput<'_>,
     stage1: &ChainBiologyStage1<'_>,
-    mut stage2: ChainHomologyStage2,
-    mut stage3: ChainStructureStage3,
+    stage2: &mut ChainHomologyStage2,
+    stage3: &mut ChainStructureStage3,
     p3d_reader: Option<&pvault_storage::p3d::StructureVaultReader>,
-    mut bundle: Stage4ResolvedBundle,
-) -> SingleChainAuditOutput {
+    bundle: &mut Stage4ResolvedBundle,
+) -> Stage4PreparedContext {
     reconcile_stage4_explicit_parent_fitness(
         input,
         stage1,
-        &mut stage2,
-        &mut stage3,
+        stage2,
+        stage3,
         &bundle.domains_and_linkers,
         p3d_reader,
     );
     let (biology, cleared_cofactor_pocket_mask) = finalize_stage4_biology_and_cofactor_gates(
         (&input.chain.residues, stage1.has_omp_beta_barrel),
         (&stage1.bio, stage1.resolved_sp),
-        &mut stage2,
-        &mut stage3,
+        stage2,
+        stage3,
         &bundle.domains_and_linkers,
         &mut bundle.motifs,
         (
@@ -3381,13 +3392,13 @@ fn assemble_stage4_chain_output(
     let redox_scope = reconcile_chain_cys_partition_and_buffer(
         input,
         stage1,
-        &mut stage3,
+        stage3,
         &domains,
         &bundle.motifs.cofactors,
         &mut bundle.buf_state,
     );
     let epi_msa = resolve_stage4_epistasis_and_msa_provenance(
-        input, stage1, &stage2, &stage3, p3d_reader, &bundle,
+        input, stage1, stage2, stage3, p3d_reader, bundle,
     );
     let (_, expressed_cofactor_pocket_mask) = resolve_expressed_cofactor_masks(
         input,
@@ -3396,6 +3407,37 @@ fn assemble_stage4_chain_output(
         cleared_cofactor_pocket_mask,
         epi_msa.primary_3d.as_deref(),
         p3d_reader,
+    );
+    Stage4PreparedContext {
+        biology,
+        domains,
+        redox_scope,
+        epi_msa,
+        expressed_cofactor_pocket_mask,
+    }
+}
+
+fn assemble_stage4_chain_output(
+    input: &SingleChainAuditInput<'_>,
+    stage1: &ChainBiologyStage1<'_>,
+    mut stage2: ChainHomologyStage2,
+    mut stage3: ChainStructureStage3,
+    p3d_reader: Option<&pvault_storage::p3d::StructureVaultReader>,
+    mut bundle: Stage4ResolvedBundle,
+) -> SingleChainAuditOutput {
+    let Stage4PreparedContext {
+        biology,
+        domains,
+        redox_scope,
+        epi_msa,
+        expressed_cofactor_pocket_mask,
+    } = prepare_stage4_chain_context(
+        input,
+        stage1,
+        &mut stage2,
+        &mut stage3,
+        p3d_reader,
+        &mut bundle,
     );
     let topology_spans = std::mem::take(&mut stage3.topology_spans);
     let primary_layer2_ctx =
@@ -3415,6 +3457,7 @@ fn assemble_stage4_chain_output(
             neff: bundle.buf_state.neff,
             cluster_neff: bundle.buf_state.cluster_neff,
             msa_neff: epi_msa.msa_neff,
+            msa_pool_rows: epi_msa.msa_pool_rows,
             msa_source: Some(epi_msa.msa_source),
             homolog_count: bundle.buf_state.homolog_count,
             liability_motifs: bundle.motifs.liability_motifs,
@@ -4149,21 +4192,23 @@ fn resolve_epistasis_contact_provenance(
     )
 }
 
-/// Resolves canonical `(msa_neff, msa_source)` across Stage-2 VEP-scored, pinned, and unanchored
-/// pre-flight audit regimes (`INV-F2-OPTIMIZE-AUDIT-POOLER-PARITY-2`).
+/// Resolves canonical `(msa_neff, msa_pool_rows, msa_source)` across Stage-2 VEP-scored, pinned,
+/// and unanchored pre-flight audit regimes (`INV-F2-OPTIMIZE-AUDIT-POOLER-PARITY-2`,
+/// `INV-NEFF-BASIS-TRANSPARENCY-4`).
 fn resolve_chain_msa_neff_and_source(
     input: &SingleChainAuditInput<'_>,
     stage2: &ChainHomologyStage2,
     stage2_neff: f32,
     cluster_neff: Option<f32>,
-    vep_msa_provenance: Option<(Option<f32>, crate::dto::MsaSourceKind)>,
-) -> (Option<f32>, crate::dto::MsaSourceKind) {
+    vep_msa_provenance: Option<(Option<f32>, Option<u32>, crate::dto::MsaSourceKind)>,
+) -> (Option<f32>, Option<u32>, crate::dto::MsaSourceKind) {
     let is_aligned = stage2.anchor.clade_outcome().is_aligned_clade();
     let is_explicit_pin =
         input.query.cluster_selector.is_some() || input.cluster_pin.is_user_explicit();
     let msa_neff = vep_msa_provenance
-        .and_then(|(n, _)| n)
+        .and_then(|(n, _, _)| n)
         .filter(|n| n.is_finite());
+    let msa_pool_rows = vep_msa_provenance.and_then(|(_, rows, _)| rows);
     let raw_stage2_neff = stage2
         .anchor
         .clade_outcome()
@@ -4172,7 +4217,7 @@ fn resolve_chain_msa_neff_and_source(
         .unwrap_or(stage2_neff);
     let msa_source = if is_explicit_pin && is_aligned {
         crate::dto::MsaSourceKind::PinnedCluster
-    } else if let Some((_, vep_src)) = vep_msa_provenance
+    } else if let Some((_, _, vep_src)) = vep_msa_provenance
         && msa_neff.is_some()
         && vep_src != crate::dto::MsaSourceKind::None
     {
@@ -4188,7 +4233,7 @@ fn resolve_chain_msa_neff_and_source(
     } else {
         crate::dto::MsaSourceKind::None
     };
-    (msa_neff, msa_source)
+    (msa_neff, msa_pool_rows, msa_source)
 }
 
 /// Canonical Pfam `PF07654` (`C1-set`) domain label matcher re-exported for `coherence.rs` Rule 32
@@ -4485,6 +4530,7 @@ pub(crate) struct BatchAndDmsEvalOutcome {
     /// Stage-4 `PVVEP08` scoring MSA `Neff` (`None` when `EvoTower` did not run) back-propagated
     /// onto `chains[0].msa_neff` (`INV-F2-OPTIMIZE-AUDIT-POOLER-PARITY-2`).
     pub(crate) stage4_msa_neff: Option<f32>,
+    pub(crate) stage4_msa_pool_rows: Option<u32>,
     /// Stage-4 `PVVEP08` MSA source provenance back-propagated onto `chains[0].msa_source`.
     pub(crate) stage4_msa_source: Option<crate::dto::MsaSourceKind>,
 }
@@ -4967,17 +5013,20 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         )?;
         let mut diag_outcomes = batch.diag_outcomes;
         diag_outcomes.append(&mut dms_diags);
-        let (stage4_msa_neff, stage4_msa_source) = vep_ctx
+        let (stage4_msa_neff, stage4_msa_pool_rows, stage4_msa_source) = vep_ctx
             .handoff
             .vep_cache
             .last_landscape_msa_provenance()
-            .map_or((None, None), |(neff, src)| (neff, Some(src)));
+            .map_or((None, None, None), |(neff, rows, src)| {
+                (neff, rows, Some(src))
+            });
         Ok(BatchAndDmsEvalOutcome {
             batch_leaderboard_meta: batch.meta,
             batch_leaderboard: batch.entries,
             dms_window,
             diag_outcomes,
             stage4_msa_neff,
+            stage4_msa_pool_rows,
             stage4_msa_source,
         })
     }
@@ -5129,6 +5178,7 @@ fn evaluate_hoisted_batch_and_dms_fallback(
         dms_window,
         diag_outcomes,
         stage4_msa_neff: None,
+        stage4_msa_pool_rows: None,
         stage4_msa_source: None,
     })
 }

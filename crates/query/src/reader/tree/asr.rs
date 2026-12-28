@@ -128,6 +128,17 @@ const _: () = {
     assert!(core::mem::size_of::<Option<AncestralAmbiguity>>() == 1);
 };
 
+/// Canonical Eick et al. (2017, *Mol. Biol. Evol.* 34(2):247–261) `AltAll` upper bound on the
+/// top-1 posterior probability below which a site is eligible for alternative-state substitution.
+pub const ALT_ALL_TOP1_MAX_POSTERIOR: f32 = 0.80;
+
+/// Canonical Eick et al. (2017, *Mol. Biol. Evol.* 34(2):247–261) `AltAll` lower bound on the
+/// second-most-probable (`alt_residue`) posterior probability required to substitute it into `AltAll`.
+pub const ALT_ALL_ALT_MIN_POSTERIOR: f32 = 0.20;
+
+/// Explicit human- and agent-readable criterion string for canonical Eick et al. (2017) `AltAll`.
+pub const ALT_ALL_CRITERION: &str = "p_top1 < 0.80 && p_alt >= 0.20 (Eick et al. 2017)";
+
 /// Marginal empirical Bayesian reconstruction at a single centroid column.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -141,6 +152,18 @@ pub struct AncestralColumnCall {
     pub ambiguity: AncestralAmbiguity,
 }
 
+/// Compact record of an ambiguous present ancestral column (`posterior_prob < 0.80`) emitted in
+/// spilled subclade bundles and CLI/SDK summaries.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct AmbiguousAncestralColumnDto {
+    pub col: CentroidCol0,
+    pub residue: Residue,
+    pub posterior_prob: f32,
+    pub alt_residue: Option<Residue>,
+    pub alt_posterior_prob: f32,
+}
+
 /// Complete Ancestral Sequence Reconstruction (`ASR`) at an internal or leaf `TreeNodeId`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(
@@ -152,9 +175,83 @@ pub struct AncestralNodeReconstruction {
     pub node_id: TreeNodeId,
     pub model: AsrSubstitutionModel,
     pub ancestral_fasta_sequence: String,
+    /// Eick et al. (2017) `AltAll` robustness-control sequence substituting `alt_residue`
+    /// wherever `posterior_prob < 0.80 && alt_posterior_prob >= 0.20` (same length as
+    /// `ancestral_fasta_sequence`).
+    #[serde(default)]
+    pub alt_all_fasta_sequence: String,
+    /// Number of present columns substituted by `alt_residue` in `alt_all_fasta_sequence`.
+    #[serde(default)]
+    pub alt_all_substituted_count: u16,
+    /// Explicit published threshold rule defining `alt_all_fasta_sequence`.
+    #[serde(default)]
+    pub alt_all_criterion: String,
     pub mean_posterior_prob: f32,
     pub ambiguous_column_count: u16,
     pub columns: Vec<AncestralColumnCall>,
+}
+
+/// Result of [`AncestralNodeReconstruction::compute_alt_all`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AltAllSequenceSummary {
+    pub alt_all_fasta_sequence: String,
+    pub alt_all_substituted_count: u16,
+    pub alt_all_criterion: &'static str,
+}
+
+impl AncestralNodeReconstruction {
+    /// Computes canonical Eick et al. (2017, *Mol. Biol. Evol.* 34(2):247–261) `AltAll` directly
+    /// from `self.columns`: substitutes `alt_residue` wherever `posterior_prob < 0.80` and
+    /// `alt_posterior_prob >= 0.20`, omitting Fitch-deleted columns identically to
+    /// `ancestral_fasta_sequence`.
+    #[must_use]
+    pub fn compute_alt_all(&self) -> AltAllSequenceSummary {
+        compute_alt_all_from_columns(&self.columns)
+    }
+
+    /// Returns every present ancestral column with `posterior_prob < 0.80` (`AncestralAmbiguity::Ambiguous`).
+    #[must_use]
+    pub fn ambiguous_columns(&self) -> Vec<AmbiguousAncestralColumnDto> {
+        self.columns
+            .iter()
+            .filter_map(|c| {
+                let residue = c.residue?;
+                (c.posterior_prob < ALT_ALL_TOP1_MAX_POSTERIOR).then_some(
+                    AmbiguousAncestralColumnDto {
+                        col: c.col,
+                        residue,
+                        posterior_prob: c.posterior_prob,
+                        alt_residue: c.alt_residue,
+                        alt_posterior_prob: c.alt_posterior_prob,
+                    },
+                )
+            })
+            .collect()
+    }
+}
+
+fn compute_alt_all_from_columns(columns: &[AncestralColumnCall]) -> AltAllSequenceSummary {
+    let mut seq = String::with_capacity(columns.len());
+    let mut substituted = 0u16;
+    for col in columns {
+        let Some(top1) = col.residue else {
+            continue;
+        };
+        if col.posterior_prob < ALT_ALL_TOP1_MAX_POSTERIOR
+            && col.alt_posterior_prob >= ALT_ALL_ALT_MIN_POSTERIOR
+            && let Some(alt) = col.alt_residue
+        {
+            seq.push(alt.to_char());
+            substituted = substituted.saturating_add(1);
+        } else {
+            seq.push(top1.to_char());
+        }
+    }
+    AltAllSequenceSummary {
+        alt_all_fasta_sequence: seq,
+        alt_all_substituted_count: substituted,
+        alt_all_criterion: ALT_ALL_CRITERION,
+    }
 }
 
 /// Closed leaf observation state at a single centroid column.
@@ -887,6 +984,9 @@ impl PhylogeneticTree {
                 node_id,
                 model,
                 ancestral_fasta_sequence: String::new(),
+                alt_all_fasta_sequence: String::new(),
+                alt_all_substituted_count: 0,
+                alt_all_criterion: ALT_ALL_CRITERION.to_owned(),
                 mean_posterior_prob: 1.0,
                 ambiguous_column_count: 0,
                 columns: Vec::new(),
@@ -989,10 +1089,14 @@ fn finalize_ancestral_reconstruction(
         1.0
     };
 
+    let alt_all = compute_alt_all_from_columns(&columns);
     AncestralNodeReconstruction {
         node_id,
         model,
         ancestral_fasta_sequence: fasta,
+        alt_all_fasta_sequence: alt_all.alt_all_fasta_sequence,
+        alt_all_substituted_count: alt_all.alt_all_substituted_count,
+        alt_all_criterion: alt_all.alt_all_criterion.to_owned(),
         mean_posterior_prob,
         ambiguous_column_count: ambiguous_count,
         columns,
@@ -1522,17 +1626,18 @@ pub fn build_asr_transition_matrix(
 #[cfg(test)]
 mod tests {
     use super::{
+        ALT_ALL_CRITERION, AncestralAmbiguity, AncestralColumnCall, AncestralNodeReconstruction,
         AsrSubstitutionModel, GAMMA4_ALPHA1_RATES, LG_EXCHANGEABILITIES_PAML, LG_FREQS_PAML,
         PAML_TO_RESIDUE, TransposedMatrixCache, WAG_EXCHANGEABILITIES_PAML, WAG_FREQS_PAML,
         asr_rate_matrix_and_stationary_probs, build_asr_transition_matrix,
-        build_transposed_branch_matrix, model_stationary_probs,
+        build_transposed_branch_matrix, compute_alt_all_from_columns, model_stationary_probs,
     };
     use crate::reader::tree::{
         EvolutionaryDistanceMetric, PhylogeneticTree, TreeAlgorithm, TreeAlignmentBasis,
         TreeLeafMeta, TreeNode, TreeNodeId, TreeNodeKind,
     };
     use pvault_core::blosum::BLOSUM62_SCORES;
-    use pvault_core::types::{ClusterId, Percentage, Residue};
+    use pvault_core::types::{CentroidCol0, ClusterId, Percentage, Residue};
 
     fn unpack_paml_sym(tri: &[f64; 190]) -> [[f64; 20]; 20] {
         let mut mat = [[0.0_f64; 20]; 20];
@@ -1952,5 +2057,62 @@ mod tests {
                 col0.alt_posterior_prob
             );
         }
+    }
+
+    #[test]
+    fn eick_2017_alt_all_and_ambiguous_columns_boundary_oracle() {
+        let mk_col = |c: u16, res: Option<Residue>, p: f32, alt: Option<Residue>, ap: f32| {
+            AncestralColumnCall {
+                col: CentroidCol0::new(c).expect("col"),
+                residue: res,
+                posterior_prob: p,
+                alt_residue: alt,
+                alt_posterior_prob: ap,
+                ambiguity: if res.is_some() {
+                    AncestralAmbiguity::from_posterior(p)
+                } else {
+                    AncestralAmbiguity::Confident
+                },
+            }
+        };
+        let columns = vec![
+            // Boundary p_top1 == 0.80 -> confident, NOT substituted even if p_alt == 0.20
+            mk_col(0, Some(Residue::M), 0.80, Some(Residue::L), 0.20),
+            // p_top1 < 0.80 && p_alt >= 0.20 -> substituted in AltAll + reported in ambiguous_columns
+            mk_col(1, Some(Residue::A), 0.799, Some(Residue::S), 0.20),
+            // p_top1 < 0.80 && p_alt < 0.20 -> NOT substituted in AltAll, STILL in ambiguous_columns
+            mk_col(2, Some(Residue::D), 0.65, Some(Residue::E), 0.199),
+            // Fitch-deleted gap column -> omitted from BOTH ancestral and AltAll sequences
+            mk_col(3, None, 1.0, None, 0.0),
+            // Strong ambiguity -> substituted
+            mk_col(4, Some(Residue::K), 0.52, Some(Residue::R), 0.44),
+        ];
+        let alt_all = compute_alt_all_from_columns(&columns);
+        let rec = AncestralNodeReconstruction {
+            node_id: TreeNodeId::ROOT_ZERO,
+            model: AsrSubstitutionModel::LgEmpirical,
+            ancestral_fasta_sequence: "MADK".to_owned(),
+            alt_all_fasta_sequence: alt_all.alt_all_fasta_sequence.clone(),
+            alt_all_substituted_count: alt_all.alt_all_substituted_count,
+            alt_all_criterion: alt_all.alt_all_criterion.to_owned(),
+            mean_posterior_prob: 0.69225,
+            ambiguous_column_count: 3,
+            columns,
+        };
+        assert_eq!(rec.alt_all_fasta_sequence, "MSDR");
+        assert_eq!(
+            rec.alt_all_fasta_sequence.len(),
+            rec.ancestral_fasta_sequence.len()
+        );
+        assert_eq!(rec.alt_all_substituted_count, 2);
+        assert_eq!(rec.alt_all_criterion, ALT_ALL_CRITERION);
+        assert_eq!(rec.compute_alt_all(), alt_all);
+
+        let amb = rec.ambiguous_columns();
+        assert_eq!(amb.len(), usize::from(rec.ambiguous_column_count));
+        assert_eq!(
+            amb.iter().map(|c| c.col.get()).collect::<Vec<_>>(),
+            vec![1, 2, 4]
+        );
     }
 }

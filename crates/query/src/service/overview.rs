@@ -619,6 +619,9 @@ impl<S: VaultStorage> VaultService<S> {
             distinct_tax_count: taxon_summary.distinct_tax_count,
             neff: profile.neff,
             neff_per_sqrt_len: profile.neff_per_sqrt_len,
+            cluster_neff: Some(profile.neff),
+            neff_basis: Some(pvault_core::types::NeffBasisKind::HorvitzThompsonCluster),
+            msa_pool_rows: None,
             foldability_tier: profile.foldability_tier.as_str().to_owned(),
             conserved_columns_frame_accession,
             most_conserved_columns: col_dtos,
@@ -831,6 +834,46 @@ impl<S: VaultStorage> VaultService<S> {
     /// `MemberFrameView` alignment whenever readable (falling back to pairwise
     /// `FrameProjection<ModelAtom, CentroidCol>`), and emits `f32::NAN` for unaligned atoms so
     /// unaligned insertions/overhangs never contaminate $8\text{ \AA}$ entropy pooling or Moran's $I$.
+    pub(crate) fn project_cluster_atoms_to_centroid_cols(
+        &self,
+        cluster_id: ClusterId,
+        seq_id: SeqId,
+        member_residues: &[Residue],
+        active_residues: &[Residue],
+    ) -> Option<Vec<Option<CentroidCol1>>> {
+        let centroid_prof = self.reader.unpack_centroid_profile(cluster_id).ok()?;
+        let n = active_residues.len();
+        let mut atom_to_centroid_col = Vec::with_capacity(n);
+
+        if let Some(member_cols) =
+            self.resolve_stored_member_to_centroid_cols(cluster_id, seq_id, &centroid_prof)
+            && member_cols.len() == member_residues.len()
+        {
+            let atom_to_member =
+                FrameProjection::<ModelAtom, Member>::build(active_residues, member_residues);
+            for a_idx in 0..n {
+                let c0 = ModelAtomIdx0::try_from_usize(a_idx)
+                    .and_then(|a0| atom_to_member.project_0based(a0))
+                    .and_then(|m0| member_cols.get(m0.as_usize()).copied().flatten());
+                atom_to_centroid_col.push(c0.map(CentroidCol0::to_1based));
+            }
+            return Some(atom_to_centroid_col);
+        }
+
+        let proj = FrameProjection::<ModelAtom, CentroidCol>::build(
+            active_residues,
+            &centroid_prof.residues,
+        );
+        if proj.aligned_pair_count() < 12.min(centroid_prof.residues.len()) {
+            return None;
+        }
+        for a_idx in 0..n {
+            let c0 = ModelAtomIdx0::try_from_usize(a_idx).and_then(|a0| proj.project_0based(a0));
+            atom_to_centroid_col.push(c0.map(CentroidCol0::to_1based));
+        }
+        Some(atom_to_centroid_col)
+    }
+
     pub(crate) fn project_cluster_entropies_and_cols(
         &self,
         cluster_id: ClusterId,

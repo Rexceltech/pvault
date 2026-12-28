@@ -125,6 +125,16 @@ pub struct ClusterInspectionDto {
     pub neff: f32,
     #[serde(default)]
     pub neff_per_sqrt_len: f32,
+    /// Cluster-level Horvitz–Thompson Ekeberg 80%-ID `Neff` estimate when inspecting a single
+    /// cluster (`INV-NEFF-BASIS-TRANSPARENCY-4`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cluster_neff: Option<f32>,
+    /// Explicit estimator basis (`"horvitz_thompson_cluster"` vs `"raw_sample_ekeberg_pool"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub neff_basis: Option<pvault_core::types::NeffBasisKind>,
+    /// Sampled MSA pool row count when `neff_basis == Some(RawSampleEkebergPool)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub msa_pool_rows: Option<u32>,
     #[serde(default)]
     pub foldability_tier: String,
     /// Accession defining the 1-based coordinate frame of `most_conserved_columns` (cluster centroid).

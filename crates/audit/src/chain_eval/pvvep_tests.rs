@@ -125,6 +125,7 @@ fn synthetic_v5_landscape(seq: &str, with_evo: bool, with_3d: bool) -> PvvepProt
         fitness_source,
         vep_model_label: "PVVEP08".to_owned(),
         neff: if with_evo { 25.0 } else { 1.0 },
+        msa_pool_rows: with_evo.then_some(32),
         msa_source: if with_evo {
             crate::dto::MsaSourceKind::SingleCluster
         } else {

@@ -10,13 +10,13 @@ use serde_json::Value;
 
 const GENERATED_TOOLS_SCHEMA_JSON: &str = include_str!("generated_tools_schema.json");
 
-/// Lean opinionated MCP wire ceiling for minified `tools/list` over remote HTTP `/mcp` (`9 KiB`;
-/// `INV-MCP-LEAN-OPINIONATED-SURFACE-1`, `INV-PVVEP-OPTIMIZE-4SURFACE-1`).
-pub const MAX_LEAN_HTTP_TOOLS_LIST_BYTES: usize = 9_216;
+/// Lean opinionated MCP wire ceiling for minified `tools/list` over remote HTTP `/mcp` (`9.25 KiB`,
+/// strictly `< 10 KiB`; `INV-MCP-LEAN-OPINIONATED-SURFACE-1`, `INV-CONTRAST-SDP-BOUNDED-5`).
+pub const MAX_LEAN_HTTP_TOOLS_LIST_BYTES: usize = 9_472;
 
-/// Lean opinionated MCP wire ceiling for minified `tools/list` over local `stdio` (`9.5 KiB`;
-/// `INV-MCP-LEAN-OPINIONATED-SURFACE-1`, `INV-PVVEP-OPTIMIZE-4SURFACE-1`).
-pub const MAX_LEAN_STDIO_TOOLS_LIST_BYTES: usize = 9_728;
+/// Lean opinionated MCP wire ceiling for minified `tools/list` over local `stdio` (`9.75 KiB`,
+/// strictly `< 10 KiB`; `INV-MCP-LEAN-OPINIONATED-SURFACE-1`, `INV-CONTRAST-SDP-BOUNDED-5`).
+pub const MAX_LEAN_STDIO_TOOLS_LIST_BYTES: usize = 9_984;
 
 /// Transport-scoped remote HTTP parameter description overrides replacing server-local `.pdb/.cif`
 /// file-path wording with `@s_xxxx[#C]` / inline PDB/CIF wording (`INV-MCP-TRANSPORT-SCOPED-SCHEMA-2`).

@@ -6,6 +6,7 @@
 //! stateful `ResultSetStore` handle registration in the MCP session layer.
 
 pub(crate) mod construct_wire;
+mod contrast;
 mod export_formats;
 mod filter_overview;
 mod formatting;
@@ -32,6 +33,8 @@ use std::sync::Arc;
 /// (`INV-E59-CROSS-CLUSTER-BOUNDS-4`).
 pub(super) struct ResolvedHandleTarget<S: VaultStorage> {
     pub(super) vault_name: String,
+    pub(super) vault_ptr: usize,
+    pub(super) universe_scope: crate::handle_store::HandleUniverseScope,
     pub(super) svc: VaultService<S>,
     pub(super) effective_seq_bitmap: RoaringBitmap,
     pub(super) effective_cluster_bitmap: RoaringBitmap,
@@ -191,6 +194,8 @@ impl<S: VaultStorage> McpServer<S> {
             Some(concrete_vname.as_str()),
         )?;
 
+        let vault_ptr = seq_binding.vault_ptr;
+        let universe_scope = seq_binding.universe_scope;
         let mut effective_seq_bitmap = seq_binding.seq_bitmap;
         if let Some(umask) = svc.universe_mask() {
             effective_seq_bitmap &= umask;
@@ -211,6 +216,8 @@ impl<S: VaultStorage> McpServer<S> {
         }
         Ok(ResolvedHandleTarget {
             vault_name: concrete_vname,
+            vault_ptr,
+            universe_scope,
             svc,
             effective_seq_bitmap,
             effective_cluster_bitmap,

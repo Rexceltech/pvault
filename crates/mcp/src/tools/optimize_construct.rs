@@ -89,7 +89,13 @@ struct McpOptimizePayloadDto {
     #[serde(skip_serializing_if = "Option::is_none")]
     msa_neff: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    msa_neff_basis: Option<pvault_core::types::NeffBasisKind>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    msa_pool_rows: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     cluster_neff: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cluster_neff_basis: Option<pvault_core::types::NeffBasisKind>,
     msa_source: pvault_audit::MsaSourceKind,
     vep_model_label: String,
     strategy: OptimizeStrategyKind,
@@ -184,7 +190,10 @@ fn build_mcp_optimize_value(
         sigma_fused_nats: report.sigma_fused_nats,
         neff: report.neff,
         msa_neff: report.msa_neff,
+        msa_neff_basis: report.msa_neff_basis,
+        msa_pool_rows: report.msa_pool_rows,
         cluster_neff: report.cluster_neff,
+        cluster_neff_basis: report.cluster_neff_basis,
         msa_source: report.msa_source,
         vep_model_label: report.vep_model_label,
         strategy: report.strategy,
@@ -715,7 +724,10 @@ mod tests {
             sigma_fused_nats: 1.0,
             neff: 120.0,
             msa_neff: Some(120.0),
+            msa_pool_rows: Some(1024),
+            msa_neff_basis: Some(pvault_core::types::NeffBasisKind::RawSampleEkebergPool),
             cluster_neff: Some(45.0),
+            cluster_neff_basis: Some(pvault_core::types::NeffBasisKind::HorvitzThompsonCluster),
             msa_source: pvault_audit::MsaSourceKind::PooledMultiCluster,
             vep_model_label: "pvvep08".to_owned(),
             strategy: OptimizeStrategyKind::BeamThenMcmc,
@@ -814,7 +826,10 @@ mod tests {
             sigma_fused_nats: 1.0,
             neff: 80.0,
             msa_neff: Some(80.0),
+            msa_pool_rows: Some(512),
+            msa_neff_basis: Some(pvault_core::types::NeffBasisKind::RawSampleEkebergPool),
             cluster_neff: Some(40.0),
+            cluster_neff_basis: Some(pvault_core::types::NeffBasisKind::HorvitzThompsonCluster),
             msa_source: pvault_audit::MsaSourceKind::SingleCluster,
             vep_model_label: "pvvep08".to_owned(),
             strategy: OptimizeStrategyKind::BeamThenMcmc,

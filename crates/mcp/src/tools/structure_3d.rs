@@ -43,6 +43,14 @@ impl<S: VaultStorage> McpServer<S> {
     /// `BioNJ` + LG+Γ4 ASR) for provenance-backed `@h_xxxx` handles (`INV-E59-CROSS-CLUSTER-BOUNDS-4`).
     pub(crate) fn tool_inspect_cluster(&mut self, args: &Value) -> anyhow::Result<Value> {
         let params: InspectClusterParams = deserialize_mcp_params("pvault_inspect_cluster", args)?;
+        if let Some(contrast_raw) = params.resolve_contrast_with() {
+            if params.has_phylogeny_params() {
+                anyhow::bail!(
+                    "contrast_with cannot be combined with slice_subclade, node_id, sdp_rules, or max_leaves on pvault_inspect_cluster; run subclade slicing first to mint handles and then call pvault_inspect_cluster(target='@h_A', contrast_with='@h_B')"
+                );
+            }
+            return self.tool_inspect_cluster_contrast(&params, contrast_raw);
+        }
         let (cluster_id_opt, family_name_opt) = params.resolve_target()?;
         let phy_opt = params.resolve_phylogeny_spec()?;
 
@@ -305,6 +313,7 @@ impl<S: VaultStorage> McpServer<S> {
         let mut tree_query = TreeBuildQuery::new(cluster_id);
         tree_query.filtered_seqs = where_bm.as_ref();
         tree_query.algorithm = phy.algorithm;
+        tree_query.metric = EvolutionaryDistanceMetric::LgGamma4Ml;
         tree_query.max_leaves = phy.max_leaves;
 
         let tree = reader.compute_cluster_phylogeny(&tree_query)?;
@@ -741,6 +750,51 @@ fn stamp_subclade_fields(obj: &mut serde_json::Map<String, Value>, f: &SubcladeR
     }
 }
 
+fn serialize_tree_nodes_for_export(tree: &PhylogeneticTree) -> (Vec<Value>, Vec<Value>) {
+    let mut leaves = Vec::new();
+    let mut internal_nodes = Vec::new();
+    for n in &tree.nodes {
+        match &n.kind {
+            TreeNodeKind::Leaf(m) => {
+                let mut leaf = json!({
+                    "node_id": n.node_id.get(),
+                    "accession": m.accession,
+                    "taxon_label": m.taxon_label,
+                    "pct_id_to_centroid": m.pct_id_to_centroid.get(),
+                    "represented_seq_count": n.represented_seq_count,
+                    "is_pinned_construct": m.is_pinned_construct,
+                });
+                if let Some(sid) = m.seq_id {
+                    leaf["seq_id"] = json!(sid.get());
+                }
+                if let Some(qpid) = m.query_pct_id {
+                    leaf["query_pct_id"] = json!(qpid.get());
+                }
+                leaves.push(leaf);
+            }
+            TreeNodeKind::Internal {
+                dominant_tax_id,
+                dominant_taxon_label,
+                mean_pct_id,
+            } => {
+                internal_nodes.push(json!({
+                    "node_id": n.node_id.get(),
+                    "parent": n.parent.map(TreeNodeId::get),
+                    "left_child": n.left_child.map(TreeNodeId::get),
+                    "right_child": n.right_child.map(TreeNodeId::get),
+                    "branch_length": n.branch_length,
+                    "distance_from_root": n.distance_from_root,
+                    "represented_seq_count": n.represented_seq_count,
+                    "dominant_tax_id": dominant_tax_id.map(pvault_core::types::TaxId::get),
+                    "dominant_taxon_label": dominant_taxon_label,
+                    "mean_pct_id": mean_pct_id.get(),
+                }));
+            }
+        }
+    }
+    (leaves, internal_nodes)
+}
+
 fn build_subclade_export_bytes(
     output_path: Option<&str>,
     vault: &str,
@@ -773,30 +827,8 @@ fn build_subclade_export_bytes(
                 asr.mean_posterior_prob,
                 asr.ancestral_fasta_sequence
             );
-            let leaves: Vec<Value> = tree
-                .nodes
-                .iter()
-                .filter_map(|n| match &n.kind {
-                    TreeNodeKind::Leaf(m) => {
-                        let mut leaf = json!({
-                            "node_id": n.node_id.get(),
-                            "accession": m.accession,
-                            "taxon_label": m.taxon_label,
-                            "pct_id_to_centroid": m.pct_id_to_centroid.get(),
-                            "represented_seq_count": n.represented_seq_count,
-                            "is_pinned_construct": m.is_pinned_construct,
-                        });
-                        if let Some(sid) = m.seq_id {
-                            leaf["seq_id"] = json!(sid.get());
-                        }
-                        if let Some(qpid) = m.query_pct_id {
-                            leaf["query_pct_id"] = json!(qpid.get());
-                        }
-                        Some(leaf)
-                    }
-                    TreeNodeKind::Internal { .. } => None,
-                })
-                .collect();
+            let (leaves, internal_nodes) = serialize_tree_nodes_for_export(tree);
+            let ambiguous_columns = asr.ambiguous_columns();
             let mut bundle = json!({
                 "vault": vault,
                 "cluster_id": cluster_id,
@@ -807,12 +839,17 @@ fn build_subclade_export_bytes(
                 "sampled_leaf_count": sampled_leaf_count,
                 "newick": newick,
                 "leaves": leaves,
+                "internal_nodes": internal_nodes,
                 "ancestral_reconstruction": {
                     "node_id": asr.node_id.get(),
                     "model": asr.model.as_str(),
                     "mean_posterior_prob": asr.mean_posterior_prob,
                     "ambiguous_column_count": asr.ambiguous_column_count,
                     "ancestral_fasta_sequence": asr.ancestral_fasta_sequence,
+                    "alt_all_fasta_sequence": asr.alt_all_fasta_sequence,
+                    "alt_all_substituted_count": asr.alt_all_substituted_count,
+                    "alt_all_criterion": asr.alt_all_criterion,
+                    "ambiguous_columns": ambiguous_columns,
                     "ancestral_fasta": fasta,
                 }
             });

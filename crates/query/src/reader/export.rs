@@ -838,6 +838,11 @@ impl MsaExportDropStats {
             if matches!(subsampling, MsaSubsamplingMode::TopIdentity) {
                 let cap_label = max_rows.map_or(counts.after_pool_cap, NonZeroU32::get);
                 parts.push(format!("max_sequences(cap={cap_label}, -{cap_dropped})"));
+            } else if matches!(subsampling, MsaSubsamplingMode::MaxDiversityHhfilter { .. }) {
+                parts.push(format!(
+                    "tax_stratified_pool_cap(cap={}, -{cap_dropped})",
+                    counts.after_pool_cap
+                ));
             } else {
                 parts.push(format!(
                     "pool_cap(cap={}, -{cap_dropped})",
@@ -1735,7 +1740,7 @@ fn select_filtered_member_ids_with_counts<S: VaultStorage>(
     let cap = match subsampling {
         MsaSubsamplingMode::TopIdentity => base_cap,
         MsaSubsamplingMode::MaxDiversityHhfilter { target_depth, .. } => {
-            (usize::from(target_depth.get()) * 8).clamp(base_cap.min(512), 2048)
+            (usize::from(target_depth.get()) * 8).clamp(base_cap.min(1024), HHFILTER_MAX_POOL_ROWS)
         }
         // Full-cluster strided pool up to AF_CLUSTER_MAX_ROWS (1,024), independent of small
         // `query.max_rows`, deferring `max_rows` truncation strictly until post-DBSCAN selection.
@@ -1747,9 +1752,10 @@ fn select_filtered_member_ids_with_counts<S: VaultStorage>(
         if matches!(subsampling, MsaSubsamplingMode::MaxDiversityHhfilter { .. })
             && (meta.member_count as usize) > cap
         {
-            let empty_bm = RoaringBitmap::new();
             return Ok((
-                select_coverage_aware_range_ids(reader, cluster_id, meta, 100, cap, &empty_bm),
+                crate::reader::stratify::stratify_cluster_member_ids(
+                    reader, cluster_id, meta, None, cap, true,
+                ),
                 after_filter_count,
             ));
         }
@@ -1787,12 +1793,20 @@ fn select_filtered_member_ids_with_counts<S: VaultStorage>(
         }
         let after_filter_count = u32::try_from(bm.len()).unwrap_or(u32::MAX);
         let bm_len = usize::try_from(bm.len()).unwrap_or(usize::MAX);
-        if matches!(
-            subsampling,
-            MsaSubsamplingMode::MaxDiversityHhfilter { .. }
-                | MsaSubsamplingMode::SubCladeAfCluster { .. }
-        ) && bm_len > cap
-        {
+        if matches!(subsampling, MsaSubsamplingMode::MaxDiversityHhfilter { .. }) && bm_len > cap {
+            return Ok((
+                crate::reader::stratify::stratify_cluster_member_ids(
+                    reader,
+                    cluster_id,
+                    meta,
+                    Some(&bm),
+                    cap,
+                    true,
+                ),
+                after_filter_count,
+            ));
+        }
+        if matches!(subsampling, MsaSubsamplingMode::SubCladeAfCluster { .. }) && bm_len > cap {
             let all_filtered: Vec<u32> = bm.iter().collect();
             return Ok((
                 select_strided_slice_ids(&all_filtered, cap),
@@ -2266,13 +2280,14 @@ where
 
 /// Working-pool cap for two-stage `hhfilter`-inspired (`-id` + coverage-deficit / farthest-point
 /// `-diff N`) selection, bounding Stage-1 pairwise scans and the Stage-2 1D
-/// `max_sim_to_selected: Vec<u8>` buffer (`<= 2,047 B`) even on full `16,384`-row `ColabFold` MSAs
-/// (`INV-1`).
+/// `max_sim_to_selected: Vec<u8>` buffer (`<= 4,095 B`) even on full `16,384`-row `ColabFold` MSAs
+/// (`INV-HHFILTER-POOL-4096-2`).
 ///
-/// Approximation disclosure: when `num_rows > 2_048 && max_depth < 2_048`, rows `1..num_rows` are
-/// deterministically uniform-index-strided down to `2,048` rows prior to Stage-1 identity pruning;
-/// rare remote clades falling between strided indices on ultra-deep MSAs are not visited by Stage 2.
-const HHFILTER_MAX_POOL_ROWS: usize = 2_048;
+/// Approximation disclosure: when `num_rows > 4_096 && max_depth < 4_096`, rows `1..num_rows` are
+/// deterministically uniform-index-strided down to `4,096` rows prior to Stage-1 identity pruning;
+/// single-cluster exports pre-stratify down to `<= 4,096` via metadata-only taxonomy-DFS + termini
+/// + `%id`-decile selection (`INV-STRAT-TAX-DFS-1`).
+const HHFILTER_MAX_POOL_ROWS: usize = 4_096;
 
 struct HhfilterMatchPool {
     ref_cols_len: usize,
@@ -4021,6 +4036,81 @@ ACDEFGHIKLMNPQRSTVWYWWWWWWWWWW
             !reason.contains("pool_cap"),
             "Small cluster must NOT falsely attribute subclade drops to pool_cap: {reason}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn wave1_filtered_hhfilter_uses_tax_stratified_pool_cap_and_4096_ceiling() -> anyhow::Result<()>
+    {
+        use crate::reader::ClusterFacetFilter;
+        use pvault_ingest::parse_a3m_stream;
+        use pvault_storage::backend::LocalMmapStorage;
+        use pvault_storage::writer::VaultWriter;
+        use roaring::RoaringBitmap;
+        use std::io::Cursor;
+
+        // Build a 1,100-member cluster so filtered MaxDiversityHhfilter with target_depth=32
+        // triggers `pool_cap = (32 * 8).clamp(1024, 4096) = 1024` via `stratify_cluster_member_ids`.
+        assert_eq!(HHFILTER_MAX_POOL_ROWS, 4_096);
+        let mut a3m = String::from("#BigStratFam\n>CENTROID OX=9606\nACDEFGHIKLMNPQRSTVWY\n");
+        let alphabet = b"ACDEFGHIKLMNPQRSTVWY";
+        for i in 1..1_100usize {
+            let mut seq = *b"ACDEFGHIKLMNPQRSTVWY";
+            seq[i % 20] = alphabet[(i * 7 + 3) % 20];
+            seq[(i * 3) % 20] = alphabet[(i * 5 + 1) % 20];
+            let tax = if i < 1_080 { 9606 } else { 10_000 + i };
+            let seq_str = std::str::from_utf8(&seq).expect("ascii");
+            let _ = std::fmt::Write::write_fmt(
+                &mut a3m,
+                format_args!(">SEQ_{i:04} OX={tax}\n{seq_str}\n"),
+            );
+        }
+        let dir = tempfile::tempdir()?;
+        let vp = dir.path().join("wave1_strat_pool.pvault");
+        let mut writer = VaultWriter::new(pvault_core::types::TopologyMode::Monolithic);
+        parse_a3m_stream(Cursor::new(a3m.as_bytes()), "BigStratFam", |c| {
+            writer.add_cluster(c)
+        })?;
+        writer.finish(&vp)?;
+
+        let reader = VaultReader::open(LocalMmapStorage::open(&vp)?)?;
+        let mut bm = RoaringBitmap::new();
+        for sid in 0..1_100u32 {
+            bm.insert(sid);
+        }
+        let q = MsaExportQuery {
+            cluster_id: ClusterId::new(0).expect("cid 0"),
+            mode: MsaProjectionMode::CentroidAnchored { cols: None },
+            filter: ClusterFacetFilter {
+                candidate_seqs: Some(&bm),
+                ..ClusterFacetFilter::default()
+            },
+            prosite_pattern: None,
+            sdp_constraints: &[],
+            max_rows: None,
+            header_format: MsaHeaderFormat::Accession,
+        };
+        let sub = MsaSubsamplingMode::MaxDiversityHhfilter {
+            max_seq_identity: Percentage::new(90).expect("90"),
+            target_depth: core::num::NonZeroU16::new(32).expect("32"),
+        };
+        let (slab, st) = reader.export_cluster_a3m_subsampled_slab_with_stats(&q, sub)?;
+        assert_eq!(st.cluster_member_count, 1_100);
+        assert_eq!(st.after_pool_cap_count, 1_024);
+        assert!(slab.total_rows >= 2);
+        let reason = st.drop_reason.as_deref().expect("drop_reason");
+        assert!(
+            reason.contains("tax_stratified_pool_cap(cap=1024, -76)"),
+            "Expected transparent tax_stratified_pool_cap drop reason, got: {reason}"
+        );
+        // With target_depth=512 (pool_cap = min(512*8, 4096) = 4096), all 1,100 rows enter hhfilter.
+        let sub_deep = MsaSubsamplingMode::MaxDiversityHhfilter {
+            max_seq_identity: Percentage::new(90).expect("90"),
+            target_depth: core::num::NonZeroU16::new(512).expect("512"),
+        };
+        let (_slab_deep, st_deep) =
+            reader.export_cluster_a3m_subsampled_slab_with_stats(&q, sub_deep)?;
+        assert_eq!(st_deep.after_pool_cap_count, 1_100);
         Ok(())
     }
 }

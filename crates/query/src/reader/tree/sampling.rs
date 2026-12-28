@@ -1,26 +1,22 @@
 //! Stratified Phylogenetic Leaf Sampling & Centroid-Column Matrix Projection (`pvault_query::reader::tree::sampling`).
 
 use super::{TreeLeafMeta, TreeNode, TreeNodeId, TreeNodeKind};
+use crate::reader::stratify::{
+    StratifyCandidate, StratifyConfig, build_cluster_stratify_candidates,
+    select_tax_stratified_indices,
+};
 use crate::reader::{CentroidProfile, VaultReader};
 use pvault_codec::delta_codec::{
     CENTROID_GAP_BYTE, DeltaDecodeContext, decode_record_to_centroid_columns_with_lut_into,
 };
 use pvault_core::search::align_query_to_centroid;
 use pvault_core::types::{
-    CentroidCol0, ClusterId, ClusterMemberRole, DeltaOp, IdentityBucket, Percentage,
-    RawClusterMeta, Residue, SeqId, SequenceDelta, TaxId,
+    CentroidCol0, ClusterId, ClusterMemberRole, DeltaOp, Percentage, RawClusterMeta, Residue,
+    SeqId, SequenceDelta, TaxId,
 };
 use pvault_storage::backend::VaultStorage;
 use pvault_storage::metadata::{MetadataIndex, SeqTaxRankCache};
 use roaring::RoaringBitmap;
-
-#[derive(Clone, Copy, Debug)]
-pub(super) struct StratifiedMemberSlot {
-    pub group_key: u64,
-    pub tax_id_raw: u32,
-    pub pct_id: u8,
-    pub raw_seq_id: u32,
-}
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct SampledBioRep {
@@ -98,26 +94,23 @@ pub(super) fn stratify_and_partition_members<S: VaultStorage>(
         };
     }
 
-    let mut slots = Vec::with_capacity(active_ids.len());
-    for &raw_id in active_ids {
-        let pct_id = resolve_pct_id(raw_id);
-        let tax_id_raw = SeqId::new(raw_id)
-            .and_then(|sid| meta_idx.seq_tax_id_cached(sid, &mut tax_cache))
-            .map_or(0, TaxId::get);
-        let id_bucket = IdentityBucket::from_pct_id(pct_id) as u8;
-        let group_key = (u64::from(tax_id_raw) << 8) | u64::from(id_bucket);
-        slots.push(StratifiedMemberSlot {
-            group_key,
-            tax_id_raw,
-            pct_id,
-            raw_seq_id: raw_id,
-        });
-    }
-
-    slots.sort_unstable_by_key(|s| ((s.group_key << 8) | u64::from(s.pct_id), s.raw_seq_id));
-
-    let reps = select_stratified_representatives(meta.first_seq_id, &slots, max_bio_leaves);
-    let (init_offsets, init_seq_ids) = assign_slots_to_representatives(&slots, &reps);
+    let candidates = build_cluster_stratify_candidates(reader, cluster_id, meta, active_ids, 0);
+    let picked_indices = select_tax_stratified_indices(
+        &candidates,
+        StratifyConfig::new(max_bio_leaves, Some(meta.first_seq_id)),
+    );
+    let reps: Vec<SampledBioRep> = picked_indices
+        .into_iter()
+        .map(|idx| {
+            let c = &candidates[idx];
+            SampledBioRep {
+                raw_seq_id: c.raw_seq_id,
+                tax_id_raw: c.tax_id_raw,
+                pct_id: c.pct_id,
+            }
+        })
+        .collect();
+    let (init_offsets, init_seq_ids) = assign_candidates_to_representatives(&candidates, &reps);
     SamplingPartition {
         reps,
         init_offsets,
@@ -363,73 +356,6 @@ pub(super) fn build_initial_leaf_nodes<S: VaultStorage>(
     nodes
 }
 
-fn select_stratified_representatives(
-    centroid_raw_id: u32,
-    slots: &[StratifiedMemberSlot],
-    max_bio_leaves: usize,
-) -> Vec<SampledBioRep> {
-    let mut group_bounds: Vec<(usize, usize)> = Vec::new();
-    let mut start = 0usize;
-    while start < slots.len() {
-        let key = slots[start].group_key;
-        let mut end = start + 1;
-        while end < slots.len() && slots[end].group_key == key {
-            end += 1;
-        }
-        group_bounds.push((start, end));
-        start = end;
-    }
-
-    let mut picked_flags = vec![false; slots.len()];
-    let mut reps = Vec::with_capacity(max_bio_leaves);
-
-    if let Some(c_pos) = slots.iter().position(|s| s.raw_seq_id == centroid_raw_id) {
-        picked_flags[c_pos] = true;
-        reps.push(SampledBioRep {
-            raw_seq_id: slots[c_pos].raw_seq_id,
-            tax_id_raw: slots[c_pos].tax_id_raw,
-            pct_id: slots[c_pos].pct_id,
-        });
-    }
-
-    let num_groups = group_bounds.len();
-    let mut pass = 0usize;
-    while reps.len() < max_bio_leaves {
-        let mut added_in_pass = false;
-        for &(g_start, g_end) in &group_bounds {
-            if reps.len() >= max_bio_leaves {
-                break;
-            }
-            let g_len = g_end - g_start;
-            if pass >= g_len {
-                continue;
-            }
-            let offset = ((pass * 2 + 1) * g_len) / (2 * (pass + 1)).max(2);
-            let cand_idx = g_start + (offset + pass) % g_len;
-            let target_idx = if picked_flags[cand_idx] {
-                (g_start..g_end).find(|&idx| !picked_flags[idx])
-            } else {
-                Some(cand_idx)
-            };
-            if let Some(idx) = target_idx {
-                picked_flags[idx] = true;
-                reps.push(SampledBioRep {
-                    raw_seq_id: slots[idx].raw_seq_id,
-                    tax_id_raw: slots[idx].tax_id_raw,
-                    pct_id: slots[idx].pct_id,
-                });
-                added_in_pass = true;
-            }
-        }
-        if !added_in_pass || num_groups == 0 {
-            break;
-        }
-        pass += 1;
-    }
-
-    reps
-}
-
 /// Precomputed representative lookup index for $O(1)$ percentage-identity & taxon slot assignment.
 struct RepresentativeAssignmentIndex {
     /// For each `pct_id` in `0..=100`, stores the `r_idx` minimizing `rep.pct_id.abs_diff(pct_id)` (tie-broken by lowest `r_idx`).
@@ -491,8 +417,8 @@ impl RepresentativeAssignmentIndex {
     }
 }
 
-fn assign_slots_to_representatives(
-    slots: &[StratifiedMemberSlot],
+fn assign_candidates_to_representatives(
+    slots: &[StratifyCandidate],
     reps: &[SampledBioRep],
 ) -> (Vec<u32>, Vec<u32>) {
     let k = reps.len();

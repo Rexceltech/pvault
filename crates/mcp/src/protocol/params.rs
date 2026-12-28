@@ -138,8 +138,8 @@ pub fn retired_mcp_field_hint(tool_name: &str, field: &str) -> Option<&'static s
         ("pvault_inspect_cluster", "cluster_id" | "family_name") => {
             Some("use 'target' instead (accepts integer cluster_id or family name)")
         }
-        ("pvault_inspect_cluster", "algorithm" | "asr_model" | "max_leaves" | "top_k") => Some(
-            "trimmed from MCP (locks algorithm='nj', asr_model='lg', max_leaves=32); use CLI or REST /api/v1/cluster/{id}/{inspect,tree,asr} for custom values",
+        ("pvault_inspect_cluster", "algorithm" | "asr_model" | "top_k") => Some(
+            "trimmed from MCP (locks algorithm='nj', metric='lg_gamma4_ml', asr_model='lg'); use CLI or REST /api/v1/cluster/{id}/{inspect,tree,asr,contrast} for custom values",
         ),
         ("pvault_measure_3d_geometry", "seq_id") => {
             Some("pass numeric seq_id or accession string via 'accession'")
@@ -695,7 +695,10 @@ pub struct PhylogenySliceSpec {
     pub max_leaves: TreeLeafLimit,
 }
 
-/// Typed parameters for `pvault_inspect_cluster` (6 HTTP params; +`output_path` on `stdio`).
+/// Default leaf cap for MCP `pvault_inspect_cluster` phylogenetic subclade slicing (`64`).
+pub const DEFAULT_MCP_TREE_LEAVES: u16 = 64;
+
+/// Typed parameters for `pvault_inspect_cluster` (8 HTTP params; +`output_path` on `stdio`).
 #[derive(Clone, Debug, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
@@ -733,7 +736,19 @@ pub struct InspectClusterParams {
     #[serde(default)]
     #[cfg_attr(
         feature = "schema",
-        schemars(description = "Export .json/.nwk/.fasta.")
+        schemars(description = "Tree leaves (2..=256, def 64).")
+    )]
+    pub max_leaves: Option<u16>,
+    #[serde(default)]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(description = "Contrast clade (@h_xxxx or WHERE).")
+    )]
+    pub contrast_with: Option<String>,
+    #[serde(default)]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(description = "Export .json/.nwk/.fasta/.tsv.")
     )]
     pub output_path: Option<String>,
 }
@@ -747,16 +762,34 @@ impl InspectClusterParams {
         }
     }
 
-    /// Resolves optional phylogeny/subclade parameters into a strongly-typed [`PhylogenySliceSpec`]
-    /// with locked opinionated MCP defaults (`algorithm=nj`, `asr_model=lg`, `max_leaves=32`).
-    pub fn resolve_phylogeny_spec(&self) -> anyhow::Result<Option<PhylogenySliceSpec>> {
-        let has_tree_param = self.slice_subclade
+    /// Returns the trimmed non-empty `contrast_with` selector when contrastive SDP mode is requested.
+    #[inline]
+    #[must_use]
+    pub fn resolve_contrast_with(&self) -> Option<&str> {
+        self.contrast_with
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    /// Returns `true` iff any phylogenetic subclade-slicing knob was supplied.
+    #[inline]
+    #[must_use]
+    pub fn has_phylogeny_params(&self) -> bool {
+        self.slice_subclade
             || self.node_id.is_some()
+            || self.max_leaves.is_some()
             || self
                 .sdp_rules
                 .as_deref()
-                .is_some_and(|s| !s.trim().is_empty());
-        if !has_tree_param {
+                .is_some_and(|s| !s.trim().is_empty())
+    }
+
+    /// Resolves optional phylogeny/subclade parameters into a strongly-typed [`PhylogenySliceSpec`]
+    /// with opinionated MCP defaults (`algorithm=nj`, `metric=lg_gamma4_ml`, `asr_model=lg`,
+    /// `max_leaves=64` clamped to `2..=256`).
+    pub fn resolve_phylogeny_spec(&self) -> anyhow::Result<Option<PhylogenySliceSpec>> {
+        if !self.has_phylogeny_params() {
             return Ok(None);
         }
         let raw_sdp_rules = self
@@ -782,7 +815,9 @@ impl InspectClusterParams {
             asr_model: AsrSubstitutionModel::default(),
             sdp_constraints,
             raw_sdp_rules,
-            max_leaves: TreeLeafLimit::new_clamped(32),
+            max_leaves: TreeLeafLimit::new_clamped(
+                self.max_leaves.unwrap_or(DEFAULT_MCP_TREE_LEAVES),
+            ),
         }))
     }
 }

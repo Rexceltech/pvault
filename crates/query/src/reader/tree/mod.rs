@@ -11,8 +11,9 @@ pub mod sampling;
 mod tests;
 
 pub use self::asr::{
-    AncestralAmbiguity, AncestralColumnCall, AncestralNodeReconstruction, AsrSubstitutionModel,
-    GAMMA4_ALPHA1_RATES,
+    ALT_ALL_ALT_MIN_POSTERIOR, ALT_ALL_CRITERION, ALT_ALL_TOP1_MAX_POSTERIOR,
+    AltAllSequenceSummary, AmbiguousAncestralColumnDto, AncestralAmbiguity, AncestralColumnCall,
+    AncestralNodeReconstruction, AsrSubstitutionModel, GAMMA4_ALPHA1_RATES,
 };
 pub use self::newick::sanitize_newick_label;
 

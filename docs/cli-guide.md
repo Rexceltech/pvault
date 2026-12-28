@@ -1,6 +1,6 @@
 # CLI Reference & Walkthrough
 
-The `pvault` binary provides **26 subcommands** (`ingest`, `ingest-taxonomy`, `ingest-3d`, `merge-3d`, `refresh-pdom`, `export-pdb`, `inspect`, `audit`, `lookup`, `query`, `asr`, `msa`, `search`, `measure-3d`, `colabfold`, `serve-mcp`, `train-3di`, `extract-topo-train`, `extract-vep-train`, `extract-vep-targets`, `extract-gemme34-sidecar`, `score-dms`, `score-variants`, `optimize-construct`, `ms`, and `topo`) for building, inspecting, searching, slicing, training, and serving `.pvault` and `.p3d` containers.
+The `pvault` binary provides **27 subcommands** (`ingest`, `ingest-taxonomy`, `ingest-3d`, `merge-3d`, `refresh-pdom`, `export-pdb`, `inspect`, `audit`, `lookup`, `query`, `asr`, `contrast`, `msa`, `search`, `measure-3d`, `colabfold`, `serve-mcp`, `train-3di`, `extract-topo-train`, `extract-vep-train`, `extract-vep-targets`, `extract-gemme34-sidecar`, `score-dms`, `score-variants`, `optimize-construct`, `ms`, and `topo`) for building, inspecting, searching, slicing, training, and serving `.pvault` and `.p3d` containers.
 
 ---
 
@@ -152,7 +152,9 @@ pvault msa \
 ## 6. Ancestral Sequence Reconstruction (`asr`), 3D Geometry (`measure-3d`) & PDB Export (`export-pdb`)
 
 ```bash
-# Compute Neighbor-Joining / UPGMA phylogeny and reconstruct ancestral sequence at node 0
+# Compute Neighbor-Joining / UPGMA phylogeny (standard N<id> Newick labels) and
+# reconstruct ancestral sequence at node 0 (--json includes ambiguous_columns and
+# Eick et al. 2017 AltAll sequence at p_top1 < 0.80 && p_alt >= 0.20)
 pvault asr \
   --vault pfam_seed.pvault \
   --family PF00001 \
@@ -160,6 +162,20 @@ pvault asr \
   --model lg \
   --node 0 \
   --json
+
+# Contrast two clades within a cluster for Specificity-Determining Positions (SDPs):
+# taxonomy-DFS + intact-termini stratified sampling, Ekeberg 80%-ID reweighted JSD/MI,
+# Neff-calibrated Wilks G-test + Benjamini-Hochberg FDR, and optional 3D Moran's I /
+# PV3DCOF2 active-site proximity when --p3d is provided
+pvault contrast \
+  --vault pfam_seed.pvault \
+  --p3d structures.p3d \
+  --target PF00001 \
+  --where-a "tax_id = 9606" \
+  --where-b "tax_id = 7227" \
+  --top-k 20 \
+  --min-occupancy 0.5 \
+  --format text
 
 # Measure local anchored NeRF Cα/Cβ distances (1-based --pairs), 3Di states, or single-structure 3D constellations
 # (for vault-wide 3D constellation screening, use `pvault query "FROM structures WHERE triad = '...'"`)

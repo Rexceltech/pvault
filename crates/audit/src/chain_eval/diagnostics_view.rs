@@ -461,7 +461,14 @@ fn build_initial_chain_viability_dto(
         family_name: parts.annotations.family_name.take(),
         neff: Some(parts.neff),
         cluster_neff: parts.cluster_neff,
+        cluster_neff_basis: parts
+            .cluster_neff
+            .map(|_| pvault_core::types::NeffBasisKind::HorvitzThompsonCluster),
         msa_neff: parts.msa_neff,
+        msa_neff_basis: parts
+            .msa_neff
+            .map(|_| pvault_core::types::NeffBasisKind::RawSampleEkebergPool),
+        msa_pool_rows: parts.msa_pool_rows,
         msa_source: parts.msa_source,
         homolog_count: parts.homolog_count,
         has_signal_peptide: parts.biology.signal_peptide.is_sequence_intrinsic_present(),

@@ -253,7 +253,7 @@ fn validate_query_frame_sdp_constraints(
 /// Parses a single projected `.a3m` row into canonical query-column bytes (`0..20` AA,
 /// `CENTROID_GAP_BYTE` for gaps/ambiguous residues) and optional per-column lowercase insertion
 /// lengths (`ins_lens[col]` counts lowercase insertions immediately following match column `col`).
-fn parse_a3m_row_to_query_columns(
+pub(crate) fn parse_a3m_row_to_query_columns(
     a3m_seq: &[u8],
     out_row: &mut [u8],
     mut out_ins_len: Option<&mut [u16]>,
@@ -335,7 +335,7 @@ fn compute_row_query_identity_and_cov(row: &[u8], query_residues: &[Residue]) ->
     (pct_id, cov)
 }
 
-fn build_on_demand_cluster_hit<S: VaultStorage>(
+pub(crate) fn build_on_demand_cluster_hit<S: VaultStorage>(
     svc: &VaultService<S>,
     query_residues: &[Residue],
     cluster_id: ClusterId,
@@ -606,15 +606,15 @@ fn filter_member_slab_by_query_and_sdp(
 }
 
 #[derive(Copy, Clone)]
-struct CrossClusterProjectSpec {
-    max_total_rows: NonZeroU32,
-    subsampling: MsaSubsamplingMode,
-    clone_prune_ceiling: ClonePruneCeiling,
-    header_format: MsaHeaderFormat,
-    filter_mode: ColabFoldFilterMode,
+pub(crate) struct CrossClusterProjectSpec {
+    pub(crate) max_total_rows: NonZeroU32,
+    pub(crate) subsampling: MsaSubsamplingMode,
+    pub(crate) clone_prune_ceiling: ClonePruneCeiling,
+    pub(crate) header_format: MsaHeaderFormat,
+    pub(crate) filter_mode: ColabFoldFilterMode,
 }
 
-fn project_cross_cluster_a3m_slab_with_mode<S: VaultStorage>(
+pub(crate) fn project_cross_cluster_a3m_slab_with_mode<S: VaultStorage>(
     svc: &VaultService<S>,
     ctx: &CrossClusterQueryContext<'_>,
     active_hits: &[TransitiveClusterHit],
@@ -768,74 +768,41 @@ fn decode_projected_member_pool<S: VaultStorage>(
     }
 }
 
-/// Stratifies biological leaves round-robin across `(cluster_id, tax_id, query_pct_id_bucket)`
-/// strata, returning indices into `pool.rows`.
-fn select_stratified_cross_cluster_reps(
+/// Stratifies biological leaves round-robin via the unified metadata-only rank-ordinal
+/// taxonomy-DFS + soft-termini + `%id`-decile stratifier (`INV-STRAT-TAX-DFS-1`), returning
+/// indices into `pool.rows`.
+fn select_stratified_cross_cluster_reps<S: VaultStorage>(
+    svc: &VaultService<S>,
     rows: &[DecodedQueryRow],
     max_bio_leaves: usize,
 ) -> Vec<usize> {
     if rows.len() <= max_bio_leaves {
         return (0..rows.len()).collect();
     }
-    let mut order: Vec<usize> = (0..rows.len()).collect();
-    order.sort_unstable_by(|&a, &b| {
-        let ra = &rows[a];
-        let rb = &rows[b];
-        let key_a = (
-            ra.cluster_id.get(),
-            ra.tax_id.map_or(0, TaxId::get),
-            ra.query_pct_id / 10,
-        );
-        let key_b = (
-            rb.cluster_id.get(),
-            rb.tax_id.map_or(0, TaxId::get),
-            rb.query_pct_id / 10,
-        );
-        key_a
-            .cmp(&key_b)
-            .then_with(|| rb.query_pct_id.cmp(&ra.query_pct_id))
-            .then_with(|| rb.cov_to_query.cmp(&ra.cov_to_query))
-            .then_with(|| ra.seq_id.cmp(&rb.seq_id))
-    });
-
-    let mut strata: Vec<Vec<usize>> = Vec::new();
-    let mut last_key: Option<(u32, u32, u8)> = None;
-    for idx in order {
-        let r = &rows[idx];
-        let key = (
-            r.cluster_id.get(),
-            r.tax_id.map_or(0, TaxId::get),
-            r.query_pct_id / 10,
-        );
-        if last_key != Some(key) {
-            strata.push(Vec::new());
-            last_key = Some(key);
-        }
-        if let Some(bucket) = strata.last_mut() {
-            bucket.push(idx);
-        }
-    }
-
-    let mut chosen = Vec::with_capacity(max_bio_leaves);
-    let mut cursors = vec![0usize; strata.len()];
-    while chosen.len() < max_bio_leaves {
-        let mut progressed = false;
-        for (s_idx, bucket) in strata.iter().enumerate() {
-            if chosen.len() >= max_bio_leaves {
-                break;
+    let reader = svc.reader();
+    let meta_idx = reader.metadata();
+    let candidates: Vec<crate::reader::stratify::StratifyCandidate> = rows
+        .iter()
+        .map(|r| {
+            let tax_id_raw = r.tax_id.map_or(0, TaxId::get);
+            let tax_dfs_key = crate::reader::stratify::resolve_tax_dfs_key(meta_idx, tax_id_raw);
+            let termini_tier =
+                crate::reader::stratify::termini_priority_tier(reader.seq_termini_at(r.seq_id));
+            crate::reader::stratify::StratifyCandidate {
+                raw_seq_id: r.seq_id.get(),
+                tax_id_raw,
+                tax_dfs_key,
+                secondary_group_id: r.cluster_id.get(),
+                pct_id: r.query_pct_id,
+                cov: r.cov_to_query,
+                termini_tier,
             }
-            let cur = cursors[s_idx];
-            if cur < bucket.len() {
-                chosen.push(bucket[cur]);
-                cursors[s_idx] = cur + 1;
-                progressed = true;
-            }
-        }
-        if !progressed {
-            break;
-        }
-    }
-    chosen
+        })
+        .collect();
+    crate::reader::stratify::select_tax_stratified_indices(
+        &candidates,
+        crate::reader::stratify::StratifyConfig::new(max_bio_leaves, None),
+    )
 }
 
 /// Closed identity-frame discriminator preventing cross-frame `%ID` comparisons when assigning
@@ -1465,7 +1432,7 @@ impl<S: VaultStorage> VaultService<S> {
         }
 
         let max_bio = opts.max_leaves.as_usize().saturating_sub(1).max(1);
-        let rep_indices = select_stratified_cross_cluster_reps(&pool.rows, max_bio);
+        let rep_indices = select_stratified_cross_cluster_reps(self, &pool.rows, max_bio);
         let (partition, total_represented) = build_cross_cluster_leaf_partition(
             self,
             &pool,
@@ -1580,6 +1547,9 @@ impl<S: VaultStorage> VaultService<S> {
             distinct_tax_count,
             neff: profile.neff,
             neff_per_sqrt_len: profile.neff_per_sqrt_len,
+            cluster_neff: None,
+            neff_basis: Some(pvault_core::types::NeffBasisKind::RawSampleEkebergPool),
+            msa_pool_rows: Some(u32::try_from(profile_rows).unwrap_or(u32::MAX)),
             foldability_tier: profile.foldability_tier.as_str().to_owned(),
             conserved_columns_frame_accession: Some(frame_label),
             most_conserved_columns: col_dtos,

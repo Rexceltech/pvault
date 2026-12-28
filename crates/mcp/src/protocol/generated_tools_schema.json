@@ -163,12 +163,20 @@
       "description": "Compute cluster or cross-cluster (@h_xxxx) conservation, Neff, 3D surface hotspots, bound cofactors, Newick phylogeny, and LG ancestral sequence reconstruction (ASR) subclades.",
       "inputSchema": {
         "properties": {
+          "contrast_with": {
+            "description": "Contrast clade (@h_xxxx or WHERE).",
+            "type": "string"
+          },
+          "max_leaves": {
+            "description": "Tree leaves (2..=256, def 64).",
+            "type": "integer"
+          },
           "node_id": {
             "description": "Tree node_id to slice.",
             "type": "integer"
           },
           "output_path": {
-            "description": "Export .json/.nwk/.fasta.",
+            "description": "Export .json/.nwk/.fasta/.tsv.",
             "type": "string"
           },
           "sdp_rules": {

@@ -10,6 +10,7 @@ pub mod p3d_backbone;
 pub(crate) mod pssm_p1d_templates;
 pub mod search;
 pub mod search_3di;
+pub mod stratify;
 pub mod structural_msa_aug;
 pub mod tree;
 pub mod viewport;
@@ -85,10 +86,11 @@ pub use structural_msa_aug::{
     Query3dEvidenceSource, StructuralMsaAugConfig, StructuralMsaAugInput,
 };
 pub use tree::{
-    AlignedMatrixTreeInput, AncestralNodeReconstruction, AsrSubstitutionModel,
-    ColumnOccupancyThreshold, EvolutionaryDistanceMetric, LeafMemberPartition, PhylogeneticTree,
-    TreeAlgorithm, TreeAlignmentBasis, TreeBuildQuery, TreeLeafLimit, TreeLeafMeta, TreeNode,
-    TreeNodeId, TreeNodeKind, VaultTreeExt, build_phylogeny_from_aligned_matrix,
+    ALT_ALL_CRITERION, AlignedMatrixTreeInput, AltAllSequenceSummary, AmbiguousAncestralColumnDto,
+    AncestralNodeReconstruction, AsrSubstitutionModel, ColumnOccupancyThreshold,
+    EvolutionaryDistanceMetric, LeafMemberPartition, PhylogeneticTree, TreeAlgorithm,
+    TreeAlignmentBasis, TreeBuildQuery, TreeLeafLimit, TreeLeafMeta, TreeNode, TreeNodeId,
+    TreeNodeKind, VaultTreeExt, build_phylogeny_from_aligned_matrix,
 };
 pub use viewport::{
     Centroid3dCoreState, ConstructViolation, ConstructViolationEvalSpec, VaultViewportExt,

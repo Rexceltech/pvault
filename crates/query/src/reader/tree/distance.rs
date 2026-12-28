@@ -7,7 +7,13 @@ use pvault_codec::delta_codec::CENTROID_GAP_BYTE;
 use pvault_core::simd::{
     EKEBERG_CANONICAL_AA_BOUND as CANONICAL_AA_COUNT, count_pairwise_mismatches_and_shared,
 };
+use rayon::prelude::*;
 use std::sync::LazyLock;
+
+/// Minimum unordered leaf pair count above which `LgGamma4Ml` pairwise MLE dispatches to Rayon
+/// (`128` pairs = `>= 17` leaves), avoiding thread-pool dispatch overhead on tiny trees while
+/// keeping `64..=256`-leaf `LgGamma4Ml` trees sub-second (`INV-TREE-LGML-RAYON-3`).
+const LG_ML_PAR_PAIR_THRESHOLD: usize = 128;
 
 /// Number of unordered canonical amino-acid pairs `(a <= b)` in `0..20` (`20 * 21 / 2`).
 const UPPER_TRI_PAIRS: usize = 210;
@@ -78,6 +84,49 @@ const fn upper_tri_pair_index(a: usize, b: usize) -> usize {
 
 #[expect(
     clippy::cast_possible_truncation,
+    reason = "total_leaves <= 512 fits losslessly in u16"
+)]
+fn fill_lg_gamma4_ml_parallel(
+    matrix: &[u8],
+    total_leaves: usize,
+    c_len: usize,
+    max_nodes: usize,
+    cols_opt: Option<&[u16]>,
+    slab: &mut [f32],
+) -> u64 {
+    let total_pairs_usize = total_leaves.saturating_mul(total_leaves.saturating_sub(1)) / 2;
+    let mut pair_coords = Vec::with_capacity(total_pairs_usize);
+    for i in 0..total_leaves {
+        for j in (i + 1)..total_leaves {
+            pair_coords.push((i as u16, j as u16));
+        }
+    }
+    // Force LazyLock initialization once prior to parallel workers entering the hot loop.
+    let _ = &*LG_GAMMA4_MODE_TABLE;
+    let pair_results: Vec<(f32, bool)> = pair_coords
+        .par_iter()
+        .map(|&(i_u16, j_u16)| {
+            let i = usize::from(i_u16);
+            let j = usize::from(j_u16);
+            let row_i = &matrix[i * c_len..(i + 1) * c_len];
+            let row_j = &matrix[j * c_len..(j + 1) * c_len];
+            compute_lg_gamma4_ml_distance(row_i, row_j, cols_opt)
+        })
+        .collect();
+
+    let mut saturated_pairs = 0u64;
+    for (&(i_u16, j_u16), &(dist, is_saturated)) in pair_coords.iter().zip(&pair_results) {
+        let i = usize::from(i_u16);
+        let j = usize::from(j_u16);
+        saturated_pairs += u64::from(is_saturated);
+        slab[i * max_nodes + j] = dist;
+        slab[j * max_nodes + i] = dist;
+    }
+    saturated_pairs
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
     clippy::cast_precision_loss,
     reason = "total_leaves <= 512, min_col_occupancy >= 0.0, c_len <= u16::MAX, and pair counts <= 131_072 fit cleanly in f32"
@@ -103,9 +152,6 @@ pub(super) fn compute_pairwise_distance_slab(
         }
     }
 
-    // Zero-allocation fast path when no ambiguous/extended residues (`B, Z, J, U, O, X`) exist;
-    // otherwise materialize a single flat normalized slab mapping `b >= 20 -> CENTROID_GAP_BYTE`
-    // so both full-column SIMD and masked-column overlap loops skip ambiguous sites symmetrically.
     let normalized_storage: Vec<u8> = if has_ambiguous {
         aligned_matrix
             .iter()
@@ -137,34 +183,42 @@ pub(super) fn compute_pairwise_distance_slab(
 
     let mut slab = vec![0.0f32; max_nodes * max_nodes];
     let all_cols_active = active_cols.len() == c_len;
-    let mut total_pairs = 0u64;
-    let mut saturated_pairs = 0u64;
+    let total_pairs_usize = total_leaves.saturating_mul(total_leaves.saturating_sub(1)) / 2;
+    let total_pairs = total_pairs_usize as u64;
 
-    for i in 0..total_leaves {
-        let row_i = &matrix[i * c_len..(i + 1) * c_len];
-        for j in (i + 1)..total_leaves {
-            let row_j = &matrix[j * c_len..(j + 1) * c_len];
-            let (dist, is_saturated) = match metric {
-                EvolutionaryDistanceMetric::LgGamma4Ml => {
-                    let cols_opt = (!all_cols_active).then_some(active_cols.as_slice());
-                    compute_lg_gamma4_ml_distance(row_i, row_j, cols_opt)
-                }
-                EvolutionaryDistanceMetric::KimuraProtein
-                | EvolutionaryDistanceMetric::UncorrectedP => {
-                    let (mismatches, shared) = if all_cols_active {
-                        count_pairwise_overlap_full(row_i, row_j)
-                    } else {
-                        count_pairwise_overlap_masked(row_i, row_j, &active_cols)
-                    };
-                    compute_distance_from_counts(mismatches, shared, metric)
-                }
-            };
-            total_pairs += 1;
-            saturated_pairs += u64::from(is_saturated);
-            slab[i * max_nodes + j] = dist;
-            slab[j * max_nodes + i] = dist;
+    let saturated_pairs = if metric == EvolutionaryDistanceMetric::LgGamma4Ml
+        && total_pairs_usize >= LG_ML_PAR_PAIR_THRESHOLD
+    {
+        let cols_opt = (!all_cols_active).then_some(active_cols.as_slice());
+        fill_lg_gamma4_ml_parallel(matrix, total_leaves, c_len, max_nodes, cols_opt, &mut slab)
+    } else {
+        let mut sat = 0u64;
+        for i in 0..total_leaves {
+            let row_i = &matrix[i * c_len..(i + 1) * c_len];
+            for j in (i + 1)..total_leaves {
+                let row_j = &matrix[j * c_len..(j + 1) * c_len];
+                let (dist, is_saturated) = match metric {
+                    EvolutionaryDistanceMetric::LgGamma4Ml => {
+                        let cols_opt = (!all_cols_active).then_some(active_cols.as_slice());
+                        compute_lg_gamma4_ml_distance(row_i, row_j, cols_opt)
+                    }
+                    EvolutionaryDistanceMetric::KimuraProtein
+                    | EvolutionaryDistanceMetric::UncorrectedP => {
+                        let (mismatches, shared) = if all_cols_active {
+                            count_pairwise_overlap_full(row_i, row_j)
+                        } else {
+                            count_pairwise_overlap_masked(row_i, row_j, &active_cols)
+                        };
+                        compute_distance_from_counts(mismatches, shared, metric)
+                    }
+                };
+                sat += u64::from(is_saturated);
+                slab[i * max_nodes + j] = dist;
+                slab[j * max_nodes + i] = dist;
+            }
         }
-    }
+        sat
+    };
 
     let saturated_pair_fraction =
         (total_pairs > 0).then_some((saturated_pairs as f32) / (total_pairs as f32));
@@ -626,5 +680,52 @@ mod tests {
             !sat_long && d_long > 1e-5 && d_long < 1e-4,
             "20,000-aa 1-sub pair must resolve unclipped below 1e-4, got {d_long}"
         );
+    }
+
+    #[test]
+    fn lg_gamma4_ml_parallel_matches_sequential_bit_exact_and_is_subsecond_at_64_leaves() {
+        let leaves = 64usize;
+        let c_len = 256usize;
+        let max_nodes = 2 * leaves - 1;
+        let mut matrix = vec![0u8; leaves * c_len];
+        for i in 0..leaves {
+            for c in 0..c_len {
+                matrix[i * c_len + c] = u8::try_from((i * 7 + c * 3 + (i ^ c)) % 20).expect("aa");
+            }
+        }
+
+        let t0 = std::time::Instant::now();
+        let par_out = compute_pairwise_distance_slab(
+            &matrix,
+            leaves,
+            c_len,
+            max_nodes,
+            EvolutionaryDistanceMetric::LgGamma4Ml,
+            ColumnOccupancyThreshold::default(),
+        );
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed.as_millis() < 1_000,
+            "64-leaf 256-col parallel LgGamma4Ml took {elapsed:?} (expected < 1s)"
+        );
+
+        // Verify bit-exact parity against direct sequential calls across sample pairs.
+        for i in [0usize, 1, 17, 31, 62] {
+            for j in (i + 1)..leaves {
+                let row_i = &matrix[i * c_len..(i + 1) * c_len];
+                let row_j = &matrix[j * c_len..(j + 1) * c_len];
+                let (seq_d, _) = compute_lg_gamma4_ml_distance(row_i, row_j, None);
+                assert_eq!(
+                    par_out.slab[i * max_nodes + j].to_bits(),
+                    seq_d.to_bits(),
+                    "Parallel LgGamma4Ml must match sequential bit-for-bit at ({i},{j})"
+                );
+                assert_eq!(
+                    par_out.slab[j * max_nodes + i].to_bits(),
+                    seq_d.to_bits(),
+                    "Parallel LgGamma4Ml slab must be bit-symmetric at ({j},{i})"
+                );
+            }
+        }
     }
 }

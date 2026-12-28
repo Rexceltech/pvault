@@ -237,8 +237,8 @@ fn test_transport_scoped_tools_list_budgets_and_annotations() {
         "HTTP MCP tools/list must not advertise retired PROSS/SERp rescue: {http_str}"
     );
     assert_eq!(
-        stdio_param_count, 60,
-        "stdio tools/list must advertise exactly 60 params"
+        stdio_param_count, 62,
+        "stdio tools/list must advertise exactly 62 params"
     );
 
     let mut http_param_count = 0usize;
@@ -268,14 +268,16 @@ fn test_transport_scoped_tools_list_budgets_and_annotations() {
         if name == "pvault_inspect_cluster" {
             assert_eq!(
                 props.len(),
-                6,
-                "pvault_inspect_cluster must add zero new HTTP tool params"
+                8,
+                "pvault_inspect_cluster must advertise exactly 8 HTTP params (+max_leaves, +contrast_with)"
             );
+            assert!(props.contains_key("max_leaves"));
+            assert!(props.contains_key("contrast_with"));
         }
     }
     assert_eq!(
-        http_param_count, 54,
-        "HTTP tools/list must advertise exactly 54 params"
+        http_param_count, 56,
+        "HTTP tools/list must advertise exactly 56 params"
     );
 }
 

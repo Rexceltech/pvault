@@ -283,6 +283,7 @@ pub(crate) fn cmd_asr(
         };
 
     if args.json {
+        let ambiguous_columns = asr.ambiguous_columns();
         let mut val = serde_json::json!({
             "node_id": asr.node_id.get(),
             "model": asr.model.as_str(),
@@ -291,6 +292,10 @@ pub(crate) fn cmd_asr(
             "mean_posterior_prob": asr.mean_posterior_prob,
             "ambiguous_column_count": asr.ambiguous_column_count,
             "ancestral_fasta_sequence": asr.ancestral_fasta_sequence,
+            "alt_all_fasta_sequence": asr.alt_all_fasta_sequence,
+            "alt_all_substituted_count": asr.alt_all_substituted_count,
+            "alt_all_criterion": asr.alt_all_criterion,
+            "ambiguous_columns": ambiguous_columns,
         });
         if let Some(sat) = saturated_pair_fraction {
             val["saturated_pair_fraction"] = serde_json::Value::from(sat);

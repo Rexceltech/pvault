@@ -1395,10 +1395,19 @@ pub struct ChainViabilityDto {
     /// pooling (`INV-F2-OPTIMIZE-AUDIT-POOLER-PARITY-2`; matches `inspect_cluster`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cluster_neff: Option<f32>,
+    /// Estimator basis for `cluster_neff` (`"horvitz_thompson_cluster"` when populated).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cluster_neff_basis: Option<pvault_core::types::NeffBasisKind>,
     /// Scoring MSA Ekeberg `Neff` actually consumed by `PVVEP08` `EvoTower` (`None` when `EvoTower`
     /// did not execute; matches `batch_leaderboard_meta.msa_neff` and `optimize_construct.msa_neff`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub msa_neff: Option<f32>,
+    /// Estimator basis for `msa_neff` (`"raw_sample_ekeberg_pool"` when populated).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub msa_neff_basis: Option<pvault_core::types::NeffBasisKind>,
+    /// Number of aligned rows in the `<= 2,048`-row MSA pool actually consumed by `PVVEP08` `EvoTower`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub msa_pool_rows: Option<u32>,
     /// Provenance of the active evolutionary MSA (`pinned_cluster` | `single_cluster` |
     /// `pooled_multi_cluster` | `none`; `INV-F2-EXPLICIT-CLUSTER-PIN-1`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1509,7 +1518,10 @@ impl ChainViabilityDto {
             family_name: None,
             neff: None,
             cluster_neff: None,
+            cluster_neff_basis: None,
             msa_neff: None,
+            msa_neff_basis: None,
+            msa_pool_rows: None,
             msa_source: None,
             homolog_count: 0,
             has_signal_peptide: false,

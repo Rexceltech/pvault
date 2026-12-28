@@ -697,11 +697,14 @@ fn resolve_landscape_evo_provenance(
     evo_bundle_opt: Option<&pvault_query::dms_scoring::vep_features::EvoV5FeatureBundle>,
     staged_pool: Option<&StagedSequencePool<'_>>,
     pool_scope: MsaPoolScope,
-) -> (f32, Vec<bool>, crate::dto::MsaSourceKind) {
+) -> (f32, Option<u32>, Vec<bool>, crate::dto::MsaSourceKind) {
     if !run_evo {
-        return (1.0, Vec::new(), crate::dto::MsaSourceKind::None);
+        return (1.0, None, Vec::new(), crate::dto::MsaSourceKind::None);
     }
     let neff = evo_bundle_opt.map_or(1.0, |b| b.n_eff_full.max(1.0));
+    let msa_pool_rows = staged_pool
+        .map(|p| u32::try_from(p.msa_view().n_rows).unwrap_or(u32::MAX))
+        .filter(|&n| n > 0);
     let msa_col_covered =
         evo_bundle_opt.map_or_else(|| vec![false; seq_len], |b| b.has_msa_col.clone());
     let msa_source = if pool_scope == MsaPoolScope::PinnedSingleCluster {
@@ -711,7 +714,7 @@ fn resolve_landscape_evo_provenance(
     } else {
         crate::dto::MsaSourceKind::SingleCluster
     };
-    (neff, msa_col_covered, msa_source)
+    (neff, msa_pool_rows, msa_col_covered, msa_source)
 }
 
 /// Reusable single-pass neural `PVVEP08` mutational landscape for one parent protein
@@ -733,6 +736,7 @@ pub(crate) struct PvvepProteinLandscape {
     pub(crate) fitness_source: FitnessSource,
     pub(crate) vep_model_label: String,
     pub(crate) neff: f32,
+    pub(crate) msa_pool_rows: Option<u32>,
     pub(crate) msa_source: crate::dto::MsaSourceKind,
 }
 
@@ -1481,16 +1485,20 @@ impl ChainVepCache {
         rel
     }
 
-    /// Returns `(msa_neff, msa_source)` from the most recently built [`PvvepProteinLandscape`]
-    /// in this chain cache (`msa_neff` is strictly `None` when `!landscape.has_evo()`,
-    /// `INV-F2-OPTIMIZE-AUDIT-POOLER-PARITY-2`).
+    /// Returns `(msa_neff, msa_pool_rows, msa_source)` from the most recently built
+    /// [`PvvepProteinLandscape`] in this chain cache (`msa_neff` is strictly `None` when
+    /// `!landscape.has_evo()`, `INV-F2-OPTIMIZE-AUDIT-POOLER-PARITY-2`, `INV-NEFF-BASIS-TRANSPARENCY-4`).
     #[must_use]
     pub(crate) fn last_landscape_msa_provenance(
         &self,
-    ) -> Option<(Option<f32>, crate::dto::MsaSourceKind)> {
-        self.landscapes
-            .last()
-            .map(|(_, l)| (l.has_evo().then_some(l.neff), l.msa_source))
+    ) -> Option<(Option<f32>, Option<u32>, crate::dto::MsaSourceKind)> {
+        self.landscapes.last().map(|(_, l)| {
+            (
+                l.has_evo().then_some(l.neff),
+                l.has_evo().then_some(l.msa_pool_rows).flatten(),
+                l.msa_source,
+            )
+        })
     }
 
     /// Computes or returns the cached single-pass [`PvvepProteinLandscape`] for `req.ref_residues`
@@ -1852,7 +1860,7 @@ impl ChainVepCache {
             } else {
                 (None, 0, 0)
             };
-        let (neff, msa_col_covered, msa_source) = resolve_landscape_evo_provenance(
+        let (neff, msa_pool_rows, msa_col_covered, msa_source) = resolve_landscape_evo_provenance(
             run_evo,
             l,
             evo_bundle_opt.as_ref(),
@@ -1876,6 +1884,7 @@ impl ChainVepCache {
             fitness_source,
             vep_model_label: "PVVEP08".to_owned(),
             neff,
+            msa_pool_rows,
             msa_source,
         })
     }

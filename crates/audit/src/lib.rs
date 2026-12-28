@@ -3559,6 +3559,10 @@ fn assemble_and_finalize_audit_report(
         && batch_dms.stage4_msa_source.is_some()
     {
         primary_chain.msa_neff = batch_dms.stage4_msa_neff;
+        primary_chain.msa_neff_basis = batch_dms
+            .stage4_msa_neff
+            .map(|_| pvault_core::types::NeffBasisKind::RawSampleEkebergPool);
+        primary_chain.msa_pool_rows = batch_dms.stage4_msa_pool_rows;
         if primary_chain.msa_source != Some(MsaSourceKind::PinnedCluster) {
             primary_chain.msa_source = batch_dms.stage4_msa_source;
         }

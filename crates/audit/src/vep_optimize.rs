@@ -375,9 +375,18 @@ pub struct ConstructOptimizeResponseDto {
     /// matches `evaluate_construct` on the same target, `INV-F2-OPTIMIZE-AUDIT-POOLER-PARITY-2`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub msa_neff: Option<f32>,
+    /// Estimator basis for `msa_neff` (`"raw_sample_ekeberg_pool"` when populated).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub msa_neff_basis: Option<pvault_core::types::NeffBasisKind>,
+    /// Number of aligned rows in the `<= 2,048`-row MSA pool actually consumed by `PVVEP08` `EvoTower`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub msa_pool_rows: Option<u32>,
     /// Single-cluster Ekeberg `Neff` of the matched vault cluster prior to multi-cluster pooling.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cluster_neff: Option<f32>,
+    /// Estimator basis for `cluster_neff` (`"horvitz_thompson_cluster"` when populated).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cluster_neff_basis: Option<pvault_core::types::NeffBasisKind>,
     /// Provenance of the evolutionary MSA used for `PVVEP08` scoring.
     pub msa_source: MsaSourceKind,
     pub vep_model_label: String,
@@ -2525,7 +2534,14 @@ impl PvvepOptimizeService {
             sigma_fused_nats: f64_to_clean_f32(landscape.fused.sigma_fused_nats()),
             neff: clean_finite_f32(landscape.neff),
             msa_neff: landscape.msa_neff.map(clean_finite_f32),
+            msa_neff_basis: landscape
+                .msa_neff
+                .map(|_| pvault_core::types::NeffBasisKind::RawSampleEkebergPool),
+            msa_pool_rows: landscape.msa_pool_rows,
             cluster_neff: landscape.cluster_neff.map(clean_finite_f32),
+            cluster_neff_basis: landscape
+                .cluster_neff
+                .map(|_| pvault_core::types::NeffBasisKind::HorvitzThompsonCluster),
             msa_source: landscape.msa_source,
             vep_model_label: landscape.vep_model_label.clone(),
             strategy: req.strategy,
@@ -3071,6 +3087,7 @@ mod tests {
             regime: VepLandscapeRegime::Struct3dOnly,
             neff: 0.0,
             msa_neff: None,
+            msa_pool_rows: None,
             cluster_neff: None,
             msa_source: crate::dto::MsaSourceKind::None,
             vep_model_label: "synthetic_v8".to_owned(),
@@ -4550,6 +4567,7 @@ mod tests {
             regime: VepLandscapeRegime::Struct3dOnly,
             neff: 0.0,
             msa_neff: None,
+            msa_pool_rows: None,
             cluster_neff: None,
             msa_source: MsaSourceKind::None,
             vep_model_label: "synthetic_v8".to_owned(),

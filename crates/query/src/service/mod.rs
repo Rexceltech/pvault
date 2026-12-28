@@ -5,6 +5,7 @@
 
 pub mod catalog;
 pub mod colabfold;
+pub mod contrast;
 pub mod cross_cluster;
 pub mod discovery;
 pub mod dto;
@@ -41,6 +42,14 @@ pub use colabfold::{
     ChainCachePolicy, ChainCacheRequestContext, ChainCacheSummaryDto, ClonePruneCeiling,
     ColabFoldArchiveBundle, ColabFoldAuditContext, ColabFoldChainCache, ColabFoldChainCacheConfig,
     ColabFoldSynthesisOptions, TemplateSeedPolicy,
+};
+pub use contrast::{
+    CladeContrastOutcome, CladeContrastReportDto, ClusterContrastRequestDto,
+    Contrast3dSpatialStatus, ContrastAlignmentFrame, ContrastCladesParams, ContrastCofactorStatus,
+    ContrastGroupSummaryDto, ContrastSpatial3dSummaryDto, ContrastiveSdpColumnDto,
+    CrossClusterContrastRequest, DEFAULT_CONTRAST_MAX_GROUP_ROWS, DEFAULT_CONTRAST_TOP_K,
+    MAX_CONTRAST_GROUP_ROWS, MAX_CONTRAST_TOP_K, SingleClusterContrastRequest,
+    format_clade_contrast_tsv,
 };
 pub use cross_cluster::{
     AncestralNodeRequest, CrossClusterInspectOptions, CrossClusterInspectionOutcome,

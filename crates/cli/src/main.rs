@@ -5,10 +5,11 @@ mod commands_search;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use commands::{
-    cmd_asr, cmd_audit, cmd_export_pdb, cmd_extract_gemme34_sidecar, cmd_extract_topo_train,
-    cmd_extract_vep_targets, cmd_extract_vep_train, cmd_ingest, cmd_ingest_3d, cmd_ingest_taxonomy,
-    cmd_inspect, cmd_lookup, cmd_merge_3d, cmd_ms, cmd_msa, cmd_optimize_construct, cmd_query,
-    cmd_refresh_pdom, cmd_score_dms, cmd_score_variants, cmd_topo, cmd_train_3di,
+    cmd_asr, cmd_audit, cmd_contrast, cmd_export_pdb, cmd_extract_gemme34_sidecar,
+    cmd_extract_topo_train, cmd_extract_vep_targets, cmd_extract_vep_train, cmd_ingest,
+    cmd_ingest_3d, cmd_ingest_taxonomy, cmd_inspect, cmd_lookup, cmd_merge_3d, cmd_ms, cmd_msa,
+    cmd_optimize_construct, cmd_query, cmd_refresh_pdom, cmd_score_dms, cmd_score_variants,
+    cmd_topo, cmd_train_3di,
 };
 use commands_search::{cmd_colabfold, cmd_measure_3d, cmd_search, cmd_serve_mcp};
 use pvault_core::biophysics::ConstructCompartmentIntent;
@@ -1845,6 +1846,8 @@ enum Commands {
     Query(QueryArgs),
     /// Reconstruct ancestral sequences (`ASR`) at any phylogenetic node via Felsenstein pruning + Fitch indel parsimony
     Asr(AsrArgs),
+    /// Discover specificity-determining positions (`SDPs`) contrasting two clades (`--where-a` vs `--where-b`) with Ekeberg-reweighted JSD, $N_{\text{eff}}$-calibrated G-test + BH FDR, and optional 3D spatial/cofactor proximity
+    Contrast(ContrastArgs),
     /// Materialize a cluster's `.a3m` Multiple Sequence Alignment (with optional subsampling, SDP rules, or query projection)
     #[command(visible_alias = "export-a3m")]
     Msa(MsaArgs),
@@ -1930,6 +1933,7 @@ fn main() -> anyhow::Result<()> {
         Commands::Lookup(ref args) => cmd_lookup(args, explicit_p3d),
         Commands::Query(ref args) => cmd_query(args, explicit_p3d),
         Commands::Asr(ref args) => cmd_asr(args, explicit_p3d),
+        Commands::Contrast(ref args) => cmd_contrast(args, explicit_p3d),
         Commands::Msa(ref args) => cmd_msa(args, explicit_p3d),
         Commands::Search(ref args) => cmd_search(args, explicit_p3d),
         Commands::Measure3d(ref args) => cmd_measure_3d(args, explicit_p3d),
@@ -2097,6 +2101,44 @@ pub(crate) struct MsArgs {
     /// Output format (`text` or `json`; default `text`)
     #[arg(long, default_value = "text")]
     pub(crate) format: String,
+}
+
+/// Closed output format for `pvault contrast` (`Option == 1 B`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, ValueEnum)]
+pub(crate) enum CliContrastFormat {
+    #[default]
+    Text = 1,
+    Tsv = 2,
+    Json = 3,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<CliContrastFormat>>() == 1);
+
+/// CLI arguments for two-group contrastive SDP discovery (`pvault contrast`, Wave 2).
+#[derive(Args, Debug)]
+pub(crate) struct ContrastArgs {
+    /// Path to a `.pvault` sequence database
+    #[arg(long)]
+    pub(crate) vault: PathBuf,
+    /// Target cluster ID or Pfam family name
+    #[arg(long)]
+    pub(crate) target: String,
+    /// `WHERE` predicate selecting Group A sequences within `--target`
+    #[arg(long = "where-a")]
+    pub(crate) where_a: String,
+    /// `WHERE` predicate selecting Group B sequences within `--target`
+    #[arg(long = "where-b")]
+    pub(crate) where_b: String,
+    /// Maximum ranked SDP columns returned (`1..=256`, default `20`)
+    #[arg(long = "top-k", default_value_t = 20)]
+    pub(crate) top_k: usize,
+    /// Minimum Ekeberg-weighted non-gap occupancy in BOTH groups (`0.0..=1.0`, default `0.50`)
+    #[arg(long = "min-occupancy", default_value_t = 0.50)]
+    pub(crate) min_occupancy: f32,
+    /// Output format (`text`, `tsv`, or `json`; default `text`)
+    #[arg(long, value_enum, default_value_t = CliContrastFormat::Text)]
+    pub(crate) format: CliContrastFormat,
 }
 
 #[cfg(test)]

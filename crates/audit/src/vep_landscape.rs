@@ -496,9 +496,18 @@ pub struct VepLandscapeResponseDto {
     /// `INV-F2-OPTIMIZE-AUDIT-POOLER-PARITY-2`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub msa_neff: Option<f32>,
+    /// Estimator basis for `msa_neff` (`"raw_sample_ekeberg_pool"` when populated).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub msa_neff_basis: Option<pvault_core::types::NeffBasisKind>,
+    /// Number of aligned rows in the `<= 2,048`-row MSA pool actually consumed by `PVVEP08` `EvoTower`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub msa_pool_rows: Option<u32>,
     /// Single-cluster Ekeberg `Neff` of the matched vault cluster prior to multi-cluster pooling.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cluster_neff: Option<f32>,
+    /// Estimator basis for `cluster_neff` (`"horvitz_thompson_cluster"` when populated).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cluster_neff_basis: Option<pvault_core::types::NeffBasisKind>,
     /// Provenance of the evolutionary MSA used for `PVVEP08` scoring.
     pub msa_source: MsaSourceKind,
     pub vep_model_label: String,
@@ -704,6 +713,7 @@ pub struct VepLandscapeResult {
     pub regime: VepLandscapeRegime,
     pub neff: f32,
     pub msa_neff: Option<f32>,
+    pub msa_pool_rows: Option<u32>,
     pub cluster_neff: Option<f32>,
     pub msa_source: MsaSourceKind,
     pub vep_model_label: String,
@@ -1001,7 +1011,14 @@ impl VepLandscapeResult {
             sigma_fused_nats: f64_to_clean_f32(self.fused.sigma_fused_nats()),
             neff: clean_finite_f32(self.neff),
             msa_neff: self.msa_neff.map(clean_finite_f32),
+            msa_neff_basis: self
+                .msa_neff
+                .map(|_| pvault_core::types::NeffBasisKind::RawSampleEkebergPool),
+            msa_pool_rows: self.msa_pool_rows,
             cluster_neff: self.cluster_neff.map(clean_finite_f32),
+            cluster_neff_basis: self
+                .cluster_neff
+                .map(|_| pvault_core::types::NeffBasisKind::HorvitzThompsonCluster),
             msa_source: self.msa_source,
             vep_model_label: self.vep_model_label.clone(),
             functional_lock_mask: self.functional_locks.per_residue_mask.clone(),
@@ -3437,6 +3454,10 @@ impl VepLandscapeDriver {
             .collect();
         let cluster_neff = resolve_single_cluster_neff_for_driver(ctx, resolved.primary_cluster_id);
         let msa_neff = landscape.has_evo().then_some(landscape.neff);
+        let msa_pool_rows = landscape
+            .has_evo()
+            .then_some(landscape.msa_pool_rows)
+            .flatten();
         let msa_source = landscape.msa_source;
         Ok(VepLandscapeResult {
             target_label: resolved.label,
@@ -3447,6 +3468,7 @@ impl VepLandscapeDriver {
             regime,
             neff: landscape.neff,
             msa_neff,
+            msa_pool_rows,
             cluster_neff,
             msa_source,
             vep_model_label: landscape.vep_model_label,
