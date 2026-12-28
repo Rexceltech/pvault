@@ -10,12 +10,14 @@ use crate::reader::export::{
     CanonicalCovReverify, ExportedA3mSlab, filter_seq_ids_by_canonical_cov_to_centroid,
 };
 use crate::reader::search::{HomologSearchParams, TransitiveClusterHit};
+use crate::reader::tree::allocate_ingroup_clade_quotas;
 use crate::reader::{
-    AlignedMatrixTreeInput, AncestralNodeReconstruction, AsrSubstitutionModel, ClusterFacetFilter,
-    ColumnConstraint, ColumnOccupancyThreshold, EvolutionaryDistanceMetric, LeafMemberPartition,
-    MsaHeaderFormat, MsaSubsamplingMode, PhylogeneticTree, TreeAlgorithm, TreeAlignmentBasis,
-    TreeLeafLimit, TreeLeafMeta, TreeNode, TreeNodeId, TreeNodeKind,
-    build_phylogeny_from_aligned_matrix, compute_conservation_profile_from_flat_matrix,
+    AlignedMatrixTreeInput, AncestralNodeReconstruction, AsrSubstitutionModel, CladeSamplingQuotas,
+    ClusterFacetFilter, ColumnConstraint, ColumnOccupancyThreshold, EvolutionaryDistanceMetric,
+    LeafMemberPartition, MsaHeaderFormat, MsaSubsamplingMode, NewickInternalLabelMode,
+    OutgroupSpec, PhylogeneticTree, TreeAlgorithm, TreeAlignmentBasis, TreeLeafLimit, TreeLeafMeta,
+    TreeNode, TreeNodeId, TreeNodeKind, build_phylogeny_from_aligned_matrix,
+    compute_conservation_profile_from_flat_matrix,
 };
 use crate::service::cross_cluster_3di::{
     CrossClusterAnchor3d, CrossClusterUnionAnchorSpec, ReconciledClusters,
@@ -57,6 +59,7 @@ pub struct AncestralNodeRequest<'a> {
     pub metric: EvolutionaryDistanceMetric,
     pub max_leaves: TreeLeafLimit,
     pub model: AsrSubstitutionModel,
+    pub outgroup: Option<OutgroupSpec<'a>>,
 }
 
 /// Originating-query or union-anchor provenance context for cross-cluster inspection,
@@ -139,6 +142,9 @@ pub struct CrossClusterInspectOptions<'a> {
     pub node_id: Option<TreeNodeId>,
     pub asr_model: Option<AsrSubstitutionModel>,
     pub slice_subclade: bool,
+    pub outgroup: Option<OutgroupSpec<'a>>,
+    pub sampling_quotas: CladeSamplingQuotas<'a>,
+    pub newick_label_mode: NewickInternalLabelMode,
 }
 
 impl Default for CrossClusterInspectOptions<'_> {
@@ -153,6 +159,9 @@ impl Default for CrossClusterInspectOptions<'_> {
             node_id: None,
             asr_model: None,
             slice_subclade: false,
+            outgroup: None,
+            sampling_quotas: CladeSamplingQuotas::default(),
+            newick_label_mode: NewickInternalLabelMode::NodeId,
         }
     }
 }
@@ -783,6 +792,7 @@ fn select_stratified_cross_cluster_reps<S: VaultStorage>(
     svc: &VaultService<S>,
     rows: &[DecodedQueryRow],
     max_bio_leaves: usize,
+    quotas: &CladeSamplingQuotas<'_>,
 ) -> Vec<usize> {
     if rows.len() <= max_bio_leaves {
         return (0..rows.len()).collect();
@@ -807,10 +817,66 @@ fn select_stratified_cross_cluster_reps<S: VaultStorage>(
             }
         })
         .collect();
-    crate::reader::stratify::select_tax_stratified_indices(
-        &candidates,
-        crate::reader::stratify::StratifyConfig::new(max_bio_leaves, None),
-    )
+    if quotas.is_empty() {
+        return crate::reader::stratify::select_tax_stratified_indices(
+            &candidates,
+            crate::reader::stratify::StratifyConfig::new(max_bio_leaves, None),
+        );
+    }
+
+    let mut og_idx = Vec::new();
+    let mut fg_idx = Vec::new();
+    let mut bg_idx = Vec::new();
+    let mut rest_idx = Vec::new();
+    for (i, c) in candidates.iter().enumerate() {
+        if quotas.outgroup.is_some_and(|bm| bm.contains(c.raw_seq_id)) {
+            og_idx.push(i);
+        } else if quotas
+            .foreground
+            .is_some_and(|bm| bm.contains(c.raw_seq_id))
+        {
+            fg_idx.push(i);
+        } else if quotas
+            .background
+            .is_some_and(|bm| bm.contains(c.raw_seq_id))
+        {
+            bg_idx.push(i);
+        } else {
+            rest_idx.push(i);
+        }
+    }
+    let og_q = if og_idx.is_empty() {
+        0
+    } else {
+        og_idx.len().min((max_bio_leaves / 4).max(1))
+    };
+    let (fg_q, bg_q, rest_q) = allocate_ingroup_clade_quotas(
+        fg_idx.len(),
+        bg_idx.len(),
+        rest_idx.len(),
+        max_bio_leaves.saturating_sub(og_q),
+    );
+    let mut picked = Vec::with_capacity(max_bio_leaves);
+    for (bucket, budget) in [
+        (&og_idx, og_q),
+        (&fg_idx, fg_q),
+        (&bg_idx, bg_q),
+        (&rest_idx, rest_q),
+    ] {
+        if budget == 0 || bucket.is_empty() {
+            continue;
+        }
+        let sub: Vec<_> = bucket.iter().map(|&i| candidates[i]).collect();
+        for local in crate::reader::stratify::select_tax_stratified_indices(
+            &sub,
+            crate::reader::stratify::StratifyConfig::new(budget, None),
+        ) {
+            picked.push(bucket[local]);
+        }
+    }
+    picked.sort_unstable();
+    picked.dedup();
+    picked
 }
 
 /// Closed identity-frame discriminator preventing cross-frame `%ID` comparisons when assigning
@@ -1483,8 +1549,14 @@ impl<S: VaultStorage> VaultService<S> {
             anyhow::bail!("Zero surviving sequences projected onto the originating query frame");
         }
 
+        let mut quotas = opts.sampling_quotas;
+        if quotas.outgroup.is_none()
+            && let Some(ref og) = opts.outgroup
+        {
+            quotas.outgroup = og.matched_seq_ids;
+        }
         let max_bio = opts.max_leaves.as_usize().saturating_sub(1).max(1);
-        let rep_indices = select_stratified_cross_cluster_reps(self, &pool.rows, max_bio);
+        let rep_indices = select_stratified_cross_cluster_reps(self, &pool.rows, max_bio, &quotas);
         let (partition, total_represented) = build_cross_cluster_leaf_partition(
             self,
             &pool,
@@ -1517,6 +1589,8 @@ impl<S: VaultStorage> VaultService<S> {
             aligned_matrix,
             leaf_nodes,
             partition,
+            outgroup: opts.outgroup.as_ref().map(OutgroupSpec::to_owned_spec),
+            newick_label_mode: opts.newick_label_mode,
         })?;
 
         let target_node = opts.node_id.or(tree.root).unwrap_or(TreeNodeId::ROOT_ZERO);
@@ -2132,6 +2206,7 @@ mod tests {
                 slice_subclade: true,
                 node_id: None,
                 asr_model: Some(AsrSubstitutionModel::LgEmpirical),
+                ..CrossClusterInspectOptions::default()
             },
         )?;
         assert_eq!(
@@ -2174,6 +2249,7 @@ mod tests {
                     slice_subclade: true,
                     node_id: Some(pinned_leaf_id),
                     asr_model: None,
+                    ..CrossClusterInspectOptions::default()
                 },
             )
             .expect_err("slicing pinned synthetic query leaf must fail closed");

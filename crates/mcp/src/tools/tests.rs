@@ -35,6 +35,8 @@ const EXPECTED_TOOL_SCHEMAS: &[(&str, &[&str])] = &[
             "max_leaves",
             "sdp_rules",
             "contrast_with",
+            "outgroup",
+            "scan_convergence",
             "output_path",
         ],
     ),
@@ -6015,5 +6017,90 @@ fn test_artifact_receipt_ttl_and_expires_at_consistent_across_all_download_url_t
     super::stamp_sunk_artifact_fields(&mut empty_obj, none_rec.as_ref());
     assert!(empty_obj.is_empty());
 
+    Ok(())
+}
+
+#[test]
+fn test_e63_mcp_ml_nni_outgroup_and_convergence_wire_budget_and_fail_closed() -> anyhow::Result<()>
+{
+    use pvault_core::types::TopologyMode;
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::reader::VaultReader;
+    use pvault_storage::writer::VaultWriter;
+    use pvault_test_utils::parse_stockholm_stream;
+    use serde_json::json;
+    use std::fmt::Write as _;
+    use std::io::Cursor;
+
+    let mut sto = String::from("# STOCKHOLM 1.0\n#=GF ID E63McpTest\n#=GF AC PF83900.1\n");
+    let rows = [
+        ("ING_A1", "WWWWWWWWWWWWWWWWAAAAACDEFGHIKLMNPQRSTVWY"),
+        ("ING_A2", "WWWWWWWWWWWWWWWWAAAATCDEFGHIKLMNPQRSTVWY"),
+        ("ING_A3", "WWWWWWWWWWWWWWWWAAAASCDEFGHIKLMNPQRSTVWY"),
+        ("ING_B1", "FFFFFFFFFFFFFFFFVVVVVCDEFGHIKLMNPQRSTVWY"),
+        ("ING_B2", "FFFFFFFFFFFFFFFFVVVVICDEFGHIKLMNPQRSTVWY"),
+        ("ING_B3", "FFFFFFFFFFFFFFFFVVVVLCDEFGHIKLMNPQRSTVWY"),
+        ("OUT_01", "YYYYYYYYYYYYYYYYDDDDDKLMNPQRSTVWYACDEFGH"),
+        ("OUT_02", "YYYYYYYYYYYYYYYYDDDDEKLMNPQRSTVWYACDEFGH"),
+    ];
+    for (id, seq) in rows {
+        let _ = writeln!(sto, "{id:<12} {seq}");
+    }
+    sto.push_str("//\n");
+
+    let tmp = tempfile::tempdir()?;
+    let vault_path = tmp.path().join("e63_mcp.pvault");
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))?;
+    writer.finish(&vault_path)?;
+    let reader = VaultReader::open(LocalMmapStorage::open(&vault_path)?)?;
+    let mut mcp = crate::McpServer::new(reader);
+
+    // 1. Default slice_subclade=true uses MlNni for M <= 128, emits log_likelihood + gamma_alpha + abayes_support in artifact
+    let slice = mcp.call_tool(
+        "pvault_inspect_cluster",
+        &json!({ "target": 0, "slice_subclade": true, "outgroup": "OUT_01" }),
+    )?;
+    assert!(serde_json::to_vec(&slice)?.len() < MAX_MCP_RESPONSE_BYTES);
+    assert_eq!(slice["algorithm"].as_str(), Some("ml_nni"));
+    assert_eq!(slice["outgroup_rooted"].as_bool(), Some(true));
+    assert_eq!(slice["outgroup_leaf_count"].as_u64(), Some(1));
+    assert!(slice["log_likelihood"].as_f64().is_some());
+    assert!(slice["gamma_alpha"].as_f64().is_some());
+
+    // 2. scan_convergence=true stays strictly under INV-5.1 (< 16,384 B) and spills full tables to artifact_uri
+    let conv = mcp.call_tool(
+        "pvault_inspect_cluster",
+        &json!({ "target": 0, "outgroup": "OUT_01", "scan_convergence": true }),
+    )?;
+    let conv_bytes = serde_json::to_vec(&conv).expect("serialize convergence response");
+    let conv_wire = crate::tools::structure_3d::estimated_text_content_frame_bytes(&conv_bytes);
+    assert!(
+        conv_wire < MAX_MCP_RESPONSE_BYTES,
+        "MCP convergence wire {conv_wire} must stay < {MAX_MCP_RESPONSE_BYTES} B (INV-5.1)"
+    );
+    assert_eq!(conv["outgroup_rooted"].as_bool(), Some(true));
+    assert!(conv.get("convergence").is_some());
+    assert!(conv["artifact_uri"].as_str().is_some());
+
+    // 3. Fail-closed: contrast_with + outgroup without scan_convergence must error!
+    let err_conflict = mcp.call_tool(
+        "pvault_inspect_cluster",
+        &json!({ "target": 0, "where": "len >= 10", "contrast_with": "len >= 10", "outgroup": "OUT_01" }),
+    );
+    assert!(
+        err_conflict.is_err(),
+        "contrast_with + outgroup without scan_convergence must fail closed"
+    );
+
+    // 4. Fail-closed: contrast_with + scan_convergence + node_id must error!
+    let err_node = mcp.call_tool(
+        "pvault_inspect_cluster",
+        &json!({ "target": 0, "where": "len >= 10", "contrast_with": "len >= 10", "scan_convergence": true, "node_id": 0 }),
+    );
+    assert!(
+        err_node.is_err(),
+        "contrast_with + scan_convergence + node_id must fail closed"
+    );
     Ok(())
 }

@@ -1,12 +1,14 @@
 //! Neighbor-Joining (BIONJ), UPGMA & Post-Order CSR Clade Partition Solvers (`pvault_query::reader::tree::nj_upgma`).
 
+use super::ml_nni::{EdgeSupportStats, edge_key};
 use super::{LeafMemberPartition, MAX_EVOLUTIONARY_DISTANCE, TreeNode, TreeNodeId, TreeNodeKind};
 use pvault_core::types::{Percentage, TaxId};
+use std::collections::HashMap;
 
 /// Permutation-invariant intrinsic taxon key used to orient pairs and break ties deterministically
 /// independent of input leaf slot index (`0..total_leaves`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
-struct TaxonIntrinsicKey {
+pub(super) struct TaxonIntrinsicKey {
     accession: String,
     sorted_dist_bits: Vec<u32>,
 }
@@ -70,6 +72,8 @@ pub(super) fn assemble_two_leaf_tree(
             dominant_tax_id: None,
             dominant_taxon_label: String::new(),
             mean_pct_id: Percentage::FULL,
+            abayes_support: None,
+            alrt_stat: None,
         },
     });
 
@@ -111,6 +115,8 @@ fn push_internal_merge_node(
             dominant_tax_id: None,
             dominant_taxon_label: String::new(),
             mean_pct_id: Percentage::FULL,
+            abayes_support: None,
+            alrt_stat: None,
         },
     });
     (w, w_id)
@@ -342,6 +348,8 @@ fn build_unrooted_star_graph(solver: &mut BionjSolver<'_>) -> (usize, Vec<Vec<(u
             dominant_tax_id: None,
             dominant_taxon_label: String::new(),
             mean_pct_id: Percentage::FULL,
+            abayes_support: None,
+            alrt_stat: None,
         },
     });
     solver.keys[center_idx] = solver.keys[u0].clone();
@@ -463,35 +471,196 @@ fn find_diameter_midpoint_edge(
     }
 }
 
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "max_nodes <= 1023 (< TreeNodeId::MAX_NODES)"
-)]
-pub fn assemble_neighbor_joining(
+/// Output of rooting an unrooted binary graph (`root_id` plus optional `outgroup_root_child`).
+pub(super) struct RootedGraphOutcome {
+    pub(super) root_id: TreeNodeId,
+    pub(super) outgroup_root_child: Option<TreeNodeId>,
+}
+
+/// Runs BIONJ up to the 3-taxon star, returning the unrooted binary adjacency list (`0..M` leaves,
+/// `M..2M-2` internal nodes) and permutation-invariant taxon keys.
+pub(super) fn build_unrooted_bionj_graph(
     nodes: &mut Vec<TreeNode>,
     dist_slab: &mut [f32],
     total_leaves: usize,
     max_nodes: usize,
-) -> TreeNodeId {
-    if total_leaves <= 2 {
-        return assemble_two_leaf_tree(nodes, dist_slab, max_nodes);
-    }
-
+) -> (Vec<Vec<(usize, f32)>>, Vec<TaxonIntrinsicKey>) {
     let mut solver = BionjSolver::new(nodes, dist_slab, total_leaves, max_nodes);
     while solver.active.len() > 3 {
         let _ = solver.step_bionj_merge();
     }
-
     let (_unrooted_count, adj) = build_unrooted_star_graph(&mut solver);
-    let (split_x, split_y, b_x, b_y) =
-        find_diameter_midpoint_edge(&adj, &solver.keys, total_leaves);
+    (adj, solver.keys)
+}
 
-    let root_idx = solver.nodes.len();
+/// Finds the exact monophyletic bipartition edge separating `outgroup_mask` from all ingroup leaves
+/// on an unrooted binary graph, strictly failing closed on 0-match, all-match, or paraphyly/polyphyly
+/// with an actionable diagnostic listing up to 8 conflicting ingroup accessions/taxa
+/// (`INV-E63-OUTGROUP-FAIL-CLOSED-2`).
+pub(super) fn find_monophyletic_outgroup_split(
+    adj: &[Vec<(usize, f32)>],
+    nodes: &[TreeNode],
+    total_leaves: usize,
+    outgroup_mask: &[bool],
+    selector_label: &str,
+) -> anyhow::Result<(usize, usize, f32, f32, usize)> {
+    let og_count = outgroup_mask
+        .iter()
+        .take(total_leaves)
+        .filter(|&&b| b)
+        .count();
+    if og_count == 0 {
+        let sample: Vec<String> = (0..total_leaves.min(6))
+            .filter_map(|i| match &nodes[i].kind {
+                TreeNodeKind::Leaf(m) => Some(format!("{} ({})", m.accession, m.taxon_label)),
+                TreeNodeKind::Internal { .. } => None,
+            })
+            .collect();
+        anyhow::bail!(
+            "Outgroup selector '{selector_label}' matched 0 of {total_leaves} sampled leaves (sample leaves: {}); choose a valid leaf accession, taxon/clade, or @h_xxxx handle",
+            sample.join(", ")
+        );
+    }
+    if og_count >= total_leaves {
+        anyhow::bail!(
+            "Outgroup selector '{selector_label}' matched all {total_leaves} sampled leaves (0 ingroup leaves remaining); narrow the outgroup so at least 1 ingroup leaf remains"
+        );
+    }
+
+    let ingroup_root = (0..total_leaves)
+        .find(|&i| !outgroup_mask[i])
+        .ok_or_else(|| anyhow::anyhow!("No ingroup leaf available"))?;
+    let n = adj.len();
+    let mut parent = vec![usize::MAX; n];
+    let mut parent_w = vec![0.0_f32; n];
+    let mut preorder = Vec::with_capacity(n);
+    let mut stack = vec![(ingroup_root, usize::MAX)];
+    while let Some((u, p)) = stack.pop() {
+        parent[u] = p;
+        preorder.push(u);
+        for &(v, w) in &adj[u] {
+            if v != p {
+                parent_w[v] = w;
+                stack.push((v, u));
+            }
+        }
+    }
+
+    let mut og_cnt = vec![0usize; n];
+    let mut leaf_cnt = vec![0usize; n];
+    let mut exact_split: Option<usize> = None;
+    let mut lca_node: Option<(usize, usize)> = None;
+
+    for &u in preorder.iter().rev() {
+        if u < total_leaves {
+            leaf_cnt[u] = 1;
+            og_cnt[u] = usize::from(outgroup_mask[u]);
+        } else {
+            let mut lc = 0usize;
+            let mut oc = 0usize;
+            for &(v, _) in &adj[u] {
+                if v != parent[u] {
+                    lc += leaf_cnt[v];
+                    oc += og_cnt[v];
+                }
+            }
+            leaf_cnt[u] = lc;
+            og_cnt[u] = oc;
+        }
+        if og_cnt[u] == og_count {
+            if leaf_cnt[u] == og_count {
+                exact_split = Some(u);
+                break;
+            }
+            if lca_node.is_none_or(|(_, best_sz)| leaf_cnt[u] < best_sz) {
+                lca_node = Some((u, leaf_cnt[u]));
+            }
+        }
+    }
+
+    if let Some(og_child) = exact_split {
+        let p = parent[og_child];
+        let w = sanitize_branch_len(parent_w[og_child]);
+        let half = sanitize_branch_len(w * 0.5);
+        return Ok((p, og_child, half, sanitize_branch_len(w - half), og_child));
+    }
+
+    let lca = lca_node.map_or(ingroup_root, |(u, _)| u);
+    Err(format_non_monophyletic_outgroup_error(
+        &NonMonophyleticDiag {
+            adj,
+            nodes,
+            parent: &parent,
+            total_leaves,
+            outgroup_mask,
+            selector_label,
+            og_count,
+            lca,
+        },
+    ))
+}
+
+struct NonMonophyleticDiag<'a> {
+    adj: &'a [Vec<(usize, f32)>],
+    nodes: &'a [TreeNode],
+    parent: &'a [usize],
+    total_leaves: usize,
+    outgroup_mask: &'a [bool],
+    selector_label: &'a str,
+    og_count: usize,
+    lca: usize,
+}
+
+fn format_non_monophyletic_outgroup_error(diag: &NonMonophyleticDiag<'_>) -> anyhow::Error {
+    let mut conflicting = Vec::new();
+    let mut dfs = vec![diag.lca];
+    while let Some(u) = dfs.pop() {
+        if u < diag.total_leaves {
+            if !diag.outgroup_mask[u]
+                && let TreeNodeKind::Leaf(ref m) = diag.nodes[u].kind
+            {
+                conflicting.push(format!("{} ({})", m.accession, m.taxon_label));
+            }
+        } else {
+            for &(v, _) in &diag.adj[u] {
+                if v != diag.parent[u] {
+                    dfs.push(v);
+                }
+            }
+        }
+    }
+    conflicting.sort_unstable();
+    let total_conflicting = conflicting.len();
+    conflicting.truncate(8);
+    anyhow::anyhow!(
+        "Outgroup selector '{}' is not monophyletic on the inferred tree (matched {} outgroup leaves, but {total_conflicting} ingroup leaf/leaves are nested inside the minimal outgroup clade: {}); choose a monophyletic outgroup leaf/clade or inspect the unrooted tree first",
+        diag.selector_label,
+        diag.og_count,
+        conflicting.join(", ")
+    )
+}
+
+/// Roots an unrooted binary adjacency graph on edge `(split_x, split_y)` with branch halves
+/// `(b_x, b_y)`, populating parent/child pointers, branch lengths, and mapping unrooted internal
+/// edge `aBayes`/`aLRT` supports onto the rooted binary tree (`INV-E63-EXACT-GAMMA4-ABAYES-4`).
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "max_nodes <= 1023 (< TreeNodeId::MAX_NODES)"
+)]
+pub(super) fn root_unrooted_graph_at_split(
+    nodes: &mut Vec<TreeNode>,
+    adj: &[Vec<(usize, f32)>],
+    split: (usize, usize, f32, f32),
+    edge_supports: Option<&HashMap<(usize, usize), EdgeSupportStats>>,
+    outgroup_child_idx: Option<usize>,
+) -> RootedGraphOutcome {
+    let (split_x, split_y, b_x, b_y) = split;
+    let root_idx = nodes.len();
     let root_id = TreeNodeId::new(root_idx as u16).unwrap_or(TreeNodeId::ROOT_ZERO);
     let x_id = TreeNodeId::new(split_x as u16).unwrap_or(TreeNodeId::ROOT_ZERO);
     let y_id = TreeNodeId::new(split_y as u16).unwrap_or(TreeNodeId::ROOT_ZERO);
 
-    solver.nodes.push(TreeNode {
+    nodes.push(TreeNode {
         node_id: root_id,
         parent: None,
         left_child: Some(x_id),
@@ -505,14 +674,36 @@ pub fn assemble_neighbor_joining(
             dominant_tax_id: None,
             dominant_taxon_label: String::new(),
             mean_pct_id: Percentage::FULL,
+            abayes_support: None,
+            alrt_stat: None,
         },
     });
 
-    let mut stack = vec![(split_x, root_idx, b_x), (split_y, root_idx, b_y)];
-    while let Some((u, parent_idx, branch_len)) = stack.pop() {
+    let root_edge_sup = if !matches!(nodes[split_x].kind, TreeNodeKind::Leaf(_))
+        && !matches!(nodes[split_y].kind, TreeNodeKind::Leaf(_))
+    {
+        edge_supports.and_then(|map| map.get(&edge_key(split_x, split_y)).copied())
+    } else {
+        None
+    };
+
+    let mut stack = vec![
+        (split_x, root_idx, b_x, root_edge_sup),
+        (split_y, root_idx, b_y, root_edge_sup),
+    ];
+    while let Some((u, parent_idx, branch_len, sup_opt)) = stack.pop() {
         let p_id = TreeNodeId::new(parent_idx as u16).unwrap_or(TreeNodeId::ROOT_ZERO);
-        solver.nodes[u].parent = Some(p_id);
-        solver.nodes[u].branch_length = branch_len;
+        nodes[u].parent = Some(p_id);
+        nodes[u].branch_length = branch_len;
+        if let TreeNodeKind::Internal {
+            ref mut abayes_support,
+            ref mut alrt_stat,
+            ..
+        } = nodes[u].kind
+        {
+            *abayes_support = sup_opt.map(|s| s.abayes_support);
+            *alrt_stat = sup_opt.map(|s| s.alrt_stat);
+        }
 
         let mut children = Vec::with_capacity(2);
         for &(nbr, w) in &adj[u] {
@@ -527,18 +718,47 @@ pub fn assemble_neighbor_joining(
         if children.len() == 2 {
             let c0_id = TreeNodeId::new(children[0].0 as u16).unwrap_or(TreeNodeId::ROOT_ZERO);
             let c1_id = TreeNodeId::new(children[1].0 as u16).unwrap_or(TreeNodeId::ROOT_ZERO);
-            solver.nodes[u].left_child = Some(c0_id);
-            solver.nodes[u].right_child = Some(c1_id);
-            stack.push((children[0].0, u, children[0].1));
-            stack.push((children[1].0, u, children[1].1));
+            nodes[u].left_child = Some(c0_id);
+            nodes[u].right_child = Some(c1_id);
+            let sup0 = edge_supports.and_then(|m| m.get(&edge_key(u, children[0].0)).copied());
+            let sup1 = edge_supports.and_then(|m| m.get(&edge_key(u, children[1].0)).copied());
+            stack.push((children[0].0, u, children[0].1, sup0));
+            stack.push((children[1].0, u, children[1].1, sup1));
         } else {
-            solver.nodes[u].left_child = None;
-            solver.nodes[u].right_child = None;
+            nodes[u].left_child = None;
+            nodes[u].right_child = None;
         }
     }
 
-    ladderize_and_populate_distances(root_id, solver.nodes);
-    root_id
+    ladderize_and_populate_distances(root_id, nodes);
+    let outgroup_root_child = outgroup_child_idx.and_then(|idx| TreeNodeId::new(idx as u16));
+    RootedGraphOutcome {
+        root_id,
+        outgroup_root_child,
+    }
+}
+
+pub(super) fn find_diameter_midpoint_split(
+    adj: &[Vec<(usize, f32)>],
+    keys: &[TaxonIntrinsicKey],
+    total_leaves: usize,
+) -> (usize, usize, f32, f32) {
+    find_diameter_midpoint_edge(adj, keys, total_leaves)
+}
+
+pub fn assemble_neighbor_joining(
+    nodes: &mut Vec<TreeNode>,
+    dist_slab: &mut [f32],
+    total_leaves: usize,
+    max_nodes: usize,
+) -> TreeNodeId {
+    if total_leaves <= 2 {
+        return assemble_two_leaf_tree(nodes, dist_slab, max_nodes);
+    }
+
+    let (adj, keys) = build_unrooted_bionj_graph(nodes, dist_slab, total_leaves, max_nodes);
+    let split = find_diameter_midpoint_edge(&adj, &keys, total_leaves);
+    root_unrooted_graph_at_split(nodes, &adj, split, None, None).root_id
 }
 
 pub fn assemble_upgma(
@@ -833,10 +1053,20 @@ fn populate_internal_node_summaries(
                     None => (None, "Unclassified".to_owned()),
                 };
 
+                let (prev_abayes, prev_alrt) = match nodes[u].kind {
+                    TreeNodeKind::Internal {
+                        abayes_support,
+                        alrt_stat,
+                        ..
+                    } => (abayes_support, alrt_stat),
+                    TreeNodeKind::Leaf(_) => (None, None),
+                };
                 nodes[u].kind = TreeNodeKind::Internal {
                     dominant_tax_id,
                     dominant_taxon_label,
                     mean_pct_id: Percentage::clamped(mean_pct),
+                    abayes_support: prev_abayes,
+                    alrt_stat: prev_alrt,
                 };
             }
         }

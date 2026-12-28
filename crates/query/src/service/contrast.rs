@@ -17,6 +17,7 @@
 
 use crate::colabfold::{ClonePruneCeiling, ColabFoldFilterMode};
 use crate::dsl::TaxonCountDto;
+use crate::math::{apply_bh_fdr_with_total, regularized_gamma_q};
 use crate::reader::conservation::compute_ekeberg_weights_and_neff;
 use crate::reader::search::{HomologSearchParams, TransitiveClusterHit, VaultSearchExt};
 use crate::reader::stratify::{
@@ -437,85 +438,6 @@ fn compute_jsd_and_balanced_mi_bits(p_a: &[f64; 20], p_b: &[f64; 20]) -> (f64, f
     (jsd, jsd)
 }
 
-/// Exact Lanczos approximation to $\ln\Gamma(z)$ for $z > 0$ (`g = 7`, accurate to `< 1e-13`).
-fn ln_gamma(z: f64) -> f64 {
-    const COEFFS: [f64; 9] = [
-        0.999_999_999_999_809_9,
-        676.520_368_121_885_1,
-        -1_259.139_216_722_402_8,
-        771.323_428_777_653_1,
-        -176.615_029_162_140_6,
-        12.507_343_278_686_905,
-        -0.138_571_095_265_720_12,
-        9.984_369_578_019_572e-6,
-        1.505_632_735_149_311_6e-7,
-    ];
-    let z = z - 1.0;
-    let mut x = COEFFS[0];
-    for (i, &c) in COEFFS.iter().enumerate().skip(1) {
-        #[expect(clippy::cast_precision_loss, reason = "i <= 8 is exact in f64")]
-        let denom = z + (i as f64);
-        x += c / denom;
-    }
-    let t = z + 7.5;
-    0.5 * (2.0 * core::f64::consts::PI).ln() + (z + 0.5) * t.ln() - t + x.ln()
-}
-
-/// Regularized upper incomplete gamma function $Q(a, x) = \Gamma(a, x) / \Gamma(a)$ in `f64`
-/// for $a > 0, x \ge 0$ (series expansion for $x < a + 1$, modified Lentz continued fraction
-/// for $x \ge a + 1$).
-fn regularized_gamma_q(shape_a: f64, arg_x: f64) -> f64 {
-    if !shape_a.is_finite() || !arg_x.is_finite() || shape_a <= 0.0 || arg_x <= 0.0 {
-        return 1.0;
-    }
-    let log_gamma_a = ln_gamma(shape_a);
-    let log_prefactor = -arg_x + shape_a * arg_x.ln() - log_gamma_a;
-
-    if arg_x < shape_a + 1.0 {
-        // Compute P(shape_a, arg_x) via series and return 1 - P.
-        let mut ap = shape_a;
-        let mut term = 1.0 / shape_a;
-        let mut sum = term;
-        for _ in 0..400 {
-            ap += 1.0;
-            term *= arg_x / ap;
-            sum += term;
-            if term.abs() <= sum.abs() * 1e-14 {
-                break;
-            }
-        }
-        let p_val = (sum * log_prefactor.exp()).clamp(0.0, 1.0);
-        (1.0 - p_val).clamp(0.0, 1.0)
-    } else {
-        // Modified Lentz continued fraction for Q(shape_a, arg_x).
-        const FP_MIN: f64 = 1e-300;
-        let mut cf_b = arg_x + 1.0 - shape_a;
-        let mut cf_c = 1.0 / FP_MIN;
-        let mut cf_d = 1.0 / cf_b;
-        let mut cf_h = cf_d;
-        for idx in 1..=400_u32 {
-            let idx_f = f64::from(idx);
-            let an = -idx_f * (idx_f - shape_a);
-            cf_b += 2.0;
-            cf_d = an * cf_d + cf_b;
-            if cf_d.abs() < FP_MIN {
-                cf_d = FP_MIN;
-            }
-            cf_c = cf_b + an / cf_c;
-            if cf_c.abs() < FP_MIN {
-                cf_c = FP_MIN;
-            }
-            cf_d = 1.0 / cf_d;
-            let del = cf_d * cf_c;
-            cf_h *= del;
-            if (del - 1.0).abs() <= 1e-14 {
-                break;
-            }
-        }
-        (cf_h * log_prefactor.exp()).clamp(0.0, 1.0)
-    }
-}
-
 /// Wilks (1938) / Sokal & Rohlf (1995) log-likelihood ratio G-test evaluated strictly on
 /// $N_{\text{eff}}$-calibrated effective counts $O_{A,a}, O_{B,a}$, returning `(G, p_value)`.
 fn compute_gtest_statistic_and_pvalue(
@@ -557,34 +479,11 @@ fn compute_gtest_statistic_and_pvalue(
 /// Applies Benjamini & Hochberg (1995) step-up FDR adjustment in-place across all tested columns,
 /// preserving exact monotonicity $0 \le p \le q \le 1$ and column-order permutation invariance.
 fn apply_benjamini_hochberg_fdr(cols: &mut [ContrastiveSdpColumnDto]) {
-    let m = cols.len();
-    if m == 0 {
-        return;
-    }
-    let mut order: Vec<usize> = (0..m).collect();
-    order.sort_unstable_by(|&a, &b| {
-        cols[a]
-            .p_value
-            .total_cmp(&cols[b].p_value)
-            .then_with(|| cols[a].col_1based.cmp(&cols[b].col_1based))
-    });
-
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "m <= MAX_SEQ_LEN (65535) fits exactly in f64"
-    )]
-    let m_f = m as f64;
-    let mut running_min = 1.0_f64;
-    for rev_rank in (0..m).rev() {
-        let idx = order[rev_rank];
-        #[expect(
-            clippy::cast_precision_loss,
-            reason = "rank <= 65535 fits exactly in f64"
-        )]
-        let rank_f = (rev_rank + 1) as f64;
-        let adj = (cols[idx].p_value * m_f / rank_f).clamp(0.0, 1.0);
-        running_min = running_min.min(adj);
-        cols[idx].q_value = running_min.max(cols[idx].p_value).clamp(0.0, 1.0);
+    let p_vals: Vec<f64> = cols.iter().map(|c| c.p_value).collect();
+    let keys: Vec<u64> = cols.iter().map(|c| u64::from(c.col_1based)).collect();
+    let q_vals = apply_bh_fdr_with_total(&p_vals, &keys, cols.len());
+    for (col, q) in cols.iter_mut().zip(q_vals) {
+        col.q_value = q;
     }
 }
 

@@ -352,12 +352,12 @@ fn transpose_20x20(m: &[[f32; 20]; 20]) -> [[f32; 20]; 20] {
 /// Builds a transposed single-rate branch transition matrix `P(effective_t)^T`, applying
 /// symmetric `1e-6` leaf-observation smoothing when `is_leaf` is true.
 #[inline]
-fn build_transposed_branch_matrix(
-    model: AsrSubstitutionModel,
+fn build_transposed_branch_matrix_resolved(
+    resolved: &ResolvedAsrRateModel,
     effective_branch_len: f32,
     is_leaf: bool,
 ) -> [[f32; 20]; 20] {
-    let mut mat_t = transpose_20x20(&build_asr_transition_matrix(model, effective_branch_len));
+    let mut mat_t = transpose_20x20(&resolved.transition_matrix_f32(effective_branch_len));
     if is_leaf {
         for row in &mut mat_t {
             for p in row.iter_mut() {
@@ -366,6 +366,21 @@ fn build_transposed_branch_matrix(
         }
     }
     mat_t
+}
+
+/// Builds a transposed single-rate branch transition matrix `P(effective_t)^T` for a static model.
+#[inline]
+#[cfg(test)]
+fn build_transposed_branch_matrix(
+    model: AsrSubstitutionModel,
+    effective_branch_len: f32,
+    is_leaf: bool,
+) -> [[f32; 20]; 20] {
+    build_transposed_branch_matrix_resolved(
+        &ResolvedAsrRateModel::from_static(model),
+        effective_branch_len,
+        is_leaf,
+    )
 }
 
 /// Topology-only directed edge along the root-to-target ancestor chain (rate-independent).
@@ -449,7 +464,7 @@ enum AsrAncestorPath {
 }
 
 impl AsrAncestorPath {
-    fn from_edges(edges: &[AncestorEdge], model: AsrSubstitutionModel, rate: f32) -> Self {
+    fn from_edges(edges: &[AncestorEdge], resolved: &ResolvedAsrRateModel, rate: f32) -> Self {
         if edges.is_empty() {
             return Self::RootTarget;
         }
@@ -457,9 +472,9 @@ impl AsrAncestorPath {
             .iter()
             .map(|edge| AsrDownwardStep {
                 sibling_idx: edge.sibling_idx,
-                trans_child: build_asr_transition_matrix(model, edge.child_branch_len * rate),
-                trans_sib_t: build_transposed_branch_matrix(
-                    model,
+                trans_child: resolved.transition_matrix_f32(edge.child_branch_len * rate),
+                trans_sib_t: build_transposed_branch_matrix_resolved(
+                    resolved,
                     edge.sib_branch_len * rate,
                     edge.sib_is_leaf,
                 ),
@@ -579,7 +594,7 @@ impl AsrGammaWorkspace {
 struct UpwardRatePassSpec<'a> {
     postorder: &'a [usize],
     target_idx: usize,
-    model: AsrSubstitutionModel,
+    resolved: &'a ResolvedAsrRateModel,
     rate: f32,
     active_cols: &'a [bool],
 }
@@ -675,7 +690,7 @@ impl TransposedMatrixCache {
     #[inline]
     fn get_or_build(
         &mut self,
-        model: AsrSubstitutionModel,
+        resolved: &ResolvedAsrRateModel,
         effective_branch_len: f32,
         is_leaf: bool,
     ) -> [[f32; 20]; 20] {
@@ -694,7 +709,8 @@ impl TransposedMatrixCache {
             self.next_slot = (self.next_slot + 1) & 7;
             s
         };
-        let mat_t = build_transposed_branch_matrix(model, effective_branch_len, is_leaf);
+        let mat_t =
+            build_transposed_branch_matrix_resolved(resolved, effective_branch_len, is_leaf);
         self.entries[slot] = TransposedMatrixCacheEntry {
             branch_bits,
             is_leaf,
@@ -842,8 +858,10 @@ impl PhylogeneticTree {
                                     matches!(n.kind, TreeNodeKind::Leaf(_)),
                                 )
                             });
-                    let trans_l_t = mat_cache.get_or_build(spec.model, t_l * spec.rate, is_leaf_l);
-                    let trans_r_t = mat_cache.get_or_build(spec.model, t_r * spec.rate, is_leaf_r);
+                    let trans_l_t =
+                        mat_cache.get_or_build(spec.resolved, t_l * spec.rate, is_leaf_l);
+                    let trans_r_t =
+                        mat_cache.get_or_build(spec.resolved, t_r * spec.rate, is_leaf_r);
 
                     for (c, &is_active) in spec.active_cols.iter().enumerate() {
                         if !is_active {
@@ -913,14 +931,16 @@ impl PhylogeneticTree {
         active_cols[c] = true;
         let mut ws = AsrGammaWorkspace::new(self.nodes.len(), c_len);
         let mut mat_cache = TransposedMatrixCache::new();
-        let priors = model_stationary_probs(model);
+        let resolved = ResolvedAsrRateModel::for_tree(self, model);
+        let priors = resolved.stationary_probs_f32();
+        let rates = resolved.gamma4_rates_f32();
         let mut log_liks = [f64::NEG_INFINITY; 4];
 
-        for (k, &rate) in GAMMA4_ALPHA1_RATES.iter().enumerate() {
+        for (k, &rate) in rates.iter().enumerate() {
             let spec = UpwardRatePassSpec {
                 postorder: &postorder,
                 target_idx: root_idx,
-                model,
+                resolved: &resolved,
                 rate,
                 active_cols: &active_cols,
             };
@@ -1000,18 +1020,20 @@ impl PhylogeneticTree {
 
         let mut ws = AsrGammaWorkspace::new(self.nodes.len(), c_len);
         let mut mat_cache = TransposedMatrixCache::new();
-        let priors = model_stationary_probs(model);
+        let resolved = ResolvedAsrRateModel::for_tree(self, model);
+        let priors = resolved.stationary_probs_f32();
+        let rates = resolved.gamma4_rates_f32();
 
-        for &rate in &GAMMA4_ALPHA1_RATES {
+        for &rate in &rates {
             let spec = UpwardRatePassSpec {
                 postorder: &postorder,
                 target_idx,
-                model,
+                resolved: &resolved,
                 rate,
                 active_cols: &is_present,
             };
             self.compute_upward_felsenstein_pass(&spec, &mut mat_cache, &mut ws);
-            let ancestor_path = AsrAncestorPath::from_edges(&ancestor_edges, model, rate);
+            let ancestor_path = AsrAncestorPath::from_edges(&ancestor_edges, &resolved, rate);
 
             for (c, &present) in is_present.iter().enumerate() {
                 if !present {
@@ -1293,13 +1315,238 @@ pub const GAMMA4_ALPHA1_RATES: [f32; 4] = [0.136_953_78, 0.476_751_86, 1.000_000
 /// Symmetrizes `Q` via `A = Pi^{1/2} Q Pi^{-1/2} = U Lambda U^T`
 /// and stores `L_{ak} = pi_a^{-1/2} U_{ak}` and `R_{kb} = U_{bk} pi_b^{1/2}` so that
 /// `P(t) = exp(t Q) = L diag(exp(lambda_k t)) R` without short-branch `f32` cancellation error.
-struct ReversibleSpectralModel {
-    eigenvalues: [f64; 20],
-    left_by_mode: [[f64; 20]; 20],
-    right_by_mode: [[f64; 20]; 20],
-    stationary_probs: [f32; 20],
-    stationary_probs_f64: [f64; 20],
-    rate_matrix_q: [[f64; 20]; 20],
+pub(super) struct ReversibleSpectralModel {
+    pub(super) eigenvalues: [f64; 20],
+    pub(super) left_by_mode: [[f64; 20]; 20],
+    pub(super) right_by_mode: [[f64; 20]; 20],
+    pub(super) stationary_probs: [f32; 20],
+    pub(super) stationary_probs_f64: [f64; 20],
+    pub(super) rate_matrix_q: [[f64; 20]; 20],
+}
+
+impl ReversibleSpectralModel {
+    /// Computes exact `f64` transition matrix `P(t) = exp(t Q)` (`t` clamped to `[0.0, 25.0]`).
+    #[must_use]
+    pub(super) fn transition_matrix_f64(&self, branch_len: f64) -> [[f64; 20]; 20] {
+        let t = if branch_len.is_nan() || branch_len <= 0.0 {
+            0.0_f64
+        } else {
+            branch_len.min(25.0)
+        };
+        let mut mat = [[0.0_f64; 20]; 20];
+        if t == 0.0 {
+            for (a, row) in mat.iter_mut().enumerate() {
+                row[a] = 1.0;
+            }
+            return mat;
+        }
+        for k in 0..20 {
+            let exp_lk = (self.eigenvalues[k] * t).exp();
+            let left_k = &self.left_by_mode[k];
+            let right_k = &self.right_by_mode[k];
+            for (out_row, &l_ak) in mat.iter_mut().zip(left_k.iter()) {
+                let w = l_ak * exp_lk;
+                for (slot, &r_kb) in out_row.iter_mut().zip(right_k.iter()) {
+                    *slot += w * r_kb;
+                }
+            }
+        }
+        for row in &mut mat {
+            let mut row_sum = 0.0_f64;
+            for val in row.iter_mut() {
+                let clamped = val.max(0.0);
+                *val = clamped;
+                row_sum += clamped;
+            }
+            if row_sum > 0.0 {
+                let inv_sum = 1.0 / row_sum;
+                for val in row.iter_mut() {
+                    *val *= inv_sum;
+                }
+            } else {
+                *row = self.stationary_probs_f64;
+            }
+        }
+        mat
+    }
+
+    #[must_use]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "Normalized Markov transition probabilities in [0.0, 1.0] fit in f32"
+    )]
+    pub(super) fn transition_matrix_f32(&self, branch_len: f32) -> [[f32; 20]; 20] {
+        let mat_f64 = self.transition_matrix_f64(if branch_len.is_nan() {
+            0.0
+        } else {
+            f64::from(branch_len)
+        });
+        let mut out = [[0.0_f32; 20]; 20];
+        for (dst_row, src_row) in out.iter_mut().zip(&mat_f64) {
+            for (dst, &src) in dst_row.iter_mut().zip(src_row) {
+                *dst = src as f32;
+            }
+        }
+        out
+    }
+}
+
+/// Unpacks the verbatim Le & Gascuel (2008) PAML exchangeability matrix into `Residue` alphabetical order (`0..20`).
+pub(super) fn lg_exchangeability_matrix() -> [[f64; 20]; 20] {
+    let mut exch = [[0.0_f64; 20]; 20];
+    let mut idx = 0usize;
+    for paml_r in 1..20 {
+        let res_r = PAML_TO_RESIDUE[paml_r];
+        for &res_c in &PAML_TO_RESIDUE[..paml_r] {
+            let s = LG_EXCHANGEABILITIES_PAML[idx];
+            exch[res_r][res_c] = s;
+            exch[res_c][res_r] = s;
+            idx += 1;
+        }
+    }
+    exch
+}
+
+/// Builds a reversible `LG+F` spectral model using verbatim PAML `LG` exchangeabilities combined
+/// with empirical stationary frequencies `emp_pi` (in `Residue` alphabetical order `0..20`),
+/// normalized to `-sum(pi_a * Q_aa) = 1`.
+pub(super) fn build_lg_empirical_plus_f_model(emp_pi: &[f64; 20]) -> ReversibleSpectralModel {
+    let exch = lg_exchangeability_matrix();
+    build_reversible_spectral_model(&exch, emp_pi)
+}
+
+/// Unified ASR / CTMC rate model backing static (`LG`, `WAG`, `JC`) and fitted `LG+Γ4+F` models.
+pub(super) enum ResolvedAsrRateModel {
+    Static {
+        model: AsrSubstitutionModel,
+        rates_f64: [f64; 4],
+    },
+    FittedLgPlusF {
+        spectral: Box<ReversibleSpectralModel>,
+        rates_f64: [f64; 4],
+    },
+}
+
+impl ResolvedAsrRateModel {
+    #[cfg(test)]
+    #[must_use]
+    pub(super) fn from_static(model: AsrSubstitutionModel) -> Self {
+        Self::Static {
+            model,
+            rates_f64: GAMMA4_ALPHA1_RATES.map(f64::from),
+        }
+    }
+
+    #[must_use]
+    pub(super) fn for_tree(tree: &PhylogeneticTree, model: AsrSubstitutionModel) -> Self {
+        let rates_f64 = match tree.gamma_alpha {
+            Some(alpha) if alpha.is_finite() => {
+                crate::math::yang1994_gamma4_rates(f64::from(alpha))
+            }
+            _ => GAMMA4_ALPHA1_RATES.map(f64::from),
+        };
+        if model == AsrSubstitutionModel::LgEmpirical
+            && tree.empirical_freqs_used
+            && let Some(ref emp_pi) = tree.empirical_aa_freqs
+        {
+            Self::FittedLgPlusF {
+                spectral: Box::new(build_lg_empirical_plus_f_model(emp_pi)),
+                rates_f64,
+            }
+        } else {
+            Self::Static { model, rates_f64 }
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(super) fn gamma4_rates_f64(&self) -> [f64; 4] {
+        match self {
+            Self::Static { rates_f64, .. } | Self::FittedLgPlusF { rates_f64, .. } => *rates_f64,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "Positive discrete Gamma_4 rates in [1e-6, 100.0] fit cleanly in f32"
+    )]
+    pub(super) fn gamma4_rates_f32(&self) -> [f32; 4] {
+        self.gamma4_rates_f64().map(|r| r as f32)
+    }
+
+    #[inline]
+    #[must_use]
+    pub(super) fn stationary_probs_f32(&self) -> [f32; 20] {
+        match self {
+            Self::Static { model, .. } => model_stationary_probs(*model),
+            Self::FittedLgPlusF { spectral, .. } => spectral.stationary_probs,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(super) fn stationary_probs_f64(&self) -> [f64; 20] {
+        match self {
+            Self::Static {
+                model: AsrSubstitutionModel::LgEmpirical,
+                ..
+            } => LG_SPECTRAL.stationary_probs_f64,
+            Self::Static {
+                model: AsrSubstitutionModel::WagEmpirical,
+                ..
+            } => WAG_SPECTRAL.stationary_probs_f64,
+            Self::Static {
+                model: AsrSubstitutionModel::UniformJukesCantor,
+                ..
+            } => [0.05_f64; 20],
+            Self::FittedLgPlusF { spectral, .. } => spectral.stationary_probs_f64,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(super) fn transition_matrix_f32(&self, branch_len: f32) -> [[f32; 20]; 20] {
+        match self {
+            Self::Static { model, .. } => build_asr_transition_matrix(*model, branch_len),
+            Self::FittedLgPlusF { spectral, .. } => spectral.transition_matrix_f32(branch_len),
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(super) fn transition_matrix_f64(&self, branch_len: f64) -> [[f64; 20]; 20] {
+        match self {
+            Self::Static {
+                model: AsrSubstitutionModel::LgEmpirical,
+                ..
+            } => LG_SPECTRAL.transition_matrix_f64(branch_len),
+            Self::Static {
+                model: AsrSubstitutionModel::WagEmpirical,
+                ..
+            } => WAG_SPECTRAL.transition_matrix_f64(branch_len),
+            Self::Static {
+                model: AsrSubstitutionModel::UniformJukesCantor,
+                ..
+            } => {
+                let t = if branch_len.is_nan() || branch_len <= 0.0 {
+                    0.0_f64
+                } else {
+                    branch_len.min(25.0)
+                };
+                let exp_term = (-20.0 * t / 19.0).exp();
+                let stay = (1.0 / 20.0) + (19.0 / 20.0) * exp_term;
+                let off = ((1.0 / 20.0) - (1.0 / 20.0) * exp_term).max(0.0);
+                let mut mat = [[off; 20]; 20];
+                for (a, row) in mat.iter_mut().enumerate() {
+                    row[a] = stay;
+                }
+                mat
+            }
+            Self::FittedLgPlusF { spectral, .. } => spectral.transition_matrix_f64(branch_len),
+        }
+    }
 }
 
 /// Diagonalizes a $20 \times 20$ real symmetric matrix `sym_mat` in-place via cyclic Jacobi rotations,
@@ -1911,8 +2158,10 @@ mod tests {
             len_b.to_bits() ^ u32::from(true)
         );
 
-        let mat_a = cache.get_or_build(AsrSubstitutionModel::LgEmpirical, len_a, false);
-        let mat_b = cache.get_or_build(AsrSubstitutionModel::LgEmpirical, len_b, true);
+        let resolved_lg =
+            super::ResolvedAsrRateModel::from_static(AsrSubstitutionModel::LgEmpirical);
+        let mat_a = cache.get_or_build(&resolved_lg, len_a, false);
+        let mat_b = cache.get_or_build(&resolved_lg, len_b, true);
         let expected_b =
             build_transposed_branch_matrix(AsrSubstitutionModel::LgEmpirical, len_b, true);
         assert_ne!(
@@ -1949,6 +2198,8 @@ mod tests {
                     dominant_tax_id: None,
                     dominant_taxon_label: String::new(),
                     mean_pct_id: Percentage::FULL,
+                    abayes_support: None,
+                    alrt_stat: None,
                 },
             });
             cur = parent_idx;
@@ -1956,12 +2207,7 @@ mod tests {
         cur
     }
 
-    #[test]
-    fn test_subnormal_zero_branch_conflicting_clades_no_nan_or_uniform_collapse() {
-        // 7 'A' leaves vs 7 'C' leaves across zero-length internal branches induce
-        // max_val = (1e-6)^7 = 1e-42_f32 (< f32::MIN_POSITIVE, subnormal f32).
-        // Rescaling must use direct division (never 1.0 / subnormal = Inf -> 0 * Inf = NaN)
-        // so A/C dominate cleanly rather than collapsing to uniform 0.05.
+    fn build_conflicting_zero_branch_clades_tree() -> (PhylogeneticTree, TreeNodeId, TreeNodeId) {
         let mut nodes = Vec::with_capacity(27);
         for i in 0..14_u16 {
             nodes.push(TreeNode {
@@ -2010,9 +2256,10 @@ mod tests {
                 dominant_tax_id: None,
                 dominant_taxon_label: String::new(),
                 mean_pct_id: Percentage::FULL,
+                abayes_support: None,
+                alrt_stat: None,
             },
         });
-
         let mut slab = vec![Residue::A.as_u8(); 7];
         slab.extend(std::iter::repeat_n(Residue::C.as_u8(), 7));
         let tree = PhylogeneticTree {
@@ -2021,6 +2268,15 @@ mod tests {
             metric: EvolutionaryDistanceMetric::KimuraProtein,
             alignment_basis: TreeAlignmentBasis::SingleClusterMsa,
             saturated_pair_fraction: Some(0.0),
+            log_likelihood: None,
+            gamma_alpha: None,
+            empirical_freqs_used: false,
+            empirical_aa_freqs: None,
+            ml_nni_fallback_reason: None,
+            outgroup_rooted: false,
+            outgroup_leaf_count: 0,
+            outgroup_root_child: None,
+            newick_label_mode: crate::reader::tree::NewickInternalLabelMode::NodeId,
             total_active_seqs: 14,
             sampled_leaf_count: 14,
             centroid_len: 1,
@@ -2033,8 +2289,17 @@ mod tests {
             leaf_projection_slab: slab,
             centroid_residues: vec![Residue::A],
         };
+        (tree, root_id, TreeNodeId::new(clade_a).unwrap())
+    }
 
-        for target in [root_id, TreeNodeId::new(clade_a).unwrap()] {
+    #[test]
+    fn test_subnormal_zero_branch_conflicting_clades_no_nan_or_uniform_collapse() {
+        // 7 'A' leaves vs 7 'C' leaves across zero-length internal branches induce
+        // max_val = (1e-6)^7 = 1e-42_f32 (< f32::MIN_POSITIVE, subnormal f32).
+        // Rescaling must use direct division (never 1.0 / subnormal = Inf -> 0 * Inf = NaN)
+        // so A/C dominate cleanly rather than collapsing to uniform 0.05.
+        let (tree, root_id, clade_a) = build_conflicting_zero_branch_clades_tree();
+        for target in [root_id, clade_a] {
             let asr = tree
                 .reconstruct_ancestral_node(target, AsrSubstitutionModel::LgEmpirical)
                 .unwrap();

@@ -5,7 +5,7 @@ mod commands_search;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use commands::{
-    cmd_asr, cmd_audit, cmd_contrast, cmd_export_pdb, cmd_extract_gemme34_sidecar,
+    cmd_asr, cmd_audit, cmd_contrast, cmd_converge, cmd_export_pdb, cmd_extract_gemme34_sidecar,
     cmd_extract_topo_train, cmd_extract_vep_targets, cmd_extract_vep_train, cmd_ingest,
     cmd_ingest_3d, cmd_ingest_taxonomy, cmd_inspect, cmd_lookup, cmd_merge_3d, cmd_ms, cmd_msa,
     cmd_optimize_construct, cmd_query, cmd_refresh_pdom, cmd_score_dms, cmd_score_variants,
@@ -628,6 +628,15 @@ pub(crate) struct InspectArgs {
     /// Pairwise evolutionary distance metric (`kimura`, `pdist`, or `lg_gamma4_ml`; defaults to `lg_gamma4_ml` on `--query`)
     #[arg(long)]
     pub(crate) metric: Option<String>,
+    /// Phylogenetic tree algorithm (`nj`, `upgma`, or `ml_nni`)
+    #[arg(long)]
+    pub(crate) algorithm: Option<String>,
+    /// Optional outgroup leaf accession, taxon/clade, or `WHERE` expression for fail-closed monophyletic rooting
+    #[arg(long)]
+    pub(crate) outgroup: Option<String>,
+    /// Emit numeric `aBayes` support values instead of `N<id>` internal labels in Newick output (for FigTree/iTOL)
+    #[arg(long)]
+    pub(crate) newick_support: bool,
     /// Maximum leaves sampled for cross-cluster `--query` phylogeny (`2..=256`, default `64`)
     #[arg(long, default_value_t = 64)]
     pub(crate) max_leaves: u16,
@@ -874,9 +883,12 @@ pub(crate) struct AsrArgs {
     /// Substitution rate model (`lg`, `wag`, or `jukes-cantor`)
     #[arg(long, default_value = "lg")]
     pub(crate) model: String,
-    /// Phylogenetic tree algorithm (`nj` or `upgma`)
+    /// Phylogenetic tree algorithm (`nj`, `upgma`, or `ml_nni`)
     #[arg(long, default_value = "nj")]
     pub(crate) algorithm: String,
+    /// Optional outgroup leaf accession, taxon/clade, or `WHERE` expression for fail-closed monophyletic rooting
+    #[arg(long)]
+    pub(crate) outgroup: Option<String>,
     /// Pairwise evolutionary distance metric (`kimura`, `pdist`, or `lg_gamma4_ml`; defaults to `kimura` for single-cluster and `lg_gamma4_ml` for `--query`)
     #[arg(long)]
     pub(crate) metric: Option<String>,
@@ -1873,6 +1885,8 @@ enum Commands {
     Asr(AsrArgs),
     /// Discover specificity-determining positions (`SDPs`) contrasting two clades (`--where-a` vs `--where-b`) with Ekeberg-reweighted JSD, $N_{\text{eff}}$-calibrated G-test + BH FDR, and optional 3D spatial/cofactor proximity
     Contrast(ContrastArgs),
+    /// Scan phylogenetic convergent substitutions (`CSUBST` CTMC `O_C/E_C`) and two-clade `DIVERGE v4` site rate shifts over `LG+Γ4+F` ML-NNI trees (`E63`)
+    Converge(ConvergeArgs),
     /// Materialize a cluster's `.a3m` Multiple Sequence Alignment (with optional subsampling, SDP rules, or query projection)
     #[command(visible_alias = "export-a3m")]
     Msa(MsaArgs),
@@ -1959,6 +1973,7 @@ fn main() -> anyhow::Result<()> {
         Commands::Query(ref args) => cmd_query(args, explicit_p3d),
         Commands::Asr(ref args) => cmd_asr(args, explicit_p3d),
         Commands::Contrast(ref args) => cmd_contrast(args, explicit_p3d),
+        Commands::Converge(ref args) => cmd_converge(args, explicit_p3d),
         Commands::Msa(ref args) => cmd_msa(args, explicit_p3d),
         Commands::Search(ref args) => cmd_search(args, explicit_p3d),
         Commands::Measure3d(ref args) => cmd_measure_3d(args, explicit_p3d),
@@ -2164,6 +2179,52 @@ pub(crate) struct ContrastArgs {
     /// Minimum Ekeberg-weighted non-gap occupancy in BOTH groups (`0.0..=1.0`, default `0.50`)
     #[arg(long = "min-occupancy", default_value_t = 0.50)]
     pub(crate) min_occupancy: f32,
+    /// Output format (`text`, `tsv`, or `json`; default `text`)
+    #[arg(long, value_enum, default_value_t = CliContrastFormat::Text)]
+    pub(crate) format: CliContrastFormat,
+}
+
+#[derive(Args, Debug)]
+pub(crate) struct ConvergeArgs {
+    /// Path to a `.pvault` sequence database
+    #[arg(short, long)]
+    pub(crate) vault: PathBuf,
+    /// Optional target cluster ID, Pfam family name, or `"union"` (omit for multi-cluster union convergence)
+    #[arg(short, long)]
+    pub(crate) target: Option<String>,
+    /// Optional query sequence for provenance-backed cross-cluster convergence
+    #[arg(short, long)]
+    pub(crate) query: Option<String>,
+    /// Optional SQL-style 4-tier `WHERE` filter expression
+    #[arg(short = 'w', long = "where")]
+    pub(crate) where_clause: Option<String>,
+    /// Optional explicit anchor `cluster_id` or family name for multi-cluster union convergence
+    #[arg(long)]
+    pub(crate) anchor: Option<String>,
+    /// Optional outgroup leaf accession, taxon/clade, or `WHERE` expression for fail-closed monophyletic rooting
+    #[arg(long)]
+    pub(crate) outgroup: Option<String>,
+    /// Optional foreground clade selector (accession, taxon/clade, or `WHERE` expression)
+    #[arg(long)]
+    pub(crate) foreground: Option<String>,
+    /// Optional background clade selector (accession, taxon/clade, or `WHERE` expression)
+    #[arg(long)]
+    pub(crate) background: Option<String>,
+    /// Phylogenetic tree algorithm (`ml_nni` default, `nj`, or `upgma`)
+    #[arg(long, default_value = "ml_nni")]
+    pub(crate) algorithm: String,
+    /// Pairwise evolutionary distance metric (`lg_gamma4_ml` default, `kimura`, or `pdist`)
+    #[arg(long)]
+    pub(crate) metric: Option<String>,
+    /// Maximum leaves sampled (`2..=128`, default `64`)
+    #[arg(long, default_value_t = 64)]
+    pub(crate) max_leaves: u16,
+    /// Maximum ranked sites and branch pairs returned (`1..=256`, default `20`)
+    #[arg(long = "top-k", default_value_t = 20)]
+    pub(crate) top_k: usize,
+    /// Emit numeric `aBayes` support values instead of `N<id>` internal labels in output Newick
+    #[arg(long)]
+    pub(crate) newick_support: bool,
     /// Output format (`text`, `tsv`, or `json`; default `text`)
     #[arg(long, value_enum, default_value_t = CliContrastFormat::Text)]
     pub(crate) format: CliContrastFormat,

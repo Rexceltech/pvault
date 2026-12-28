@@ -517,6 +517,50 @@ fn inspect_vault_overview(
     Ok(())
 }
 
+fn attach_cli_single_cluster_tree(
+    service: &VaultService<LocalMmapStorage>,
+    args: &InspectArgs,
+    cid: ClusterId,
+    val: &mut serde_json::Value,
+) -> anyhow::Result<()> {
+    use pvault_query::reader::VaultTreeExt as _;
+    let where_spec =
+        pvault_query::service::MetadataFilterSpec::parse_where(args.where_clause.as_deref())?;
+    let where_bm = service.resolve_candidate_bitmap(&where_spec)?;
+    let og_spec =
+        pvault_query::service::resolve_outgroup_spec(service, args.outgroup.as_deref(), Some(cid))?;
+    let mut tq = pvault_query::reader::TreeBuildQuery::new(cid);
+    tq.filtered_seqs = where_bm.as_ref();
+    tq.algorithm = pvault_query::reader::TreeAlgorithm::parse(args.algorithm.as_deref());
+    tq.metric = pvault_query::reader::EvolutionaryDistanceMetric::parse(args.metric.as_deref());
+    tq.max_leaves = pvault_query::reader::TreeLeafLimit::new_clamped(args.max_leaves);
+    tq.outgroup = og_spec
+        .as_ref()
+        .map(pvault_query::reader::OwnedOutgroupSpec::as_borrowed);
+    tq.newick_label_mode = if args.newick_support {
+        pvault_query::reader::NewickInternalLabelMode::Support
+    } else {
+        pvault_query::reader::NewickInternalLabelMode::NodeId
+    };
+    let tree = service.reader().compute_cluster_phylogeny(&tq)?;
+    val["algorithm"] = serde_json::Value::from(tree.algorithm.as_str());
+    val["metric"] = serde_json::Value::from(tree.metric.as_str());
+    val["sampled_leaf_count"] = serde_json::Value::from(tree.sampled_leaf_count);
+    val["outgroup_rooted"] = serde_json::Value::from(tree.outgroup_rooted);
+    if let Some(ll) = tree.log_likelihood {
+        val["log_likelihood"] = serde_json::Value::from(ll);
+    }
+    if let Some(alpha) = tree.gamma_alpha {
+        val["gamma_alpha"] = serde_json::Value::from(alpha);
+    }
+    val["empirical_freqs_used"] = serde_json::Value::from(tree.empirical_freqs_used);
+    if let Some(fb) = tree.ml_nni_fallback_reason {
+        val["ml_nni_fallback_reason"] = serde_json::Value::from(fb.as_str());
+    }
+    val["newick"] = serde_json::Value::from(tree.newick);
+    Ok(())
+}
+
 pub(crate) fn cmd_inspect(
     args: &InspectArgs,
     overrides: CliModelOverrides<'_>,
@@ -545,6 +589,13 @@ pub(crate) fn cmd_inspect(
             let mut val = serde_json::to_value(&dto)?;
             let cid = ClusterId::new(dto.cluster_id)
                 .ok_or_else(|| anyhow::anyhow!("Invalid cluster_id"))?;
+            let wants_tree = args.algorithm.is_some()
+                || args.outgroup.is_some()
+                || args.newick_support
+                || args.metric.is_some();
+            if wants_tree {
+                attach_cli_single_cluster_tree(&service, args, cid, &mut val)?;
+            }
             let needs_hoisted = args.epistasis
                 || args.construct_seq.is_some()
                 || args.batch_fasta.is_some()
@@ -595,12 +646,23 @@ fn inspect_cross_cluster_query(
 ) -> anyhow::Result<()> {
     let where_spec =
         pvault_query::service::MetadataFilterSpec::parse_where(args.where_clause.as_deref())?;
-    let (residues, hits, cand_bm) =
+    let (residues, hits, mut cand_bm) =
         service.resolve_cross_cluster_search_context(query_seq, &where_spec)?;
+    let og_spec =
+        pvault_query::service::resolve_outgroup_spec(service, args.outgroup.as_deref(), None)?;
+    if let Some(og_bm) = og_spec.as_ref().and_then(|o| o.matched_seq_ids.as_ref()) {
+        cand_bm |= og_bm;
+    }
+    let algorithm = pvault_query::reader::TreeAlgorithm::parse(args.algorithm.as_deref());
     let metric = args.metric.as_deref().map_or(
         pvault_query::reader::EvolutionaryDistanceMetric::LgGamma4Ml,
         |m| pvault_query::reader::EvolutionaryDistanceMetric::parse(Some(m)),
     );
+    let newick_label_mode = if args.newick_support {
+        pvault_query::reader::NewickInternalLabelMode::Support
+    } else {
+        pvault_query::reader::NewickInternalLabelMode::NodeId
+    };
     let ctx = pvault_query::service::CrossClusterQueryContext::provenance_query(
         &residues,
         "query",
@@ -610,8 +672,13 @@ fn inspect_cross_cluster_query(
     );
     let opts = pvault_query::service::CrossClusterInspectOptions {
         top_k_cols: 8,
+        algorithm,
         metric,
         max_leaves: pvault_query::reader::TreeLeafLimit::new_clamped(args.max_leaves),
+        outgroup: og_spec
+            .as_ref()
+            .map(pvault_query::reader::OwnedOutgroupSpec::as_borrowed),
+        newick_label_mode,
         ..pvault_query::service::CrossClusterInspectOptions::default()
     };
     let outcome = service.inspect_cross_cluster_query(&ctx, &opts)?;
@@ -624,13 +691,18 @@ fn inspect_union_clusters(
     where_str: &str,
 ) -> anyhow::Result<()> {
     let where_spec = pvault_query::service::MetadataFilterSpec::parse_where(Some(where_str))?;
-    let cand_bm = service
+    let mut cand_bm = service
         .resolve_candidate_bitmap(&where_spec)?
         .ok_or_else(|| {
             anyhow::anyhow!(
                 "--where '{where_str}' must narrow sequences for multi-cluster union inspection"
             )
         })?;
+    let og_spec =
+        pvault_query::service::resolve_outgroup_spec(service, args.outgroup.as_deref(), None)?;
+    if let Some(og_bm) = og_spec.as_ref().and_then(|o| o.matched_seq_ids.as_ref()) {
+        cand_bm |= og_bm;
+    }
     let explicit_anchor = args
         .anchor
         .as_deref()
@@ -639,14 +711,25 @@ fn inspect_union_clusters(
             service.reader().resolve_cluster(sel)
         })
         .transpose()?;
+    let algorithm = pvault_query::reader::TreeAlgorithm::parse(args.algorithm.as_deref());
     let metric = args.metric.as_deref().map_or(
         pvault_query::reader::EvolutionaryDistanceMetric::LgGamma4Ml,
         |m| pvault_query::reader::EvolutionaryDistanceMetric::parse(Some(m)),
     );
+    let newick_label_mode = if args.newick_support {
+        pvault_query::reader::NewickInternalLabelMode::Support
+    } else {
+        pvault_query::reader::NewickInternalLabelMode::NodeId
+    };
     let opts = pvault_query::service::CrossClusterInspectOptions {
         top_k_cols: 8,
+        algorithm,
         metric,
         max_leaves: pvault_query::reader::TreeLeafLimit::new_clamped(args.max_leaves),
+        outgroup: og_spec
+            .as_ref()
+            .map(pvault_query::reader::OwnedOutgroupSpec::as_borrowed),
+        newick_label_mode,
         ..pvault_query::service::CrossClusterInspectOptions::default()
     };
     let outcome = service.inspect_union_clusters(
@@ -663,8 +746,17 @@ fn print_cross_cluster_inspect_outcome(
     outcome: pvault_query::service::CrossClusterInspectionOutcome,
 ) -> anyhow::Result<()> {
     let mut val = serde_json::to_value(&outcome.dto)?;
+    val["algorithm"] = serde_json::Value::from(outcome.tree.algorithm.as_str());
     val["metric"] = serde_json::Value::from(outcome.tree.metric.as_str());
     val["sampled_leaf_count"] = serde_json::Value::from(outcome.tree.sampled_leaf_count);
+    val["outgroup_rooted"] = serde_json::Value::from(outcome.tree.outgroup_rooted);
+    if let Some(ll) = outcome.tree.log_likelihood {
+        val["log_likelihood"] = serde_json::Value::from(ll);
+    }
+    if let Some(alpha) = outcome.tree.gamma_alpha {
+        val["gamma_alpha"] = serde_json::Value::from(alpha);
+    }
+    val["empirical_freqs_used"] = serde_json::Value::from(outcome.tree.empirical_freqs_used);
     val["newick"] = serde_json::Value::from(outcome.tree.newick);
     println!("{}", serde_json::to_string_pretty(&val)?);
     Ok(())

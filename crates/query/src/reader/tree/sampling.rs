@@ -1,6 +1,6 @@
 //! Stratified Phylogenetic Leaf Sampling & Centroid-Column Matrix Projection (`pvault_query::reader::tree::sampling`).
 
-use super::{TreeLeafMeta, TreeNode, TreeNodeId, TreeNodeKind};
+use super::{CladeSamplingQuotas, TreeLeafMeta, TreeNode, TreeNodeId, TreeNodeKind};
 use crate::reader::stratify::{
     StratifyCandidate, StratifyConfig, build_cluster_stratify_candidates,
     select_tax_stratified_indices,
@@ -34,10 +34,28 @@ pub(super) struct SamplingPartition {
 pub(super) fn collect_active_cluster_seq_ids(
     meta: &RawClusterMeta,
     filtered_seqs: Option<&RoaringBitmap>,
+    quotas: &CladeSamplingQuotas<'_>,
 ) -> Vec<u32> {
     let seq_range = meta.seq_id_range();
     match filtered_seqs {
-        Some(bm) => bm.range(seq_range).collect(),
+        Some(bm) => {
+            if quotas.is_empty() {
+                return bm.range(seq_range).collect();
+            }
+            let mut combined = RoaringBitmap::new();
+            for id in bm.range(seq_range.clone()) {
+                combined.insert(id);
+            }
+            for extra in [quotas.outgroup, quotas.foreground, quotas.background]
+                .into_iter()
+                .flatten()
+            {
+                for id in extra.range(seq_range.clone()) {
+                    combined.insert(id);
+                }
+            }
+            combined.into_iter().collect()
+        }
         None => seq_range.collect(),
     }
 }
@@ -48,6 +66,7 @@ pub(super) fn stratify_and_partition_members<S: VaultStorage>(
     meta: &RawClusterMeta,
     active_ids: &[u32],
     max_bio_leaves: usize,
+    quotas: &CladeSamplingQuotas<'_>,
 ) -> SamplingPartition {
     if active_ids.is_empty() {
         return SamplingPartition {
@@ -95,10 +114,14 @@ pub(super) fn stratify_and_partition_members<S: VaultStorage>(
     }
 
     let candidates = build_cluster_stratify_candidates(reader, cluster_id, meta, active_ids, 0);
-    let picked_indices = select_tax_stratified_indices(
-        &candidates,
-        StratifyConfig::new(max_bio_leaves, Some(meta.first_seq_id)),
-    );
+    let picked_indices = if quotas.is_empty() {
+        select_tax_stratified_indices(
+            &candidates,
+            StratifyConfig::new(max_bio_leaves, Some(meta.first_seq_id)),
+        )
+    } else {
+        select_quota_preserved_indices(&candidates, max_bio_leaves, meta.first_seq_id, quotas)
+    };
     let reps: Vec<SampledBioRep> = picked_indices
         .into_iter()
         .map(|idx| {
@@ -116,6 +139,127 @@ pub(super) fn stratify_and_partition_members<S: VaultStorage>(
         init_offsets,
         init_seq_ids,
     }
+}
+
+/// Deterministic quota-preserving stratified leaf selection across `outgroup`, `foreground`,
+/// `background`, and residual ingroup buckets so large clusters never starve explicit clades
+/// (`INV-E63-OUTGROUP-FAIL-CLOSED-2`).
+fn select_quota_preserved_indices(
+    candidates: &[StratifyCandidate],
+    max_bio_leaves: usize,
+    centroid_seq_id: u32,
+    quotas: &CladeSamplingQuotas<'_>,
+) -> Vec<usize> {
+    let mut og_idx = Vec::new();
+    let mut fg_idx = Vec::new();
+    let mut bg_idx = Vec::new();
+    let mut rest_idx = Vec::new();
+
+    for (i, cand) in candidates.iter().enumerate() {
+        let sid = cand.raw_seq_id;
+        if quotas.outgroup.is_some_and(|bm| bm.contains(sid)) {
+            og_idx.push(i);
+        } else if quotas.foreground.is_some_and(|bm| bm.contains(sid)) {
+            fg_idx.push(i);
+        } else if quotas.background.is_some_and(|bm| bm.contains(sid)) {
+            bg_idx.push(i);
+        } else {
+            rest_idx.push(i);
+        }
+    }
+
+    let og_quota = if og_idx.is_empty() {
+        0
+    } else {
+        og_idx.len().min((max_bio_leaves / 4).max(1))
+    };
+    let remaining_after_og = max_bio_leaves.saturating_sub(og_quota);
+
+    let (fg_quota, bg_quota, rest_quota) = allocate_ingroup_clade_quotas(
+        fg_idx.len(),
+        bg_idx.len(),
+        rest_idx.len(),
+        remaining_after_og,
+    );
+
+    let mut picked = Vec::with_capacity(max_bio_leaves);
+    for (bucket, budget) in [
+        (&og_idx, og_quota),
+        (&fg_idx, fg_quota),
+        (&bg_idx, bg_quota),
+        (&rest_idx, rest_quota),
+    ] {
+        if budget == 0 || bucket.is_empty() {
+            continue;
+        }
+        let sub_cands: Vec<StratifyCandidate> = bucket.iter().map(|&i| candidates[i]).collect();
+        let pin = sub_cands
+            .iter()
+            .any(|c| c.raw_seq_id == centroid_seq_id)
+            .then_some(centroid_seq_id);
+        for local in select_tax_stratified_indices(&sub_cands, StratifyConfig::new(budget, pin)) {
+            picked.push(bucket[local]);
+        }
+    }
+    picked.sort_unstable();
+    picked.dedup();
+    picked
+}
+
+/// Allocates `budget` proportionally across `(fg, bg, rest)` with a minimum floor of `min(n, 3)`
+/// for active `fg`/`bg` clades whenever `budget` permits.
+pub(crate) fn allocate_ingroup_clade_quotas(
+    fg_len: usize,
+    bg_len: usize,
+    rest_len: usize,
+    budget: usize,
+) -> (usize, usize, usize) {
+    let total = fg_len + bg_len + rest_len;
+    if total == 0 || budget == 0 {
+        return (0, 0, 0);
+    }
+    if total <= budget {
+        return (fg_len, bg_len, rest_len);
+    }
+    let mut fg_q = if fg_len > 0 {
+        fg_len.min(3).min(budget)
+    } else {
+        0
+    };
+    let mut bg_q = if bg_len > 0 {
+        bg_len.min(3).min(budget.saturating_sub(fg_q))
+    } else {
+        0
+    };
+    let mut rest_q = 0usize;
+    let rem = budget.saturating_sub(fg_q + bg_q);
+    if rem > 0 {
+        let fg_rem = fg_len.saturating_sub(fg_q);
+        let bg_rem = bg_len.saturating_sub(bg_q);
+        let rem_pool = fg_rem + bg_rem + rest_len;
+        if let Some(raw_add_fg) = (rem * fg_rem).checked_div(rem_pool) {
+            let add_fg = raw_add_fg.min(fg_rem);
+            let add_bg = (rem * bg_rem)
+                .checked_div(rem_pool)
+                .unwrap_or(0)
+                .min(bg_rem);
+            let mut left = rem.saturating_sub(add_fg + add_bg);
+            let add_rest = left.min(rest_len);
+            left = left.saturating_sub(add_rest);
+            fg_q += add_fg;
+            bg_q += add_bg;
+            rest_q += add_rest;
+            // Distribute rounding remainder cleanly
+            let extra_fg = left.min(fg_len.saturating_sub(fg_q));
+            fg_q += extra_fg;
+            left -= extra_fg;
+            let extra_bg = left.min(bg_len.saturating_sub(bg_q));
+            bg_q += extra_bg;
+            left -= extra_bg;
+            rest_q += left.min(rest_len.saturating_sub(rest_q));
+        }
+    }
+    (fg_q, bg_q, rest_q)
 }
 
 pub(super) fn decode_sampled_centroid_matrix<S: VaultStorage>(

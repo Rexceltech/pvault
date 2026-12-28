@@ -87,10 +87,16 @@ pub use structural_msa_aug::{
 };
 pub use tree::{
     ALT_ALL_CRITERION, AlignedMatrixTreeInput, AltAllSequenceSummary, AmbiguousAncestralColumnDto,
-    AncestralNodeReconstruction, AsrSubstitutionModel, ColumnOccupancyThreshold,
-    EvolutionaryDistanceMetric, LeafMemberPartition, PhylogeneticTree, TreeAlgorithm,
-    TreeAlignmentBasis, TreeBuildQuery, TreeLeafLimit, TreeLeafMeta, TreeNode, TreeNodeId,
-    TreeNodeKind, VaultTreeExt, build_phylogeny_from_aligned_matrix,
+    AncestralNodeReconstruction, AsrSubstitutionModel, CONVERGENCE_MAX_LEAVES, CladeSamplingQuotas,
+    ColumnOccupancyThreshold, ConvergenceReportDto, ConvergenceScanConfig, ConvergentBranchPairDto,
+    ConvergentSiteDto, ConvergentTransitionSummaryDto, DEFAULT_CONVERGENCE_TOP_K,
+    EvolutionaryDistanceMetric, LeafMemberPartition, MAX_CONVERGENCE_TOP_K,
+    ML_NNI_MAX_LEAF_PATTERN_CELLS, ML_NNI_MAX_LEAVES, MlNniFallbackReason, NewickInternalLabelMode,
+    OutgroupSpec, OwnedOutgroupSpec, PhylogeneticTree, RateShiftReportDto, RateShiftSiteDto,
+    RateShiftStatus, TreeAlgorithm, TreeAlignmentBasis, TreeBuildQuery, TreeLeafLimit,
+    TreeLeafMeta, TreeNode, TreeNodeId, TreeNodeKind, VaultTreeExt,
+    build_phylogeny_from_aligned_matrix, format_newick_tree_with_mode, safe_omega_c_aa,
+    scan_tree_convergence_and_rate_shifts,
 };
 pub use viewport::{
     Centroid3dCoreState, ConstructViolation, ConstructViolationEvalSpec, VaultViewportExt,

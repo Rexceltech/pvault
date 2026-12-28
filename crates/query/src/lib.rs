@@ -5,6 +5,7 @@
 pub mod colabfold;
 pub mod dms_scoring;
 pub mod dsl;
+pub mod math;
 pub mod p3d_join;
 pub mod prosite;
 pub mod reader;

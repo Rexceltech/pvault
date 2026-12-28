@@ -175,16 +175,24 @@
             "description": "Tree node_id to slice.",
             "type": "integer"
           },
+          "outgroup": {
+            "description": "Outgroup acc, taxon/clade, or @h_xxxx.",
+            "type": "string"
+          },
           "output_path": {
             "description": "Export .json/.nwk/.fasta/.tsv.",
             "type": "string"
+          },
+          "scan_convergence": {
+            "description": "Scan CTMC convergence & rate shifts.",
+            "type": "boolean"
           },
           "sdp_rules": {
             "description": "SDP rules e.g. '42=C,88=H'.",
             "type": "string"
           },
           "slice_subclade": {
-            "description": "Slice NJ+LG subclade @h_xxxx.",
+            "description": "Slice LG+Γ4+F ML-NNI subclade @h_xxxx.",
             "type": "boolean"
           },
           "target": {

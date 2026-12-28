@@ -1,6 +1,6 @@
 //! Iterative Stack-Safe Newick Tree Serializer (`pvault_query::reader::tree::newick`).
 
-use super::{TreeNode, TreeNodeId, TreeNodeKind};
+use super::{NewickInternalLabelMode, TreeNode, TreeNodeId, TreeNodeKind};
 
 /// Sanitizes an accession or organism token into a Newick-safe unquoted identifier.
 #[must_use]
@@ -28,14 +28,25 @@ enum NewickStep {
     ExitInternal(TreeNodeId),
 }
 
-pub(super) fn format_newick_tree(root: TreeNodeId, nodes: &[TreeNode]) -> String {
+/// Formats a rooted binary tree into a standard-compliant Newick string using the requested
+/// [`NewickInternalLabelMode`] (`NodeId` emits `N<id>` for Wave 1 / Web UI parity; `Support`
+/// emits numeric `aBayes` posterior support formatted to 2 decimal places for FigTree/iTOL).
+#[must_use]
+pub fn format_newick_tree_with_mode(
+    root: TreeNodeId,
+    nodes: &[TreeNode],
+    mode: NewickInternalLabelMode,
+) -> String {
     if nodes.is_empty() {
         return String::new();
     }
     if nodes.len() == 1 {
         let label = match &nodes[0].kind {
             TreeNodeKind::Leaf(meta) => sanitize_newick_label(&meta.accession),
-            TreeNodeKind::Internal { .. } => format!("N{}", nodes[0].node_id.get()),
+            TreeNodeKind::Internal { .. } => match mode {
+                NewickInternalLabelMode::NodeId => format!("N{}", nodes[0].node_id.get()),
+                NewickInternalLabelMode::Support => String::new(),
+            },
         };
         return format!("{label}:0.0000;");
     }
@@ -65,13 +76,31 @@ pub(super) fn format_newick_tree(root: TreeNodeId, nodes: &[TreeNode]) -> String
                 out.push(',');
             }
             NewickStep::ExitInternal(nid) => {
-                if nid == root {
-                    let _ = std::fmt::Write::write_fmt(&mut out, format_args!(")N{}", nid.get()));
-                } else {
-                    let node = &nodes[nid.as_usize()];
+                let node = &nodes[nid.as_usize()];
+                out.push(')');
+                match mode {
+                    NewickInternalLabelMode::NodeId => {
+                        let _ =
+                            std::fmt::Write::write_fmt(&mut out, format_args!("N{}", nid.get()));
+                    }
+                    NewickInternalLabelMode::Support => {
+                        if nid != root
+                            && let TreeNodeKind::Internal {
+                                abayes_support: Some(sup),
+                                ..
+                            } = node.kind
+                            && sup.is_finite()
+                        {
+                            let clamped = sup.clamp(0.0, 1.0);
+                            let _ =
+                                std::fmt::Write::write_fmt(&mut out, format_args!("{clamped:.2}"));
+                        }
+                    }
+                }
+                if nid != root {
                     let _ = std::fmt::Write::write_fmt(
                         &mut out,
-                        format_args!(")N{}:{:.4}", nid.get(), node.branch_length),
+                        format_args!(":{:.4}", node.branch_length),
                     );
                 }
             }
@@ -88,7 +117,7 @@ mod tests {
     use pvault_core::types::Percentage;
 
     #[test]
-    fn newick_emits_standard_alphanumeric_internal_node_labels() {
+    fn newick_emits_standard_alphanumeric_internal_node_labels_and_support_mode() {
         let leaf = |id: u16, acc: &str, parent: u16| TreeNode {
             node_id: TreeNodeId::new(id).expect("nid"),
             parent: TreeNodeId::new(parent),
@@ -114,33 +143,49 @@ mod tests {
                 selected_col_residue: None,
             }),
         };
-        let internal = |id: u16, parent: Option<u16>, l: u16, r: u16, bl: f32| TreeNode {
-            node_id: TreeNodeId::new(id).expect("nid"),
-            parent: parent.and_then(TreeNodeId::new),
-            left_child: TreeNodeId::new(l),
-            right_child: TreeNodeId::new(r),
-            branch_length: bl,
-            distance_from_root: 0.0,
-            leaf_span_start: 0,
-            leaf_span_len: 2,
-            represented_seq_count: 2,
-            kind: TreeNodeKind::Internal {
-                dominant_tax_id: None,
-                dominant_taxon_label: "Tax".to_owned(),
-                mean_pct_id: Percentage::FULL,
-            },
-        };
+        let internal =
+            |id: u16, parent: Option<u16>, l: u16, r: u16, bl: f32, sup: Option<f32>| TreeNode {
+                node_id: TreeNodeId::new(id).expect("nid"),
+                parent: parent.and_then(TreeNodeId::new),
+                left_child: TreeNodeId::new(l),
+                right_child: TreeNodeId::new(r),
+                branch_length: bl,
+                distance_from_root: 0.0,
+                leaf_span_start: 0,
+                leaf_span_len: 2,
+                represented_seq_count: 2,
+                kind: TreeNodeKind::Internal {
+                    dominant_tax_id: None,
+                    dominant_taxon_label: "Tax".to_owned(),
+                    mean_pct_id: Percentage::FULL,
+                    abayes_support: sup,
+                    alrt_stat: sup.map(|_| 12.4),
+                },
+            };
         let nodes = vec![
             leaf(0, "P00001", 3),
             leaf(1, "P00002", 3),
             leaf(2, "P00003", 4),
-            internal(3, Some(4), 0, 1, 0.0312),
-            internal(4, None, 3, 2, 0.0),
+            internal(3, Some(4), 0, 1, 0.0312, Some(0.98)),
+            internal(4, None, 3, 2, 0.0, None),
         ];
-        let nwk = format_newick_tree(TreeNodeId::new(4).expect("root"), &nodes);
+        let nwk_id = format_newick_tree_with_mode(
+            TreeNodeId::new(4).expect("root"),
+            &nodes,
+            NewickInternalLabelMode::NodeId,
+        );
         assert_eq!(
-            nwk,
+            nwk_id,
             "((P00001:0.1250,P00002:0.1250)N3:0.0312,P00003:0.1250)N4;"
+        );
+        let nwk_sup = format_newick_tree_with_mode(
+            TreeNodeId::new(4).expect("root"),
+            &nodes,
+            NewickInternalLabelMode::Support,
+        );
+        assert_eq!(
+            nwk_sup,
+            "((P00001:0.1250,P00002:0.1250)0.98:0.0312,P00003:0.1250);"
         );
     }
 }

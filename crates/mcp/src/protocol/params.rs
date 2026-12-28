@@ -684,7 +684,8 @@ impl SearchHomologsParams {
     }
 }
 
-/// Cohesive domain specification for optional phylogenetic subclade slicing inside `pvault_inspect_cluster`.
+/// Cohesive domain specification for optional phylogenetic subclade slicing & convergence scanning
+/// inside `pvault_inspect_cluster`.
 #[derive(Clone, Debug)]
 pub struct PhylogenySliceSpec {
     pub node_id: Option<TreeNodeId>,
@@ -693,12 +694,15 @@ pub struct PhylogenySliceSpec {
     pub sdp_constraints: Vec<ColumnConstraint>,
     pub raw_sdp_rules: Option<String>,
     pub max_leaves: TreeLeafLimit,
+    pub outgroup: Option<String>,
+    pub slice_subclade: bool,
+    pub scan_convergence: bool,
 }
 
 /// Default leaf cap for MCP `pvault_inspect_cluster` phylogenetic subclade slicing (`64`).
 pub const DEFAULT_MCP_TREE_LEAVES: u16 = 64;
 
-/// Typed parameters for `pvault_inspect_cluster` (8 HTTP params; +`output_path` on `stdio`).
+/// Typed parameters for `pvault_inspect_cluster` (10 HTTP params; +`output_path` on `stdio`).
 #[derive(Clone, Debug, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
@@ -721,7 +725,7 @@ pub struct InspectClusterParams {
     #[serde(default)]
     #[cfg_attr(
         feature = "schema",
-        schemars(description = "Slice NJ+LG subclade @h_xxxx.")
+        schemars(description = "Slice LG+Γ4+F ML-NNI subclade @h_xxxx.")
     )]
     pub slice_subclade: bool,
     #[serde(default)]
@@ -739,6 +743,18 @@ pub struct InspectClusterParams {
         schemars(description = "Tree leaves (2..=256, def 64).")
     )]
     pub max_leaves: Option<u16>,
+    #[serde(default)]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(description = "Outgroup acc, taxon/clade, or @h_xxxx.")
+    )]
+    pub outgroup: Option<String>,
+    #[serde(default)]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(description = "Scan CTMC convergence & rate shifts.")
+    )]
+    pub scan_convergence: bool,
     #[serde(default)]
     #[cfg_attr(
         feature = "schema",
@@ -772,22 +788,28 @@ impl InspectClusterParams {
             .filter(|s| !s.is_empty())
     }
 
-    /// Returns `true` iff any phylogenetic subclade-slicing knob was supplied.
+    /// Returns `true` iff any phylogenetic subclade-slicing, outgroup, or convergence knob was supplied.
     #[inline]
     #[must_use]
     pub fn has_phylogeny_params(&self) -> bool {
         self.slice_subclade
+            || self.scan_convergence
             || self.node_id.is_some()
             || self.max_leaves.is_some()
+            || self
+                .outgroup
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
             || self
                 .sdp_rules
                 .as_deref()
                 .is_some_and(|s| !s.trim().is_empty())
     }
 
-    /// Resolves optional phylogeny/subclade parameters into a strongly-typed [`PhylogenySliceSpec`]
-    /// with opinionated MCP defaults (`algorithm=nj`, `metric=lg_gamma4_ml`, `asr_model=lg`,
-    /// `max_leaves=64` clamped to `2..=256`).
+    /// Resolves optional phylogeny/subclade/convergence parameters into a strongly-typed
+    /// [`PhylogenySliceSpec`] with opinionated MCP defaults (`algorithm=ml_nni` for `M <= 128`
+    /// with automatic `LgGamma4Ml` `BioNJ` fallback for `M > 128`, `metric=lg_gamma4_ml`,
+    /// `asr_model=lg`, `max_leaves=64` clamped to `2..=256`).
     pub fn resolve_phylogeny_spec(&self) -> anyhow::Result<Option<PhylogenySliceSpec>> {
         if !self.has_phylogeny_params() {
             return Ok(None);
@@ -809,15 +831,37 @@ impl InspectClusterParams {
             ),
             None => None,
         };
+        let outgroup = self
+            .outgroup
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        if self.scan_convergence
+            && self.resolve_contrast_with().is_some()
+            && (node_id.is_some() || raw_sdp_rules.is_some())
+        {
+            anyhow::bail!(
+                "contrast_with + scan_convergence cannot be combined with node_id or sdp_rules on pvault_inspect_cluster"
+            );
+        }
+        let max_leaves_raw = self.max_leaves.unwrap_or(DEFAULT_MCP_TREE_LEAVES);
+        if self.scan_convergence && max_leaves_raw > pvault_query::reader::CONVERGENCE_MAX_LEAVES {
+            anyhow::bail!(
+                "scan_convergence requires max_leaves <= {} (got {max_leaves_raw})",
+                pvault_query::reader::CONVERGENCE_MAX_LEAVES
+            );
+        }
         Ok(Some(PhylogenySliceSpec {
             node_id,
-            algorithm: TreeAlgorithm::NeighborJoining,
+            algorithm: TreeAlgorithm::MlNni,
             asr_model: AsrSubstitutionModel::default(),
             sdp_constraints,
             raw_sdp_rules,
-            max_leaves: TreeLeafLimit::new_clamped(
-                self.max_leaves.unwrap_or(DEFAULT_MCP_TREE_LEAVES),
-            ),
+            max_leaves: TreeLeafLimit::new_clamped(max_leaves_raw),
+            outgroup,
+            slice_subclade: self.slice_subclade || node_id.is_some() || !self.scan_convergence,
+            scan_convergence: self.scan_convergence,
         }))
     }
 }

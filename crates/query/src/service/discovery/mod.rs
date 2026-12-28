@@ -2976,11 +2976,12 @@ impl<S: VaultStorage> VaultService<S> {
             metric: crate::reader::EvolutionaryDistanceMetric::default(),
             max_leaves,
             model,
+            outgroup: None,
         })
     }
 
     /// Reconstructs the ancestral sequence at `req.node_id` with full [`AncestralNodeRequest`]
-    /// configuration including [`crate::reader::EvolutionaryDistanceMetric`].
+    /// configuration including [`crate::reader::EvolutionaryDistanceMetric`] and optional `outgroup`.
     pub fn reconstruct_ancestral_node_with_spec(
         &self,
         req: &AncestralNodeRequest<'_>,
@@ -2991,6 +2992,7 @@ impl<S: VaultStorage> VaultService<S> {
         q.algorithm = req.algorithm;
         q.metric = req.metric;
         q.max_leaves = req.max_leaves;
+        q.outgroup = req.outgroup;
         let tree = self.reader.compute_cluster_phylogeny(&q)?;
         let target = req.node_id.or(tree.root).unwrap_or(TreeNodeId::ROOT_ZERO);
         tree.reconstruct_ancestral_node(target, req.model)

@@ -165,17 +165,34 @@ pvault msa \
 ## 6. Ancestral Sequence Reconstruction (`asr`), 3D Geometry (`measure-3d`) & PDB Export (`export-pdb`)
 
 ```bash
-# Compute Neighbor-Joining / UPGMA phylogeny (standard N<id> Newick labels) and
-# reconstruct ancestral sequence at node 0 (--json includes ambiguous_columns and
-# Eick et al. 2017 AltAll sequence at p_top1 < 0.80 && p_alt >= 0.20; omit --family
-# and pass --where [--anchor] for 3Di-anchored multi-cluster union phylogeny/ASR)
+# Compute BioNJ, UPGMA, or pure-Rust LG+Γ4+F ML-NNI phylogeny (optional fail-closed
+# monophyletic --outgroup) and reconstruct ancestral sequence at node 0 (--json includes
+# ambiguous_columns and Eick et al. 2017 AltAll sequence at p_top1 < 0.80 && p_alt >= 0.20;
+# omit --family and pass --where [--anchor] for 3Di-anchored multi-cluster union phylogeny/ASR)
 pvault asr \
   --vault pfam_seed.pvault \
   --family PF00001 \
-  --algorithm nj \
+  --algorithm ml_nni \
+  --outgroup "tax_id = 7955" \
   --model lg \
   --node 0 \
   --json
+
+# Run LG+Γ4+F ML-NNI phylogeny, exact aBayes/aLRT branch support, analytical CTMC
+# convergence (CSUBST O_C / E_C + BH-FDR), and DIVERGE v4 Type I/II site rate-shift
+# scanning (single-cluster, --query cross-cluster, or --where [--anchor] E64 union;
+# add --newick-support for numeric aBayes FigTree/iTOL Newick labels)
+pvault converge \
+  --vault pfam_seed.pvault \
+  --family PF00001 \
+  --outgroup "OUT_01" \
+  --foreground "tax_id = 9606" \
+  --background "tax_id = 7227" \
+  --algorithm ml_nni \
+  --max-leaves 64 \
+  --top-k 20 \
+  --newick-support \
+  --format text
 
 # Contrast two clades within a cluster (or across a multi-cluster union by omitting
 # --target and optionally passing --anchor <cluster_id|family>) for SDPs:

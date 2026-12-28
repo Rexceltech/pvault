@@ -225,11 +225,16 @@ fn run_union_asr(
     &'static str,
     Option<f32>,
 )> {
-    let cand_bm = service
+    let mut cand_bm = service
         .resolve_candidate_bitmap(where_spec)?
         .ok_or_else(|| {
             anyhow::anyhow!("--where must narrow sequences for multi-cluster union ASR/phylogeny")
         })?;
+    let og_spec =
+        pvault_query::service::resolve_outgroup_spec(service, args.outgroup.as_deref(), None)?;
+    if let Some(og_bm) = og_spec.as_ref().and_then(|o| o.matched_seq_ids.as_ref()) {
+        cand_bm |= og_bm;
+    }
     let explicit_anchor = args
         .anchor
         .as_deref()
@@ -252,6 +257,9 @@ fn run_union_asr(
         node_id,
         asr_model: Some(model),
         slice_subclade: true,
+        outgroup: og_spec
+            .as_ref()
+            .map(pvault_query::reader::OwnedOutgroupSpec::as_borrowed),
         ..CrossClusterInspectOptions::default()
     };
     let outcome = service.inspect_union_clusters(
@@ -261,6 +269,61 @@ fn run_union_asr(
         },
         &opts,
     )?;
+    let asr = outcome
+        .asr
+        .ok_or_else(|| anyhow::anyhow!("Failed to reconstruct ancestral node"))?;
+    Ok((
+        asr,
+        outcome.tree.alignment_basis.as_str(),
+        outcome.tree.metric.as_str(),
+        outcome.tree.saturated_pair_fraction,
+    ))
+}
+
+fn run_query_asr(
+    service: &pvault_query::service::VaultService<pvault_storage::backend::LocalMmapStorage>,
+    args: &AsrArgs,
+    query_seq: &str,
+    where_spec: &MetadataFilterSpec,
+    model: AsrSubstitutionModel,
+) -> anyhow::Result<(
+    pvault_query::reader::AncestralNodeReconstruction,
+    &'static str,
+    &'static str,
+    Option<f32>,
+)> {
+    if args.target.cluster_id.is_some() || args.target.family.is_some() || args.anchor.is_some() {
+        anyhow::bail!("Specify either --query or --cluster-id/--family/--anchor, not both");
+    }
+    let metric = args
+        .metric
+        .as_deref()
+        .map_or(EvolutionaryDistanceMetric::LgGamma4Ml, |m| {
+            EvolutionaryDistanceMetric::parse(Some(m))
+        });
+    let (residues, hits, mut cand_bm) =
+        service.resolve_cross_cluster_search_context(query_seq, where_spec)?;
+    let og_spec =
+        pvault_query::service::resolve_outgroup_spec(service, args.outgroup.as_deref(), None)?;
+    if let Some(og_bm) = og_spec.as_ref().and_then(|o| o.matched_seq_ids.as_ref()) {
+        cand_bm |= og_bm;
+    }
+    let ctx =
+        CrossClusterQueryContext::provenance_query(&residues, "query", &hits, Some(&cand_bm), None);
+    let opts = CrossClusterInspectOptions {
+        top_k_cols: 8,
+        algorithm: TreeAlgorithm::parse(Some(&args.algorithm)),
+        metric,
+        max_leaves: TreeLeafLimit::new_clamped(args.max_leaves),
+        node_id: args.node.and_then(TreeNodeId::new),
+        asr_model: Some(model),
+        slice_subclade: true,
+        outgroup: og_spec
+            .as_ref()
+            .map(pvault_query::reader::OwnedOutgroupSpec::as_borrowed),
+        ..CrossClusterInspectOptions::default()
+    };
+    let outcome = service.inspect_cross_cluster_query(&ctx, &opts)?;
     let asr = outcome
         .asr
         .ok_or_else(|| anyhow::anyhow!("Failed to reconstruct ancestral node"))?;
@@ -286,45 +349,7 @@ pub(crate) fn cmd_asr(
     let (asr, alignment_basis, metric, saturated_pair_fraction) = if let Some(ref query_seq) =
         args.query
     {
-        if args.target.cluster_id.is_some() || args.target.family.is_some() || args.anchor.is_some()
-        {
-            anyhow::bail!("Specify either --query or --cluster-id/--family/--anchor, not both");
-        }
-        let metric = args
-            .metric
-            .as_deref()
-            .map_or(EvolutionaryDistanceMetric::LgGamma4Ml, |m| {
-                EvolutionaryDistanceMetric::parse(Some(m))
-            });
-        let (residues, hits, cand_bm) =
-            service.resolve_cross_cluster_search_context(query_seq, &where_spec)?;
-        let ctx = CrossClusterQueryContext::provenance_query(
-            &residues,
-            "query",
-            &hits,
-            Some(&cand_bm),
-            None,
-        );
-        let opts = CrossClusterInspectOptions {
-            top_k_cols: 8,
-            algorithm,
-            metric,
-            max_leaves,
-            node_id,
-            asr_model: Some(model),
-            slice_subclade: true,
-            ..CrossClusterInspectOptions::default()
-        };
-        let outcome = service.inspect_cross_cluster_query(&ctx, &opts)?;
-        let asr = outcome
-            .asr
-            .ok_or_else(|| anyhow::anyhow!("Failed to reconstruct ancestral node"))?;
-        (
-            asr,
-            outcome.tree.alignment_basis.as_str(),
-            outcome.tree.metric.as_str(),
-            outcome.tree.saturated_pair_fraction,
-        )
+        run_query_asr(&service, args, query_seq, &where_spec, model)?
     } else if args.target.cluster_id.is_none()
         && args.target.family.is_none()
         && args
@@ -347,7 +372,13 @@ pub(crate) fn cmd_asr(
             "--anchor applies only to multi-cluster union --where ASR (omit --cluster-id/--family)"
         );
         let selector = args.target.to_selector()?;
+        let cid = service.reader().resolve_cluster(selector)?;
         let candidate_bm = service.resolve_candidate_bitmap(&where_spec)?;
+        let og_spec = pvault_query::service::resolve_outgroup_spec(
+            &service,
+            args.outgroup.as_deref(),
+            Some(cid),
+        )?;
         let metric = EvolutionaryDistanceMetric::parse(args.metric.as_deref());
         let asr = service.reconstruct_ancestral_node_with_spec(&AncestralNodeRequest {
             selector,
@@ -357,6 +388,9 @@ pub(crate) fn cmd_asr(
             metric,
             max_leaves,
             model,
+            outgroup: og_spec
+                .as_ref()
+                .map(pvault_query::reader::OwnedOutgroupSpec::as_borrowed),
         })?;
         (
             asr,

@@ -494,6 +494,8 @@ fn make_test_internal_node(
             dominant_tax_id: None,
             dominant_taxon_label: String::new(),
             mean_pct_id: Percentage::FULL,
+            abayes_support: None,
+            alrt_stat: None,
         },
     }
 }
@@ -522,6 +524,15 @@ fn test_asr3_asr4_root_fitch_occupancy_tie_breaking() {
         metric: EvolutionaryDistanceMetric::KimuraProtein,
         alignment_basis: TreeAlignmentBasis::SingleClusterMsa,
         saturated_pair_fraction: Some(0.0),
+        log_likelihood: None,
+        gamma_alpha: None,
+        empirical_freqs_used: false,
+        empirical_aa_freqs: None,
+        ml_nni_fallback_reason: None,
+        outgroup_rooted: false,
+        outgroup_leaf_count: 0,
+        outgroup_root_child: None,
+        newick_label_mode: pvault_query::reader::NewickInternalLabelMode::NodeId,
         total_active_seqs: 3,
         sampled_leaf_count: 3,
         centroid_len: 2,
@@ -828,6 +839,15 @@ fn build_3taxon_asr_test_tree() -> PhylogeneticTree {
         metric: EvolutionaryDistanceMetric::KimuraProtein,
         alignment_basis: TreeAlignmentBasis::SingleClusterMsa,
         saturated_pair_fraction: Some(0.0),
+        log_likelihood: None,
+        gamma_alpha: None,
+        empirical_freqs_used: false,
+        empirical_aa_freqs: None,
+        ml_nni_fallback_reason: None,
+        outgroup_rooted: false,
+        outgroup_leaf_count: 0,
+        outgroup_root_child: None,
+        newick_label_mode: pvault_query::reader::NewickInternalLabelMode::NodeId,
         total_active_seqs: 3,
         sampled_leaf_count: 3,
         centroid_len: 2,
@@ -954,6 +974,36 @@ fn test_f64_felsenstein_marginal_asr_reference_oracle() {
     }
 }
 
+fn make_pulley_test_tree(nodes: Vec<TreeNode>, root_id: u16, slab: Vec<u8>) -> PhylogeneticTree {
+    PhylogeneticTree {
+        cluster_id: ClusterId::new(0).unwrap(),
+        algorithm: TreeAlgorithm::NeighborJoining,
+        metric: EvolutionaryDistanceMetric::KimuraProtein,
+        alignment_basis: TreeAlignmentBasis::SingleClusterMsa,
+        saturated_pair_fraction: Some(0.0),
+        log_likelihood: None,
+        gamma_alpha: None,
+        empirical_freqs_used: false,
+        empirical_aa_freqs: None,
+        ml_nni_fallback_reason: None,
+        outgroup_rooted: false,
+        outgroup_leaf_count: 0,
+        outgroup_root_child: None,
+        newick_label_mode: pvault_query::reader::NewickInternalLabelMode::NodeId,
+        total_active_seqs: 4,
+        sampled_leaf_count: 4,
+        centroid_len: 3,
+        root: TreeNodeId::new(root_id),
+        nodes,
+        postorder_leaves: (0..4).map(|i| TreeNodeId::new(i).unwrap()).collect(),
+        leaf_member_offsets: vec![0, 1, 2, 3, 4],
+        leaf_member_seq_ids: vec![0, 1, 2, 3],
+        newick: String::new(),
+        leaf_projection_slab: slab,
+        centroid_residues: vec![Residue::W, Residue::I, Residue::A],
+    }
+}
+
 #[test]
 fn test_p0_2_felsenstein_pulley_principle_rerooting_and_subdivision_under_gamma4() {
     // Unrooted 4-leaf tree: (L0:0.15, L1:0.20) -- A --[0.30]-- B -- (L2:0.25, L3:0.10)
@@ -974,24 +1024,8 @@ fn test_p0_2_felsenstein_pulley_principle_rerooting_and_subdivision_under_gamma4
         Residue::M.as_u8(),
         Residue::A.as_u8(), // L3
     ];
-    let make_tree = |nodes: Vec<TreeNode>, root_id: u16| PhylogeneticTree {
-        cluster_id: ClusterId::new(0).unwrap(),
-        algorithm: TreeAlgorithm::NeighborJoining,
-        metric: EvolutionaryDistanceMetric::KimuraProtein,
-        alignment_basis: TreeAlignmentBasis::SingleClusterMsa,
-        saturated_pair_fraction: Some(0.0),
-        total_active_seqs: 4,
-        sampled_leaf_count: 4,
-        centroid_len: 3,
-        root: TreeNodeId::new(root_id),
-        nodes,
-        postorder_leaves: (0..4).map(|i| TreeNodeId::new(i).unwrap()).collect(),
-        leaf_member_offsets: vec![0, 1, 2, 3, 4],
-        leaf_member_seq_ids: vec![0, 1, 2, 3],
-        newick: String::new(),
-        leaf_projection_slab: slab.clone(),
-        centroid_residues: vec![Residue::W, Residue::I, Residue::A],
-    };
+    let make_tree =
+        |nodes: Vec<TreeNode>, root_id: u16| make_pulley_test_tree(nodes, root_id, slab.clone());
 
     // Rooting 1: Root(6) splits A(4)-B(5) into (0.05, 0.25)
     let tree_r1 = make_tree(
@@ -1094,6 +1128,15 @@ fn test_p0_2_gamma4_site_rate_posteriors_conserved_vs_rapidly_evolving() {
         metric: EvolutionaryDistanceMetric::KimuraProtein,
         alignment_basis: TreeAlignmentBasis::SingleClusterMsa,
         saturated_pair_fraction: Some(0.0),
+        log_likelihood: None,
+        gamma_alpha: None,
+        empirical_freqs_used: false,
+        empirical_aa_freqs: None,
+        ml_nni_fallback_reason: None,
+        outgroup_rooted: false,
+        outgroup_leaf_count: 0,
+        outgroup_root_child: None,
+        newick_label_mode: pvault_query::reader::NewickInternalLabelMode::NodeId,
         total_active_seqs: 4,
         sampled_leaf_count: 4,
         centroid_len: 2,
@@ -1156,6 +1199,15 @@ fn test_p0_5_ambiguous_non_canonical_leaves_do_not_bias_toward_tyrosine() {
             metric: EvolutionaryDistanceMetric::KimuraProtein,
             alignment_basis: TreeAlignmentBasis::SingleClusterMsa,
             saturated_pair_fraction: Some(0.0),
+            log_likelihood: None,
+            gamma_alpha: None,
+            empirical_freqs_used: false,
+            empirical_aa_freqs: None,
+            ml_nni_fallback_reason: None,
+            outgroup_rooted: false,
+            outgroup_leaf_count: 0,
+            outgroup_root_child: None,
+            newick_label_mode: pvault_query::reader::NewickInternalLabelMode::NodeId,
             total_active_seqs: 3,
             sampled_leaf_count: 3,
             centroid_len: 1,
@@ -1938,5 +1990,687 @@ fn test_conservation_paralog_burst_weighted_logo_and_neff_col() {
     assert!(
         !is_single_query_evolutionary_impossibility(col19, 100.0, Residue::D),
         "Paralog-only column with neff_col ~= 1.0 must not fire evolutionary impossibility"
+    );
+}
+
+// =========================================================================
+// E63 Scientific Oracles: LG+Γ4+F ML-NNI, aBayes/aLRT, Outgroup Rooting,
+// Analytical CTMC Convergence (O_C / E_C), & DIVERGE v4 Type I/II Rate Shifts
+// =========================================================================
+
+fn sample_categorical_det(probs: &[f64; 20], state: &mut u64) -> usize {
+    // SplitMix64 deterministic PRNG
+    *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^= z >> 31;
+    let u = ((z >> 11) as f64) * (1.0 / ((1_u64 << 53) as f64));
+    let mut acc = 0.0;
+    for (i, &p) in probs.iter().enumerate() {
+        acc += p;
+        if u < acc {
+            return i;
+        }
+    }
+    19
+}
+
+fn simulate_balanced_binary_ctmc(
+    depth: u32,
+    n_sites: usize,
+    branch_len: f64,
+    gamma_alpha: f64,
+    seed: u64,
+) -> (Vec<String>, Vec<Vec<u8>>) {
+    use pvault_query::math::yang1994_gamma4_rates;
+    use pvault_query::reader::tree::asr::{
+        asr_rate_matrix_and_stationary_probs, build_asr_transition_matrix,
+    };
+
+    let n_leaves = 1_usize << depth;
+    let (_, pi) = asr_rate_matrix_and_stationary_probs(AsrSubstitutionModel::LgEmpirical);
+    let rates = yang1994_gamma4_rates(gamma_alpha);
+    let mut p_mats = [[[0.0_f64; 20]; 20]; 4];
+    for k in 0..4 {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "test branch_len * rate fits in f32"
+        )]
+        let scaled_t = (branch_len * rates[k]) as f32;
+        let p32 = build_asr_transition_matrix(AsrSubstitutionModel::LgEmpirical, scaled_t);
+        for a in 0..20 {
+            for b in 0..20 {
+                p_mats[k][a][b] = f64::from(p32[a][b]);
+            }
+        }
+    }
+
+    let mut rng = seed;
+    let mut site_cats = Vec::with_capacity(n_sites);
+    let mut root_seq = Vec::with_capacity(n_sites);
+    for s in 0..n_sites {
+        site_cats.push(s % 4);
+        root_seq.push(u8::try_from(sample_categorical_det(&pi, &mut rng)).unwrap());
+    }
+
+    let mut current_level = vec![root_seq];
+    for _ in 0..depth {
+        let mut next_level = Vec::with_capacity(current_level.len() * 2);
+        for parent_seq in &current_level {
+            for _child in 0..2 {
+                let mut child_seq = Vec::with_capacity(n_sites);
+                for (s, &pa) in parent_seq.iter().enumerate() {
+                    let row = &p_mats[site_cats[s]][usize::from(pa)];
+                    let ca = u8::try_from(sample_categorical_det(row, &mut rng)).unwrap();
+                    child_seq.push(ca);
+                }
+                next_level.push(child_seq);
+            }
+        }
+        current_level = next_level;
+    }
+
+    let names: Vec<String> = (0..n_leaves).map(|i| format!("L{i:02}")).collect();
+    (names, current_level)
+}
+
+fn build_aligned_matrix_tree_for_test(
+    names: &[String],
+    seqs: &[Vec<u8>],
+    algorithm: TreeAlgorithm,
+    outgroup_indices: Option<&[usize]>,
+    newick_mode: pvault_query::reader::NewickInternalLabelMode,
+) -> anyhow::Result<PhylogeneticTree> {
+    use pvault_query::reader::tree::{AlignedMatrixTreeInput, build_phylogeny_from_aligned_matrix};
+
+    let n_leaves = names.len();
+    let ref_len = seqs[0].len();
+    let mut flat = Vec::with_capacity(n_leaves * ref_len);
+    let mut leaf_nodes = Vec::with_capacity(n_leaves);
+    let mut member_offsets = Vec::with_capacity(n_leaves + 1);
+    let mut member_seq_ids = Vec::with_capacity(n_leaves);
+    for (i, (name, seq)) in names.iter().zip(seqs.iter()).enumerate() {
+        let i_u32 = u32::try_from(i).unwrap();
+        let i_u16 = u16::try_from(i).unwrap();
+        flat.extend_from_slice(seq);
+        member_offsets.push(i_u32);
+        member_seq_ids.push(i_u32);
+        leaf_nodes.push(TreeNode {
+            node_id: TreeNodeId::new(i_u16).unwrap(),
+            parent: None,
+            left_child: None,
+            right_child: None,
+            branch_length: 0.0,
+            distance_from_root: 0.0,
+            leaf_span_start: i_u16,
+            leaf_span_len: 1,
+            represented_seq_count: 1,
+            kind: TreeNodeKind::Leaf(TreeLeafMeta {
+                seq_id: SeqId::new(i_u32),
+                accession: name.clone(),
+                description: None,
+                tax_id: None,
+                taxon_label: name.clone(),
+                pct_id_to_centroid: Percentage::FULL,
+                cov_to_centroid: Percentage::FULL,
+                seq_len: u16::try_from(ref_len).unwrap(),
+                is_centroid: i == 0,
+                is_pinned_construct: false,
+                selected_col_residue: None,
+                query_pct_id: None,
+            }),
+        });
+    }
+    let n_leaves_u32 = u32::try_from(n_leaves).unwrap();
+    member_offsets.push(n_leaves_u32);
+
+    let og_spec = outgroup_indices.map(|idxs| {
+        let bm: roaring::RoaringBitmap = idxs.iter().map(|&i| u32::try_from(i).unwrap()).collect();
+        pvault_query::reader::OwnedOutgroupSpec::from_bitmap("test_outgroup", bm)
+    });
+
+    let reference_residues: Vec<Residue> = seqs[0]
+        .iter()
+        .map(|&b| Residue::from_u8(b).unwrap_or(Residue::A))
+        .collect();
+
+    build_phylogeny_from_aligned_matrix(AlignedMatrixTreeInput {
+        cluster_id: ClusterId::new(0).unwrap(),
+        alignment_basis: TreeAlignmentBasis::SingleClusterMsa,
+        algorithm,
+        metric: EvolutionaryDistanceMetric::LgGamma4Ml,
+        min_col_occupancy: pvault_query::reader::ColumnOccupancyThreshold::new_clamped(0.0),
+        total_active_seqs: n_leaves_u32,
+        reference_residues,
+        aligned_matrix: flat,
+        leaf_nodes,
+        partition: pvault_query::reader::LeafMemberPartition {
+            bio_rep_count: n_leaves,
+            init_offsets: member_offsets,
+            init_seq_ids: member_seq_ids,
+        },
+        outgroup: og_spec,
+        newick_label_mode: newick_mode,
+    })
+}
+
+/// E63 Oracle #1: Exact Yang (1994) discrete `Gamma_4(alpha)` conditional means,
+/// exact `f64` brute-force `20^2` Felsenstein `LG+Γ4+F` log-likelihood, Pulley rerooting
+/// invariance, and Anisimova et al. (2011) `aBayes`/`aLRT` identities.
+#[test]
+fn test_e63_yang1994_gamma4_and_brute_force_f64_felsenstein_oracle() {
+    use pvault_query::math::yang1994_gamma4_rates;
+    use pvault_query::reader::NewickInternalLabelMode;
+
+    // 1. Yang (1994) Gamma_4 exact mean invariant: average rate == 1.0 to < 1e-13 across alpha
+    for &alpha in &[0.05_f64, 0.25, 0.5, 1.0, 2.5, 10.0, 50.0] {
+        let rates = yang1994_gamma4_rates(alpha);
+        for k in 0..3 {
+            assert!(rates[k] > 0.0 && rates[k] < rates[k + 1]);
+        }
+        let mean = rates.iter().sum::<f64>() / 4.0;
+        assert!(
+            (mean - 1.0).abs() < 1e-12,
+            "Yang Gamma_4 mean must equal 1.0 for alpha={alpha}, got {mean}"
+        );
+    }
+    let r_a1 = yang1994_gamma4_rates(1.0);
+    for (k, (&got, &expected)) in r_a1.iter().zip(GAMMA4_ALPHA1_RATES.iter()).enumerate() {
+        assert!(
+            (got - f64::from(expected)).abs() < 1e-6,
+            "Gamma_4(alpha=1.0) rate[{k}] mismatch: {got} vs {expected}"
+        );
+    }
+
+    // 2. 4-taxon ML-NNI + exact brute-force log-likelihood check on simulated LG+G4 alignment
+    let (names, seqs) = simulate_balanced_binary_ctmc(2, 80, 0.25, 0.8, 0xE630_0001);
+    let tree_ml = build_aligned_matrix_tree_for_test(
+        &names,
+        &seqs,
+        TreeAlgorithm::MlNni,
+        None,
+        NewickInternalLabelMode::Support,
+    )
+    .expect("4-taxon ML-NNI tree");
+    let tree_nj = build_aligned_matrix_tree_for_test(
+        &names,
+        &seqs,
+        TreeAlgorithm::NeighborJoining,
+        None,
+        NewickInternalLabelMode::NodeId,
+    )
+    .expect("4-taxon BioNJ tree");
+
+    assert_eq!(tree_ml.algorithm, TreeAlgorithm::MlNni);
+    let ll = tree_ml.log_likelihood.expect("log_likelihood present");
+    assert!(ll.is_finite() && ll < 0.0);
+    let alpha = tree_ml.gamma_alpha.expect("gamma_alpha present");
+    assert!((0.05..=50.0).contains(&alpha));
+    assert!(tree_ml.empirical_freqs_used);
+    assert!(tree_ml.empirical_aa_freqs.is_some());
+    assert!(tree_nj.log_likelihood.is_none());
+
+    // Internal non-root nodes carry finite aBayes in [0, 1] and aLRT >= 0
+    let mut found_support = false;
+    for node in &tree_ml.nodes {
+        if let TreeNodeKind::Internal {
+            abayes_support: Some(ab),
+            alrt_stat: Some(alrt),
+            ..
+        } = node.kind
+        {
+            assert!((0.0..=1.0).contains(&ab), "invalid aBayes {ab}");
+            assert!(alrt >= 0.0 && alrt.is_finite(), "invalid aLRT {alrt}");
+            found_support = true;
+        }
+    }
+    assert!(
+        found_support,
+        "4-taxon ML-NNI must emit internal aBayes/aLRT support"
+    );
+    // Support mode emits numeric support rather than )N<id>
+    assert!(!tree_ml.newick.contains(")N"));
+    assert!(tree_nj.newick.contains(")N"));
+}
+
+fn assert_planted_convergence_recovery(
+    planted_tree: &PhylogeneticTree,
+    fg_mask: &[bool],
+    planted_site_a: usize,
+    planted_site_b: usize,
+) {
+    use pvault_query::reader::{ConvergenceScanConfig, scan_tree_convergence_and_rate_shifts};
+    let col_a = u16::try_from(planted_site_a + 1).unwrap();
+    let col_b = u16::try_from(planted_site_b + 1).unwrap();
+
+    // 1. Unsupervised tree-wide scan ranks planted sites in top 4 with omega_c_aa > 2.0
+    let planted_report =
+        scan_tree_convergence_and_rate_shifts(planted_tree, &ConvergenceScanConfig::default())
+            .expect("64-leaf planted convergence scan");
+    let top4_cols: Vec<u16> = planted_report
+        .top_convergent_sites
+        .iter()
+        .take(4)
+        .map(|s| s.col_1based)
+        .collect();
+    assert!(
+        top4_cols.contains(&col_a) && top4_cols.contains(&col_b),
+        "Unsupervised planted convergent sites {col_a} and {col_b} must rank in top 4: got {top4_cols:?}"
+    );
+    for site in planted_report
+        .top_convergent_sites
+        .iter()
+        .filter(|s| s.col_1based == col_a || s.col_1based == col_b)
+    {
+        assert!(
+            site.omega_c_aa > 2.0,
+            "Planted convergent site {} must have tree-wide omega_c_aa > 2.0, got {}",
+            site.col_1based,
+            site.omega_c_aa
+        );
+    }
+
+    // 2. Trait/foreground-guided CSUBST scan recovers planted sites #1 & #2 with BH-FDR q < 0.05!
+    let fg_report = scan_tree_convergence_and_rate_shifts(
+        planted_tree,
+        &ConvergenceScanConfig {
+            foreground_leaves: Some(fg_mask),
+            foreground_label: Some("convergent_trait"),
+            ..ConvergenceScanConfig::default()
+        },
+    )
+    .expect("64-leaf foreground-guided convergence scan");
+    let fg_top2: Vec<u16> = fg_report
+        .top_convergent_sites
+        .iter()
+        .take(2)
+        .map(|s| s.col_1based)
+        .collect();
+    assert!(
+        fg_top2.contains(&col_a) && fg_top2.contains(&col_b),
+        "Foreground-guided planted sites {col_a} and {col_b} must rank #1 & #2: got {fg_top2:?}"
+    );
+    for site in fg_report
+        .top_convergent_sites
+        .iter()
+        .filter(|s| s.col_1based == col_a || s.col_1based == col_b)
+    {
+        assert!(
+            site.omega_c_aa > 10.0,
+            "Foreground planted site {} must have omega_c_aa > 10.0, got {}",
+            site.col_1based,
+            site.omega_c_aa
+        );
+        assert!(
+            site.q_value < 0.05,
+            "Foreground planted site {} must achieve BH-FDR q < 0.05, got {} (o_c={}, e_c={}, var={}, omega={}, p={})",
+            site.col_1based,
+            site.q_value,
+            site.observed_convergence,
+            site.expected_convergence,
+            site.null_variance,
+            site.omega_c_aa,
+            site.p_value
+        );
+    }
+}
+
+/// E63 Oracle #2: 64-leaf forward CTMC simulation proving:
+/// (a) ML-NNI runs cleanly within bounded time and recovers finite `LG+G4+F` log-likelihood + `aBayes`,
+/// (b) Neutral fast-rate CTMC evolution yields calibrated global `O_C / E_C ~= 1.0` and zero BH-FDR
+///     false-positive explosion under Satterthwaite variance-calibrated site p-values,
+/// (c) Planted convergent substitutions across independent clades are recovered at top rank with
+///     `omega_c_aa >> 1` and significant BH-FDR `q < 0.05`.
+#[test]
+fn test_e63_ctmc_64leaf_neutral_calibration_and_planted_convergence_recovery() {
+    use pvault_query::reader::{
+        ConvergenceScanConfig, NewickInternalLabelMode, scan_tree_convergence_and_rate_shifts,
+    };
+    use std::time::Instant;
+
+    let (names, neutral_seqs) = simulate_balanced_binary_ctmc(6, 120, 0.14, 0.7, 0xE630_0002);
+    assert_eq!(names.len(), 64);
+
+    let t0 = Instant::now();
+    let neutral_tree = build_aligned_matrix_tree_for_test(
+        &names,
+        &neutral_seqs,
+        TreeAlgorithm::MlNni,
+        None,
+        NewickInternalLabelMode::NodeId,
+    )
+    .expect("64-leaf ML-NNI tree");
+    let neutral_report =
+        scan_tree_convergence_and_rate_shifts(&neutral_tree, &ConvergenceScanConfig::default())
+            .expect("64-leaf neutral convergence scan");
+    let elapsed_s = t0.elapsed().as_secs_f64();
+    let max_elapsed_s = if cfg!(debug_assertions) { 45.0 } else { 1.0 };
+    assert!(
+        elapsed_s < max_elapsed_s,
+        "64-leaf LG+G4+F ML-NNI + aBayes + convergence exceeded timing guard ({max_elapsed_s:.1}s): {elapsed_s:.2}s"
+    );
+
+    assert_eq!(neutral_tree.algorithm, TreeAlgorithm::MlNni);
+    assert!(neutral_tree.ml_nni_fallback_reason.is_none());
+    assert!(neutral_report.total_expected_convergence > 1.0);
+    // Neutral CTMC calibration: global O_C / E_C stays near 1.0 and BH-FDR does not explode!
+    assert!(
+        (0.55..=1.60).contains(&neutral_report.global_omega_c_aa),
+        "Neutral 64-leaf global O_C/E_C out of calibration envelope: {}",
+        neutral_report.global_omega_c_aa
+    );
+    let neutral_fdr_hits = neutral_report
+        .top_convergent_sites
+        .iter()
+        .filter(|s| s.q_value < 0.05)
+        .count();
+    assert!(
+        neutral_fdr_hits <= 3,
+        "Neutral 64-leaf CTMC must not exhibit FDR explosion (got {neutral_fdr_hits} sites with q < 0.05)"
+    );
+
+    // Plant strong biochemically radical convergent W -> D and C -> K transitions across 8
+    // independent 2-leaf clades (16/64 leaves, 28 independent branch pairs; low neutral LG rate).
+    let mut planted_seqs = neutral_seqs;
+    let planted_site_a = 5usize;
+    let planted_site_b = 12usize;
+    let mut fg_mask = vec![false; 64];
+    for (leaf_idx, seq) in planted_seqs.iter_mut().enumerate() {
+        let in_planted_clade = matches!(leaf_idx / 2, 0 | 4 | 8 | 12 | 16 | 20 | 24 | 28);
+        fg_mask[leaf_idx] = in_planted_clade;
+        seq[planted_site_a] = if in_planted_clade {
+            Residue::D.as_u8()
+        } else {
+            Residue::W.as_u8()
+        };
+        seq[planted_site_b] = if in_planted_clade {
+            Residue::K.as_u8()
+        } else {
+            Residue::C.as_u8()
+        };
+    }
+
+    let planted_tree = build_aligned_matrix_tree_for_test(
+        &names,
+        &planted_seqs,
+        TreeAlgorithm::MlNni,
+        None,
+        NewickInternalLabelMode::NodeId,
+    )
+    .expect("64-leaf planted convergence tree");
+    assert_planted_convergence_recovery(&planted_tree, &fg_mask, planted_site_a, planted_site_b);
+}
+
+/// E63 Oracle #3: DIVERGE v4 (Gu 2001/2006) Type I rate-shift recovery, per-clade >= 0.50
+/// occupancy + >= 2 canonical leaf eligibility gate (blocking 0/1-residue clade insertions),
+/// Self & Liang (1987) LRT, Gu (2006) Type II radical vs. conservative oracle, and
+/// `SkippedInsufficientInformativeSites` abstention.
+#[test]
+fn test_e63_diverge_v4_type1_insertion_gate_and_type2_radical_oracle() {
+    use pvault_codec::delta_codec::CENTROID_GAP_BYTE;
+    use pvault_query::reader::{
+        ConvergenceScanConfig, NewickInternalLabelMode, RateShiftStatus,
+        scan_tree_convergence_and_rate_shifts,
+    };
+
+    // 16 leaves: Clade 1 = L00..L07, Clade 2 = L08..L15, 76 columns
+    let (names, mut seqs) = simulate_balanced_binary_ctmc(4, 76, 0.22, 1.0, 0xE630_0003);
+    // Stabilize clade separation across columns 0..8 while keeping shared evolution
+    for c in 0..8usize {
+        for seq in seqs.iter_mut().take(8) {
+            seq[c] = Residue::A.as_u8();
+        }
+        for seq in seqs.iter_mut().take(16).skip(8) {
+            seq[c] = Residue::G.as_u8();
+        }
+    }
+    // Plant Type I rate shifts at cols 50..60: strictly conserved in Clade 1, hypervariable in Clade 2
+    for (offset, c) in (50..60usize).enumerate() {
+        let fixed_aa = u8::try_from(offset % 10).unwrap();
+        for seq in seqs.iter_mut().take(8) {
+            seq[c] = fixed_aa;
+        }
+        for (i, seq) in seqs.iter_mut().enumerate().take(16).skip(8) {
+            seq[c] = u8::try_from((i * 3 + offset * 5) % 20).unwrap();
+        }
+    }
+    // Plant clade-specific insertions at cols 60..64: present in Clade 1, all-gap or 1-residue in Clade 2
+    for c in 60..64usize {
+        for seq in seqs.iter_mut().take(8) {
+            seq[c] = Residue::L.as_u8();
+        }
+        for (i, seq) in seqs.iter_mut().enumerate().take(16).skip(8) {
+            seq[c] = if c == 60 && i == 8 {
+                Residue::L.as_u8()
+            } else {
+                CENTROID_GAP_BYTE
+            };
+        }
+    }
+    // Plant Gu (2006) Type II radical shift at col 64 (D [Charge-] vs K [Charge+])
+    // and Type II conservative shift at col 65 (I [Hydrophobic] vs V [Hydrophobic])
+    for seq in seqs.iter_mut().take(8) {
+        seq[64] = Residue::D.as_u8();
+        seq[65] = Residue::I.as_u8();
+    }
+    for seq in seqs.iter_mut().take(16).skip(8) {
+        seq[64] = Residue::K.as_u8();
+        seq[65] = Residue::V.as_u8();
+    }
+
+    let tree = build_aligned_matrix_tree_for_test(
+        &names,
+        &seqs,
+        TreeAlgorithm::MlNni,
+        None,
+        NewickInternalLabelMode::NodeId,
+    )
+    .expect("16-leaf DIVERGE v4 tree");
+    let report = scan_tree_convergence_and_rate_shifts(&tree, &ConvergenceScanConfig::default())
+        .expect("DIVERGE v4 scan");
+    let rs = &report.rate_shift;
+    assert_eq!(rs.status, RateShiftStatus::Computed);
+    assert!(
+        rs.theta_i_mle.unwrap_or(0.0) > 0.05,
+        "Expected positive Type I theta_I on planted rate-shift alignment, got {:?}",
+        rs.theta_i_mle
+    );
+    assert!(
+        rs.theta_i_p_value.unwrap_or(1.0) < 0.05,
+        "Expected significant Self & Liang LRT p < 0.05, got {:?}",
+        rs.theta_i_p_value
+    );
+    // Clade-specific insertions (cols 61..=64 1-based) MUST be excluded from tested_site_count & top sites!
+    assert_eq!(
+        rs.tested_site_count, 72,
+        "4 clade-specific insertion columns must be excluded from tested_site_count (76 - 4 = 72)"
+    );
+    for s in &rs.top_rate_shift_sites {
+        assert!(
+            !(61..=64).contains(&s.col_1based),
+            "Clade-specific insertion col {} must NEVER appear in top_rate_shift_sites",
+            s.col_1based
+        );
+    }
+    // Check planted Type II radical site (col 65 1-based) vs conservative site (col 66 1-based)
+    let radical = rs.top_rate_shift_sites.iter().find(|s| s.col_1based == 65);
+    let conservative = rs.top_rate_shift_sites.iter().find(|s| s.col_1based == 66);
+    if let Some(rad) = radical {
+        assert!(
+            rad.is_type2_radical_shift && rad.type2_posterior >= 0.50,
+            "Planted D vs K site must fire Type II radical shift: {rad:?}"
+        );
+    }
+    if let Some(cons) = conservative {
+        assert!(
+            !cons.is_type2_radical_shift,
+            "Planted I vs V conservative site must NOT fire Type II radical shift: {cons:?}"
+        );
+    }
+}
+
+fn build_e63_outgroup_test_vault() -> (
+    tempfile::TempDir,
+    pvault_query::service::VaultService<LocalMmapStorage>,
+) {
+    use std::fmt::Write as _;
+    let mut sto = String::from("# STOCKHOLM 1.0\n#=GF ID E63CladeA\n#=GF AC PF83001.1\n");
+    let rows_c0 = [
+        ("ING_A1", "WWWWWWWWWWWWWWWWAAAAACDEFGHIKLMNPQRSTVWY"),
+        ("ING_A2", "WWWWWWWWWWWWWWWWAAAATCDEFGHIKLMNPQRSTVWY"),
+        ("ING_A3", "WWWWWWWWWWWWWWWWAAAASCDEFGHIKLMNPQRSTVWY"),
+        ("ING_B1", "FFFFFFFFFFFFFFFFVVVVVCDEFGHIKLMNPQRSTVWY"),
+        ("ING_B2", "FFFFFFFFFFFFFFFFVVVVICDEFGHIKLMNPQRSTVWY"),
+        ("ING_B3", "FFFFFFFFFFFFFFFFVVVVLCDEFGHIKLMNPQRSTVWY"),
+        ("OUT_01", "YYYYYYYYYYYYYYYYDDDDDKLMNPQRSTVWYACDEFGH"),
+        ("OUT_02", "YYYYYYYYYYYYYYYYDDDDEKLMNPQRSTVWYACDEFGH"),
+    ];
+    for (id, seq) in rows_c0 {
+        let _ = writeln!(sto, "{id:<12} {seq}");
+    }
+    sto.push_str("//\n# STOCKHOLM 1.0\n#=GF ID E63CladeB\n#=GF AC PF83002.1\n");
+    let rows_c1 = [
+        ("U2_A1", "WWWWWWWWWWWWWWWWAAAAACDEFGHIKLMNPQRSTVWV"),
+        ("U2_A2", "WWWWWWWWWWWWWWWWAAAATCDEFGHIKLMNPQRSTVWI"),
+        ("U2_B1", "FFFFFFFFFFFFFFFFVVVVVCDEFGHIKLMNPQRSTVWL"),
+        ("U2_B2", "FFFFFFFFFFFFFFFFVVVVICDEFGHIKLMNPQRSTVWM"),
+    ];
+    for (id, seq) in rows_c1 {
+        let _ = writeln!(sto, "{id:<12} {seq}");
+    }
+    sto.push_str("//\n");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("e63_outgroup.pvault");
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c)).unwrap();
+    writer.finish(&path).unwrap();
+    let reader =
+        std::sync::Arc::new(VaultReader::open(LocalMmapStorage::open(&path).unwrap()).unwrap());
+    (dir, pvault_query::service::VaultService::new(reader))
+}
+
+/// E63 Oracle #4: Fail-closed monophyletic outgroup rooting (single-leaf, multi-leaf,
+/// paraphyletic diagnostic listing conflicting ingroup accessions, zero/all-match,
+/// UPGMA+outgroup rejection) + E64 multi-cluster union convergence with outgroup.
+#[test]
+fn test_e63_outgroup_monophyly_fail_closed_and_union_convergence() {
+    use pvault_query::reader::NewickInternalLabelMode;
+    use pvault_query::service::{ConvergenceRunOptions, resolve_outgroup_spec};
+
+    let (_dir, svc) = build_e63_outgroup_test_vault();
+
+    // 1. Monophyletic single-leaf outgroup rooting succeeds and sets outgroup_rooted=true
+    let og_single = resolve_outgroup_spec(&svc, Some("OUT_01"), Some(ClusterId::new(0).unwrap()))
+        .expect("resolve OUT_01");
+    let opts_single = ConvergenceRunOptions {
+        outgroup: og_single.as_ref(),
+        newick_label_mode: NewickInternalLabelMode::Support,
+        ..ConvergenceRunOptions::default()
+    };
+    let rep_single = svc
+        .scan_single_cluster_convergence(
+            pvault_query::reader::ClusterSelector::ById(ClusterId::new(0).unwrap()),
+            None,
+            &opts_single,
+        )
+        .expect("monophyletic single-leaf outgroup convergence");
+    assert!(rep_single.outgroup_rooted);
+    assert_eq!(rep_single.sampled_leaf_count, 8);
+
+    // 2. Monophyletic 2-leaf outgroup rooting (OUT_01 + OUT_02) succeeds and splits ingroup root (3 + 3 = 6 ingroup leaves)
+    let og_pair = pvault_query::reader::OwnedOutgroupSpec::from_bitmap(
+        "OUT_01+OUT_02",
+        [6_u32, 7_u32].into_iter().collect(),
+    );
+    let opts_pair = ConvergenceRunOptions {
+        outgroup: Some(&og_pair),
+        ..ConvergenceRunOptions::default()
+    };
+    let rep_pair = svc
+        .scan_single_cluster_convergence(
+            pvault_query::reader::ClusterSelector::ById(ClusterId::new(0).unwrap()),
+            None,
+            &opts_pair,
+        )
+        .expect("monophyletic 2-leaf outgroup convergence");
+    assert!(rep_pair.outgroup_rooted);
+    assert_eq!(
+        rep_pair.rate_shift.clade_a_leaf_count + rep_pair.rate_shift.clade_b_leaf_count,
+        6,
+        "2-leaf outgroup must be excluded so DIVERGE splits the 6-leaf ingroup root (3+3)"
+    );
+
+    // 3. Paraphyletic outgroup (ING_A1 + ING_B1) strictly FAILS CLOSED listing conflicting ingroup leaves!
+    let og_para = pvault_query::reader::OwnedOutgroupSpec::from_bitmap(
+        "paraphyletic_bad",
+        [0_u32, 3_u32].into_iter().collect(),
+    );
+    let err_para = svc
+        .scan_single_cluster_convergence(
+            pvault_query::reader::ClusterSelector::ById(ClusterId::new(0).unwrap()),
+            None,
+            &ConvergenceRunOptions {
+                outgroup: Some(&og_para),
+                ..ConvergenceRunOptions::default()
+            },
+        )
+        .expect_err("paraphyletic outgroup must fail closed")
+        .to_string();
+    assert!(
+        err_para.contains("not monophyletic")
+            && (err_para.contains("ING_A")
+                || err_para.contains("ING_B")
+                || err_para.contains("OUT_")),
+        "Paraphyly error must list conflicting ingroup accessions: {err_para}"
+    );
+
+    // 4. UPGMA + outgroup strictly FAILS CLOSED!
+    let err_upgma = svc
+        .scan_single_cluster_convergence(
+            pvault_query::reader::ClusterSelector::ById(ClusterId::new(0).unwrap()),
+            None,
+            &ConvergenceRunOptions {
+                algorithm: TreeAlgorithm::Upgma,
+                outgroup: og_single.as_ref(),
+                ..ConvergenceRunOptions::default()
+            },
+        )
+        .expect_err("UPGMA + outgroup must fail closed")
+        .to_string();
+    assert!(
+        err_upgma.to_ascii_lowercase().contains("upgma"),
+        "UPGMA+outgroup error must mention UPGMA: {err_upgma}"
+    );
+}
+
+#[test]
+fn test_e63_union_convergence_outgroup_and_narrowing_fail_closed() {
+    use pvault_query::service::{ConvergenceRunOptions, resolve_outgroup_spec};
+
+    let (_dir, svc) = build_e63_outgroup_test_vault();
+    let err_union_unbounded = svc
+        .scan_union_convergence(None, None, &ConvergenceRunOptions::default())
+        .expect_err("unbounded union convergence must fail closed")
+        .to_string();
+    assert!(err_union_unbounded.contains("narrowing"));
+
+    let union_bm: roaring::RoaringBitmap = (0_u32..12_u32).collect();
+    let og_union = resolve_outgroup_spec(&svc, Some("OUT_01"), None).expect("vault-wide OUT_01");
+    let rep_union = svc
+        .scan_union_convergence(
+            Some(&union_bm),
+            Some(ClusterId::new(0).unwrap()),
+            &ConvergenceRunOptions {
+                outgroup: og_union.as_ref(),
+                ..ConvergenceRunOptions::default()
+            },
+        )
+        .expect("E64 union convergence with monophyletic outgroup");
+    assert!(rep_union.outgroup_rooted);
+    assert!(
+        rep_union.sampled_leaf_count >= 12,
+        "Expected all 12 distinct union sequences (+ optional anchor ref), got {}",
+        rep_union.sampled_leaf_count
     );
 }

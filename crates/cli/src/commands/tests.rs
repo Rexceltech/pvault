@@ -365,6 +365,9 @@ fn cmd_inspect_surfaces_section6_biophys_algo_fingerprint() {
             query: None,
             where_clause: None,
             anchor: None,
+            algorithm: None,
+            outgroup: None,
+            newick_support: false,
             metric: None,
             max_leaves: 64,
             epistasis: false,
@@ -781,6 +784,9 @@ fn rm176_cli_audit_fail_closed_vep_topo_and_inspect_diagnostic() {
         query: None,
         where_clause: None,
         anchor: None,
+        algorithm: None,
+        outgroup: None,
+        newick_support: false,
         metric: None,
         max_leaves: 64,
         epistasis: false,
@@ -1699,6 +1705,9 @@ fn e64_cli_union_inspect_msa_asr_and_contrast() {
             query: None,
             where_clause: Some("len >= 50".to_owned()),
             anchor: Some("1".to_owned()),
+            algorithm: None,
+            outgroup: None,
+            newick_support: false,
             metric: None,
             max_leaves: 64,
             epistasis: false,
@@ -1749,6 +1758,7 @@ fn e64_cli_union_inspect_msa_asr_and_contrast() {
             node: None,
             model: "lg".to_owned(),
             algorithm: "nj".to_owned(),
+            outgroup: None,
             metric: None,
             max_leaves: 64,
             json: true,
@@ -1770,4 +1780,56 @@ fn e64_cli_union_inspect_msa_asr_and_contrast() {
     super::cmd_contrast(&contrast, None).expect("union cmd_contrast");
     contrast.target = Some("0".to_owned());
     assert!(super::cmd_contrast(&contrast, None).is_err());
+}
+
+#[test]
+fn e63_cli_converge_union_and_fail_closed() {
+    use crate::CliContrastFormat;
+    let (_tmp, vault_path) = write_e64_cli_union_vault();
+    for fmt in [
+        CliContrastFormat::Json,
+        CliContrastFormat::Tsv,
+        CliContrastFormat::Text,
+    ] {
+        super::cmd_converge(
+            &crate::ConvergeArgs {
+                vault: vault_path.clone(),
+                target: None,
+                query: None,
+                where_clause: Some("len >= 50".to_owned()),
+                anchor: Some("1".to_owned()),
+                outgroup: None,
+                foreground: Some("cluster_id = 0".to_owned()),
+                background: Some("cluster_id = 1".to_owned()),
+                algorithm: "ml_nni".to_owned(),
+                metric: None,
+                newick_support: true,
+                max_leaves: 64,
+                top_k: 10,
+                format: fmt,
+            },
+            None,
+        )
+        .expect("union cmd_converge");
+    }
+    let err_unbounded = super::cmd_converge(
+        &crate::ConvergeArgs {
+            vault: vault_path,
+            target: None,
+            query: None,
+            where_clause: None,
+            anchor: None,
+            outgroup: None,
+            foreground: None,
+            background: None,
+            algorithm: "ml_nni".to_owned(),
+            metric: None,
+            newick_support: false,
+            max_leaves: 64,
+            top_k: 10,
+            format: CliContrastFormat::Json,
+        },
+        None,
+    );
+    assert!(err_unbounded.is_err());
 }

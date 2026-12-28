@@ -6,6 +6,7 @@
 pub mod catalog;
 pub mod colabfold;
 pub mod contrast;
+pub mod convergence;
 pub mod cross_cluster;
 pub mod cross_cluster_3di;
 pub mod discovery;
@@ -51,6 +52,11 @@ pub use contrast::{
     CrossClusterContrastRequest, DEFAULT_CONTRAST_MAX_GROUP_ROWS, DEFAULT_CONTRAST_TOP_K,
     MAX_CONTRAST_GROUP_ROWS, MAX_CONTRAST_TOP_K, SingleClusterContrastRequest,
     UnionClusterContrastRequest, format_clade_contrast_tsv,
+};
+pub use convergence::{
+    ClusterConvergeRequestDto, ConvergenceRunOptions, bitmap_to_tree_leaf_mask,
+    evaluate_convergence_on_tree, format_convergence_text, format_convergence_tsv,
+    resolve_clade_or_outgroup_bitmap, resolve_outgroup_spec,
 };
 pub use cross_cluster::{
     AncestralNodeRequest, CrossClusterInspectOptions, CrossClusterInspectionOutcome,
