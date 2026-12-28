@@ -145,6 +145,8 @@ impl<S: VaultStorage> McpServer<S> {
             5,
             where_bm.as_ref(),
         )?;
+        inspected.dto.top_superkingdoms.truncate(4);
+        inspected.dto.top_clades.truncate(5);
         inspected.dto.top_tax_ids.truncate(5);
         Self::trim_inspect_spatial_conservation(&mut inspected.dto, 3);
         let conservation_uri = self
@@ -203,6 +205,8 @@ impl<S: VaultStorage> McpServer<S> {
             .inspect_cross_cluster_query(&ctx, &opts)
             .map_err(|e| map_cross_cluster_sdp_error(e, phy_opt))?;
         let limit_tax = if phy_opt.is_some() { 3 } else { 5 };
+        outcome.dto.top_superkingdoms.truncate(4);
+        outcome.dto.top_clades.truncate(limit_tax);
         outcome.dto.top_tax_ids.truncate(limit_tax);
         if phy_opt.is_some() {
             outcome.dto.most_conserved_columns.truncate(3);
@@ -348,6 +352,8 @@ impl<S: VaultStorage> McpServer<S> {
             3,
             Some(&clade_bm),
         )?;
+        inspected.dto.top_superkingdoms.truncate(4);
+        inspected.dto.top_clades.truncate(3);
         inspected.dto.top_tax_ids.truncate(3);
         inspected.dto.most_conserved_columns.truncate(3);
         inspected.dto.saturated_pair_fraction = tree.saturated_pair_fraction;

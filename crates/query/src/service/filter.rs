@@ -616,7 +616,7 @@ impl<S: VaultStorage> VaultService<S> {
         let mut out = Vec::with_capacity(resolved_metas.len());
         for (idx, (pair, meta, centroid_seq_id)) in resolved_metas.into_iter().enumerate() {
             let cid = pair.cluster_id;
-            let (family_id, family_name) = match self.reader.family_for_cluster(cid) {
+            let (family_id, family_name) = match self.reader.explicit_family_for_cluster(cid) {
                 Some((fid, fname)) => (Some(fid), Some(fname.into_owned())),
                 None => (None, None),
             };

@@ -380,7 +380,7 @@ fn gap_2_1_audit_include_epistasis_wires_potts_into_batch_leaderboard() {
             .and_then(|m| m.multi_mutant_mode),
         Some(BatchMultiMutantMode::PairwiseCoupled),
         "include_epistasis=true with Neff >= 64 must emit PairwiseCoupled (neff={:?})",
-        rep_on.chains[0].neff
+        rep_on.chains[0].msa_neff.or(rep_on.chains[0].cluster_neff)
     );
 
     let lb_off = rep_off.batch_leaderboard.as_ref().expect("lb_off");

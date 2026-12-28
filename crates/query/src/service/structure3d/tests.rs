@@ -83,9 +83,11 @@ fn partial_length_experimental_pdb_construct_admitted_in_p3djoin_and_evaluated()
     let resolved_chain = svc.resolve_p3d_chain_for_seq(SeqId::new(0).unwrap());
     assert_eq!(resolved_chain.map(|e| e.chain_id), P3dChainId::new(0));
 
-    // 2. `measure_3d_by_accession` must succeed over the 30-aa construct without a 60 vs 30 length error.
+    // 2. `measure_3d_by_accession` must succeed over the 30-aa construct reporting full `seq_len == 60`
+    //    and `modeled_len == 30` (`INV-GEOM-SEQ-LEN-PARITY-1`).
     let geom = svc.measure_3d_by_accession("P04637", Vec::new()).unwrap();
-    assert_eq!(geom.seq_len, 30);
+    assert_eq!(geom.seq_len, 60);
+    assert_eq!(geom.modeled_len, 30);
 
     // 3. `export_sequence_pdb` must succeed and emit ATOM lines for the 30-aa construct.
     let pdb_text = svc.export_sequence_pdb(SeqId::new(0).unwrap(), 0).unwrap();
@@ -1442,6 +1444,7 @@ fn eval_chimeric_chain_geometry(
             accession: accession.to_owned(),
             coordinate_frame: pvault_storage::p3d::GeometryCoordinateFrame::CanonicalUniprot,
             origin_0based: chain.span.start().get(),
+            full_seq_len: None,
             seq_residues: &chain.residues,
             ensemble: &chain.ensemble,
             precomputed_3di: Some(&chain.states_3di),
@@ -3763,7 +3766,9 @@ fn rm196_symmetric_p3djoin_tag_stripping_preserves_homomer_and_heteromer_recipro
         .measure_3d_by_accession_with_options("9TAG_B", Vec::new(), None, Some(spec_a))
         .expect("B->A");
     assert_eq!(rep_ab.seq_len, 24);
+    assert_eq!(rep_ab.modeled_len, 24);
     assert_eq!(rep_ba.seq_len, 24);
+    assert_eq!(rep_ba.modeled_len, 24);
     assert!(!rep_ab.interchain_contacts.is_empty());
     let pairs_ab: std::collections::BTreeSet<(u16, u16, u32)> = rep_ab
         .interchain_contacts

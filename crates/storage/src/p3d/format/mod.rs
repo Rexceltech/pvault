@@ -301,7 +301,13 @@ impl std::error::Error for GeometryCoordError {}
 pub struct Geometry3dReportDto {
     pub seq_id: u32,
     pub accession: String,
+    /// Full canonical sequence length when known (falling back to `modeled_len` when unannotated;
+    /// always `>= modeled_len`, `INV-GEOM-SEQ-LEN-PARITY-1`).
     pub seq_len: usize,
+    /// Exact number of modeled 3D backbone residues in the evaluated structure (`<= seq_len`,
+    /// `INV-GEOM-SEQ-LEN-PARITY-1`).
+    #[serde(default)]
+    pub modeled_len: usize,
     #[serde(default)]
     pub coordinate_frame: GeometryCoordinateFrame,
     #[serde(default)]
@@ -381,6 +387,7 @@ impl Serialize for Geometry3dReportDto {
             seq_id: u32,
             accession: &'a str,
             seq_len: usize,
+            modeled_len: usize,
             coordinate_frame: GeometryCoordinateFrame,
             #[serde(skip_serializing_if = "Option::is_none")]
             canonical_span: Option<CanonicalSpan1>,
@@ -430,6 +437,11 @@ impl Serialize for Geometry3dReportDto {
             seq_id: self.seq_id,
             accession: &self.accession,
             seq_len: self.seq_len,
+            modeled_len: if self.modeled_len == 0 {
+                self.seq_len
+            } else {
+                self.modeled_len
+            },
             coordinate_frame: self.coordinate_frame,
             canonical_span: self.canonical_span,
             anchor_stride: self.anchor_stride,
@@ -485,6 +497,7 @@ impl schemars::JsonSchema for Geometry3dReportDto {
                 "seq_id",
                 "accession",
                 "seq_len",
+                "modeled_len",
                 "coordinate_frame",
                 "anchor_stride",
                 "pair_distances",
@@ -494,6 +507,7 @@ impl schemars::JsonSchema for Geometry3dReportDto {
                 "seq_id": { "type": "integer", "minimum": 0 },
                 "accession": { "type": "string" },
                 "seq_len": { "type": "integer", "minimum": 0 },
+                "modeled_len": { "type": "integer", "minimum": 0 },
                 "coordinate_frame": coord_frame,
                 "canonical_span": span1,
                 "anchor_stride": { "type": "integer", "minimum": 0 },

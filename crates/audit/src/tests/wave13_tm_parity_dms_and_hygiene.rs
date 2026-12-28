@@ -215,11 +215,16 @@ proptest! {
             CofactorTemplateAuthority::PredictedOrNo3d
         };
         let state = ChainCofactorAuditState::from_evidence(ChainCofactorEvidenceInput {
-            has_annotations,
+            surface_state: if has_annotations {
+                crate::diagnostics::multimer::ObservedCofactorSurfaceState::BiologicalAnnotated
+            } else {
+                crate::diagnostics::multimer::ObservedCofactorSurfaceState::None
+            },
             has_excised_active_sites: has_excised,
             has_ligand_contact_disruptions: false,
             holo_overlap,
             template_authority,
+            pocket_occupancy: crate::structural_model::PocketOccupancyAuthority::ApoUnoccupied,
         });
         let expect_truncated = !has_annotations
             && !has_excised
@@ -457,11 +462,12 @@ fn wave13_a3_and_a4_holo_overlap_multimer_host_parity_and_a12_edge_cases() {
     );
 
     let state_hsa = ChainCofactorAuditState::from_evidence(ChainCofactorEvidenceInput {
-        has_annotations: false,
+        surface_state: crate::diagnostics::multimer::ObservedCofactorSurfaceState::None,
         has_excised_active_sites: false,
         has_ligand_contact_disruptions: false,
         holo_overlap: TemplateHoloOverlapOutcome::OverlappingVettedOut,
         template_authority: CofactorTemplateAuthority::ExperimentalHighResApo,
+        pocket_occupancy: crate::structural_model::PocketOccupancyAuthority::ApoUnoccupied,
     });
     assert_eq!(state_hsa, ChainCofactorAuditState::ExperimentalHighResApo);
 

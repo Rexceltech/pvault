@@ -691,7 +691,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         {
             let pinned_family = self
                 .reader()
-                .family_for_cluster(cid)
+                .explicit_family_for_cluster(cid)
                 .map(|(_, name)| name.into_owned())
                 .filter(|n| !n.is_empty());
             if let search_seed::ResolvedClusterMatch::UnrelatedExplicitPin(mismatch) =

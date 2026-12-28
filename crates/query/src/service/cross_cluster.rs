@@ -1236,11 +1236,19 @@ fn build_cross_cluster_leaf_nodes_and_matrix<S: VaultStorage>(
     (nodes, aligned_matrix)
 }
 
+struct CrossClusterTaxonSummary {
+    mean_pct_id: u64,
+    distinct_tax_count: usize,
+    top_superkingdoms: Vec<TaxonCountDto>,
+    top_clades: Vec<TaxonCountDto>,
+    top_tax_ids: Vec<TaxonCountDto>,
+}
+
 fn collect_cross_cluster_taxon_summary<S: VaultStorage>(
     svc: &VaultService<S>,
     pool: &ProjectedMemberPool,
     total_represented: u32,
-) -> (u64, usize, Vec<TaxonCountDto>) {
+) -> CrossClusterTaxonSummary {
     let mut tax_counts: HashMap<TaxId, u64> = HashMap::new();
     let mut sum_query_pct = 0u64;
     for r in &pool.rows {
@@ -1251,26 +1259,21 @@ fn collect_cross_cluster_taxon_summary<S: VaultStorage>(
     }
     let distinct_tax_count = tax_counts.len();
     let meta_idx = svc.reader().metadata();
-    let mut top_tax_ids: Vec<TaxonCountDto> = tax_counts
-        .into_iter()
-        .map(|(tax_id, count)| TaxonCountDto {
-            tax_id,
-            taxon_label: String::new(),
-            count,
-        })
-        .collect();
-    top_tax_ids.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.tax_id.cmp(&b.tax_id)));
-    top_tax_ids.truncate(10);
-    for t in &mut top_tax_ids {
-        t.taxon_label = meta_idx.taxon_display_label(t.tax_id);
-    }
+    let (top_tax_ids, top_superkingdoms, top_clades) =
+        super::overview::rollup_cluster_taxon_summary(meta_idx, tax_counts);
     let mean_pct_id = if pool.rows.is_empty() {
         100
     } else {
         let _ = total_represented;
         sum_query_pct / (pool.rows.len() as u64)
     };
-    (mean_pct_id, distinct_tax_count, top_tax_ids)
+    CrossClusterTaxonSummary {
+        mean_pct_id,
+        distinct_tax_count,
+        top_superkingdoms,
+        top_clades,
+        top_tax_ids,
+    }
 }
 
 fn resolve_cross_cluster_clade_and_asr(
@@ -1517,8 +1520,7 @@ impl<S: VaultStorage> VaultService<S> {
             .collect();
         let col_dtos = Self::build_most_conserved_columns(&profile, opts.top_k_cols);
         let column_conservation = Self::build_all_column_conservation_rows(&profile, None);
-        let (mean_pct_id, distinct_tax_count, top_tax_ids) =
-            collect_cross_cluster_taxon_summary(self, pool, total_represented);
+        let taxon_summary = collect_cross_cluster_taxon_summary(self, pool, total_represented);
         let frame_label = if ctx.query_label.trim().is_empty() {
             "query".to_owned()
         } else {
@@ -1539,12 +1541,13 @@ impl<S: VaultStorage> VaultService<S> {
                 "Query-anchored cross-cluster cohort ({} surviving clusters)",
                 reconciled.cluster_count
             ),
+            centroid_is_fragment: false,
             member_count: total_represented,
             intact_n_term_count: None,
             intact_c_term_count: None,
             centroid_len: u16::try_from(q_len).unwrap_or(u16::MAX),
-            mean_pct_id,
-            distinct_tax_count,
+            mean_pct_id: taxon_summary.mean_pct_id,
+            distinct_tax_count: taxon_summary.distinct_tax_count,
             neff: profile.neff,
             neff_per_sqrt_len: profile.neff_per_sqrt_len,
             cluster_neff: None,
@@ -1553,7 +1556,9 @@ impl<S: VaultStorage> VaultService<S> {
             foldability_tier: profile.foldability_tier.as_str().to_owned(),
             conserved_columns_frame_accession: Some(frame_label),
             most_conserved_columns: col_dtos,
-            top_tax_ids,
+            top_superkingdoms: taxon_summary.top_superkingdoms,
+            top_clades: taxon_summary.top_clades,
+            top_tax_ids: taxon_summary.top_tax_ids,
             consensus_preview,
             spatial_conservation: None,
             bound_cofactors: Vec::new(),

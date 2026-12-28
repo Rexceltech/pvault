@@ -2189,6 +2189,14 @@ impl<S: VaultStorage> VaultService<S> {
         {
             let _ = resolved.set_canonical_origin_0based(win.canonical_origin_0based);
         }
+        if self.reader.entity_kind() != pvault_core::types::VaultEntityKind::DomainSlice
+            && let Some(e) = join_idx.primary_entry_for_chain(resolved.chain_id)
+            && let Some(sid) = SeqId::new(e.pvault_seq_id)
+            && let Some(seq_entry) = self.reader.seq_entry(sid)
+            && usize::from(seq_entry.seq_len) >= resolved.residues.len()
+        {
+            resolved.full_chain_len = seq_entry.seq_len;
+        }
         resolved
     }
 

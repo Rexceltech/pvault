@@ -265,6 +265,33 @@ impl BatchStruct3dStatus {
     }
 }
 
+/// Canonical calibrated physical-nat (`calibrated_nats`, base-$e$ log-odds) classification cutoffs
+/// hoisted once onto [`BatchLeaderboardMeta`] from [`MutationalEffectClass`] SSOT constants
+/// (`INV-VEP-THRESHOLDS-SSOT-1`).
+#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ScoreThresholdsNatsDto {
+    /// Composite / evolutionary deleteriousness threshold (`-ln(2) ≈ -0.6931` nats).
+    pub deleterious_composite_nats: f32,
+    /// Calibrated 3D structural destabilization threshold (`-1.0` nat).
+    pub destabilizing_3d_nats: f32,
+    /// Positive consensus promotion threshold (`+0.50` nats).
+    pub favored_consensus_nats: f32,
+}
+
+impl ScoreThresholdsNatsDto {
+    /// Canonical SSOT thresholds derived directly from [`MutationalEffectClass`] constants.
+    #[inline]
+    #[must_use]
+    pub const fn canonical() -> Self {
+        Self {
+            deleterious_composite_nats: super::MutationalEffectClass::DELETERIOUS_COMPOSITE_NATS,
+            destabilizing_3d_nats: super::MutationalEffectClass::DELETERIOUS_STRUCT3D_NATS,
+            favored_consensus_nats: super::MutationalEffectClass::FAVORED_CONSENSUS_MIN_NATS,
+        }
+    }
+}
+
 /// Hoisted per-batch provenance header emitted once per leaderboard (`RM-171`, `INV-BATCH-3AXIS-SITE-CTX-1`),
 /// eliminating repeated per-row `ranking_mode` and `fitness_source` boilerplate across all 4 surfaces.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -273,7 +300,7 @@ pub struct BatchLeaderboardMeta {
     pub ranking_mode: BatchRankingMode,
     pub fitness_source: FitnessSource,
     /// Live VEP MSA effective depth ($N_{\text{eff}}$) backing MSA scoring (`None` under
-    /// `Pvvep3dOnly`), explicitly distinct from precomputed vault cluster `chains[].neff`.
+    /// `Pvvep3dOnly`), explicitly distinct from single-cluster `chains[].cluster_neff`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub msa_neff: Option<f32>,
     /// Active VEP neural model identifier when `PVVEP08` is active (e.g. `"pvvep08_v82_poe_c2_fold1"`).
@@ -293,6 +320,9 @@ pub struct BatchLeaderboardMeta {
     /// (`"calibrated_nats"`, base-$e$ log-odds, unified with `vep_landscape` / `optimize_construct`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub score_unit: Option<String>,
+    /// Canonical calibrated-nat classification thresholds (`INV-VEP-THRESHOLDS-SSOT-1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub score_thresholds_nats: Option<ScoreThresholdsNatsDto>,
     /// Compact 1-line legend defining tokens used inside `batch_leaderboard[].site` when at least
     /// one row carries a non-empty `site` annotation.
     #[serde(default, skip_serializing_if = "Option::is_none")]

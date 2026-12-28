@@ -568,20 +568,35 @@ pub const FREQUENT_CURATED_HANDLES: &[&str] = &[
     "degron_ken_box",
 ];
 
-/// Eukaryotic trafficking `SLiM` handles gated to `Eukaryota` on default `lookup_accession` / `WithMotifs`
-/// scans (`INV-G4-SLIM-TAXON-GATE`: suppressed on `Bacteria`, `Archaea`, and `Viruses`; retained on
-/// `Eukaryota` and `Unknown` taxonomy). Every ID MUST exist in [`CURATED_MOTIFS`].
+/// High-specificity eukaryotic-only trafficking handles gated to `Eukaryota` on default
+/// `lookup_accession` / `WithMotifs` scans (`INV-G4-SLIM-TAXON-GATE`: suppressed on `Bacteria`,
+/// `Archaea`, and `Viruses`; retained on `Eukaryota` and `Unknown` taxonomy). Strictly disjoint
+/// from [`LOOKUP_SUPPRESSED_DEGENERATE_MOTIFS`]. Every ID MUST exist in [`CURATED_MOTIFS`].
 pub const EUKARYOTIC_TRAFFICKING_SLIM_HANDLES: &[&str] = &[
-    "nes_crm1",
-    "tyr_sorting_yxxphi",
-    "nls_monopartite",
-    "pdz_class1_cterm",
+    "kdel",
+    "er_dilysine_kkxx",
+    "peroxisome_pts1",
+    "peroxisome_pts2",
+    "prenylation_caax",
+    "myristoylation_n_gly",
 ];
 
-/// Degenerate low-specificity 5-aa motif handles suppressed in default `lookup_accession` / `WithMotifs`
-/// lists (`INV-G4-SLIM-TAXON-GATE`) while remaining 100% active in explicit `WHERE motif = '@...'`
-/// DSL queries and 3D-corroborated construct audits (`FREQUENT_CURATED_HANDLES` intentionally unchanged).
-pub const LOOKUP_SUPPRESSED_DEGENERATE_MOTIFS: &[&str] = &["serine_hydrolase_gxsxg"];
+/// Short, low-information, or disorder-dependent `SLiM` handles suppressed in unprompted
+/// `lookup_accession` / `WithMotifs` lists (`INV-G4-SLIM-TAXON-GATE`; ELM / `ScanProsite`
+/// `SKIP_FREQUENT` sequence-information gating) while remaining 100% active in explicit
+/// `WHERE motif = '@...'` DSL queries and 3D-corroborated construct audits
+/// (`FREQUENT_CURATED_HANDLES` intentionally unchanged). Strictly disjoint from
+/// [`EUKARYOTIC_TRAFFICKING_SLIM_HANDLES`].
+pub const LOOKUP_SUPPRESSED_DEGENERATE_MOTIFS: &[&str] = &[
+    "serine_hydrolase_gxsxg",
+    "his_metal_hx3h",
+    "tyr_sorting_yxxphi",
+    "nes_crm1",
+    "retinoblastoma_lxcxe",
+    "nls_monopartite",
+    "pdz_class1_cterm",
+    "degron_py_nedd4",
+];
 
 /// Closed 1-byte taxonomic domain scope for lookup motif gating (`Option<MotifTaxonScope>` is 1 byte;
 /// `INV-G4-SLIM-TAXON-GATE`).
@@ -2102,26 +2117,44 @@ mod lane_g_lookup_slim_tests {
 
     #[test]
     fn lane_g_lookup_slim_taxon_gate_and_gxsxg_isolation() {
+        // 0. Disjointness invariant: EUKARYOTIC_TRAFFICKING_SLIM_HANDLES ∩ LOOKUP_SUPPRESSED_DEGENERATE_MOTIFS == ∅.
+        for h in EUKARYOTIC_TRAFFICKING_SLIM_HANDLES {
+            assert!(
+                !LOOKUP_SUPPRESSED_DEGENERATE_MOTIFS.contains(h),
+                "handle '{h}' must not appear in both EUKARYOTIC_TRAFFICKING_SLIM_HANDLES and LOOKUP_SUPPRESSED_DEGENERATE_MOTIFS"
+            );
+        }
+
         // 1. FREQUENT_CURATED_HANDLES must NOT include serine_hydrolase_gxsxg so pvault-audit INV-B3 stays intact.
         assert!(
             !FREQUENT_CURATED_HANDLES.contains(&"serine_hydrolase_gxsxg"),
             "serine_hydrolase_gxsxg must stay outside FREQUENT_CURATED_HANDLES"
         );
-        // Explicit PROSITE compilation for WHERE motif = '@serine_hydrolase_gxsxg' remains functional.
+        // Explicit PROSITE compilation for WHERE motif = '@serine_hydrolase_gxsxg' and '@his_metal_hx3h' remains functional.
         let pat = PrositePattern::compile("@serine_hydrolase_gxsxg").expect("compile gxsxg");
-        let seq: Vec<Residue> = "MKKKRAAAGVSGGALVMLVMLVMLAAAAYAALAAASTV"
+        let pat_hx3h = PrositePattern::compile("@his_metal_hx3h").expect("compile hx3h");
+        // Probe matches: myristoylation_n_gly (N-term MGAAAS), nls_monopartite (KKKR),
+        // serine_hydrolase_gxsxg (GVSGG), his_metal_hx3h (HAAAH), nes_crm1 (LVMLVMLVML),
+        // tyr_sorting_yxxphi (YAAL), retinoblastoma_lxcxe (LFCAE), degron_py_nedd4 (PPAY),
+        // and kdel (C-term KDEL).
+        let seq: Vec<Residue> = "MGAAASKKKRAAAGVSGGAHAAAHLVMLVMLVMLAAAAYAALALFCAEAPPAYAKDEL"
             .bytes()
             .map(|b| Residue::from_ascii(b).expect("aa"))
             .collect();
         let slice = PolypeptideSlice::full_length(&seq);
         assert!(pat.is_match(slice));
+        assert!(pat_hx3h.is_match(slice));
 
         let raw = scan_sequence_motifs_in::<Member>(slice, None, true);
         for req in [
+            "myristoylation_n_gly",
+            "kdel",
             "nls_monopartite",
             "nes_crm1",
             "tyr_sorting_yxxphi",
-            "pdz_class1_cterm",
+            "retinoblastoma_lxcxe",
+            "degron_py_nedd4",
+            "his_metal_hx3h",
             "serine_hydrolase_gxsxg",
         ] {
             assert!(
@@ -2130,14 +2163,18 @@ mod lane_g_lookup_slim_tests {
             );
         }
 
-        // 2. NonEukaryota suppresses all 4 eukaryotic trafficking SLiMs AND serine_hydrolase_gxsxg.
+        // 2. NonEukaryota suppresses eukaryotic trafficking SLiMs AND all degenerate/IDR-dependent motifs.
         let mut non_euk = raw.clone();
         filter_lookup_motifs_for_taxon(&mut non_euk, MotifTaxonScope::NonEukaryota);
         for suppressed in [
+            "myristoylation_n_gly",
+            "kdel",
             "nls_monopartite",
             "nes_crm1",
             "tyr_sorting_yxxphi",
-            "pdz_class1_cterm",
+            "retinoblastoma_lxcxe",
+            "degron_py_nedd4",
+            "his_metal_hx3h",
             "serine_hydrolase_gxsxg",
         ] {
             assert!(
@@ -2146,20 +2183,23 @@ mod lane_g_lookup_slim_tests {
             );
         }
 
-        // 3. Eukaryota and Unknown retain eukaryotic trafficking SLiMs while suppressing degenerate gxsxg.
+        // 3. Eukaryota and Unknown retain high-specificity eukaryotic trafficking motifs (`kdel`,
+        //    `myristoylation_n_gly`) while suppressing all degenerate/IDR-dependent motifs (`B3`+`B4`).
         for scope in [MotifTaxonScope::Eukaryota, MotifTaxonScope::Unknown] {
             let mut kept = raw.clone();
             filter_lookup_motifs_for_taxon(&mut kept, scope);
-            for slim in EUKARYOTIC_TRAFFICKING_SLIM_HANDLES {
+            for retained in ["kdel", "myristoylation_n_gly"] {
                 assert!(
-                    kept.iter().any(|m| m.id == *slim),
-                    "{scope:?} lookup must retain '{slim}'"
+                    kept.iter().any(|m| m.id == retained),
+                    "{scope:?} lookup must retain high-specificity eukaryotic motif '{retained}'"
                 );
             }
-            assert!(
-                !kept.iter().any(|m| m.id == "serine_hydrolase_gxsxg"),
-                "{scope:?} default lookup must suppress degenerate serine_hydrolase_gxsxg"
-            );
+            for deg in LOOKUP_SUPPRESSED_DEGENERATE_MOTIFS {
+                assert!(
+                    !kept.iter().any(|m| m.id == *deg),
+                    "{scope:?} default lookup must suppress degenerate/IDR motif '{deg}'"
+                );
+            }
         }
     }
 }

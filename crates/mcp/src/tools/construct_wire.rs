@@ -1363,7 +1363,7 @@ mod tests {
             ch.matched_seq_id = Some(cid);
             ch.cluster_id = Some(10);
             ch.family_name = Some("TestFam".to_owned());
-            ch.neff = Some(42.0);
+            ch.cluster_neff = Some(42.0);
             ch.homolog_count = 100;
             ch.max_hydro_19 = Some(0.5);
             ch.gravy = Some(-0.2);
@@ -1828,6 +1828,7 @@ mod tests {
             multi_mutant_mode: None,
             epistemic_note: None,
             score_unit: Some(BatchLeaderboardMeta::SCORE_UNIT_CALIBRATED_NATS.to_owned()),
+            score_thresholds_nats: Some(pvault_core::epistasis::ScoreThresholdsNatsDto::canonical()),
             site_legend: None,
         });
         rep.batch_leaderboard = Some(
@@ -2626,6 +2627,7 @@ mod tests {
             multi_mutant_mode: None,
             epistemic_note: None,
             score_unit: Some(BatchLeaderboardMeta::SCORE_UNIT_CALIBRATED_NATS.to_owned()),
+            score_thresholds_nats: Some(pvault_core::epistasis::ScoreThresholdsNatsDto::canonical()),
             site_legend: Some(BatchLeaderboardMeta::SITE_LEGEND.to_owned()),
         });
         rep.chains[0].signal_peptide_cleavage_pos = ConstructPos1::new(21);

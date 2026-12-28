@@ -2176,7 +2176,7 @@ impl<'a, S: VaultStorage + 'a, E: DslVaultEnv<S> + ?Sized> DslEval<'a, S, E> {
                     Self::fetch_page_record_header(meta, seq_id, raw_id, mode.include_description);
                 let tax_id = meta.seq_tax_id(seq_id);
                 let (family_id, family_name) = reader
-                    .family_for_cluster(cluster_id)
+                    .explicit_family_for_cluster(cluster_id)
                     .map_or((None, None), |(fid, fname)| {
                         (Some(fid), Some(fname.into_owned()))
                     });

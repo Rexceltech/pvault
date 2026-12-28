@@ -79,7 +79,7 @@ use std::sync::Arc;
 fn minimal_chain(chain_id: u32) -> ChainViabilityDto {
     let mut ch = default_stub_chain(&format!("CHAIN_{chain_id}"), 120);
     ch.chain_id = chain_id;
-    ch.neff = Some(0.0);
+    ch.cluster_neff = Some(0.0);
     ch.max_hydro_19 = Some(0.0);
     ch.gravy = Some(-0.3);
     ch.aliphatic_index = Some(80.0);
@@ -1777,7 +1777,8 @@ fn pass2_normalized_wire_conservation_homomer_stubs_and_detail_matrix() {
         stub.buffer_audit.is_none()
             && stub.cleavage_profile.is_none()
             && stub.gravy.is_none()
-            && stub.neff.is_none()
+            && stub.cluster_neff.is_none()
+            && stub.msa_neff.is_none()
     );
     let resolved = r2.resolve_chain(2).expect("resolve 2");
     assert_eq!(resolved.chain_id, 1);
@@ -1855,7 +1856,7 @@ fn evidence_coverage_rollup_and_retired_diagnostics_absent() {
 
     let res = parse_res("MKTIIALSYIFCLVFADYKDDDDKLEVLFQGPACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY");
     let mut ch = make_minimal_chain_dto(&res);
-    ch.neff = Some(1.0);
+    ch.cluster_neff = Some(1.0);
     ch.surface_audit = Some(ChainSurfaceAuditDto {
         max_sap_8a: 1.6,
         exposed_free_cysteines: vec![ExposedFreeCysDto {
@@ -2255,7 +2256,7 @@ fn audit_polish_6_singleton_cluster_dms_skipped_and_oob_fail_closed() {
     let seq = parse_res(seq_str);
     sh_hoist.sampled_rows = 1;
     let mut sh_ch = make_minimal_chain_dto(&seq);
-    (sh_ch.cluster_id, sh_ch.homolog_count, sh_ch.neff) = (Some(42), 1, Some(1.0));
+    (sh_ch.cluster_id, sh_ch.homolog_count, sh_ch.cluster_neff) = (Some(42), 1, Some(1.0));
     let mut q_dms = ConstructAuditQuery::new(seq_str);
     (q_dms.vault_name, q_dms.dms_span) = (Some("sprot2503"), Some(cspan(1, 5)));
     let out = AuditSvc(&svc_fx)
@@ -3352,7 +3353,7 @@ fn test_biophysical_compartment_fallback_and_cxxc_exclusion() {
         let mut ch = default_stub_chain(&format!("chain_{id}"), 100);
         (
             ch.chain_id,
-            ch.neff,
+            ch.cluster_neff,
             ch.homolog_count,
             ch.has_signal_peptide,
             ch.tm_helices,
@@ -4995,7 +4996,7 @@ fn audit_ki13_mixed_multimer_coverage_rollup_and_empty_rollup() {
     ch_v.chain_id = 1;
     ch_v.matched_accession = Some("P00720".to_owned());
     ch_v.homolog_count = 120;
-    ch_v.neff = Some(64.0);
+    ch_v.cluster_neff = Some(64.0);
     ch_v.evidence_coverage =
         EvidenceCoverageDto::from_input(crate::dto::ChainEvidenceCoverageInput {
             homolog_count: 120,

@@ -523,7 +523,10 @@ impl<S: VaultStorage> VaultReader<S> {
         }
     }
 
-    /// Resolves `(FamilyId, family_name)` for `cluster_id` in $O(1)$ time.
+    /// Resolves `(FamilyId, family_name)` for `cluster_id` in $O(1)$ time, including synthetic
+    /// centroid-accession mappings on `IdentityClusterCentroid` vaults (strictly for internal DSL
+    /// `WHERE family = ...` evaluation). User-facing DTOs MUST call [`Self::explicit_family_for_cluster`]
+    /// (`INV-FAMILY-NAME-EXPLICIT-ONLY-1`).
     #[must_use]
     pub fn family_for_cluster(&self, cluster_id: ClusterId) -> Option<(FamilyId, Cow<'_, str>)> {
         let meta = self.cluster_meta(cluster_id)?;
@@ -573,6 +576,26 @@ impl<S: VaultStorage> VaultReader<S> {
                 let fid = (*table.get(cluster_id.get() as usize)?)?;
                 let name = self.metadata.family_name(fid)?;
                 Some((fid, Cow::Borrowed(name)))
+            }
+        }
+    }
+
+    /// Resolves explicit family metadata `(FamilyId, family_name)` for user-facing DTOs in $O(1)$
+    /// time (`INV-FAMILY-NAME-EXPLICIT-ONLY-1`).
+    ///
+    /// Returns `None` on [`FamilyMappingMode::IdentityClusterCentroid`] vaults (`sprot2503`,
+    /// `uniref30_2601`) so individual cluster centroid accessions are never overloaded into
+    /// `family_name` / `family_id`.
+    #[inline]
+    #[must_use]
+    pub fn explicit_family_for_cluster(
+        &self,
+        cluster_id: ClusterId,
+    ) -> Option<(FamilyId, Cow<'_, str>)> {
+        match self.metadata.family_mapping_mode() {
+            FamilyMappingMode::IdentityClusterCentroid => None,
+            FamilyMappingMode::ExplicitFamilyNames | FamilyMappingMode::GeneralDisjointBitmaps => {
+                self.family_for_cluster(cluster_id)
             }
         }
     }

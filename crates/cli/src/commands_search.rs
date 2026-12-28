@@ -373,10 +373,11 @@ pub(crate) fn cmd_measure_3d(
     }
 
     println!(
-        "3D Geometry Report: seq_id={} ({}) len={} frame={} anchor_stride={} 3Di_prefix={}",
+        "3D Geometry Report: seq_id={} ({}) len={} modeled_len={} frame={} anchor_stride={} 3Di_prefix={}",
         report.seq_id,
         report.accession,
         report.seq_len,
+        report.modeled_len,
         report.coordinate_frame.as_str(),
         report.anchor_stride,
         report.state3di_prefix_32

@@ -84,18 +84,28 @@ impl MetalClass {
     }
 
     /// Returns `true` iff `r` is an accepted sidechain donor residue for this metal coordination
-    /// chemistry class (`INV-CMM-1`, `INV-LANE1-METAL-COFACTOR-5`, `HA-15`; Harding 2004;
-    /// Andreini et al. 2008).
+    /// chemistry class (`INV-CMM-1`, `INV-LANE1-METAL-COFACTOR-5`, `INV-PDB-MODIFIED-DONOR-1`,
+    /// `HA-15`; Harding 2004; Andreini et al. 2008). Selenocysteine (`Residue::U`, soft selenolate)
+    /// is accepted strictly by soft/borderline thiolate classes and rejected by hard oxygen classes.
     #[inline]
     #[must_use]
     pub const fn accepts_donor(self, r: Residue) -> bool {
         match self {
             Self::TransitionThiolateImidazole | Self::CopperMonoOrDivalent => matches!(
                 r,
-                Residue::C | Residue::H | Residue::D | Residue::E | Residue::Y | Residue::M
+                Residue::C
+                    | Residue::U
+                    | Residue::H
+                    | Residue::D
+                    | Residue::E
+                    | Residue::Y
+                    | Residue::M
             ),
             Self::IronSulfurCluster => {
-                matches!(r, Residue::C | Residue::H | Residue::D | Residue::E)
+                matches!(
+                    r,
+                    Residue::C | Residue::U | Residue::H | Residue::D | Residue::E
+                )
             }
             Self::ManganeseRedox => matches!(
                 r,
@@ -610,5 +620,19 @@ pub fn evaluate_holo_metal_coordination(
             }
         }
         MetalClass::AlkalineEarthHard => evaluate_alkaline_earth_shell(summary, co_assisted),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_metal_class_accepts_donor_selenocysteine_hsab_partition() {
+        assert!(MetalClass::TransitionThiolateImidazole.accepts_donor(Residue::U));
+        assert!(MetalClass::CopperMonoOrDivalent.accepts_donor(Residue::U));
+        assert!(MetalClass::IronSulfurCluster.accepts_donor(Residue::U));
+        assert!(!MetalClass::ManganeseRedox.accepts_donor(Residue::U));
+        assert!(!MetalClass::AlkalineEarthHard.accepts_donor(Residue::U));
     }
 }

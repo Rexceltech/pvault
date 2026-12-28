@@ -3,10 +3,11 @@
 
 use super::ParsedStructureChain;
 use super::accumulator::{
-    BackboneAtomSlot, ChiAtomSlot, HetatmDonorKind, HetatmHeavyAtom, ResidueAccumulatorKey,
-    ResidueAtomHeader, SeqIdOrigin, hash_hetatm_instance_key, is_coordinating_sidechain_atom_bytes,
-    is_hydrogen_atom_bytes, is_primary_hetatm_alt_loc, is_sulfur_sidechain_atom_bytes,
-    normalize_alt_loc_byte, quantize_occupancy_bps,
+    BackboneAtomSlot, ChiAtomSlot, HetatmDonorKind, HetatmHeavyAtom, ModifiedSidechainDonorKind,
+    ResidueAccumulatorKey, ResidueAtomHeader, SeqIdOrigin, SidechainDonorFlags,
+    classify_modified_hetatm_sidechain_donor, hash_hetatm_instance_key,
+    is_coordinating_sidechain_atom_bytes, is_hydrogen_atom_bytes, is_primary_hetatm_alt_loc,
+    is_sulfur_sidechain_atom_bytes, normalize_alt_loc_byte, quantize_occupancy_bps,
 };
 use super::ascii::{parse_f32_fast_bytes, parse_i32_fast_bytes, parse_u16_fast_bytes};
 use super::assembly::{ParsedAssemblyGenRule, ParsedAssemblyOper, Se3Transform};
@@ -32,7 +33,7 @@ enum MmcifAtomKind {
     Sidechain {
         chi_slot: Option<ChiAtomSlot>,
         coordinating: bool,
-        is_sulfur: bool,
+        donor_flags: SidechainDonorFlags,
     },
     HetatmLigand,
 }
@@ -230,10 +231,15 @@ fn classify_mmcif_atom_token(tok: &[u8], is_hetatm_line: bool) -> Option<MmcifAt
         let chi_slot = ChiAtomSlot::from_atom_name_bytes(tok);
         let coordinating = is_coordinating_sidechain_atom_bytes(tok);
         if chi_slot.is_some() || coordinating {
+            let donor_flags = if coordinating && is_sulfur_sidechain_atom_bytes(tok) {
+                SidechainDonorFlags::SULFUR
+            } else {
+                SidechainDonorFlags::NONE
+            };
             Some(MmcifAtomKind::Sidechain {
                 chi_slot,
                 coordinating,
-                is_sulfur: coordinating && is_sulfur_sidechain_atom_bytes(tok),
+                donor_flags,
             })
         } else if is_hetatm_line {
             Some(MmcifAtomKind::HetatmLigand)
@@ -840,13 +846,13 @@ fn record_mmcif_atom_coords(
         MmcifAtomKind::Sidechain {
             chi_slot,
             coordinating,
-            is_sulfur,
+            donor_flags,
         } => {
             if let Some(c_slot) = chi_slot {
                 builder.push_chi_atom(hdr, c_slot, [x, y, z]);
             }
             if coordinating && builder.model_num == 1 {
-                builder.push_sidechain_atom_with_sulfur(hdr, [x, y, z], is_sulfur);
+                builder.push_sidechain_atom_with_flags(hdr, [x, y, z], donor_flags);
             }
         }
         MmcifAtomKind::HetatmLigand => {}
@@ -900,6 +906,36 @@ fn push_mmcif_atom_row<'a>(
     {
         return;
     }
+
+    let atom_kind = if is_hetatm {
+        let atom_tok = MmcifAtomSiteColumns::tok(cols.atom_id, tokens).unwrap_or(&[]);
+        let elem_tok = MmcifAtomSiteColumns::tok(cols.type_symbol, tokens).unwrap_or(&[]);
+        match atom_kind {
+            MmcifAtomKind::Backbone(slot) => MmcifAtomKind::Backbone(slot),
+            MmcifAtomKind::Sidechain { chi_slot, .. } => {
+                let mod_kind = classify_modified_hetatm_sidechain_donor(atom_tok, elem_tok);
+                let coordinating = mod_kind != ModifiedSidechainDonorKind::None;
+                MmcifAtomKind::Sidechain {
+                    chi_slot,
+                    coordinating,
+                    donor_flags: SidechainDonorFlags::from_modified_kind(mod_kind),
+                }
+            }
+            MmcifAtomKind::HetatmLigand => {
+                let mod_kind = classify_modified_hetatm_sidechain_donor(atom_tok, elem_tok);
+                if mod_kind == ModifiedSidechainDonorKind::None {
+                    return;
+                }
+                MmcifAtomKind::Sidechain {
+                    chi_slot: None,
+                    coordinating: true,
+                    donor_flags: SidechainDonorFlags::from_modified_kind(mod_kind),
+                }
+            }
+        }
+    } else {
+        atom_kind
+    };
 
     let slot_bit = match atom_kind {
         MmcifAtomKind::Backbone(slot) => 1u8 << (slot as u8),

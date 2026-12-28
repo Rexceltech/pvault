@@ -309,3 +309,71 @@ fn test_cyclic_taxonomy_parent_links_fail_closed() {
         "unexpected error message: {msg}"
     );
 }
+
+#[test]
+fn test_ancestor_at_dominant_clade_rank_leaf_ascent_kingdom_phylum_domain_realm() {
+    let tmp = tempfile::tempdir().unwrap();
+    let taxdump_dir = tmp.path().join("clade_rank_taxdump");
+    std::fs::create_dir_all(&taxdump_dir).unwrap();
+    // Covers:
+    // - Eukaryota (superkingdom 2759) -> Viridiplantae (kingdom 33090) -> Spinacia oleracea (species leaf 3562)
+    // - Bacteria (domain 2, NCBI 2025/2026 rank) -> Pseudomonadota (phylum 1224) -> E. coli (species leaf 562)
+    // - Archaea (domain 2157) -> leaf directly under domain (215700)
+    // - Viruses (realm 10239) -> leaf directly under realm (1023900)
+    std::fs::write(
+        taxdump_dir.join("nodes.dmp"),
+        "1\t|\t1\t|\tno rank\t|\n\
+         2759\t|\t1\t|\tsuperkingdom\t|\n\
+         33090\t|\t2759\t|\tkingdom\t|\n\
+         3562\t|\t33090\t|\tspecies\t|\n\
+         2\t|\t1\t|\tdomain\t|\n\
+         1224\t|\t2\t|\tphylum\t|\n\
+         562\t|\t1224\t|\tspecies\t|\n\
+         2157\t|\t1\t|\tdomain\t|\n\
+         215700\t|\t2157\t|\tspecies\t|\n\
+         10239\t|\t1\t|\trealm\t|\n\
+         1023900\t|\t10239\t|\tspecies\t|\n",
+    )
+    .unwrap();
+    std::fs::write(
+        taxdump_dir.join("names.dmp"),
+        "1\t|\troot\t|\t\t|\tscientific name\t|\n\
+         2759\t|\tEukaryota\t|\t\t|\tscientific name\t|\n\
+         33090\t|\tViridiplantae\t|\t\t|\tscientific name\t|\n\
+         3562\t|\tSpinacia oleracea\t|\t\t|\tscientific name\t|\n\
+         2\t|\tBacteria\t|\t\t|\tscientific name\t|\n\
+         1224\t|\tPseudomonadota\t|\t\t|\tscientific name\t|\n\
+         562\t|\tEscherichia coli\t|\t\t|\tscientific name\t|\n\
+         2157\t|\tArchaea\t|\t\t|\tscientific name\t|\n\
+         215700\t|\tUnclassified archaeon\t|\t\t|\tscientific name\t|\n\
+         10239\t|\tViruses\t|\t\t|\tscientific name\t|\n\
+         1023900\t|\tUnclassified virus\t|\t\t|\tscientific name\t|\n",
+    )
+    .unwrap();
+
+    let source = TaxonomyInputSource::detect(&taxdump_dir).unwrap();
+    let bytes = TaxPvtaxBuilder::build_to_bytes(&source, "2026_03").unwrap();
+    let pvtax =
+        TaxPvtaxView::from_bytes(bytes, crate::format::IntegrityPolicy::VerifyAllCrc32c).unwrap();
+
+    // Spinach leaf -> Viridiplantae (Kingdom 33090)
+    assert_eq!(
+        pvtax.ancestor_at_dominant_clade_rank(TaxId::new(3562).unwrap()),
+        Some(TaxId::new(33090).unwrap())
+    );
+    // E. coli leaf -> Pseudomonadota (Phylum 1224)
+    assert_eq!(
+        pvtax.ancestor_at_dominant_clade_rank(TaxId::new(562).unwrap()),
+        Some(TaxId::new(1224).unwrap())
+    );
+    // Archaeon leaf directly under Domain -> Archaea (Domain 2157)
+    assert_eq!(
+        pvtax.ancestor_at_dominant_clade_rank(TaxId::new(215_700).unwrap()),
+        Some(TaxId::new(2157).unwrap())
+    );
+    // Virus leaf directly under Realm -> Viruses (Realm 10239)
+    assert_eq!(
+        pvtax.ancestor_at_dominant_clade_rank(TaxId::new(1_023_900).unwrap()),
+        Some(TaxId::new(10239).unwrap())
+    );
+}

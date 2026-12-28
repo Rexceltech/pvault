@@ -1513,7 +1513,7 @@ impl<S: VaultStorage> VaultService<S> {
 
         let family_name = self
             .reader
-            .family_for_cluster(cluster_id)
+            .explicit_family_for_cluster(cluster_id)
             .map(|(_, fname)| fname.into_owned());
         let reference_accession = SeqId::new(meta.first_seq_id)
             .and_then(|sid| self.reader.metadata().get_accession(sid).ok())

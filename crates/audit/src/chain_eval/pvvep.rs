@@ -4001,6 +4001,7 @@ pub(crate) fn evaluate_pvvep_batch_leaderboard(
         multi_mutant_mode,
         epistemic_note,
         score_unit: Some(BatchLeaderboardMeta::SCORE_UNIT_CALIBRATED_NATS.to_owned()),
+        score_thresholds_nats: Some(pvault_core::epistasis::ScoreThresholdsNatsDto::canonical()),
         site_legend: BatchLeaderboardMeta::build_site_legend(&entries),
     };
     Ok(Some((meta, entries)))

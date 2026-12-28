@@ -1716,7 +1716,7 @@ mod tests {
             pvault_audit::EvidenceCoverageDto::default(),
         );
         ch.cluster_id = Some(3);
-        ch.neff = Some(32.0);
+        ch.cluster_neff = Some(32.0);
         ch.homolog_count = 64;
         ch.max_hydro_19 = Some(0.0);
         ch.gravy = Some(-0.2);

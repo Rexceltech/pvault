@@ -129,14 +129,14 @@ pub fn list_resources_payload() -> Value {
             {
                 "uri": "pvault://guides/workflows",
                 "name": "Multi-Tool Agent Playbooks & Handle Chaining",
-                "mimeType": "application/json",
+                "mimeType": "text/markdown",
                 "description": "Canonical multi-step recipes chaining pvault_search_homologs -> @h_xxxx -> pvault_query -> pvault_inspect_cluster / pvault_evaluate_construct / pvault_materialize_msa."
             },
             {
                 "uri": "pvault://guides/scientific-accuracy",
                 "name": "Scientific Accuracy, Scope & Trade-Offs (Required Reading)",
-                "mimeType": "application/json",
-                "description": "Exactness tiers, headline oracle benchmarks, base-rate/blind-spot rules (coiled_coils, longest_idr, tm_helices, signal peptides, 3D vs apo cofactors, SAP-8A, DOMAK, dE/indels), and SKIPPED/Info semantics."
+                "mimeType": "text/markdown",
+                "description": "Exactness tiers, headline oracle benchmarks, base-rate/blind-spot rules (coiled_coils, longest_idr, tm_helices, signal peptides, 3D vs apo cofactors, SAP-8A, DOMAK, VEP calibrated_nats cutoffs, Neff bases, intent vs native localization), and SKIPPED/Info semantics."
             }
         ]
     })
@@ -1251,15 +1251,26 @@ pub fn read_artifact_resource_payload_with_policy(
 }
 
 /// Resolves an MCP `resources/read` URI (`pvault://catalog/...`, `pvault://schema/...`, `pvault://guides/...`)
-/// into a bounded (`< 4,096 B`) JSON payload (`INV-MCP-CATALOG-RESOURCES`).
+/// into a bounded (`< 4,096 B`) payload (`application/json` for catalogs/schemas, `text/markdown`
+/// for human/agent guides; `INV-MCP-CATALOG-RESOURCES`, `INV-MCP-GUIDES-MARKDOWN-1`).
 pub fn read_resource_payload(raw_uri: &str) -> anyhow::Result<Value> {
     let uri = raw_uri.trim();
+    if let Some(rest) = uri.strip_prefix("pvault://guides/") {
+        let markdown = dispatch_guides_resource(rest)?;
+        return Ok(json!({
+            "contents": [
+                {
+                    "uri": uri,
+                    "mimeType": "text/markdown",
+                    "text": markdown
+                }
+            ]
+        }));
+    }
     let payload_json = if let Some(rest) = uri.strip_prefix("pvault://catalog/") {
         dispatch_catalog_resource(rest)?
     } else if let Some(rest) = uri.strip_prefix("pvault://schema/") {
         dispatch_schema_resource(rest)?
-    } else if let Some(rest) = uri.strip_prefix("pvault://guides/") {
-        dispatch_guides_resource(rest)?
     } else {
         anyhow::bail!(
             "Unknown MCP resource URI '{uri}'. Supported prefixes: 'pvault://catalog/presets', 'pvault://catalog/motifs/curated', 'pvault://catalog/motifs/prosite/<page>', 'pvault://catalog/motifs/lookup/<query>', 'pvault://schema/where-dsl', 'pvault://schema/prosite-and-3di', 'pvault://schema/sort-and-projections', 'pvault://guides/workflows', 'pvault://guides/scientific-accuracy'"
@@ -1332,7 +1343,7 @@ fn dispatch_schema_resource(rest: &str) -> anyhow::Result<Value> {
     }
 }
 
-fn dispatch_guides_resource(rest: &str) -> anyhow::Result<Value> {
+fn dispatch_guides_resource(rest: &str) -> anyhow::Result<String> {
     let (path, _) = rest.split_once('?').unwrap_or((rest, ""));
     let trimmed = path.trim().trim_end_matches('/');
     match trimmed {
@@ -1799,82 +1810,57 @@ fn read_sort_and_projections_schema() -> Value {
     })
 }
 
-fn read_workflows_guide() -> Value {
-    json!({
-        "workflows": [
-            {
-                "id": "soluble_homolog_replacement",
-                "title": "1. Soluble & Expressible Homolog Replacement",
-                "steps": [
-                    "Step 1: Call pvault_search_homologs(query='<target_seq>', mode='homolog_align', min_pct_id=30) -> returns session handle '@h_0001'.",
-                    "Step 2: Call pvault_query(query=\"FROM default WHERE @h_0001 AND @preset:ecoli_soluble_workhorse AND motif != '@n_glycosylation' ORDER BY gravy ASC LIMIT 8 SELECT accession, len, gravy, pi\") -> ranks soluble, tag-ready homologs and returns '@h_0002'.",
-                    "Step 3: Call pvault_measure_3d_geometry(accession=<top_hit_seq_id_or_acc>) to verify active-site 3D constellation and pLDDT."
-                ]
-            },
-            {
-                "id": "zero_shot_construct_audit_and_dms",
-                "title": "2. Zero-Shot Construct Fitness Audit, Mutations & Windowed DMS",
-                "steps": [
-                    "Step 1: Call pvault_lookup_accession(query='<uniprot_id>') -> obtain cluster_id and full wild-type sequence.",
-                    "Step 2: Call pvault_inspect_cluster(target=<cid>) -> inspect conserved columns, Shannon entropy, Neff, and 3D hotspots (use pvault_evaluate_construct(include_epistasis=true) for MI_APC epistatic pairs).",
-                    "Step 3 (Batch Mutations): Call pvault_evaluate_construct(parent='<uniprot_id_or_seq>', mutations=['V01=S100R','V02=A42V:K89E','V03=del54-56']) -> scores 1..=128 variants in 1 call via PVVEP08 dual-tower ΔE (drill down >8KiB via drill_down['leaderboard']).",
-                    "Step 4 (Windowed DMS): Call pvault_evaluate_construct(cluster=<cid>, sequence='<engineered_seq>', scan_mutagenesis_span={'start': <start>, 'end': <end>}) -> audit ΔE fitness penalties and rank stabilizing single mutants (drill down >8KiB via drill_down['dms']).",
-                    "Step 5 (Potts Multi-Mutant Design): Call pvault_optimize_construct(target='<uniprot_id_or_seq>', budget='1-3', top_k=8) -> proposes ranked epistatic multi-mutants with auto-locked functional sites and biophysical developability checks."
-                ]
-            },
-            {
-                "id": "colabfold_multimer_and_filtered_msa",
-                "title": "3. Filtered Clade A3M & ColabFold Multimer MSA Synthesis",
-                "steps": [
-                    "Step 1: Narrow a family via pvault_query(query=\"FROM pfam_a WHERE family = 'PF00069' AND is_centroid = true AND @preset:active_protein_kinases_hrd_dfg\") -> '@h_0003'.",
-                    "Step 2 (Monomer A3M): Call pvault_materialize_msa(target='@h_0003', max_sequences=256, where='pct_id >= 40 AND cov >= 70') -> read full .a3m via resources/read on returned artifact_uri ('pvault://artifact/<id>?offset=0&limit=12000') or download_url.",
-                    "Step 3 (Hetero-Multimer): Call pvault_materialize_msa(target='>ChainA\\n...\\n>ChainB\\n...', mode='all') -> fetch full .tar.gz via download_url or paired/uniref text via artifact_uri."
-                ]
-            },
-            {
-                "id": "denovo_3d_parent_and_fold_search",
-                "title": "4. De Novo 3D Fold Search & Structure-Anchored Construct Audit",
-                "steps": [
-                    "Step 1 (Remote HTTP): Stage a .pdb/.cif once via POST /api/v1/structures/stage (raw text/plain body, <=4MiB) -> returns '@s_<16-hex>' and chain list (on local stdio MCP, pass 'path/to/design.pdb#A' directly).",
-                    "Step 2 (3Di Fold Search): Call pvault_search_homologs(query='@s_<16-hex>#A', mode='structural_3di') -> ranks structural homologs by TM-score/3Di.",
-                    "Step 3 (De Novo Audit / VEP): Call pvault_evaluate_construct(parent='@s_<16-hex>#A', mutations=['V01=L42A']) -> anchors PVVEP08 3D-only VEP (>=90% id) and 3D surface/redox checks directly on the uploaded backbone."
-                ]
-            }
-        ]
-    })
+fn read_workflows_guide() -> String {
+    concat!(
+        "# pvault Multi-Tool Agent Playbooks\n\n",
+        "## 1. Soluble & Expressible Homolog Replacement\n",
+        "1. `pvault_search_homologs(query='<target_seq>', mode='homolog_align', min_pct_id=30)` -> returns session handle `@h_0001`.\n",
+        "2. `pvault_query(query=\"FROM default WHERE @h_0001 AND @preset:ecoli_soluble_workhorse AND motif != '@n_glycosylation' ORDER BY gravy ASC LIMIT 8 SELECT accession, len, gravy, pi\")` -> ranks soluble, tag-ready homologs (`@h_0002`).\n",
+        "3. `pvault_measure_3d_geometry(accession=<top_hit>)` -> verify active-site 3D constellation, `modeled_len` vs `seq_len`, and pLDDT.\n\n",
+        "## 2. Zero-Shot Construct Fitness Audit, Mutations & Windowed DMS\n",
+        "1. `pvault_lookup_accession(query='<uniprot_id>')` -> obtain `cluster_id` and full wild-type sequence.\n",
+        "2. `pvault_inspect_cluster(target=<cid>)` -> inspect conserved columns, Shannon entropy, `cluster_neff`, `top_clades`, and 3D hotspots (use `pvault_evaluate_construct(include_epistasis=true)` for `MI_APC` epistatic pairs).\n",
+        "3. Batch Mutations: `pvault_evaluate_construct(parent='<uniprot_id_or_seq>', mutations=['V01=S100R','V02=A42V:K89E','V03=del54-56'])` -> scores 1..=128 variants via PVVEP08 dual-tower ΔE (`drill_down['leaderboard']` when >8 KiB).\n",
+        "4. Windowed DMS: `pvault_evaluate_construct(cluster=<cid>, sequence='<engineered_seq>', scan_mutagenesis_span={'start': <start>, 'end': <end>})` -> rank stabilizing single mutants (`drill_down['dms']` when >8 KiB).\n",
+        "5. Potts Multi-Mutant Design: `pvault_optimize_construct(target='<uniprot_id_or_seq>', budget='1-3', top_k=8)` -> ranked epistatic multi-mutants with auto-locked functional sites and developability checks.\n\n",
+        "## 3. Filtered Clade A3M & ColabFold Multimer MSA Synthesis\n",
+        "1. Narrow a family: `pvault_query(query=\"FROM pfam_a WHERE family = 'PF00069' AND is_centroid = true AND @preset:active_protein_kinases_hrd_dfg\")` -> `@h_0003`.\n",
+        "2. Monomer A3M: `pvault_materialize_msa(target='@h_0003', max_sequences=256, where='pct_id >= 40 AND cov >= 70')` -> read via `artifact_uri` (`pvault://artifact/<id>?offset=0&limit=12000`) or `download_url`.\n",
+        "3. Hetero-Multimer: `pvault_materialize_msa(target='>ChainA\\n...\\n>ChainB\\n...', mode='all')` -> fetch `.tar.gz` via `download_url` or paired/uniref text via `artifact_uri`.\n\n",
+        "## 4. De Novo 3D Fold Search & Structure-Anchored Audit\n",
+        "1. Stage `.pdb`/`.cif` once via `POST /api/v1/structures/stage` (raw `text/plain`, <=4 MiB) -> `@s_<16-hex>` (local stdio MCP accepts `path/to/design.pdb#A` directly).\n",
+        "2. Fold Search: `pvault_search_homologs(query='@s_<16-hex>#A', mode='structural_3di')` -> ranks structural homologs by TM-score/3Di.\n",
+        "3. De Novo Audit/VEP: `pvault_evaluate_construct(parent='@s_<16-hex>#A', mutations=['V01=L42A'])` -> anchors PVVEP08 3D-only VEP (>=90% ID) on the uploaded backbone.\n",
+    )
+    .to_owned()
 }
 
-fn read_scientific_accuracy_guide() -> Value {
-    json!({
-        "exactness_tiers": {
-            "tier1_exact": "Reduced seq physics (MW incl. U=150.04 Da, Pace A280, GRAVY, Bjellqvist pI/charge; SS deferred RM-190), DSSP Q3=99.3%, BioLiP2 0.07% artifact.",
-            "tier2_3d_template": "WT .p3d (~0.03A backbone, ~0.21A Engh-Huber sidechains from 16-bit chi; fetch raw wwPDB for rigid docking/MD; disulfides F1=0.898 Cb-Cb; metal F1=0.809, M-CSA top1=69.8%, AFDB disorder F1=0.821/AUC=0.939). AlreadySolved: PDB 100% ID, >=80% cov; template_caveats[] apo/NMR/>3.5A; no refolding.",
-            "tier3_cpu_prescreen": "ms CPU pre-screens. lookup_accession: curated Swiss-Prot SPs on sprot2503, predicted 1D Sec/SPI HMM SPs on uncurated vaults (pfam_a N-term-gated; audit runs PVTOPO05).",
-            "epistemic_ledger": "audit_scope + audit_checks (8 core + quaternary_and_assembly: no_modeled_flags|observation|conflict|partial|not_evaluated). Conflict>skipped>observation."
-        },
-        "dsl_field_caveats": {
-            "coiled_coils": CAVEAT_COILED_COILS,
-            "longest_idr": CAVEAT_LONGEST_IDR,
-            "tm_helices": CAVEAT_TM_HELICES,
-            "has_signal_peptide": CAVEAT_SIGNAL_PEPTIDE,
-            "precision_mode": "PRECISION QUANTIZED=8-bit bins; EXACT refines f32 bounds."
-        },
-        "construct_audit_caveats": {
-            "cofactors_3d_vs_apo": "CofactorEvidenceTier: 3D holo prosthetic_or_vetted_metal + catalytic_nucleotide_or_substrate (98.2% prec, 87.5% rec, F1=0.926); small_molecule_or_inhibitor + low_occupancy_or_unvetted_metal facts only; apo family_or_sequence_prior (100.0% prec, 73.4% rec, F1=0.847, 0.0% FPR).",
-            "sap_8a": "Black & Mould patch triage (rho=0.316 vs Jain 2017 mAb HIC).",
-            "domak_3d": "Contiguous domains (MCC=0.490, 5.0% oversplit FPR); 30.8% recall discontinuous.",
-            "evolution_and_indels": "PVVEP08 v8.2 (Struct3dTowerV4+EvoTowerV6+UnifiedMdi) + PVTOPO05; needs parent/cluster_id; batch<=128. Units: calibrated_nats(ln) across evaluate/optimize/landscape/score-variants.",
-            "site_codes": "surf(<=5)/bnd(6-12)/core(>12) HSE-up; H/E/C=DSSP; cof:/lig:; metal, active_site, ss, ptm:chromophore, TM, SP, idr; iface:<p>@<d>A.",
-            "state3di_v2": "CATH-S40 ROC1: Superfamily=0.554, Family=0.978, distant Fold=0.118.",
-            "homolog_align": "1D Syncmer+SW anchors exact #1; <40% ID use structural_3di.",
-            "cross_cluster_phylo_and_msa": "@h_xxxx query-frame BioNJ+LG+Gamma4 screening (export .a3m for MAFFT/IQ-TREE); WHERE pct_id is centroid-relative vs query_pct_id; max_id=100 retains close orthologs.",
-            "host_and_compartments": "host (e_coli|mammalian|insect|yeast) optional; omitting skips host & emit_dna."
-        },
-        "interpretation_rules": {
-            "coverage_and_effect": "evidence_coverage; audit_checks; disjoint conflicts[]/observations[]/skipped[]; EXCISED_METAL_OR_CATALYTIC_SITE; tm_orientation. effect_class: destabilizing_3d | active_site_disruption | evolutionarily_intolerant | msa_disfavored_unmodeled_3d | discordant_msa_3d | unmodeled_3d | covalent_ptm_gap | nearly_neutral | msa_favored_unmodeled_3d | favored_consensus_3d.",
-            "intentionally_omitted": "No status/severity prose, 3D electrostatics, opt-in @motifs, bare KR/RR (Furin on euk secretory synthetic linkers only), host N-glyc, native SP tax, missing-SP-in-secreted, compartment-hint advice, AFDB-over-PDB erasure, or Assembly-1 guesses."
-        }
-    })
+fn read_scientific_accuracy_guide() -> String {
+    format!(
+        "# pvault Scientific Accuracy & Trade-Offs\n\n\
+## Exactness Tiers\n\
+- **Tier 1**: Reduced seq physics (MW incl. U=150.04 Da, Pace A280, GRAVY, Bjellqvist pI/charge), DSSP Q3=99.3%, BioLiP2 0.07% artifact.\n\
+- **Tier 2 (3D)**: WT .p3d (~0.03A bb, ~0.21A Engh-Huber sc; raw wwPDB for docking/MD; disulfides F1=0.898 Cb-Cb; metal F1=0.809, M-CSA top1=69.8%, AFDB disorder F1=0.821/AUC=0.939). AlreadySolved: PDB 100% ID, >=80% cov; template_caveats[] apo/NMR/>3.5A; no refolding.\n\
+- **Tier 3**: ms pre-screens. lookup_accession: curated Swiss-Prot SPs on sprot2503, predicted 1D Sec/SPI HMM SPs on uncurated vaults (pfam_a N-term-gated; audit runs PVTOPO05).\n\
+- **Ledger**: `audit_scope` + `audit_checks` (8 core + `quaternary_and_assembly`: `no_modeled_flags|observation|conflict|partial|not_evaluated`; conflict>skipped>observation).\n\n\
+## DSL Field Caveats\n\
+- `coiled_coils`: {CAVEAT_COILED_COILS}\n\
+- `longest_idr`: {CAVEAT_LONGEST_IDR}\n\
+- `tm_helices`: {CAVEAT_TM_HELICES}\n\
+- `has_signal_peptide`: {CAVEAT_SIGNAL_PEPTIDE}\n\
+- `PRECISION`: `QUANTIZED`=8-bit bins; `EXACT` refines f32 bounds.\n\n\
+## Construct Audit & VEP Caveats\n\
+- **Cofactors**: `prosthetic_or_vetted_metal` + `catalytic_nucleotide_or_substrate` (98.2% prec, 87.5% rec, F1=0.926); `small_molecule_or_inhibitor` + `low_occupancy_or_unvetted_metal` factual; apo `family_or_sequence_prior` (100.0% prec, 73.4% rec, F1=0.847, 0.0% FPR).\n\
+- **PVVEP08 (`calibrated_nats`, `ln`, WT=0)**: v8.2 (Struct3dTowerV4+EvoTowerV6+UnifiedMdi) + PVTOPO05; batch<=128. Cutoffs (`batch_leaderboard_meta.score_thresholds_nats`): `< -0.693` deleterious, `< -1.0` 3D destabilizing, `-0.693..+0.50` nearly neutral, `> +0.50` favored.\n\
+- **Neff**: `cluster_neff` = Horvitz-Thompson single-cluster (`inspect_cluster`); `msa_neff` = Ekeberg 80%-ID pool (PVVEP08).\n\
+- **Expression `intent` vs Native Localization**: `intent` (`cytosolic|secreted|membrane`) = target expression redox compartment; native 10-compartment localization is in `subcellular_localization` (PVTOPO05). `host` optional.\n\
+- **SAP-8A / DOMAK**: SAP-8A rho=0.316 vs Jain 2017 HIC; DOMAK MCC=0.490, 5.0% oversplit FPR (30.8% recall discontinuous).\n\
+- **3Di & Search**: State3Di-v2 CATH-S40 ROC1 Superfamily=0.554, Family=0.978, distant Fold=0.118. `homolog_align` anchors #1; `<40%` ID use `structural_3di`. `@h_xxxx` BioNJ+LG+Gamma4 screening; `WHERE pct_id` centroid-relative vs `query_pct_id`.\n\n\
+## Interpretation Rules\n\
+- **Sites**: `surf`(<=5)/`bnd`(6-12)/`core`(>12) HSE-up; `H/E/C`=DSSP; `cof:/lig:`, `metal`, `active_site`, `ss`, `ptm:chromophore`, `TM`, `SP`, `idr`, `iface:<p>@<d>A`.\n\
+- **Effect Classes**: `destabilizing_3d|active_site_disruption|evolutionarily_intolerant|msa_disfavored_unmodeled_3d|discordant_msa_3d|unmodeled_3d|covalent_ptm_gap|nearly_neutral|msa_favored_unmodeled_3d|favored_consensus_3d`.\n\
+- **Omitted**: No status/severity prose, 3D electrostatics, opt-in `@motifs`, bare KR/RR, host N-glyc, native SP tax, missing-SP-in-secreted, compartment-hint advice, AFDB-over-PDB erasure, or Assembly-1 guesses.\n"
+    )
 }
 
 #[cfg(test)]
@@ -1984,19 +1970,32 @@ mod tests {
             );
         }
 
-        // Verify scientific-accuracy guide structure is populated and machine-readable
+        // Verify scientific-accuracy & workflows guides render as structured text/markdown
+        let wf_payload = read_resource_payload("pvault://guides/workflows").unwrap();
+        assert_eq!(
+            wf_payload["contents"][0]["mimeType"].as_str(),
+            Some("text/markdown")
+        );
         let sci_payload = read_resource_payload("pvault://guides/scientific-accuracy").unwrap();
+        assert_eq!(
+            sci_payload["contents"][0]["mimeType"].as_str(),
+            Some("text/markdown")
+        );
         let sci_text = sci_payload["contents"][0]["text"].as_str().unwrap();
-        let sci_doc: Value = serde_json::from_str(sci_text).unwrap();
-        for key in [
-            "exactness_tiers",
-            "dsl_field_caveats",
-            "construct_audit_caveats",
-            "interpretation_rules",
+        for heading in [
+            "## Exactness Tiers",
+            "## DSL Field Caveats",
+            "## Construct Audit & VEP Caveats",
+            "## Interpretation Rules",
+            "-0.693",
+            "-1.0",
+            "+0.50",
+            "cluster_neff",
+            "msa_neff",
         ] {
             assert!(
-                sci_doc.get(key).is_some(),
-                "pvault://guides/scientific-accuracy missing required key '{key}'"
+                sci_text.contains(heading),
+                "pvault://guides/scientific-accuracy missing required section/token '{heading}'"
             );
         }
 
@@ -2685,16 +2684,12 @@ mod tests {
     #[test]
     fn test_scientific_accuracy_guide_documents_all_effect_classes_and_retired_checks() {
         let guide = read_scientific_accuracy_guide();
-        let serialized = serde_json::to_string(&guide).expect("serialize scientific guide");
         assert!(
-            serialized.len() < MAX_MCP_CATALOG_RESOURCE_BYTES,
+            guide.len() < MAX_MCP_CATALOG_RESOURCE_BYTES,
             "pvault://guides/scientific-accuracy exceeded {} B ceiling: {} B",
             MAX_MCP_CATALOG_RESOURCE_BYTES,
-            serialized.len()
+            guide.len()
         );
-        let coverage_and_effect = guide["interpretation_rules"]["coverage_and_effect"]
-            .as_str()
-            .expect("coverage_and_effect");
         for effect_class in [
             "destabilizing_3d",
             "active_site_disruption",
@@ -2708,13 +2703,10 @@ mod tests {
             "favored_consensus_3d",
         ] {
             assert!(
-                coverage_and_effect.contains(effect_class),
-                "scientific-accuracy guide must document effect_class '{effect_class}': {coverage_and_effect}"
+                guide.contains(effect_class),
+                "scientific-accuracy guide must document effect_class '{effect_class}': {guide}"
             );
         }
-        let omitted = guide["interpretation_rules"]["intentionally_omitted"]
-            .as_str()
-            .expect("intentionally_omitted");
         for retired_note in [
             "N-glyc",
             "native SP",
@@ -2722,17 +2714,14 @@ mod tests {
             "compartment-hint",
         ] {
             assert!(
-                omitted.contains(retired_note),
-                "scientific-accuracy guide intentionally_omitted must document '{retired_note}': {omitted}"
+                guide.contains(retired_note),
+                "scientific-accuracy guide must document intentionally omitted '{retired_note}': {guide}"
             );
         }
         assert!(
-            !serialized.contains("(drugs dropped)"),
+            !guide.contains("(drugs dropped)"),
             "scientific-accuracy guide must not contain retired '(drugs dropped)' claim"
         );
-        let cof_note = guide["construct_audit_caveats"]["cofactors_3d_vs_apo"]
-            .as_str()
-            .expect("cofactors_3d_vs_apo");
         for tier_str in [
             "prosthetic_or_vetted_metal",
             "catalytic_nucleotide_or_substrate",
@@ -2741,8 +2730,8 @@ mod tests {
             "family_or_sequence_prior",
         ] {
             assert!(
-                cof_note.contains(tier_str),
-                "scientific-accuracy guide must document tier '{tier_str}': {cof_note}"
+                guide.contains(tier_str),
+                "scientific-accuracy guide must document tier '{tier_str}': {guide}"
             );
         }
     }
@@ -2773,19 +2762,19 @@ mod tests {
     #[test]
     fn lane_g_resources_document_homolog_align_twilight_and_pfam_taxonomy_under_4096b() {
         let sci_raw = read_resource_payload("pvault://guides/scientific-accuracy").expect("sci");
+        assert_eq!(
+            sci_raw["contents"][0]["mimeType"].as_str(),
+            Some("text/markdown")
+        );
         let sci_text = sci_raw["contents"][0]["text"].as_str().expect("sci text");
         assert!(
             sci_text.len() < MAX_MCP_CATALOG_RESOURCE_BYTES,
             "scientific-accuracy {} B >= {MAX_MCP_CATALOG_RESOURCE_BYTES}",
             sci_text.len()
         );
-        let sci: serde_json::Value = serde_json::from_str(sci_text).expect("sci json");
-        let h_note = sci["construct_audit_caveats"]["homolog_align"]
-            .as_str()
-            .expect("homolog_align caveat");
         assert!(
-            h_note.contains("40%") && h_note.contains("structural_3di"),
-            "scientific-accuracy must document ~40% ID homolog_align boundary & structural_3di referral: {h_note}"
+            sci_text.contains("40%") && sci_text.contains("structural_3di"),
+            "scientific-accuracy must document ~40% ID homolog_align boundary & structural_3di referral: {sci_text}"
         );
 
         let dsl_raw = read_resource_payload("pvault://schema/where-dsl").expect("where-dsl");

@@ -64,6 +64,7 @@ fn tier1_6mo_pgd_colocalized_single_ligand_verified_and_standalone_6mo_rejected(
         chemistry: RawLigandChemistryDesc::default(),
         atoms: Cow::Owned(vec![pos]),
         direct_metal_atoms: Cow::Owned(vec![pos]),
+        direct_metal_atoms_complete: true,
         originally_empty_contacts: false,
     };
     let make_pgd_site = || ResolvedLigandSite {
@@ -71,6 +72,7 @@ fn tier1_6mo_pgd_colocalized_single_ligand_verified_and_standalone_6mo_rejected(
         chemistry: RawLigandChemistryDesc::default(),
         atoms: Cow::Owned(vec![0, 1, 2, 3, 4, 5, 6, 7]),
         direct_metal_atoms: Cow::Borrowed(&[]),
+        direct_metal_atoms_complete: true,
         originally_empty_contacts: false,
     };
     let mut sites_coloc = vec![make_pgd_site(), mk_6mo(5)];
@@ -147,6 +149,7 @@ fn make_2fou_like_sites() -> (
             },
             atoms: Cow::Owned(vec![0, 1, 2]),
             direct_metal_atoms: Cow::Borrowed(&[]),
+            direct_metal_atoms_complete: true,
             originally_empty_contacts: false,
         },
         ResolvedLigandSite {
@@ -161,6 +164,7 @@ fn make_2fou_like_sites() -> (
             },
             atoms: Cow::Owned(vec![0, 1]),
             direct_metal_atoms: Cow::Owned(vec![0, 1]),
+            direct_metal_atoms_complete: true,
             originally_empty_contacts: false,
         },
         ResolvedLigandSite {
@@ -175,6 +179,7 @@ fn make_2fou_like_sites() -> (
             },
             atoms: Cow::Owned(vec![6, 7, 8]),
             direct_metal_atoms: Cow::Owned(vec![6, 7, 8]),
+            direct_metal_atoms_complete: true,
             originally_empty_contacts: false,
         },
     ];
@@ -750,5 +755,247 @@ fn wave14a_glycan_tree_closure_excludes_distal_gal_bridged_by_sequon_man_and_kee
     assert!(
         !is_excluded(&distant_gal_atoms),
         "Independent distant free GAL active site (>35 A away from N-glycan tree) must remain preserved"
+    );
+}
+
+fn build_buried_track_b_chain(
+    residues: Vec<Residue>,
+    ligand_contacts: Vec<pvault_storage::p3d::P3dLigandContactInput>,
+) -> pvault_query::service::discovery::PrecomputedCluster3d {
+    use pvault_core::types::{CanonicalSpan0, CofactorCode, LicenseKind, StructureSource};
+    use pvault_storage::p3d::{EnsembleResolutionSource, ResolvedSequenceEnsemble3D};
+
+    let n = residues.len();
+    let mut atoms0 = Vec::with_capacity(n);
+    for i in 0..n {
+        let ca = match i {
+            0 => [1.8, 0.0, 0.0],
+            1 => [0.0, 1.8, 0.0],
+            2 => [0.0, 0.0, 1.8],
+            k => {
+                let ang = (k as f32) * 0.7;
+                let z = if k % 2 == 0 { 4.2 } else { -4.2 };
+                [5.0 * ang.cos(), 5.0 * ang.sin(), z]
+            }
+        };
+        atoms0.push(make_atom(ca[0], ca[1], ca[2]));
+    }
+    let state0 = pvault_3d::nerf::AnchoredTorsionFrame::from_cartesian(&residues, &atoms0, None)
+        .expect("frame");
+    let bound_cofactors: Vec<CofactorCode> = ligand_contacts.iter().map(|l| l.code).collect();
+    let cofactor_contact_positions: Vec<u16> = ligand_contacts
+        .iter()
+        .flat_map(|l| l.contact_positions.iter().copied())
+        .collect();
+    let resolved_3d = ResolvedSequenceEnsemble3D {
+        source: EnsembleResolutionSource::InlineStructure,
+        structure_source: Some(StructureSource::WwPdb),
+        license: Some(LicenseKind::Cc0PublicDomain),
+        chain_residues: residues.clone(),
+        ensemble: pvault_storage::p3d::StoredEnsemble3D {
+            state0,
+            variant_deltas: Vec::new(),
+        },
+        states_3di: None,
+        span: CanonicalSpan0::from_raw(0, u16::try_from(n).expect("len")),
+        full_chain_len: Some(u16::try_from(n).expect("len")),
+        termini: pvault_core::types::SequenceTermini::BOTH_INTACT,
+        ref_segments: Vec::new(),
+        seqres_n_lead: 0,
+        seqres_c_tail: 0,
+        mean_plddt: None,
+        mean_b_factor: Some(15.0),
+        resolution_angstroms: Some(1.6),
+        primary_accession: Some("8RUC_A".to_owned()),
+        secondary_accession: None,
+        bound_cofactors,
+        cofactor_contact_positions,
+        ligand_contacts,
+        disulfide_pairs: Vec::new(),
+        interchain_disulfide_positions: Vec::new(),
+    };
+    pvault_query::service::discovery::PrecomputedCluster3d::new(residues, resolved_3d, atoms0)
+}
+
+fn eval_single_track_b_site(
+    p3d: &pvault_query::service::discovery::PrecomputedCluster3d,
+    template_res: &[Residue],
+    construct_res: &[Residue],
+    code: CofactorCode,
+    chemistry: RawLigandChemistryDesc,
+) -> Vec<AcceptedSite> {
+    let proj =
+        crate::projection::AtomConstructProjection::<Construct>::identity(template_res.len());
+    let sg_mask = vec![false; template_res.len()];
+    let env = SiteEvalEnv {
+        atoms0: &p3d.atoms0,
+        template_residues: template_res,
+        template_sg_disulfide_mask: &sg_mask,
+        construct_residues: construct_res,
+        proj: &proj,
+        redox_ctx: SecretoryRedoxContext::ReducingIntracellular,
+        chi_frame: None,
+        canon_gaps: &[],
+        glycan_core_sites: &[],
+        glycan_core_presence: SugarChainPresence::NoGlycanCore,
+        is_heteromeric_assembly1: false,
+        biotin_corroborated: false,
+        census: None,
+        ca_blocks: std::cell::OnceCell::new(),
+    };
+    let mut sites = vec![ResolvedLigandSite {
+        code,
+        chemistry,
+        atoms: Cow::Owned(vec![0, 1, 2]),
+        direct_metal_atoms: Cow::Owned(vec![0, 1, 2]),
+        direct_metal_atoms_complete: true,
+        originally_empty_contacts: false,
+    }];
+    evaluate_resolved_sites(&mut sites, &env).0
+}
+
+#[test]
+fn test_track_b_rubisco_kcx_mg_vetting_and_k201a_excised_parity() {
+    use crate::chain_eval::excised_active_site::{
+        ExcisedActiveSiteKind, detect_excised_metal_or_catalytic_sites,
+    };
+    use crate::projection::AtomConstructProjection;
+    use pvault_storage::p3d::P3dLigandContactInput;
+
+    let mut rubisco_seq = vec![Residue::A; 24];
+    rubisco_seq[0] = Residue::K;
+    rubisco_seq[1] = Residue::D;
+    rubisco_seq[2] = Residue::E;
+    let mg_code = CofactorCode::from_ascii_trimmed("MG").expect("MG");
+    let mg_chem = RawLigandChemistryDesc {
+        donor_atom_count: 3,
+        cys_donors: 0,
+        his_asp_glu_donors: 3,
+        min_dist_tenth_a: 21,
+        flags: 0x04,
+        reserved: 0,
+    };
+    let p3d = build_buried_track_b_chain(
+        rubisco_seq.clone(),
+        vec![P3dLigandContactInput {
+            code: mg_code,
+            chemistry: mg_chem,
+            contact_positions: vec![0, 1, 2],
+            direct_metal_contact_positions: vec![0, 1, 2],
+        }],
+    );
+    let wt_acc = eval_single_track_b_site(&p3d, &rubisco_seq, &rubisco_seq, mg_code, mg_chem);
+    assert!(
+        wt_acc.iter().any(|o| o.code == mg_code
+            && o.tier == crate::dto::CofactorEvidenceTier::ProstheticOrVettedMetal),
+        "WT Rubisco KCX+D+E must vet MG as ProstheticOrVettedMetal: {wt_acc:?}"
+    );
+    let mut k201a_seq = rubisco_seq.clone();
+    k201a_seq[0] = Residue::A;
+    let mut_acc = eval_single_track_b_site(&p3d, &rubisco_seq, &k201a_seq, mg_code, mg_chem);
+    assert!(
+        !mut_acc.iter().any(|o| o.code == mg_code
+            && o.tier == crate::dto::CofactorEvidenceTier::ProstheticOrVettedMetal),
+        "K201A must lose MG ProstheticOrVettedMetal vetting"
+    );
+    let proj = AtomConstructProjection::<Construct>::identity(rubisco_seq.len());
+    let excised = detect_excised_metal_or_catalytic_sites::<
+        pvault_storage::backend::LocalMmapStorage,
+    >(None, &p3d, &proj, &k201a_seq, None);
+    assert!(
+        excised
+            .iter()
+            .any(|e| e.kind == ExcisedActiveSiteKind::HoloMetalSite && e.site_label == "MG"),
+        "K201A must emit ExcisedActiveSiteKind::HoloMetalSite for MG: {excised:?}"
+    );
+}
+
+#[test]
+fn test_track_b_2cys_1sec_sf4_verified_fes3cys_and_incomplete_fail_closed() {
+    use crate::chain_eval::excised_active_site::{
+        ExcisedActiveSiteKind, detect_excised_metal_or_catalytic_sites,
+    };
+    use crate::projection::AtomConstructProjection;
+    use pvault_storage::p3d::P3dLigandContactInput;
+
+    let mut sec_seq = vec![Residue::A; 24];
+    sec_seq[0] = Residue::C;
+    sec_seq[1] = Residue::C;
+    sec_seq[2] = Residue::U;
+    let sf4_code = CofactorCode::from_ascii_trimmed("SF4").expect("SF4");
+    let sf4_chem = RawLigandChemistryDesc {
+        donor_atom_count: 3,
+        cys_donors: 3,
+        his_asp_glu_donors: 0,
+        min_dist_tenth_a: 23,
+        flags: 0x04,
+        reserved: 0,
+    };
+    let sf4_p3d = build_buried_track_b_chain(
+        sec_seq.clone(),
+        vec![P3dLigandContactInput {
+            code: sf4_code,
+            chemistry: sf4_chem,
+            contact_positions: vec![0, 1, 2],
+            direct_metal_contact_positions: vec![0, 1, 2],
+        }],
+    );
+    let sf4_wt = eval_single_track_b_site(&sf4_p3d, &sec_seq, &sec_seq, sf4_code, sf4_chem);
+    assert!(
+        sf4_wt.iter().any(|o| o.code == sf4_code
+            && o.tier == crate::dto::CofactorEvidenceTier::ProstheticOrVettedMetal),
+        "2 Cys + 1 Sec SF4 must vet via VerifiedFeS3Cys: {sf4_wt:?}"
+    );
+    let mut sec_u2a = sec_seq.clone();
+    sec_u2a[2] = Residue::A;
+    let sf4_mut = eval_single_track_b_site(&sf4_p3d, &sec_seq, &sec_u2a, sf4_code, sf4_chem);
+    assert!(
+        !sf4_mut.iter().any(|o| o.code == sf4_code
+            && o.tier == crate::dto::CofactorEvidenceTier::ProstheticOrVettedMetal),
+        "U->A on 2 Cys + 1 Sec SF4 must lose ProstheticOrVettedMetal vetting"
+    );
+    let proj = AtomConstructProjection::<Construct>::identity(sec_seq.len());
+    let excised = detect_excised_metal_or_catalytic_sites::<
+        pvault_storage::backend::LocalMmapStorage,
+    >(None, &sf4_p3d, &proj, &sec_u2a, None);
+    assert!(
+        excised
+            .iter()
+            .any(|e| e.kind == ExcisedActiveSiteKind::HoloMetalSite && e.site_label == "SF4"),
+        "U->A on 2 Cys + 1 Sec SF4 must emit ExcisedActiveSiteKind::HoloMetalSite: {excised:?}"
+    );
+
+    // Fail-closed negative controls: incomplete direct_metal_atoms & polyatomic SF4 never promote K.
+    let mg_code = CofactorCode::from_ascii_trimmed("MG").expect("MG");
+    let rubisco_like = [Residue::K, Residue::D, Residue::E];
+    assert!(
+        resolve_credited_modified_acidic_atoms(&ModifiedAcidicDirectMetalInput {
+            code: mg_code,
+            chemistry: RawLigandChemistryDesc {
+                donor_atom_count: 3,
+                cys_donors: 0,
+                his_asp_glu_donors: 3,
+                min_dist_tenth_a: 21,
+                flags: 0x04,
+                reserved: 0,
+            },
+            direct_metal_atoms: &[0, 1, 2],
+            direct_metal_atoms_complete: false,
+            template_residues: &rubisco_like,
+        })
+        .is_empty()
+    );
+    assert!(
+        resolve_credited_modified_acidic_atoms(&ModifiedAcidicDirectMetalInput {
+            code: sf4_code,
+            chemistry: RawLigandChemistryDesc {
+                his_asp_glu_donors: 3,
+                ..sf4_chem
+            },
+            direct_metal_atoms: &[0, 1, 2],
+            direct_metal_atoms_complete: true,
+            template_residues: &rubisco_like,
+        })
+        .is_empty()
     );
 }

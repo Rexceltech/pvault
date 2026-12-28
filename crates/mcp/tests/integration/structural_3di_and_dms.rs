@@ -843,12 +843,16 @@ fn test_wave_a2_unique_filtered_member_seed_unanchored_dms_and_domain_vault_isol
         sc["observations"]
     );
 
-    // 3. Full active clade homolog background (`homolog_count == 3`, `neff > 1.0`, NOT N=1 degeneracy!)
+    // 3. Full active clade homolog background (`homolog_count == 3`, `cluster_neff > 1.0`, NOT N=1 degeneracy!)
     assert_eq!(chain0["homolog_count"], 3);
+    assert!(chain0["neff"].is_null());
+    let eff_neff = chain0["msa_neff"]
+        .as_f64()
+        .or_else(|| chain0["cluster_neff"].as_f64())
+        .unwrap();
     assert!(
-        chain0["neff"].as_f64().unwrap() > 1.0,
-        "exact member seed must preserve full clade Neff > 1.0, got {}",
-        chain0["neff"]
+        eff_neff > 1.0,
+        "exact member seed must preserve full clade Neff > 1.0, got {eff_neff}"
     );
 
     // 4. `dms_window` evaluated in `construct` coordinate frame!

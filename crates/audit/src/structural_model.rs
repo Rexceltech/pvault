@@ -1573,6 +1573,44 @@ impl ChainStructuralModel {
             || self.evidence.exp_pdb_authority.is_experimental()
     }
 
+    /// Aggregates the observed experimental crystal [`PocketOccupancyAuthority`] across admitted
+    /// 3D domains (or the primary template fallback when `domains` is empty) so cofactor
+    /// abstention never mislabels an inhibitor-occupied or holo crystal as `"apo"`
+    /// (`INV-W16-COFACTOR-SKIP-HOLO-HONESTY-1`).
+    #[must_use]
+    pub(crate) fn observed_pocket_occupancy(&self) -> PocketOccupancyAuthority {
+        let mut has_bio_holo = false;
+        let mut has_inhibitor = false;
+        for dom in &self.domains {
+            if let Domain3dModality::ExperimentalAtomic {
+                tier: ExpAtomicTier::ApoNegativeCapable(occ),
+                ..
+            } = dom.modality
+            {
+                has_bio_holo |= occ.has_biological_cofactor();
+                has_inhibitor |= occ.has_inhibitor();
+            } else if dom.modality.is_experimental() {
+                let occ = PocketOccupancyAuthority::from_bound_cofactors(
+                    &dom.template.resolved_3d.bound_cofactors,
+                );
+                has_bio_holo |= occ.has_biological_cofactor();
+                has_inhibitor |= occ.has_inhibitor();
+            }
+        }
+        if self.domains.is_empty()
+            && let Some(t) = self.primary_template.as_ref()
+            && t.resolved_3d
+                .structure_source
+                .is_some_and(pvault_core::types::StructureSource::is_experimental)
+        {
+            let occ =
+                PocketOccupancyAuthority::from_bound_cofactors(&t.resolved_3d.bound_cofactors);
+            has_bio_holo |= occ.has_biological_cofactor();
+            has_inhibitor |= occ.has_inhibitor();
+        }
+        PocketOccupancyAuthority::from_flags(has_bio_holo, has_inhibitor)
+    }
+
     /// Resolves a 0-based construct position `q0` (e.g., an N-glycosylation sequon `Asn`) to its
     /// owning [`ProjectedDomain3d`] and domain-local 0-based coordinate `local_q0`, enabling exact
     /// per-domain 3D steric (`HSE-up` / DSSP) evaluation on composite and discontinuous chains.

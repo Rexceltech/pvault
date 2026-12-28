@@ -422,11 +422,14 @@ fn wave14a_excised_metal_strips_cofactor_hints_per_chain_and_clears_pocket_mask(
     // Downstream ChainCofactorAuditState resolves cleanly to ExcisedActiveSiteConflict
     // (zero COFACTOR_SUPPLEMENTATION_HINT, zero COFACTOR_BUFFER_STABILITY_HINT, zero COFACTOR_CHECK_SKIPPED).
     let state = ChainCofactorAuditState::from_evidence(ChainCofactorEvidenceInput {
-        has_annotations: cofactors.iter().any(|c| c.tier.is_biological_cofactor()),
+        surface_state: crate::diagnostics::multimer::ObservedCofactorSurfaceState::from_cofactors(
+            &cofactors,
+        ),
         has_excised_active_sites: !model.excised_active_sites.is_empty(),
         has_ligand_contact_disruptions: false,
         holo_overlap: TemplateHoloOverlapOutcome::None,
         template_authority: CofactorTemplateAuthority::ExperimentalNonApoOrLowRes,
+        pocket_occupancy: PocketOccupancyAuthority::ApoUnoccupied,
     });
     assert_eq!(state, ChainCofactorAuditState::ExcisedActiveSiteConflict);
     let mut sink = DiagnosticSink::default();

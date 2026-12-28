@@ -1663,7 +1663,7 @@ struct TradeoffFixture {
 
 fn make_tradeoff_fixture() -> TradeoffFixture {
     let mut chain = default_stub_chain("Mpro_C145A", 306);
-    chain.neff = Some(45.0);
+    chain.cluster_neff = Some(45.0);
     chain.homolog_count = 120;
     chain.cys_count = 6;
     let stats = CladeAlignmentStats {
@@ -3722,7 +3722,7 @@ fn wave4a_req1_radical_buried_core_3d_escalation_and_natural_ortholog_drift() {
     // Natural ortholog drift (`DeleteriousInfo`) omits negative ΔE in CLADE_CONSERVATION_PASS
     let wt_bytes = diverse_bytes(100, 1);
     let mut ch_drift = make_minimal_chain_dto(&parse_res(std::str::from_utf8(&wt_bytes).unwrap()));
-    (ch_drift.homolog_count, ch_drift.neff) = (60, Some(30.0));
+    (ch_drift.homolog_count, ch_drift.cluster_neff) = (60, Some(30.0));
     let drift_fit = FitnessEvalOutcome::scored_from_summary(ConstructFitnessSummary {
         mutated_positions: 4,
         delta_e_indep: -5.2,
@@ -6573,7 +6573,8 @@ fn wave4b_req3_standalone_vs_batch_parent_parity_and_fitness_source_ssot() {
     let c_wt = &rep_wt.chains[0];
     let c_mut = &rep_mut.chains[0];
     assert_eq!(c_wt.cluster_id, c_mut.cluster_id);
-    assert_eq!(c_wt.neff, c_mut.neff);
+    assert_eq!(c_wt.cluster_neff, c_mut.cluster_neff);
+    assert_eq!(c_wt.msa_neff, c_mut.msa_neff);
     assert_eq!(
         c_wt.surface_audit
             .as_ref()

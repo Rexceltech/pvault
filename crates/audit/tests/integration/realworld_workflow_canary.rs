@@ -593,7 +593,10 @@ fn canary_rw1_rw2_rw12_secreted_antibody_chimera_mirror_and_clade_neff() {
     let rep_div = svc_div
         .audit_construct(&ConstructAuditQuery::new(&trast_fa))
         .expect("rw12 div");
-    let neff = rep_div.chains[0].neff.expect("audited clade neff");
+    let neff = rep_div.chains[0]
+        .msa_neff
+        .or(rep_div.chains[0].cluster_neff)
+        .expect("audited clade neff");
     assert!(
         neff.is_finite() && neff > 1.5,
         "RW-12: audited deep clade neff must be finite > 1.5, got {neff}"

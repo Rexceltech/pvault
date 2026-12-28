@@ -390,7 +390,8 @@ fn verify_ranged_1d_and_afdb_fragment_fail_closed(fx: &ChimeraFixturePaths) {
         .sprot_svc
         .measure_3d_by_accession("P04637/15-45", Vec::new())
         .unwrap();
-    assert_eq!(geom_slice.seq_len, 31);
+    assert_eq!(geom_slice.seq_len, 62);
+    assert_eq!(geom_slice.modeled_len, 31);
     assert_eq!(geom_slice.accession, "1TUP_A");
 
     let pdb_slice = fx
@@ -1175,7 +1176,8 @@ fn test_wave_a2_afdb_selector_resolves_pipe_prefixed_primary_accession_across_su
     let ranged_geom = sprot_svc
         .measure_3d_by_accession("AF-P04637-F1-model_v4/1-50", Vec::new())
         .unwrap();
-    assert_eq!(ranged_geom.seq_len, 50);
+    assert_eq!(ranged_geom.seq_len, 393);
+    assert_eq!(ranged_geom.modeled_len, 50);
 
     let params_3di =
         Structural3DiSearchParams::from_min_3di_and_limit(0, NonZeroU32::new(10).unwrap());

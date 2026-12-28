@@ -521,6 +521,90 @@ impl TaxPvtaxView {
         TaxId::new(u32::from_le(raw.superkingdom_tax_id_le)).filter(|t| t.get() > 0)
     }
 
+    /// Resolves the canonical dominant high-level clade ancestor for `tax_id` in bounded $O(1)$
+    /// zero-heap time (`INV-CLUSTER-TAX-DOMINANCE-1`):
+    /// 1. Prefers the nearest `Kingdom` ancestor (e.g., `Viridiplantae`, `Metazoa`, `Fungi`),
+    /// 2. Falls back to `Phylum` (for Bacteria/Archaea/Viruses lacking Kingdom, e.g. `Pseudomonadota`),
+    /// 3. Falls back to `Superkingdom | Domain | Realm` (NCBI 2025/2026 rank parity),
+    /// 4. Falls back to precomputed [`Self::superkingdom_tax_id`] when no clade rank is reached.
+    ///
+    /// Leaf taxa (whose Section 2 `clade_idx` is `None`) step up through `parent_tax_id` (`<= 4`
+    /// bounded hops) to enter Section 1 (`RawCladeNode`) before ascending `parent_clade_idx`
+    /// (`<= 64` bounded hops, cycle-safe).
+    #[must_use]
+    pub fn ancestor_at_dominant_clade_rank(&self, tax_id: TaxId) -> Option<TaxId> {
+        let mut best_phylum: Option<TaxId> = None;
+        let mut best_domain: Option<TaxId> = None;
+
+        // Step 1: Enter Section 1 (`RawCladeNode`) from Section 2 (`RawTaxNodeEntry`), stepping
+        // across up to 4 leaf->parent hops if `tax_id` is a leaf species/strain (`clade_idx == None`).
+        let mut cur_tid = tax_id;
+        let mut start_clade_idx: Option<CladeNodeIdx> = None;
+        for _ in 0..4 {
+            let Some(node) = self.resolve_tax_id(cur_tid) else {
+                break;
+            };
+            match node.rank {
+                Some(TaxRankKind::Kingdom) => return Some(node.tax_id),
+                Some(TaxRankKind::Phylum) if best_phylum.is_none() => {
+                    best_phylum = Some(node.tax_id);
+                }
+                Some(TaxRankKind::Superkingdom | TaxRankKind::Domain | TaxRankKind::Realm)
+                    if best_domain.is_none() =>
+                {
+                    best_domain = Some(node.tax_id);
+                }
+                _ => {}
+            }
+            if let Some(cidx) = node.clade_idx {
+                start_clade_idx = Some(cidx);
+                break;
+            }
+            let Some(parent_tid) = node.parent_tax_id else {
+                break;
+            };
+            if parent_tid == cur_tid {
+                break;
+            }
+            cur_tid = parent_tid;
+        }
+
+        // Step 2: Ascend Section 1 (`RawCladeNode::parent_clade_idx`) for at most 64 hops.
+        let clades = self.raw_clades();
+        let mut cur_cidx = start_clade_idx;
+        for _ in 0..64 {
+            let Some(cidx) = cur_cidx else {
+                break;
+            };
+            let Some(&raw_clade) = clades.get(cidx.zero_based()) else {
+                break;
+            };
+            if let Some(ctid) = TaxId::new(u32::from_le(raw_clade.tax_id_le)) {
+                match raw_clade.rank() {
+                    Some(TaxRankKind::Kingdom) => return Some(ctid),
+                    Some(TaxRankKind::Phylum) if best_phylum.is_none() => {
+                        best_phylum = Some(ctid);
+                    }
+                    Some(TaxRankKind::Superkingdom | TaxRankKind::Domain | TaxRankKind::Realm)
+                        if best_domain.is_none() =>
+                    {
+                        best_domain = Some(ctid);
+                    }
+                    _ => {}
+                }
+            }
+            let next = raw_clade.parent_clade_idx();
+            if next == Some(cidx) {
+                break;
+            }
+            cur_cidx = next;
+        }
+
+        best_phylum
+            .or(best_domain)
+            .or_else(|| self.superkingdom_tax_id(tax_id))
+    }
+
     /// Returns a zero-copy slice of Section 1 internal clades.
     #[inline]
     #[must_use]

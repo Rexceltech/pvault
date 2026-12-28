@@ -54,6 +54,9 @@ pub struct GeometryReportEvalInput<'a> {
     pub accession: String,
     pub coordinate_frame: GeometryCoordinateFrame,
     pub origin_0based: u16,
+    /// Optional canonical full sequence length (`>= seq_residues.len()`); when `None` or `< modeled_len`,
+    /// `Geometry3dReportDto::seq_len` falls back to `modeled_len` (`INV-GEOM-SEQ-LEN-PARITY-1`).
+    pub full_seq_len: Option<usize>,
     pub seq_residues: &'a [Residue],
     pub ensemble: &'a StoredEnsemble3D,
     pub precomputed_3di: Option<&'a [State3Di]>,
@@ -354,6 +357,7 @@ pub fn evaluate_3d_geometry_report_with_entropy(
         accession,
         coordinate_frame: GeometryCoordinateFrame::Chain1Based,
         origin_0based: 0,
+        full_seq_len: None,
         seq_residues,
         ensemble,
         precomputed_3di,
@@ -535,12 +539,17 @@ fn build_spatial_and_cofactor_summary(
 pub fn evaluate_3d_geometry_report_rebased(
     input: GeometryReportEvalInput<'_>,
 ) -> anyhow::Result<Geometry3dReportDto> {
-    let seq_len = input.seq_residues.len();
-    let canon_gap_runs = canonicalize_polymer_gap_runs(&input.ensemble.state0.gap_runs, seq_len);
+    let modeled_len = input.seq_residues.len();
+    let full_seq_len = input
+        .full_seq_len
+        .filter(|&n| n >= modeled_len)
+        .unwrap_or(modeled_len);
+    let canon_gap_runs =
+        canonicalize_polymer_gap_runs(&input.ensemble.state0.gap_runs, modeled_len);
     let mut measured_pairs = measure_requested_contact_pairs(&input, canon_gap_runs.as_ref())?;
     let canonical_span = canonical_envelope_1based_with_segments(
         input.origin_0based,
-        seq_len,
+        modeled_len,
         canon_gap_runs.as_ref(),
         input.ref_segments,
         input.ref_segment_target,
@@ -555,7 +564,7 @@ pub fn evaluate_3d_geometry_report_rebased(
     let mut full_atoms0_state = FullChainAtomsState::NotMaterialized;
     let computed_3di;
     let states_3di: &[State3Di] = match input.precomputed_3di {
-        Some(s) if s.len() == seq_len => s,
+        Some(s) if s.len() == modeled_len => s,
         _ => {
             let full_atoms0 =
                 full_atoms0_state.get_or_reconstruct(&input.ensemble.state0, input.seq_residues)?;
@@ -593,7 +602,7 @@ pub fn evaluate_3d_geometry_report_rebased(
 
     let unresolved_spans = pvault_3d::derive_unresolved_polymer_spans(
         input.origin_0based,
-        seq_len,
+        modeled_len,
         canon_gap_runs.as_ref(),
         input.ref_segments,
         input.ref_segment_target,
@@ -602,7 +611,8 @@ pub fn evaluate_3d_geometry_report_rebased(
     Ok(Geometry3dReportDto {
         seq_id: input.seq_id,
         accession: input.accession,
-        seq_len,
+        seq_len: full_seq_len,
+        modeled_len,
         coordinate_frame: input.coordinate_frame,
         canonical_span,
         anchor_stride: ANCHOR_STRIDE,
@@ -705,11 +715,15 @@ impl<S: VaultStorage> StructureVaultReader<S> {
             .collect();
         porphyrin_direct_metal_contacts_0based.sort_unstable();
         porphyrin_direct_metal_contacts_0based.dedup();
+        let full_seq_len =
+            usize::from(resolved.full_chain_len).max(usize::from(resolved.seqres_full_len));
+        let full_seq_len = (full_seq_len >= resolved.residues.len()).then_some(full_seq_len);
         let mut report = evaluate_3d_geometry_report_rebased(GeometryReportEvalInput {
             seq_id: resolved.chain_id.get(),
             accession: resolved.accession,
             coordinate_frame,
             origin_0based,
+            full_seq_len,
             seq_residues: &resolved.residues,
             ensemble: &resolved.ensemble,
             precomputed_3di: Some(&resolved.states_3di),
@@ -1012,6 +1026,7 @@ mod tests {
             accession: "1M17_A".to_owned(),
             coordinate_frame: GeometryCoordinateFrame::CanonicalUniprot,
             origin_0based: 694,
+            full_seq_len: None,
             seq_residues: &seq,
             ensemble: &ensemble,
             precomputed_3di: None,
@@ -1045,6 +1060,7 @@ mod tests {
             accession: "1M17_A".to_owned(),
             coordinate_frame: GeometryCoordinateFrame::CanonicalUniprot,
             origin_0based: 694,
+            full_seq_len: None,
             seq_residues: &seq,
             ensemble: &ensemble,
             precomputed_3di: None,
@@ -1183,6 +1199,7 @@ mod tests {
                 accession: acc.to_owned(),
                 coordinate_frame: GeometryCoordinateFrame::CanonicalUniprot,
                 origin_0based: 29,
+                full_seq_len: None,
                 seq_residues: &seq,
                 ensemble: &ens,
                 precomputed_3di: None,

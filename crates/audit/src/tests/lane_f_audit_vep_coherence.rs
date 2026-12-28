@@ -148,12 +148,8 @@ fn inv_f2_explicit_cluster_pin_isolates_cluster_and_unifies_optimize_pooler() {
     let pinned_ch = &pinned_rep.chains[0];
     assert_eq!(pinned_ch.msa_source, Some(MsaSourceKind::PinnedCluster));
     let pinned_c_neff = pinned_ch.cluster_neff.expect("pinned cluster_neff");
-    let pinned_neff = pinned_ch.neff.expect("pinned neff");
-    assert!(
-        (pinned_neff - (pinned_c_neff * 10.0).round() / 10.0).abs() < 1e-3,
-        "pinned neff ({pinned_neff}) must equal 1-dp rounded cluster_neff ({pinned_c_neff})"
-    );
     let pinned_msa_neff = pinned_ch.msa_neff.expect("pinned msa_neff when Evo ran");
+    assert!(pinned_c_neff.is_finite() && pinned_c_neff > 0.0);
 
     // 3. Unpinned query on the SAME construct preserves multi-cluster pooling (merges Cluster 0 + 1).
     let mut unpinned_q = ConstructAuditQuery::new(&query_mut_str);
@@ -352,9 +348,9 @@ fn opt_eval_parity_wt_homology_mutation_invariance_and_unit_parity() {
         "WT homolog_count must be invariant to whether mutations=[] are supplied"
     );
     assert_eq!(
-        ch_wt.neff.map(f32::to_bits),
-        ch_muts.neff.map(f32::to_bits),
-        "WT neff must be bit-identical whether or not mutations=[] are supplied"
+        ch_wt.cluster_neff.map(f32::to_bits),
+        ch_muts.cluster_neff.map(f32::to_bits),
+        "WT cluster_neff must be bit-identical whether or not mutations=[] are supplied"
     );
     assert_eq!(
         ch_wt.evidence_coverage.homology, ch_muts.evidence_coverage.homology,

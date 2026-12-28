@@ -330,7 +330,8 @@ fn bug1_5_sequence_and_parent_unified_pipeline_and_gap2_9b_tev_p1_prime_invarian
     let (c_seq, c_par) = (&rep_seq.chains[0], &rep_parent.chains[0]);
     assert_eq!(c_seq.cluster_id, c_par.cluster_id);
     assert_eq!(c_seq.homolog_count, c_par.homolog_count);
-    assert_eq!(c_seq.neff, c_par.neff);
+    assert_eq!(c_seq.cluster_neff, c_par.cluster_neff);
+    assert_eq!(c_seq.msa_neff, c_par.msa_neff);
     let tpl_seq = c_seq
         .surface_audit
         .as_ref()

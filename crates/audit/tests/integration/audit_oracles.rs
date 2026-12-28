@@ -34,9 +34,12 @@ fn test_epi1_aud1_clone_cluster_neff_via_audit_construct() {
     let query = ConstructAuditQuery::new(&fasta);
     let report = service.audit_construct(&query).unwrap();
     assert_eq!(report.chains.len(), 1);
+    let eff_neff = report.chains[0]
+        .msa_neff
+        .or(report.chains[0].cluster_neff)
+        .unwrap_or(0.0);
     assert!(
-        report.chains[0].neff.unwrap_or(0.0) < 2.0,
-        "ConstructAuditReport chain neff on 200 identical clones must be < 2.0, got {:?}",
-        report.chains[0].neff
+        eff_neff < 2.0,
+        "ConstructAuditReport chain neff on 200 identical clones must be < 2.0, got {eff_neff:?}"
     );
 }

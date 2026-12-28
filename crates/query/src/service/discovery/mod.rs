@@ -2224,7 +2224,7 @@ impl<S: VaultStorage> VaultService<S> {
         let meta_index = self.reader.metadata();
         let family_name = self
             .reader
-            .family_for_cluster(h.cluster_id)
+            .explicit_family_for_cluster(h.cluster_id)
             .map(|(_, name)| name.into_owned());
         let tid_opt = meta_index.seq_tax_id(h.centroid_seq_id);
         let centroid_tax_id = tid_opt.map(TaxId::get);
@@ -3450,8 +3450,10 @@ mod rm161_service_tests {
             pvault_storage::format::IntegrityPolicy::VerifyAllCrc32c,
         )?);
 
-        // Sequence matching @nls_monopartite, @nes_crm1, @tyr_sorting_yxxphi, @pdz_class1_cterm, AND @serine_hydrolase_gxsxg
-        let slim_seq = "MKKKRAAAGVSGGALVMLVMLVMLAAAAYAALAAASTV";
+        // Sequence matching high-specificity eukaryotic motifs (@myristoylation_n_gly, @kdel) AND
+        // lookup-suppressed degenerate/IDR motifs (@nls_monopartite, @nes_crm1, @tyr_sorting_yxxphi,
+        // @retinoblastoma_lxcxe, @his_metal_hx3h, @serine_hydrolase_gxsxg).
+        let slim_seq = "MGAAASKKKRAAAGVSGGAHAAAHLVMLVMLVMLAAAAYAALALFCAEAAAKDEL";
         let a3m = format!(
             "#SlimFam\n>BACT_1 OX=511145\n{slim_seq}\n>ARCH_1 OX=2157\n{slim_seq}\n>VIR_1 OX=10665\n{slim_seq}\n>EUK_1 OX=9606\n{slim_seq}\n>UNK_1\n{slim_seq}\n"
         );
@@ -3473,10 +3475,12 @@ mod rm161_service_tests {
             .bytes()
             .map(|b| Residue::from_ascii(b).expect("aa"))
             .collect();
-        let atoms = synthesize_ideal_backbone(&res, &[(-1.0, -0.8, core::f32::consts::PI); 38]);
+        let torsions = vec![(-1.0, -0.8, core::f32::consts::PI); res.len()];
+        let atoms = synthesize_ideal_backbone(&res, &torsions);
         let frame = AnchoredTorsionFrame::from_cartesian(&res, &atoms, None)?;
         let states_3di = extract_3di_sequence_with_gaps(&atoms, &[]);
         let mut pw = StructureVaultWriter::new();
+        let res_len_u16 = u16::try_from(res.len()).expect("len");
         for (acc, tid) in [("1BAC_A", 511_145_u32), ("1EUK_A", 9_606_u32)] {
             pw.add_chain(P3dChainInput {
                 accession: acc.to_owned(),
@@ -3484,7 +3488,7 @@ mod rm161_service_tests {
                 description: format!("chain {acc}"),
                 tax_id: TaxId::new(tid),
                 residues: res.clone(),
-                span: CanonicalSpan0::from_raw(0, 38).expect("span"),
+                span: CanonicalSpan0::from_raw(0, res_len_u16).expect("span"),
                 resolution: None,
                 source: StructureSource::AfdbSwissProt,
                 col0_quality_q: 95,
@@ -3507,7 +3511,7 @@ mod rm161_service_tests {
     fn lane_g_lookup_slim_taxon_gate_pvault_and_p3d_fallback() -> anyhow::Result<()> {
         let (_dir, svc) = build_lane_g_slim_gate_fixture()?;
 
-        // 1. .pvault non-Eukaryota (Bacteria/Archaea/Viruses) suppress eukaryotic trafficking SLiMs + gxsxg.
+        // 1. .pvault non-Eukaryota (Bacteria/Archaea/Viruses) suppress eukaryotic trafficking motifs AND degenerate/IDR motifs.
         for acc in ["BACT_1", "ARCH_1", "VIR_1"] {
             let recs = svc.lookup(
                 LookupQuery::ExactAccession(acc),
@@ -3515,10 +3519,13 @@ mod rm161_service_tests {
             )?;
             assert_eq!(recs.len(), 1);
             for blocked in [
+                "myristoylation_n_gly",
+                "kdel",
                 "nes_crm1",
                 "tyr_sorting_yxxphi",
+                "retinoblastoma_lxcxe",
                 "nls_monopartite",
-                "pdz_class1_cterm",
+                "his_metal_hx3h",
                 "serine_hydrolase_gxsxg",
             ] {
                 assert!(
@@ -3528,38 +3535,38 @@ mod rm161_service_tests {
             }
         }
 
-        // 2. .pvault Eukaryota and Unknown retain eukaryotic trafficking SLiMs while suppressing gxsxg.
+        // 2. .pvault Eukaryota and Unknown retain high-specificity eukaryotic trafficking motifs while suppressing degenerate/IDR motifs.
         for acc in ["EUK_1", "UNK_1"] {
             let recs = svc.lookup(
                 LookupQuery::ExactAccession(acc),
                 LookupEnrichment::WithMotifs,
             )?;
             assert_eq!(recs.len(), 1);
-            for slim in pvault_core::prosite::EUKARYOTIC_TRAFFICKING_SLIM_HANDLES {
+            for retained in ["kdel", "myristoylation_n_gly"] {
                 assert!(
-                    recs[0].matched_motifs.iter().any(|m| m.id == *slim),
-                    "{acc} lookup must retain '{slim}'"
+                    recs[0].matched_motifs.iter().any(|m| m.id == retained),
+                    "{acc} lookup must retain '{retained}'"
                 );
             }
-            assert!(
-                !recs[0]
-                    .matched_motifs
-                    .iter()
-                    .any(|m| m.id == "serine_hydrolase_gxsxg")
-            );
+            for deg in pvault_core::prosite::LOOKUP_SUPPRESSED_DEGENERATE_MOTIFS {
+                assert!(
+                    !recs[0].matched_motifs.iter().any(|m| m.id == *deg),
+                    "{acc} lookup must suppress degenerate/IDR motif '{deg}'"
+                );
+            }
         }
 
         // 3. .p3d fallback lookup propagates fallback_pvtax from parent VaultService:
-        //    bacterial 1BAC_A suppresses eukaryotic SLiMs while eukaryotic 1EUK_A retains them.
+        //    bacterial 1BAC_A suppresses eukaryotic motifs while eukaryotic 1EUK_A retains them.
         let p3d_bact = svc.lookup(
             LookupQuery::ExactAccession("1BAC_A"),
             LookupEnrichment::WithMotifs,
         )?;
         assert_eq!(p3d_bact.len(), 1);
-        for slim in pvault_core::prosite::EUKARYOTIC_TRAFFICKING_SLIM_HANDLES {
+        for retained in ["kdel", "myristoylation_n_gly"] {
             assert!(
-                !p3d_bact[0].matched_motifs.iter().any(|m| m.id == *slim),
-                ".p3d bacterial fallback 1BAC_A must suppress '{slim}' via fallback_pvtax"
+                !p3d_bact[0].matched_motifs.iter().any(|m| m.id == retained),
+                ".p3d bacterial fallback 1BAC_A must suppress '{retained}' via fallback_pvtax"
             );
         }
         let p3d_euk = svc.lookup(
@@ -3567,15 +3574,19 @@ mod rm161_service_tests {
             LookupEnrichment::WithMotifs,
         )?;
         assert_eq!(p3d_euk.len(), 1);
-        for slim in pvault_core::prosite::EUKARYOTIC_TRAFFICKING_SLIM_HANDLES {
+        for retained in ["kdel", "myristoylation_n_gly"] {
             assert!(
-                p3d_euk[0].matched_motifs.iter().any(|m| m.id == *slim),
-                ".p3d eukaryotic fallback 1EUK_A must retain '{slim}'"
+                p3d_euk[0].matched_motifs.iter().any(|m| m.id == retained),
+                ".p3d eukaryotic fallback 1EUK_A must retain '{retained}'"
             );
         }
 
-        // 4. Explicit WHERE DSL queries on @serine_hydrolase_gxsxg and @nes_crm1 remain 100% functional!
-        for dsl in ["motif = '@serine_hydrolase_gxsxg'", "motif = '@nes_crm1'"] {
+        // 4. Explicit WHERE DSL queries on @serine_hydrolase_gxsxg, @his_metal_hx3h, and @nes_crm1 remain 100% functional!
+        for dsl in [
+            "motif = '@serine_hydrolase_gxsxg'",
+            "motif = '@his_metal_hx3h'",
+            "motif = '@nes_crm1'",
+        ] {
             let bm = svc.filter_metadata(&MetadataFilterSpec::parse_where(Some(dsl))?)?;
             assert_eq!(
                 bm.len(),

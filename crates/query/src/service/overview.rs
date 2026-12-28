@@ -556,7 +556,7 @@ impl<S: VaultStorage> VaultService<S> {
         let taxon_summary = self.collect_cluster_taxon_summary(meta.seq_id_range(), candidate_seqs);
         let meta_index = self.reader.metadata();
 
-        let (family_id, family_name) = match self.reader.family_for_cluster(cluster_id) {
+        let (family_id, family_name) = match self.reader.explicit_family_for_cluster(cluster_id) {
             Some((fid, fname)) => (Some(fid.get()), Some(fname.into_owned())),
             None => (None, None),
         };
@@ -564,6 +564,8 @@ impl<S: VaultStorage> VaultService<S> {
         let (centroid_accession, centroid_description) = SeqId::new(centroid_seq_id)
             .and_then(|sid| meta_index.get_header(sid).ok())
             .unwrap_or_else(|| (format!("seq_{centroid_seq_id}"), String::new()));
+        let centroid_is_fragment =
+            self.is_cluster_centroid_fragment(centroid_seq_id, &centroid_description);
 
         let spatial_out =
             self.compute_cluster_spatial_and_cofactors(cluster_id, &profile, detail_policy);
@@ -578,27 +580,8 @@ impl<S: VaultStorage> VaultService<S> {
                 (rows, has_3d)
             }
         };
-        let (intact_n_term_count, intact_c_term_count) =
-            if self.reader.entity_kind() == pvault_core::types::VaultEntityKind::DomainSlice {
-                (None, None)
-            } else {
-                let (n_cnt, c_cnt) = match candidate_seqs {
-                    None => self.reader.count_intact_termini_in_cluster(cluster_id),
-                    Some(bm) => {
-                        let mut n_cnt = 0u32;
-                        let mut c_cnt = 0u32;
-                        for raw_sid in bm.range(meta.seq_id_range()) {
-                            if let Some(sid) = SeqId::new(raw_sid) {
-                                let t = self.reader.seq_termini_at(sid);
-                                n_cnt += u32::from(t.has_intact_n_term());
-                                c_cnt += u32::from(t.has_intact_c_term());
-                            }
-                        }
-                        (n_cnt, c_cnt)
-                    }
-                };
-                (Some(n_cnt), Some(c_cnt))
-            };
+        let (intact_n_term_count, intact_c_term_count) = self
+            .resolve_cluster_intact_termini_counts(cluster_id, meta.seq_id_range(), candidate_seqs);
 
         let conserved_columns_frame_accession =
             (!centroid_accession.is_empty()).then(|| centroid_accession.clone());
@@ -611,6 +594,7 @@ impl<S: VaultStorage> VaultService<S> {
             centroid_seq_id,
             centroid_accession,
             centroid_description,
+            centroid_is_fragment,
             member_count: taxon_summary.evaluated_member_count,
             intact_n_term_count,
             intact_c_term_count,
@@ -625,6 +609,8 @@ impl<S: VaultStorage> VaultService<S> {
             foldability_tier: profile.foldability_tier.as_str().to_owned(),
             conserved_columns_frame_accession,
             most_conserved_columns: col_dtos,
+            top_superkingdoms: taxon_summary.top_superkingdoms,
+            top_clades: taxon_summary.top_clades,
             top_tax_ids: taxon_summary.top_tax_ids,
             consensus_preview,
             spatial_conservation: spatial_out.summary,
@@ -732,19 +718,8 @@ impl<S: VaultStorage> VaultService<S> {
             }
         }
         let distinct_tax_count = tax_counts.len();
-        let mut top_tax_ids: Vec<TaxonCountDto> = tax_counts
-            .into_iter()
-            .map(|(tax_id, count)| TaxonCountDto {
-                tax_id,
-                taxon_label: String::new(),
-                count,
-            })
-            .collect();
-        top_tax_ids.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.tax_id.cmp(&b.tax_id)));
-        top_tax_ids.truncate(10);
-        for entry in &mut top_tax_ids {
-            entry.taxon_label = meta_index.taxon_display_label(entry.tax_id);
-        }
+        let (top_tax_ids, top_superkingdoms, top_clades) =
+            rollup_cluster_taxon_summary(meta_index, tax_counts);
         let mean_pct_id = if evaluated_members > 0 {
             sum_pct_id / u64::from(evaluated_members)
         } else {
@@ -754,8 +729,48 @@ impl<S: VaultStorage> VaultService<S> {
             evaluated_member_count: evaluated_members,
             mean_pct_id,
             distinct_tax_count,
+            top_superkingdoms,
+            top_clades,
             top_tax_ids,
         }
+    }
+
+    fn is_cluster_centroid_fragment(&self, centroid_seq_id: u32, description: &str) -> bool {
+        if self.reader.entity_kind() == pvault_core::types::VaultEntityKind::DomainSlice {
+            return false;
+        }
+        let incomplete_termini = SeqId::new(centroid_seq_id).is_some_and(|sid| {
+            let t = self.reader.seq_termini_at(sid);
+            !t.has_intact_n_term() || !t.has_intact_c_term()
+        });
+        incomplete_termini || contains_ascii_ci(description, "(fragment)")
+    }
+
+    fn resolve_cluster_intact_termini_counts(
+        &self,
+        cluster_id: ClusterId,
+        seq_id_range: core::ops::Range<u32>,
+        candidate_seqs: Option<&RoaringBitmap>,
+    ) -> (Option<u32>, Option<u32>) {
+        if self.reader.entity_kind() == pvault_core::types::VaultEntityKind::DomainSlice {
+            return (None, None);
+        }
+        let (n_cnt, c_cnt) = match candidate_seqs {
+            None => self.reader.count_intact_termini_in_cluster(cluster_id),
+            Some(bm) => {
+                let mut n_cnt = 0u32;
+                let mut c_cnt = 0u32;
+                for raw_sid in bm.range(seq_id_range) {
+                    if let Some(sid) = SeqId::new(raw_sid) {
+                        let t = self.reader.seq_termini_at(sid);
+                        n_cnt += u32::from(t.has_intact_n_term());
+                        c_cnt += u32::from(t.has_intact_c_term());
+                    }
+                }
+                (n_cnt, c_cnt)
+            }
+        };
+        (Some(n_cnt), Some(c_cnt))
     }
 
     /// Resolves authoritative curated Swiss-Prot `SignalPeptideOverride` when evaluating a full-length
@@ -1276,5 +1291,64 @@ struct ClusterTaxonSummary {
     evaluated_member_count: u32,
     mean_pct_id: u64,
     distinct_tax_count: usize,
+    top_superkingdoms: Vec<TaxonCountDto>,
+    top_clades: Vec<TaxonCountDto>,
     top_tax_ids: Vec<TaxonCountDto>,
+}
+
+/// ASCII case-insensitive substring check without heap allocation.
+#[inline]
+fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let nb = needle_lower.as_bytes();
+    if nb.is_empty() || nb.len() > hb.len() {
+        return false;
+    }
+    hb.windows(nb.len())
+        .any(|w| w.iter().zip(nb).all(|(&a, &b)| a.to_ascii_lowercase() == b))
+}
+
+fn finalize_taxon_rollup(
+    counts: HashMap<TaxId, u64>,
+    limit: usize,
+    meta_index: &pvault_storage::metadata::MetadataIndex,
+) -> Vec<TaxonCountDto> {
+    let mut out: Vec<TaxonCountDto> = counts
+        .into_iter()
+        .map(|(tax_id, count)| TaxonCountDto {
+            tax_id,
+            taxon_label: String::new(),
+            count,
+        })
+        .collect();
+    out.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.tax_id.cmp(&b.tax_id)));
+    out.truncate(limit);
+    for entry in &mut out {
+        entry.taxon_label = meta_index.taxon_display_label(entry.tax_id);
+    }
+    out
+}
+
+/// Shared $O(|U|)$ cluster taxonomy rollup over deduplicated leaf `tax_counts` producing
+/// `(top_tax_ids, top_superkingdoms, top_clades)` (`INV-CLUSTER-TAX-DOMINANCE-1`).
+pub(crate) fn rollup_cluster_taxon_summary(
+    meta_index: &pvault_storage::metadata::MetadataIndex,
+    tax_counts: HashMap<TaxId, u64>,
+) -> (Vec<TaxonCountDto>, Vec<TaxonCountDto>, Vec<TaxonCountDto>) {
+    let mut superkingdom_counts: HashMap<TaxId, u64> = HashMap::new();
+    let mut clade_counts: HashMap<TaxId, u64> = HashMap::new();
+    if let Some(pvtax) = meta_index.taxonomy() {
+        for (&tax_id, &count) in &tax_counts {
+            if let Some(sk) = pvtax.superkingdom_tax_id(tax_id) {
+                *superkingdom_counts.entry(sk).or_insert(0) += count;
+            }
+            if let Some(clade) = pvtax.ancestor_at_dominant_clade_rank(tax_id) {
+                *clade_counts.entry(clade).or_insert(0) += count;
+            }
+        }
+    }
+    let top_tax_ids = finalize_taxon_rollup(tax_counts, 10, meta_index);
+    let top_superkingdoms = finalize_taxon_rollup(superkingdom_counts, 5, meta_index);
+    let top_clades = finalize_taxon_rollup(clade_counts, 10, meta_index);
+    (top_tax_ids, top_superkingdoms, top_clades)
 }

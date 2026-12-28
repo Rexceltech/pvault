@@ -495,7 +495,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
             cluster_id = Some(hit.cluster_id.get());
             family_name = self
                 .reader()
-                .family_for_cluster(hit.cluster_id)
+                .explicit_family_for_cluster(hit.cluster_id)
                 .map(|(_, name)| name.into_owned());
             if let Some(member_sid) = self.resolve_annotation_member_sid(spec, hit) {
                 matched_seq_id = Some(member_sid.get());
@@ -519,7 +519,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
                 cluster_id = Some(cid.get());
                 family_name = self
                     .reader()
-                    .family_for_cluster(cid)
+                    .explicit_family_for_cluster(cid)
                     .map(|(_, name)| name.into_owned());
             }
             if let Some(sid) = seeded_unique_member_sid {

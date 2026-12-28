@@ -119,11 +119,12 @@ fn wave12_chain_cofactor_audit_state_multimer_bijection_and_truncated_holo_guard
     // 2. Truncated holo template (e.g. HBA 1..50 aligned to holo-HEM 1BZ1_A) MUST classify as
     //    TruncatedHoloTemplate and NEVER claim ExperimentalHighResApo.
     let state_trunc_holo = ChainCofactorAuditState::from_evidence(ChainCofactorEvidenceInput {
-        has_annotations: false,
+        surface_state: crate::diagnostics::multimer::ObservedCofactorSurfaceState::None,
         has_excised_active_sites: false,
         has_ligand_contact_disruptions: false,
         holo_overlap: crate::structural_model::TemplateHoloOverlapOutcome::NonOverlappingTruncated,
         template_authority: CofactorTemplateAuthority::ExperimentalHighResApo,
+        pocket_occupancy: crate::structural_model::PocketOccupancyAuthority::ApoUnoccupied,
     });
     assert_eq!(
         state_trunc_holo,
@@ -133,11 +134,12 @@ fn wave12_chain_cofactor_audit_state_multimer_bijection_and_truncated_holo_guard
 
     // 3. Excised active site conflict suppresses COFACTOR_CHECK_SKIPPED.
     let state_excised = ChainCofactorAuditState::from_evidence(ChainCofactorEvidenceInput {
-        has_annotations: false,
+        surface_state: crate::diagnostics::multimer::ObservedCofactorSurfaceState::None,
         has_excised_active_sites: true,
         has_ligand_contact_disruptions: false,
         holo_overlap: crate::structural_model::TemplateHoloOverlapOutcome::NonOverlappingTruncated,
         template_authority: CofactorTemplateAuthority::ExperimentalHighResApo,
+        pocket_occupancy: crate::structural_model::PocketOccupancyAuthority::ApoUnoccupied,
     });
     assert_eq!(
         state_excised,

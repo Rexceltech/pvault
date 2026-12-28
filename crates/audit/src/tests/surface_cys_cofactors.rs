@@ -582,7 +582,7 @@ fn build_test_dag1_chain_dto_with_motifs(
     dto.matched_accession = Some("Q14118".to_owned());
     dto.matched_seq_id = Some(1);
     dto.cluster_id = Some(1);
-    dto.neff = Some(64.0);
+    dto.cluster_neff = Some(64.0);
     dto.homolog_count = 120;
     dto.evidence_coverage =
         EvidenceCoverageDto::from_input(crate::dto::ChainEvidenceCoverageInput {
@@ -4969,9 +4969,11 @@ fn rca7_project_surface_audit_preserves_chdeym_metal_donors_and_counts_only_cys(
 fn rca3_cofactor_audit_state_variants_and_niche_sizes() {
     use crate::diagnostics::multimer::{
         ChainCofactorAuditState, ChainCofactorEvidenceInput, CofactorTemplateAuthority,
-        emit_complex_cofactor_diagnostics,
+        ObservedCofactorSurfaceState, emit_complex_cofactor_diagnostics,
     };
-    use crate::structural_model::{ExpPdbCoverageAuthority, TemplateHoloOverlapOutcome};
+    use crate::structural_model::{
+        ExpPdbCoverageAuthority, PocketOccupancyAuthority, TemplateHoloOverlapOutcome,
+    };
 
     assert_eq!(core::mem::size_of::<CofactorTemplateAuthority>(), 1);
     assert_eq!(core::mem::size_of::<Option<CofactorTemplateAuthority>>(), 1);
@@ -4985,11 +4987,12 @@ fn rca3_cofactor_audit_state_variants_and_niche_sizes() {
         CofactorTemplateAuthority::ExperimentalNonApoOrLowRes
     );
     let partial_state = ChainCofactorAuditState::from_evidence(ChainCofactorEvidenceInput {
-        has_annotations: false,
+        surface_state: ObservedCofactorSurfaceState::None,
         has_excised_active_sites: false,
         has_ligand_contact_disruptions: false,
         holo_overlap: TemplateHoloOverlapOutcome::None,
         template_authority: partial_exp_auth,
+        pocket_occupancy: PocketOccupancyAuthority::ApoUnoccupied,
     });
     assert_eq!(
         partial_state,
@@ -5009,11 +5012,12 @@ fn rca3_cofactor_audit_state_variants_and_niche_sizes() {
     );
     assert_eq!(pred_auth, CofactorTemplateAuthority::PredictedOrNo3d);
     let pred_state = ChainCofactorAuditState::from_evidence(ChainCofactorEvidenceInput {
-        has_annotations: false,
+        surface_state: ObservedCofactorSurfaceState::None,
         has_excised_active_sites: false,
         has_ligand_contact_disruptions: false,
         holo_overlap: TemplateHoloOverlapOutcome::None,
         template_authority: pred_auth,
+        pocket_occupancy: PocketOccupancyAuthority::ApoUnoccupied,
     });
     assert_eq!(pred_state, ChainCofactorAuditState::PredictedOrNo3d);
     assert!(
@@ -5021,6 +5025,34 @@ fn rca3_cofactor_audit_state_variants_and_niche_sizes() {
             .skipped_reason()
             .expect("predicted reason")
             .contains("AFDB/predicted or no 3D structure")
+    );
+
+    // B1 negative control (INV-W16-COFACTOR-SKIP-HOLO-HONESTY-1): experimental crystal with
+    // surfaced `pdb_holo` small-molecule inhibitor (e.g., B22/CAP) or unvetted metal (CU/MG)
+    // alongside high-res apo sibling authority MUST classify as
+    // `ExperimentalHoloUnvettedOrInhibitorOnly` (never `"apo crystal template"`), with
+    // `has_experimental_apo_authority() == true` so ledger maps `cofactors_and_metals` to `Partial`.
+    let holo_unvetted = ChainCofactorAuditState::from_evidence(ChainCofactorEvidenceInput {
+        surface_state: ObservedCofactorSurfaceState::UnvettedOrInhibitorPdbHoloOnly,
+        has_excised_active_sites: false,
+        has_ligand_contact_disruptions: false,
+        holo_overlap: TemplateHoloOverlapOutcome::None,
+        template_authority: CofactorTemplateAuthority::ExperimentalHighResApo,
+        pocket_occupancy: PocketOccupancyAuthority::InhibitorOccupied,
+    });
+    assert_eq!(
+        holo_unvetted,
+        ChainCofactorAuditState::ExperimentalHoloUnvettedOrInhibitorOnly
+    );
+    assert!(holo_unvetted.has_experimental_apo_authority());
+    let holo_reason = holo_unvetted.skipped_reason().expect("holo skipped reason");
+    assert!(
+        !holo_reason.to_ascii_lowercase().contains("apo"),
+        "ExperimentalHoloUnvettedOrInhibitorOnly must never claim 'apo': {holo_reason}"
+    );
+    assert!(
+        holo_reason.contains("Experimental holo crystal template"),
+        "expected factual holo skip message, got: {holo_reason}"
     );
 
     let mut sink = crate::diagnostics::DiagnosticSink::new();

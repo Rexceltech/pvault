@@ -516,8 +516,12 @@ fn item5_option_c_sequence_vs_parent_parity_and_item6_multichain_rayon_determini
         "Option C must keep sequence=<WT> and parent=<WT> bit-identical"
     );
     assert_eq!(
-        rep_seq.chains[0].neff, rep_par.chains[0].neff,
-        "Option C must keep sequence=<WT> and parent=<WT> Neff identical"
+        rep_seq.chains[0].cluster_neff, rep_par.chains[0].cluster_neff,
+        "Option C must keep sequence=<WT> and parent=<WT> cluster_neff identical"
+    );
+    assert_eq!(
+        rep_seq.chains[0].msa_neff, rep_par.chains[0].msa_neff,
+        "Option C must keep sequence=<WT> and parent=<WT> msa_neff identical"
     );
 
     let fasta_4 =

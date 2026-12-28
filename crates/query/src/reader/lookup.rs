@@ -1597,7 +1597,7 @@ fn decode_lookup_record<S: VaultStorage>(
         .get_description(seq_id)
         .unwrap_or_default();
     let tax_id = reader.metadata().seq_tax_id(seq_id);
-    let (family_id, family_name) = match reader.family_for_cluster(cluster_id) {
+    let (family_id, family_name) = match reader.explicit_family_for_cluster(cluster_id) {
         Some((fid, fname)) => (Some(fid), Some(fname.into_owned())),
         None => (None, None),
     };
@@ -1824,7 +1824,7 @@ fn resolve_brick_family<S: VaultStorage>(
     {
         return (fid, fname.to_string());
     }
-    match reader.family_for_cluster(cluster_id) {
+    match reader.explicit_family_for_cluster(cluster_id) {
         Some((fid, fname)) => (fid, fname.into_owned()),
         None => (
             FamilyId::new(cluster_id.get()).unwrap_or(FamilyId::MIN),

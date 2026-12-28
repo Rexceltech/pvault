@@ -3,7 +3,7 @@
 
 use super::accumulator::{
     BackboneAtomSlot, ChiAtomSlot, HetatmHeavyAtom, ResidueAccumulatorKey, ResidueAtomAccumulator,
-    ResidueAtomHeader, SeqIdOrigin,
+    ResidueAtomHeader, SeqIdOrigin, SidechainDonorFlags,
 };
 use super::assembly::{ChainAssemblyInputSnapshot, resolve_entry_assembly1_info};
 use super::entity_meta::{
@@ -37,13 +37,15 @@ const ORGANIC_DONOR_DIST_SQ_ANGSTROM: f32 = 16.0_f32;
 /// Squared heavy-atom covalent linkage cutoff (`2.0 Å * 2.0 Å = 4.0 Å²`), gated strictly to
 /// `!code.is_non_porphyrin_metal_or_cluster()` (`INV-COF2-CHEM-SHELL-5`).
 const COVALENT_LINK_DIST_SQ_ANGSTROM: f32 = 4.0_f32;
-/// Coarse CA-to-metal prefilter radius squared (`10.5 Å * 10.5 Å = 110.25 Å²`, `INV-S1B-6`)
-/// strictly bounding Engh & Huber (1991) max sidechain reach (`Arg NH2 7.31 Å`, `Tyr OH 6.43 Å`,
-/// `Lys NZ 6.35 Å`) + `2.80 Å` coordination cutoff (`10.11 Å < 10.5 Å`).
-const METAL_COORD_CA_COARSE_SQ: f32 = 10.5_f32 * 10.5_f32;
-/// Chain $C_\alpha$ AABB padding (`12.0 Å`, `INV-S1B-6`) strictly bounding Engh & Huber (1991)
-/// extended `Arg NH2` reach (`7.31 Å`) + `4.50 Å` cofactor contact cutoff (`11.81 Å < 12.0 Å`).
-const COFACTOR_AABB_MARGIN_A: f32 = 12.0_f32;
+/// Coarse CA-to-metal prefilter radius squared (`13.5 Å * 13.5 Å = 182.25 Å²`, `INV-S1B-6`,
+/// `INV-PDB-MODIFIED-DONOR-1`) strictly bounding both canonical Engh & Huber (1991) sidechain reach
+/// (`Arg NH2 7.31 Å`) and extended modified-residue sidechains (`KCX` `~8.5 Å`, `PTR` `~9.1 Å`,
+/// `LLP` `~10.0 Å`) + `2.80 Å` coordination cutoff (`12.80 Å < 13.5 Å`).
+const METAL_COORD_CA_COARSE_SQ: f32 = 13.5_f32 * 13.5_f32;
+/// Chain $C_\alpha$ AABB padding (`15.0 Å`, `INV-S1B-6`, `INV-PDB-MODIFIED-DONOR-1`) strictly
+/// bounding extended modified-residue reach (`10.0 Å`) + `4.50 Å` cofactor contact cutoff
+/// (`14.50 Å < 15.0 Å`).
+const COFACTOR_AABB_MARGIN_A: f32 = 15.0_f32;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct LigandInstanceKey {
@@ -66,6 +68,8 @@ impl ResidueContactFlags {
     const DIRECT_METAL: u8 = 1 << 1;
     const BACKBONE_DONOR: u8 = 1 << 2;
     const SIDECHAIN_DONOR: u8 = 1 << 3;
+    const MODIFIED_ACIDIC_DONOR: u8 = 1 << 4;
+    const MODIFIED_SELENOLATE_DONOR: u8 = 1 << 5;
 
     #[inline]
     fn set(&mut self, flag: u8) {
@@ -327,6 +331,92 @@ fn min_dist_sq_to_metal_centers(pt: [f32; 3], inst_atoms: &[HetatmHeavyAtom]) ->
     best
 }
 
+struct ResidueInstanceEvalAcc {
+    min_d2: f32,
+    donor_atoms_hit: u8,
+    flags: ResidueContactFlags,
+}
+
+#[inline]
+fn eval_backbone_donor_atom(
+    xyz: [f32; 3],
+    inst_atoms: &[HetatmHeavyAtom],
+    shell_dist_sq: f32,
+    direct_metal_dist_sq: f32,
+    has_metal_center: bool,
+    out: &mut ResidueInstanceEvalAcc,
+) {
+    let d2 = min_dist_sq_to_instance(xyz, inst_atoms);
+    if d2 < out.min_d2 {
+        out.min_d2 = d2;
+    }
+    if d2 <= shell_dist_sq {
+        out.donor_atoms_hit = out.donor_atoms_hit.saturating_add(1);
+        out.flags.set(ResidueContactFlags::BACKBONE_DONOR);
+    }
+    if has_metal_center
+        && !out.flags.has(ResidueContactFlags::DIRECT_METAL)
+        && d2 <= direct_metal_dist_sq
+        && min_dist_sq_to_metal_centers(xyz, inst_atoms) <= direct_metal_dist_sq
+    {
+        out.flags.set(ResidueContactFlags::DIRECT_METAL);
+    }
+}
+
+#[inline]
+fn eval_sidechain_donors_against_instance(
+    acc: &ResidueAtomAccumulator,
+    inst_atoms: &[HetatmHeavyAtom],
+    code: CofactorCode,
+    shell_dist_sq: f32,
+    direct_metal_dist_sq: f32,
+    has_metal_center: bool,
+    out: &mut ResidueInstanceEvalAcc,
+) {
+    let is_porphyrin_cys = code.is_porphyrin_heme() && acc.residue == Residue::C;
+    let is_monoatomic_metal = code.is_monoatomic_biological_metal();
+
+    for (k, &sc_xyz) in acc.sidechain_coords[..usize::from(acc.sidechain_count)]
+        .iter()
+        .enumerate()
+    {
+        let sc_d2 = min_dist_sq_to_instance(sc_xyz, inst_atoms);
+        if sc_d2 < out.min_d2 {
+            out.min_d2 = sc_d2;
+        }
+        if sc_d2 <= shell_dist_sq {
+            out.donor_atoms_hit = out.donor_atoms_hit.saturating_add(1);
+            out.flags.set(ResidueContactFlags::SIDECHAIN_DONOR);
+        }
+        let bit_k = 1u8 << k;
+        let hit_direct_metal_atom = has_metal_center
+            && sc_d2 <= direct_metal_dist_sq
+            && min_dist_sq_to_metal_centers(sc_xyz, inst_atoms) <= direct_metal_dist_sq;
+        if hit_direct_metal_atom {
+            out.flags.set(ResidueContactFlags::DIRECT_METAL);
+            if acc.residue == Residue::U && (acc.sidechain_is_sulfur_mask & bit_k) != 0 {
+                out.flags
+                    .set(ResidueContactFlags::MODIFIED_SELENOLATE_DONOR);
+            }
+        }
+        if is_monoatomic_metal
+            && sc_d2 <= direct_metal_dist_sq
+            && (acc.sidechain_is_acidic_mask & bit_k) != 0
+        {
+            out.flags.set(ResidueContactFlags::MODIFIED_ACIDIC_DONOR);
+        }
+        // Covalent heme-c (`HEC`) `CXXCH` thioether Cys SG–vinyl (`<= 2.00 Å`, strictly below
+        // non-bonded vdW contact `~3.50 Å`, `INV-COF2-DIRECT-METAL-1`).
+        if is_porphyrin_cys
+            && !out.flags.has(ResidueContactFlags::DIRECT_METAL)
+            && (acc.sidechain_is_sulfur_mask & bit_k) != 0
+            && sc_d2 <= COVALENT_LINK_DIST_SQ_ANGSTROM
+        {
+            out.flags.set(ResidueContactFlags::DIRECT_METAL);
+        }
+    }
+}
+
 /// Evaluates a single residue's **modeled-only** heavy atoms (`N`, `CA`, `C`, modeled `O`,
 /// modeled `CB`, and coordinating sidechain `N/O/S`) against one contiguous ligand instance
 /// (`INV-COF2-CHEM-SHELL-5`, `INV-COF2-DIRECT-METAL-1`). Each distinct protein heavy donor atom
@@ -339,112 +429,62 @@ fn eval_residue_against_instance(
     direct_metal_dist_sq: f32,
     has_metal_center: bool,
 ) -> ResidueInstanceMetrics {
-    let mut min_d2 = f32::INFINITY;
-    let mut donor_atoms_hit = 0u8;
-    let mut hit_backbone_donor = false;
-    let mut hit_sidechain_donor = false;
-    let mut in_direct_metal_contact = false;
-    let is_porphyrin_cys = code.is_porphyrin_heme() && acc.residue == Residue::C;
+    let mut out = ResidueInstanceEvalAcc {
+        min_d2: f32::INFINITY,
+        donor_atoms_hit: 0,
+        flags: ResidueContactFlags::default(),
+    };
 
-    let n_xyz = acc.coords[BackboneAtomSlot::N as usize];
-    let n_d2 = min_dist_sq_to_instance(n_xyz, inst_atoms);
-    if n_d2 < min_d2 {
-        min_d2 = n_d2;
-    }
-    if n_d2 <= shell_dist_sq {
-        donor_atoms_hit = donor_atoms_hit.saturating_add(1);
-        hit_backbone_donor = true;
-    }
-    if has_metal_center
-        && !in_direct_metal_contact
-        && n_d2 <= direct_metal_dist_sq
-        && min_dist_sq_to_metal_centers(n_xyz, inst_atoms) <= direct_metal_dist_sq
-    {
-        in_direct_metal_contact = true;
-    }
-
-    let ca_d2 = min_dist_sq_to_instance(acc.coords[BackboneAtomSlot::Ca as usize], inst_atoms);
-    if ca_d2 < min_d2 {
-        min_d2 = ca_d2;
-    }
-    let c_d2 = min_dist_sq_to_instance(acc.coords[BackboneAtomSlot::C as usize], inst_atoms);
-    if c_d2 < min_d2 {
-        min_d2 = c_d2;
-    }
-
+    eval_backbone_donor_atom(
+        acc.coords[BackboneAtomSlot::N as usize],
+        inst_atoms,
+        shell_dist_sq,
+        direct_metal_dist_sq,
+        has_metal_center,
+        &mut out,
+    );
+    out.min_d2 = out.min_d2.min(min_dist_sq_to_instance(
+        acc.coords[BackboneAtomSlot::Ca as usize],
+        inst_atoms,
+    ));
+    out.min_d2 = out.min_d2.min(min_dist_sq_to_instance(
+        acc.coords[BackboneAtomSlot::C as usize],
+        inst_atoms,
+    ));
     if (acc.present_mask & BackboneAtomSlot::O.bit()) != 0 {
-        let o_xyz = acc.coords[BackboneAtomSlot::O as usize];
-        let o_d2 = min_dist_sq_to_instance(o_xyz, inst_atoms);
-        if o_d2 < min_d2 {
-            min_d2 = o_d2;
-        }
-        if o_d2 <= shell_dist_sq {
-            donor_atoms_hit = donor_atoms_hit.saturating_add(1);
-            hit_backbone_donor = true;
-        }
-        if has_metal_center
-            && !in_direct_metal_contact
-            && o_d2 <= direct_metal_dist_sq
-            && min_dist_sq_to_metal_centers(o_xyz, inst_atoms) <= direct_metal_dist_sq
-        {
-            in_direct_metal_contact = true;
-        }
+        eval_backbone_donor_atom(
+            acc.coords[BackboneAtomSlot::O as usize],
+            inst_atoms,
+            shell_dist_sq,
+            direct_metal_dist_sq,
+            has_metal_center,
+            &mut out,
+        );
     }
-
     if (acc.present_mask & BackboneAtomSlot::Cb.bit()) != 0 {
-        let cb_d2 = min_dist_sq_to_instance(acc.coords[BackboneAtomSlot::Cb as usize], inst_atoms);
-        if cb_d2 < min_d2 {
-            min_d2 = cb_d2;
-        }
+        out.min_d2 = out.min_d2.min(min_dist_sq_to_instance(
+            acc.coords[BackboneAtomSlot::Cb as usize],
+            inst_atoms,
+        ));
     }
 
-    for (k, &sc_xyz) in acc.sidechain_coords[..usize::from(acc.sidechain_count)]
-        .iter()
-        .enumerate()
-    {
-        let sc_d2 = min_dist_sq_to_instance(sc_xyz, inst_atoms);
-        if sc_d2 < min_d2 {
-            min_d2 = sc_d2;
-        }
-        if sc_d2 <= shell_dist_sq {
-            donor_atoms_hit = donor_atoms_hit.saturating_add(1);
-            hit_sidechain_donor = true;
-        }
-        if has_metal_center
-            && !in_direct_metal_contact
-            && sc_d2 <= direct_metal_dist_sq
-            && min_dist_sq_to_metal_centers(sc_xyz, inst_atoms) <= direct_metal_dist_sq
-        {
-            in_direct_metal_contact = true;
-        }
-        // Covalent heme-c (`HEC`) `CXXCH` thioether Cys SG–vinyl (`<= 2.00 Å`, strictly below
-        // non-bonded vdW contact `~3.50 Å`, `INV-COF2-DIRECT-METAL-1`).
-        if is_porphyrin_cys
-            && !in_direct_metal_contact
-            && (acc.sidechain_is_sulfur_mask & (1u8 << k)) != 0
-            && sc_d2 <= COVALENT_LINK_DIST_SQ_ANGSTROM
-        {
-            in_direct_metal_contact = true;
-        }
-    }
+    eval_sidechain_donors_against_instance(
+        acc,
+        inst_atoms,
+        code,
+        shell_dist_sq,
+        direct_metal_dist_sq,
+        has_metal_center,
+        &mut out,
+    );
 
-    let mut flags = ResidueContactFlags::default();
-    if min_d2 <= COFACTOR_CONTACT_DIST_SQ_ANGSTROM {
-        flags.set(ResidueContactFlags::CONTACT_45A);
-    }
-    if in_direct_metal_contact {
-        flags.set(ResidueContactFlags::DIRECT_METAL);
-    }
-    if hit_backbone_donor {
-        flags.set(ResidueContactFlags::BACKBONE_DONOR);
-    }
-    if hit_sidechain_donor {
-        flags.set(ResidueContactFlags::SIDECHAIN_DONOR);
+    if out.min_d2 <= COFACTOR_CONTACT_DIST_SQ_ANGSTROM {
+        out.flags.set(ResidueContactFlags::CONTACT_45A);
     }
     ResidueInstanceMetrics {
-        min_dist_sq: min_d2,
-        donor_atoms_hit,
-        flags,
+        min_dist_sq: out.min_d2,
+        donor_atoms_hit: out.donor_atoms_hit,
+        flags: out.flags,
     }
 }
 
@@ -561,12 +601,24 @@ fn evaluate_single_ligand_instance(
         min_dist_sq = min_dist_sq.min(m.min_dist_sq);
         donor_atom_count = donor_atom_count.saturating_add(m.donor_atoms_hit);
         has_backbone_donor |= m.flags.has(ResidueContactFlags::BACKBONE_DONOR);
-        if m.flags.has(ResidueContactFlags::SIDECHAIN_DONOR) {
-            if acc.residue == Residue::C {
-                cys_donors = cys_donors.saturating_add(1);
-            } else if matches!(acc.residue, Residue::H | Residue::D | Residue::E) {
-                his_asp_glu_donors = his_asp_glu_donors.saturating_add(1);
-            }
+        // Strict mutually exclusive per-residue donor attribution (`INV-PDB-MODIFIED-DONOR-1`):
+        // (1) Cys or direct-metal selenocysteine (`SEC`/`Residue::U`) -> `cys_donors`,
+        // (2) canonical `{H, D, E}` (including `CGU`/`IAS`/`PCA` once) -> `his_asp_glu_donors`,
+        // (3) monoatomic-metal acidic oxygen PTM on `{K, S, T, Y}` (`KCX`, `SEP`, `TPO`, `PTR`)
+        //     -> `his_asp_glu_donors` (1-to-1 bijection with `holo_propagate` pigeonhole gate).
+        if (m.flags.has(ResidueContactFlags::SIDECHAIN_DONOR) && acc.residue == Residue::C)
+            || (acc.residue == Residue::U
+                && m.flags.has(ResidueContactFlags::MODIFIED_SELENOLATE_DONOR))
+        {
+            cys_donors = cys_donors.saturating_add(1);
+        } else if (m.flags.has(ResidueContactFlags::SIDECHAIN_DONOR)
+            && matches!(acc.residue, Residue::H | Residue::D | Residue::E))
+            || (matches!(
+                acc.residue,
+                Residue::K | Residue::S | Residue::T | Residue::Y
+            ) && m.flags.has(ResidueContactFlags::MODIFIED_ACIDIC_DONOR))
+        {
+            his_asp_glu_donors = his_asp_glu_donors.saturating_add(1);
         }
     }
 
@@ -1075,19 +1127,19 @@ impl ChainModelBuilder {
     }
 
     #[inline]
-    pub(super) fn push_sidechain_atom_with_sulfur(
+    pub(super) fn push_sidechain_atom_with_flags(
         &mut self,
         hdr: ResidueAtomHeader,
         xyz: [f32; 3],
-        is_sulfur: bool,
+        donor_flags: SidechainDonorFlags,
     ) {
         self.resolve_or_insert_accumulator_mut(hdr)
-            .record_sidechain_atom_with_alt_occ_res(
+            .record_sidechain_atom_with_flags(
                 hdr.alt_loc,
                 hdr.occ_q,
                 Some(hdr.residue),
                 xyz,
-                is_sulfur,
+                donor_flags,
             );
     }
 

@@ -469,7 +469,7 @@ impl EvidenceCoverageDto {
         };
         Self::from_input(ChainEvidenceCoverageInput {
             homolog_count: chain.homolog_count,
-            neff: chain.neff,
+            neff: chain.msa_neff.or(chain.cluster_neff),
             domain_count: chain.domains.len(),
             template_coverage_pct: chain
                 .surface_audit
@@ -1389,18 +1389,26 @@ pub struct ChainViabilityDto {
     pub cluster_id: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub family_name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub neff: Option<f32>,
     /// Single-cluster Ekeberg `Neff` of the matched/pinned cluster prior to any multi-cluster
-    /// pooling (`INV-F2-OPTIMIZE-AUDIT-POOLER-PARITY-2`; matches `inspect_cluster`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// pooling (`INV-F2-OPTIMIZE-AUDIT-POOLER-PARITY-2`, `INV-AUDIT-NEFF-SINGLE-BASIS-1`; matches
+    /// `inspect_cluster`).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_opt_f32_2dp"
+    )]
     pub cluster_neff: Option<f32>,
     /// Estimator basis for `cluster_neff` (`"horvitz_thompson_cluster"` when populated).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cluster_neff_basis: Option<pvault_core::types::NeffBasisKind>,
     /// Scoring MSA Ekeberg `Neff` actually consumed by `PVVEP08` `EvoTower` (`None` when `EvoTower`
-    /// did not execute; matches `batch_leaderboard_meta.msa_neff` and `optimize_construct.msa_neff`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// did not execute; matches `batch_leaderboard_meta.msa_neff` and `optimize_construct.msa_neff`,
+    /// `INV-AUDIT-NEFF-SINGLE-BASIS-1`).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_opt_f32_2dp"
+    )]
     pub msa_neff: Option<f32>,
     /// Estimator basis for `msa_neff` (`"raw_sample_ekeberg_pool"` when populated).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1516,7 +1524,6 @@ impl ChainViabilityDto {
             matched_seq_id: None,
             cluster_id: None,
             family_name: None,
-            neff: None,
             cluster_neff: None,
             cluster_neff_basis: None,
             msa_neff: None,

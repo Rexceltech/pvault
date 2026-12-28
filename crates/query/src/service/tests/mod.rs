@@ -259,13 +259,113 @@ fn test_identity_cluster_centroid_family_mode_and_pure1d_layout() -> anyhow::Res
     let service = VaultService::new(reader_pure);
     let inspect = service.inspect_cluster(ClusterSelector::ByFamily("UniRef100_P99901"), 5)?;
     assert_eq!(inspect.cluster_id, 0);
-    assert_eq!(inspect.family_name.as_deref(), Some("UniRef100_P99901"));
+    assert_eq!(
+        inspect.family_name, None,
+        "IdentityClusterCentroid vaults must omit family_name instead of fabricating centroid accession (INV-FAMILY-NAME-EXPLICIT-ONLY-1)"
+    );
+    assert_eq!(inspect.family_id, None);
+    assert_eq!(inspect.centroid_accession, "UniRef100_P99901");
 
     let filter_rep = service.filter_metadata_with_summary(&MetadataFilterSpec::parse_where(
         Some("family = 'UniRef100_P99901'"),
     )?)?;
     assert_eq!(filter_rep.summary.matched_seq_count, 2);
+    // User-facing FilteredSeqRecordDto also omits fabricated centroid accession as family_name.
+    let page = service
+        .materialize_filter_page(&filter_rep.bitmap, crate::dsl::FilterPageRequest::default())?;
+    assert!(
+        page.iter()
+            .all(|r| r.family_name.is_none() && r.family_id.is_none()),
+        "FilteredSeqRecordDto on IdentityClusterCentroid vault must omit family_name/family_id"
+    );
 
+    Ok(())
+}
+
+#[test]
+fn test_cluster_inspection_top_clades_and_centroid_is_fragment() -> anyhow::Result<()> {
+    use pvault_storage::taxonomy::{TaxPvtaxBuilder, TaxonomyInputSource};
+
+    let tmp = tempfile::tempdir()?;
+    let taxdump_dir = tmp.path().join("taxdump");
+    std::fs::create_dir_all(&taxdump_dir)?;
+    std::fs::write(
+        taxdump_dir.join("nodes.dmp"),
+        "1\t|\t1\t|\tno rank\t|\n\
+         2759\t|\t1\t|\tsuperkingdom\t|\n\
+         33090\t|\t2759\t|\tkingdom\t|\n\
+         3562\t|\t33090\t|\tspecies\t|\n\
+         3563\t|\t33090\t|\tspecies\t|\n\
+         3564\t|\t33090\t|\tspecies\t|\n\
+         2\t|\t1\t|\tdomain\t|\n\
+         1224\t|\t2\t|\tphylum\t|\n\
+         562\t|\t1224\t|\tspecies\t|\n",
+    )?;
+    std::fs::write(
+        taxdump_dir.join("names.dmp"),
+        "1\t|\troot\t|\t\t|\tscientific name\t|\n\
+         2759\t|\tEukaryota\t|\t\t|\tscientific name\t|\n\
+         33090\t|\tViridiplantae\t|\t\t|\tscientific name\t|\n\
+         3562\t|\tPlantA\t|\t\t|\tscientific name\t|\n\
+         3563\t|\tPlantB\t|\t\t|\tscientific name\t|\n\
+         3564\t|\tPlantC\t|\t\t|\tscientific name\t|\n\
+         2\t|\tBacteria\t|\t\t|\tscientific name\t|\n\
+         1224\t|\tPseudomonadota\t|\t\t|\tscientific name\t|\n\
+         562\t|\tEcoliDup\t|\t\t|\tscientific name\t|\n",
+    )?;
+    let pvtax_path = tmp.path().join("tax.pvtax");
+    let tax_src = TaxonomyInputSource::detect(&taxdump_dir)?;
+    TaxPvtaxBuilder::build_to_file(&tax_src, &pvtax_path, "2026_03")?;
+    let pvtax = Arc::new(pvault_storage::taxonomy::TaxPvtaxView::open(
+        &pvtax_path,
+        pvault_storage::format::IntegrityPolicy::VerifyAllCrc32c,
+    )?);
+
+    // Cluster 0: Fragment centroid + 3 distinct plant species (Viridiplantae=3) + 2 duplicate E. coli (EcoliDup=2)
+    // Cluster 1: Intact full-length centroid -> centroid_is_fragment == false
+    let seq = "MKTAYIAKQRQISFVKSHFSRQLEERLGLIEVQAPILSRVGDGTQDNLSGAEKAVQVKVK";
+    let a3m_frag = format!(
+        "#frag_cluster\n\
+         >sp|P48701|RBL_DICAN Ribulose bisphosphate carboxylase (Fragment) OX=3562\n{seq}\n\
+         >sp|P00875|RBL_SPIOL Ribulose bisphosphate carboxylase OX=3563\n{seq}\n\
+         >sp|P00876|RBL_TOBAC Ribulose bisphosphate carboxylase OX=3564\n{seq}\n\
+         >tr|B1|ECOLI_1 Rubisco-like OX=562\n{seq}\n\
+         >tr|B2|ECOLI_2 Rubisco-like OX=562\n{seq}\n"
+    );
+    let a3m_intact = format!(
+        "#intact_cluster\n\
+         >sp|P00875|RBL_SPIOL Ribulose bisphosphate carboxylase OX=3563\n{seq}\n"
+    );
+    let vault_path = tmp.path().join("clade_dom.pvault");
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    pvault_ingest::parse_a3m_stream(Cursor::new(a3m_frag.as_bytes()), "frag", |c| {
+        writer.add_cluster(c)
+    })?;
+    pvault_ingest::parse_a3m_stream(Cursor::new(a3m_intact.as_bytes()), "intact", |c| {
+        writer.add_cluster(c)
+    })?;
+    writer.finish(&vault_path)?;
+    let reader = VaultReader::open(LocalMmapStorage::open(&vault_path)?)?.with_taxonomy(pvtax);
+    let svc = VaultService::new(Arc::new(reader));
+
+    let dto = svc.inspect_cluster(ClusterSelector::ById(ClusterId::ZERO), 5)?;
+    assert!(
+        dto.centroid_is_fragment,
+        "centroid carrying '(Fragment)' must set centroid_is_fragment = true"
+    );
+    let dto_intact = svc.inspect_cluster(ClusterSelector::ById(ClusterId::new(1).unwrap()), 5)?;
+    assert!(
+        !dto_intact.centroid_is_fragment,
+        "intact full-length centroid must set centroid_is_fragment = false"
+    );
+    // top_tax_ids puts duplicate E. coli (count=2) first, whereas top_clades & top_superkingdoms
+    // correctly show Viridiplantae / Eukaryota (count=3) as dominant!
+    assert_eq!(dto.top_tax_ids[0].tax_id.get(), 562);
+    assert_eq!(dto.top_tax_ids[0].count, 2);
+    assert_eq!(dto.top_clades[0].tax_id.get(), 33090);
+    assert_eq!(dto.top_clades[0].count, 3);
+    assert_eq!(dto.top_superkingdoms[0].tax_id.get(), 2759);
+    assert_eq!(dto.top_superkingdoms[0].count, 3);
     Ok(())
 }
 

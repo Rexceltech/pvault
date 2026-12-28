@@ -392,7 +392,7 @@ fn resolve_chain_evidence_coverage(
     };
     EvidenceCoverageDto::from_input(ChainEvidenceCoverageInput {
         homolog_count: parts.homolog_count,
-        neff: Some(parts.neff),
+        neff: parts.msa_neff.or(parts.cluster_neff).or(Some(parts.neff)),
         domain_count,
         template_coverage_pct: surface_audit.and_then(|s| s.template_coverage_pct),
         template_target_coverage_pct: surface_audit.and_then(|s| s.template_target_coverage_pct),
@@ -459,7 +459,6 @@ fn build_initial_chain_viability_dto(
         matched_seq_id: parts.annotations.matched_seq_id,
         cluster_id: parts.annotations.cluster_id,
         family_name: parts.annotations.family_name.take(),
-        neff: Some(parts.neff),
         cluster_neff: parts.cluster_neff,
         cluster_neff_basis: parts
             .cluster_neff
@@ -658,10 +657,10 @@ fn resolve_chain_cofactor_audit_state(
     let excised = &model.excised_active_sites;
     crate::diagnostics::multimer::ChainCofactorAuditState::from_evidence(
         crate::diagnostics::multimer::ChainCofactorEvidenceInput {
-            has_annotations: parts
-                .cofactors
-                .iter()
-                .any(|c| c.tier.is_biological_cofactor()),
+            surface_state:
+                crate::diagnostics::multimer::ObservedCofactorSurfaceState::from_cofactors(
+                    &parts.cofactors,
+                ),
             has_excised_active_sites: excised.iter().any(|e| e.kind.is_hard_excision_conflict()),
             has_ligand_contact_disruptions: excised
                 .iter()
@@ -672,6 +671,7 @@ fn resolve_chain_cofactor_audit_state(
                     model.evidence.exp_pdb_authority,
                     model.has_experimental_pdb_template(),
                 ),
+            pocket_occupancy: model.observed_pocket_occupancy(),
         },
     )
 }

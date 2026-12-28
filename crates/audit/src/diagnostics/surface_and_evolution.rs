@@ -205,11 +205,11 @@ fn append_disulfide_in_cytosolic_diagnostic(
             String::new()
         };
         format!(
-            "{structural_ss} structural disulfide bridge(s) detected in 3D ({pairs_preview}){inter_clause}{cxxc_clause} under reducing Cytosolic intent; native disulfides will not oxidize in {cyto_env}."
+            "{structural_ss} structural disulfide bridge(s) detected in 3D ({pairs_preview}){inter_clause}{cxxc_clause} under reducing Cytosolic expression intent; native disulfides will not oxidize in {cyto_env}."
         )
     } else {
         format!(
-            "{interchain_ss_cys} inter-chain covalent disulfide-bonded cysteine(s) detected in 3D co-complex under reducing Cytosolic intent; inter-chain disulfides will not oxidize in {cyto_env}."
+            "{interchain_ss_cys} inter-chain covalent disulfide-bonded cysteine(s) detected in 3D co-complex under reducing Cytosolic expression intent; inter-chain disulfides will not oxidize in {cyto_env}."
         )
     };
     let action = match DisulfideCytosolicActionPolicy::classify(chain, biology) {

@@ -314,7 +314,11 @@ fn wave14b_req1_wt_parent_vs_sequence_msa_pool_parity_and_spine_class_key_isolat
         rep_seq.chains[0].homolog_count,
         rep_par.chains[0].homolog_count
     );
-    assert_eq!(rep_seq.chains[0].neff, rep_par.chains[0].neff);
+    assert_eq!(
+        rep_seq.chains[0].cluster_neff,
+        rep_par.chains[0].cluster_neff
+    );
+    assert_eq!(rep_seq.chains[0].msa_neff, rep_par.chains[0].msa_neff);
 
     let tagged_fasta = format!(">His6_TEV_GFP\nMGSSHHHHHHSSGENLYFQG{wt}\n");
     let rep_tagged_seq = svc
@@ -329,7 +333,14 @@ fn wave14b_req1_wt_parent_vs_sequence_msa_pool_parity_and_spine_class_key_isolat
         rep_tagged_seq.chains[0].homolog_count,
         rep_tagged_par.chains[0].homolog_count
     );
-    assert_eq!(rep_tagged_seq.chains[0].neff, rep_tagged_par.chains[0].neff);
+    assert_eq!(
+        rep_tagged_seq.chains[0].cluster_neff,
+        rep_tagged_par.chains[0].cluster_neff
+    );
+    assert_eq!(
+        rep_tagged_seq.chains[0].msa_neff,
+        rep_tagged_par.chains[0].msa_neff
+    );
 
     // Phase-C `SpineClassKey` must partition identical cargo chains with different `parent_ref_hash`.
     let key_unanchored = SpineClassKey {

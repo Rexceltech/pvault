@@ -2364,7 +2364,7 @@ impl<S: VaultStorage> crate::AuditSvc<'_, S> {
         if annotations.family_name.is_none() {
             annotations.family_name = self
                 .reader()
-                .family_for_cluster(primary_cid)
+                .explicit_family_for_cluster(primary_cid)
                 .map(|(_, name)| name.into_owned())
                 .filter(|name| !name.is_empty());
         }

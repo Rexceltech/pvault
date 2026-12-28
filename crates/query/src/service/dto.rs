@@ -113,6 +113,10 @@ pub struct ClusterInspectionDto {
     pub centroid_seq_id: u32,
     pub centroid_accession: String,
     pub centroid_description: String,
+    /// `true` iff the cluster centroid is a N- or C-terminally incomplete fragment on a full-length
+    /// vault (`false` on `DomainSlice` vaults; omitted on wire when `false`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub centroid_is_fragment: bool,
     pub member_count: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub intact_n_term_count: Option<u32>,
@@ -141,6 +145,10 @@ pub struct ClusterInspectionDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conserved_columns_frame_accession: Option<String>,
     pub most_conserved_columns: Vec<ConservedColumnDto>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub top_superkingdoms: Vec<TaxonCountDto>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub top_clades: Vec<TaxonCountDto>,
     pub top_tax_ids: Vec<TaxonCountDto>,
     pub consensus_preview: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -541,6 +549,8 @@ pub struct Measure3dGeometryReportWireDto {
     pub accession: String,
     pub seq_len: usize,
     #[serde(default)]
+    pub modeled_len: usize,
+    #[serde(default)]
     pub coordinate_frame: GeometryCoordinateFrame,
     #[serde(default)]
     pub canonical_span: Option<CanonicalSpan1>,
@@ -586,6 +596,7 @@ impl Measure3dGeometryReportWireDto {
             seq_id: rep.seq_id,
             accession: rep.accession.clone(),
             seq_len: rep.seq_len,
+            modeled_len: rep.modeled_len,
             coordinate_frame: rep.coordinate_frame,
             canonical_span: rep.canonical_span,
             anchor_stride: rep.anchor_stride,
@@ -620,6 +631,7 @@ impl Serialize for Measure3dGeometryReportWireDto {
             seq_id: u32,
             accession: &'a str,
             seq_len: usize,
+            modeled_len: usize,
             coordinate_frame: GeometryCoordinateFrame,
             #[serde(skip_serializing_if = "Option::is_none")]
             canonical_span: Option<CanonicalSpan1>,
@@ -667,6 +679,7 @@ impl Serialize for Measure3dGeometryReportWireDto {
             seq_id: self.seq_id,
             accession: &self.accession,
             seq_len: self.seq_len,
+            modeled_len: self.modeled_len,
             coordinate_frame: self.coordinate_frame,
             canonical_span: self.canonical_span,
             anchor_stride: self.anchor_stride,
@@ -720,6 +733,7 @@ impl schemars::JsonSchema for Measure3dGeometryReportWireDto {
                 "seq_id",
                 "accession",
                 "seq_len",
+                "modeled_len",
                 "coordinate_frame",
                 "anchor_stride",
                 "pair_distances",
@@ -729,6 +743,7 @@ impl schemars::JsonSchema for Measure3dGeometryReportWireDto {
                 "seq_id": { "type": "integer", "minimum": 0 },
                 "accession": { "type": "string" },
                 "seq_len": { "type": "integer", "minimum": 0 },
+                "modeled_len": { "type": "integer", "minimum": 0 },
                 "coordinate_frame": coord_frame,
                 "canonical_span": span1,
                 "anchor_stride": { "type": "integer", "minimum": 0 },

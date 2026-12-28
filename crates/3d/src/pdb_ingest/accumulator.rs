@@ -79,6 +79,93 @@ impl ChiAtomSlot {
     }
 }
 
+/// Closed 1-byte coordinating-donor classification for non-backbone heavy atoms on modified
+/// polymer `HETATM` residues (`KCX`, `SEP`, `TPO`, `PTR`, `SEC`, `CSO`, `CSD`, `OCS`, `LLP`, etc.;
+/// `INV-PDB-MODIFIED-DONOR-1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub(super) enum ModifiedSidechainDonorKind {
+    #[default]
+    None = 0,
+    /// Neutral polar nitrogen donor (`N`, e.g., `KCX` `NZ`, `LLP` pyridoxal N).
+    NeutralPolar = 1,
+    /// Oxygen donor on a modified polymer residue (`O`, e.g., `KCX` `OQ1`/`OQ2`, `SEP`/`TPO`/`PTR`
+    /// `O1P`/`O2P`/`O3P`, `CSO`/`CSD` `OD*`).
+    AcidicOxygen = 2,
+    /// Sulfur or selenium donor (`S`/`SE`, e.g., `SEC` `SE`, `CSO`/`CSD` `SG`, `MSE` `SE`).
+    SulfurOrSelenium = 3,
+}
+
+const _: () = assert!(core::mem::size_of::<ModifiedSidechainDonorKind>() == 1);
+
+/// Compact 1-byte sidechain coordinating-atom role bitfield (`INV-PDB-MODIFIED-DONOR-1`).
+#[repr(transparent)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub(super) struct SidechainDonorFlags(u8);
+
+impl SidechainDonorFlags {
+    pub(super) const NONE: Self = Self(0);
+    pub(super) const SULFUR: Self = Self(1 << 0);
+    pub(super) const ACIDIC_MODIFIED: Self = Self(1 << 1);
+
+    #[inline]
+    #[must_use]
+    pub(super) const fn is_sulfur(self) -> bool {
+        (self.0 & Self::SULFUR.0) != 0
+    }
+
+    #[inline]
+    #[must_use]
+    pub(super) const fn is_acidic_modified(self) -> bool {
+        (self.0 & Self::ACIDIC_MODIFIED.0) != 0
+    }
+
+    #[inline]
+    #[must_use]
+    pub(super) const fn from_modified_kind(kind: ModifiedSidechainDonorKind) -> Self {
+        match kind {
+            ModifiedSidechainDonorKind::SulfurOrSelenium => Self::SULFUR,
+            ModifiedSidechainDonorKind::AcidicOxygen => Self::ACIDIC_MODIFIED,
+            ModifiedSidechainDonorKind::None | ModifiedSidechainDonorKind::NeutralPolar => {
+                Self::NONE
+            }
+        }
+    }
+}
+
+/// Classifies a non-backbone heavy atom on a modified polymer `HETATM` residue (`KCX`, `SEP`,
+/// `TPO`, `PTR`, `SEC`, `CSO`, `CSD`, `LLP`, etc.) by element chemistry (`N`/`O`/`S`/`SE`),
+/// falling back deterministically to the atom name prefix when `element_bytes` is blank or `.`/`?`
+/// (`INV-PDB-MODIFIED-DONOR-1`).
+#[inline]
+#[must_use]
+pub(super) const fn classify_modified_hetatm_sidechain_donor(
+    atom_name_bytes: &[u8],
+    element_bytes: &[u8],
+) -> ModifiedSidechainDonorKind {
+    if is_hydrogen_atom_bytes(atom_name_bytes, element_bytes) {
+        return ModifiedSidechainDonorKind::None;
+    }
+    let elem = trim_ascii_fast(element_bytes);
+    if !elem.is_empty() && !matches!(elem, b"." | b"?") {
+        return match elem {
+            b"O" | b"o" => ModifiedSidechainDonorKind::AcidicOxygen,
+            b"S" | b"s" | b"SE" | b"Se" | b"se" | b"sE" => {
+                ModifiedSidechainDonorKind::SulfurOrSelenium
+            }
+            b"N" | b"n" => ModifiedSidechainDonorKind::NeutralPolar,
+            _ => ModifiedSidechainDonorKind::None,
+        };
+    }
+    let name = trim_ascii_fast(atom_name_bytes);
+    match name {
+        [b'S' | b's', ..] => ModifiedSidechainDonorKind::SulfurOrSelenium,
+        [b'O' | b'o', ..] => ModifiedSidechainDonorKind::AcidicOxygen,
+        [b'N' | b'n', ..] => ModifiedSidechainDonorKind::NeutralPolar,
+        _ => ModifiedSidechainDonorKind::None,
+    }
+}
+
 /// Returns `true` if `bytes` is a coordinating or polar sidechain heavy atom name (`SG`, `ND1`,
 /// `NE2`, `OD1`, `OD2`, `OE1`, `OE2`, `OG`, `OG1`, `OH`, `NZ`, `SD`, `NE`, `NH1`, `NH2`, `ND2`, `NE1`).
 #[inline]
@@ -408,9 +495,10 @@ pub struct ResidueAtomAccumulator {
     pub coords: [[f32; 3]; 5],
     pub chi_coords: [[f32; 3]; 4],
     pub chi_present_mask: u8,
-    pub sidechain_coords: [[f32; 3]; 6],
+    pub sidechain_coords: [[f32; 3]; 8],
     pub sidechain_count: u8,
     pub sidechain_is_sulfur_mask: u8,
+    pub sidechain_is_acidic_mask: u8,
     pub present_mask: u8,
     pub locked_alt_loc: u8,
     pub locked_alt_occ_q: u16,
@@ -452,9 +540,10 @@ impl ResidueAtomAccumulator {
             coords: [[0.0; 3]; 5],
             chi_coords: [[0.0; 3]; 4],
             chi_present_mask: 0,
-            sidechain_coords: [[0.0; 3]; 6],
+            sidechain_coords: [[0.0; 3]; 8],
             sidechain_count: 0,
             sidechain_is_sulfur_mask: 0,
+            sidechain_is_acidic_mask: 0,
             present_mask: 0,
             locked_alt_loc: b' ',
             locked_alt_occ_q: 0,
@@ -529,23 +618,28 @@ impl ResidueAtomAccumulator {
             if self.sidechain_nonblank_mask != 0 {
                 let mut dst = 0usize;
                 let mut new_sulfur_mask = 0u8;
+                let mut new_acidic_mask = 0u8;
                 for src in 0..usize::from(self.sidechain_count) {
                     if (self.sidechain_nonblank_mask & (1u8 << src)) == 0 {
                         self.sidechain_coords[dst] = self.sidechain_coords[src];
                         if (self.sidechain_is_sulfur_mask & (1u8 << src)) != 0 {
                             new_sulfur_mask |= 1u8 << dst;
                         }
+                        if (self.sidechain_is_acidic_mask & (1u8 << src)) != 0 {
+                            new_acidic_mask |= 1u8 << dst;
+                        }
                         dst += 1;
                     }
                 }
                 #[expect(
                     clippy::cast_possible_truncation,
-                    reason = "dst <= sidechain_count <= 6 fits in u8"
+                    reason = "dst <= sidechain_count <= 8 fits in u8"
                 )]
                 {
                     self.sidechain_count = dst as u8;
                 }
                 self.sidechain_is_sulfur_mask = new_sulfur_mask;
+                self.sidechain_is_acidic_mask = new_acidic_mask;
                 self.sidechain_nonblank_mask = 0;
             }
             self.locked_alt_loc = alt_loc;
@@ -692,6 +786,23 @@ impl ResidueAtomAccumulator {
         xyz: [f32; 3],
         is_sulfur: bool,
     ) {
+        let flags = if is_sulfur {
+            SidechainDonorFlags::SULFUR
+        } else {
+            SidechainDonorFlags::NONE
+        };
+        self.record_sidechain_atom_with_flags(alt_loc, occ_q, residue, xyz, flags);
+    }
+
+    #[inline]
+    pub(super) fn record_sidechain_atom_with_flags(
+        &mut self,
+        alt_loc: u8,
+        occ_q: u16,
+        residue: Option<Residue>,
+        xyz: [f32; 3],
+        donor_flags: SidechainDonorFlags,
+    ) {
         if !self.accept_or_upgrade_alt_loc(alt_loc, occ_q, residue) {
             return;
         }
@@ -701,8 +812,11 @@ impl ResidueAtomAccumulator {
             if alt_loc != b' ' {
                 self.sidechain_nonblank_mask |= 1u8 << idx;
             }
-            if is_sulfur {
+            if donor_flags.is_sulfur() {
                 self.sidechain_is_sulfur_mask |= 1u8 << idx;
+            }
+            if donor_flags.is_acidic_modified() {
+                self.sidechain_is_acidic_mask |= 1u8 << idx;
             }
             self.sidechain_count += 1;
         }

@@ -301,7 +301,7 @@ impl<S: VaultStorage> McpServer<S> {
             .into_iter()
             .map(|(count, raw_cid)| {
                 let fam = ClusterId::new(raw_cid)
-                    .and_then(|cid| reader.family_for_cluster(cid))
+                    .and_then(|cid| reader.explicit_family_for_cluster(cid))
                     .map_or_default(|(_, fname)| format!(" ({fname})"));
                 format!("{raw_cid}{fam} [{count} seqs]")
             })

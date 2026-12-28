@@ -4617,9 +4617,11 @@ fn build_batch_dms_skipped_outcomes(spec: &BatchDmsSkippedSpec<'_>) -> Vec<Batch
         .is_some_and(roaring::RoaringBitmap::is_empty);
     let reason = if let Some(cid) = primary_chain.and_then(|c| c.cluster_id) {
         let homologs = primary_chain.map_or(0, |c| c.homolog_count);
-        let neff = primary_chain.and_then(|c| c.neff).unwrap_or(1.0);
+        let neff = primary_chain
+            .and_then(|c| c.msa_neff.or(c.cluster_neff))
+            .unwrap_or(1.0);
         format!(
-            "matched cluster {cid} in vault '{vault}' is a singleton/empty clade ({homologs} homolog(s), Neff = {neff:.1}, {sampled_rows} sampled row(s))"
+            "matched cluster {cid} in vault '{vault}' is a singleton/empty clade ({homologs} homolog(s), Neff = {neff:.2}, {sampled_rows} sampled row(s))"
         )
     } else if is_empty_where {
         format!("the WHERE filter matched 0 candidate sequences in vault '{vault}'")

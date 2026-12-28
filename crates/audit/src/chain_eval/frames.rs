@@ -1504,7 +1504,7 @@ pub(super) fn resolve_pdom_family_label<S: VaultStorage>(
     reader
         .index_view()
         .cluster_id_for_seq(seq_id)
-        .and_then(|cid| reader.family_for_cluster(cid))
+        .and_then(|cid| reader.explicit_family_for_cluster(cid))
         .map(|(_, name)| name.into_owned())
         .filter(|n| !n.is_empty())
 }

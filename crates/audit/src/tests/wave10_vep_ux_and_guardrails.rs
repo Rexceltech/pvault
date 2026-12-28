@@ -543,6 +543,7 @@ fn wave10_batch_leaderboard_meta_msa_neff_and_epistemic_note_contract() {
         multi_mutant_mode: None,
         epistemic_note: note,
         score_unit: Some(BatchLeaderboardMeta::SCORE_UNIT_CALIBRATED_NATS.to_owned()),
+        score_thresholds_nats: Some(pvault_core::epistasis::ScoreThresholdsNatsDto::canonical()),
         site_legend: None,
     };
     let json = serde_json::to_value(&meta).expect("ser meta");
@@ -552,4 +553,13 @@ fn wave10_batch_leaderboard_meta_msa_neff_and_epistemic_note_contract() {
         "legacy wire key neff must be retired"
     );
     assert!(json.get("epistemic_note").is_some());
+    let thresh = json
+        .get("score_thresholds_nats")
+        .expect("score_thresholds_nats must serialize on BatchLeaderboardMeta");
+    assert!(
+        (thresh["deleterious_composite_nats"].as_f64().unwrap() + std::f64::consts::LN_2).abs()
+            < 1e-4
+    );
+    assert!((thresh["destabilizing_3d_nats"].as_f64().unwrap() + 1.0).abs() < 1e-6);
+    assert!((thresh["favored_consensus_nats"].as_f64().unwrap() - 0.5).abs() < 1e-6);
 }

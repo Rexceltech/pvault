@@ -23,14 +23,16 @@
 //!   < total`) and abolishes the motif on the construct inside a scoped DOMAK globular domain.
 
 use super::holo_propagate::{
-    COMPACT_METAL_SHELL_CB_MAX_SQ, MetalValenceDecision, RebasedLigandContactEntry,
-    SameAccessionCofactorCensus, SiteSugarGateCtx, SiteSugarSpatialCtx, SugarChainPresence,
-    build_rebased_glycan_tree_sites, build_template_primary_census, classify_metal_valence,
-    compute_alkaline_mean_ca_neighbors_10a, elect_query_aligned_ref_accession,
-    has_compact_2donor_shell, has_compact_3donor_shell, is_atom_in_ref_acc,
-    is_crystallographic_buffer_sugar, is_excluded_site_sugar_3d,
-    is_metal_coassist_organic_cofactor, passes_chain_local_contact_dist,
-    rebased_chain_ligand_entries, resolve_chain_glycan_core_presence, sites_spatially_colocalized,
+    COMPACT_METAL_SHELL_CB_MAX_SQ, MetalValenceDecision, ModifiedAcidicDirectMetalInput,
+    RebasedLigandContactEntry, SameAccessionCofactorCensus, SiteSugarGateCtx, SiteSugarSpatialCtx,
+    SugarChainPresence, build_rebased_glycan_tree_sites, build_template_primary_census,
+    classify_metal_valence, compute_alkaline_mean_ca_neighbors_10a,
+    elect_query_aligned_ref_accession, has_compact_2donor_shell, has_compact_3donor_shell,
+    is_atom_in_ref_acc, is_crystallographic_buffer_sugar, is_excluded_site_sugar_3d,
+    is_metal_coassist_organic_cofactor, is_soft_ch_or_sec_donor, is_thiolate_or_selenolate,
+    passes_chain_local_contact_dist, rebased_chain_ligand_entries,
+    resolve_chain_glycan_core_presence, resolve_credited_modified_acidic_atoms,
+    sites_spatially_colocalized,
 };
 use crate::projection::AtomConstructProjection;
 use crate::structural_model::DomainResidueMap;
@@ -291,16 +293,26 @@ struct ComponentDonorIndices {
     alk: Vec<usize>,
 }
 
+#[derive(Copy, Clone)]
+struct ComponentAtom {
+    atom_idx: usize,
+    template_res: Residue,
+    is_disulfide_cys: bool,
+    is_credited_modified_acidic: bool,
+}
+
 fn tally_template_cmm_donors(
     tpl_ms: &mut pvault_3d::MetalShellGeometrySummary,
     qry_ms: &mut pvault_3d::MetalShellGeometrySummary,
-    t_res: Residue,
-    is_ss: bool,
-    a_idx: usize,
+    atom: ComponentAtom,
     tpl_idx: &mut ComponentDonorIndices,
 ) {
     use pvault_3d::MetalClass;
-    if MetalClass::TransitionThiolateImidazole.accepts_donor(t_res) && !is_ss {
+    let t_res = atom.template_res;
+    let is_ss = atom.is_disulfide_cys;
+    let is_mod = atom.is_credited_modified_acidic;
+    let a_idx = atom.atom_idx;
+    if (MetalClass::TransitionThiolateImidazole.accepts_donor(t_res) && !is_ss) || is_mod {
         tpl_ms.template_transition_donors = tpl_ms.template_transition_donors.saturating_add(1);
         tpl_ms.query_transition_donors = tpl_ms.query_transition_donors.saturating_add(1);
         qry_ms.template_transition_donors = qry_ms.template_transition_donors.saturating_add(1);
@@ -312,35 +324,35 @@ fn tally_template_cmm_donors(
         qry_ms.template_fes_donors = qry_ms.template_fes_donors.saturating_add(1);
         tpl_idx.fes.push(a_idx);
     }
-    if t_res == Residue::C && !is_ss {
+    if is_thiolate_or_selenolate(t_res) && !is_ss {
         tpl_ms.template_cys_donors = tpl_ms.template_cys_donors.saturating_add(1);
         tpl_ms.query_cys_donors = tpl_ms.query_cys_donors.saturating_add(1);
         qry_ms.template_cys_donors = qry_ms.template_cys_donors.saturating_add(1);
         tpl_idx.cys.push(a_idx);
     }
-    if matches!(t_res, Residue::C | Residue::H) && !is_ss {
+    if is_soft_ch_or_sec_donor(t_res) && !is_ss {
         tpl_ms.template_soft_ch_donors = tpl_ms.template_soft_ch_donors.saturating_add(1);
         tpl_ms.query_soft_ch_donors = tpl_ms.query_soft_ch_donors.saturating_add(1);
         qry_ms.template_soft_ch_donors = qry_ms.template_soft_ch_donors.saturating_add(1);
     }
-    if MetalClass::AlkalineEarthHard.accepts_donor(t_res) {
+    if MetalClass::AlkalineEarthHard.accepts_donor(t_res) || is_mod {
         tpl_ms.template_alkaline_donors = tpl_ms.template_alkaline_donors.saturating_add(1);
         tpl_ms.query_alkaline_donors = tpl_ms.query_alkaline_donors.saturating_add(1);
         qry_ms.template_alkaline_donors = qry_ms.template_alkaline_donors.saturating_add(1);
         tpl_idx.alk.push(a_idx);
     }
-    if matches!(t_res, Residue::D | Residue::E) {
+    if matches!(t_res, Residue::D | Residue::E) || is_mod {
         tpl_ms.template_acidic_de_donors = tpl_ms.template_acidic_de_donors.saturating_add(1);
         tpl_ms.query_acidic_de_donors = tpl_ms.query_acidic_de_donors.saturating_add(1);
         qry_ms.template_acidic_de_donors = qry_ms.template_acidic_de_donors.saturating_add(1);
     }
-    if MetalClass::ManganeseRedox.accepts_donor(t_res) {
+    if MetalClass::ManganeseRedox.accepts_donor(t_res) || is_mod {
         tpl_ms.template_mn_donors = tpl_ms.template_mn_donors.saturating_add(1);
         tpl_ms.query_mn_donors = tpl_ms.query_mn_donors.saturating_add(1);
         qry_ms.template_mn_donors = qry_ms.template_mn_donors.saturating_add(1);
         tpl_idx.mn.push(a_idx);
     }
-    if matches!(t_res, Residue::H | Residue::D | Residue::E) {
+    if matches!(t_res, Residue::H | Residue::D | Residue::E) || is_mod {
         tpl_ms.template_mn_strong_donors = tpl_ms.template_mn_strong_donors.saturating_add(1);
         tpl_ms.query_mn_strong_donors = tpl_ms.query_mn_strong_donors.saturating_add(1);
         qry_ms.template_mn_strong_donors = qry_ms.template_mn_strong_donors.saturating_add(1);
@@ -349,17 +361,21 @@ fn tally_template_cmm_donors(
 
 fn tally_query_cmm_donors(
     qry_ms: &mut pvault_3d::MetalShellGeometrySummary,
-    t_res: Residue,
+    atom: ComponentAtom,
     q_res: Residue,
-    is_ss: bool,
-    a_idx: usize,
     qry_idx: &mut ComponentDonorIndices,
 ) {
     use pvault_3d::MetalClass;
-    if MetalClass::TransitionThiolateImidazole.accepts_donor(t_res)
+    let t_res = atom.template_res;
+    let is_ss = atom.is_disulfide_cys;
+    let is_mod = atom.is_credited_modified_acidic;
+    let a_idx = atom.atom_idx;
+    let std_trans_ok = MetalClass::TransitionThiolateImidazole.accepts_donor(t_res)
         && !is_ss
-        && MetalClass::TransitionThiolateImidazole.accepts_donor(q_res)
-    {
+        && MetalClass::TransitionThiolateImidazole.accepts_donor(q_res);
+    let mod_trans_ok =
+        is_mod && !MetalClass::TransitionThiolateImidazole.accepts_donor(t_res) && q_res == t_res;
+    if std_trans_ok || mod_trans_ok {
         qry_ms.query_transition_donors = qry_ms.query_transition_donors.saturating_add(1);
         qry_idx.trans.push(a_idx);
     }
@@ -370,33 +386,36 @@ fn tally_query_cmm_donors(
         qry_ms.query_fes_donors = qry_ms.query_fes_donors.saturating_add(1);
         qry_idx.fes.push(a_idx);
     }
-    if t_res == Residue::C && !is_ss && q_res == Residue::C {
+    if is_thiolate_or_selenolate(t_res) && !is_ss && is_thiolate_or_selenolate(q_res) {
         qry_ms.query_cys_donors = qry_ms.query_cys_donors.saturating_add(1);
         qry_idx.cys.push(a_idx);
     }
-    if matches!(t_res, Residue::C | Residue::H)
-        && !is_ss
-        && matches!(q_res, Residue::C | Residue::H)
-    {
+    if is_soft_ch_or_sec_donor(t_res) && !is_ss && is_soft_ch_or_sec_donor(q_res) {
         qry_ms.query_soft_ch_donors = qry_ms.query_soft_ch_donors.saturating_add(1);
     }
-    if MetalClass::AlkalineEarthHard.accepts_donor(t_res)
-        && MetalClass::AlkalineEarthHard.accepts_donor(q_res)
-    {
+    let std_alk_ok = MetalClass::AlkalineEarthHard.accepts_donor(t_res)
+        && MetalClass::AlkalineEarthHard.accepts_donor(q_res);
+    let mod_alk_ok =
+        is_mod && !MetalClass::AlkalineEarthHard.accepts_donor(t_res) && q_res == t_res;
+    if std_alk_ok || mod_alk_ok {
         qry_ms.query_alkaline_donors = qry_ms.query_alkaline_donors.saturating_add(1);
         qry_idx.alk.push(a_idx);
     }
-    if matches!(t_res, Residue::D | Residue::E) && matches!(q_res, Residue::D | Residue::E) {
+    if (matches!(t_res, Residue::D | Residue::E) && matches!(q_res, Residue::D | Residue::E))
+        || (is_mod && q_res == t_res)
+    {
         qry_ms.query_acidic_de_donors = qry_ms.query_acidic_de_donors.saturating_add(1);
     }
-    if MetalClass::ManganeseRedox.accepts_donor(t_res)
-        && MetalClass::ManganeseRedox.accepts_donor(q_res)
-    {
+    let std_mn_ok = MetalClass::ManganeseRedox.accepts_donor(t_res)
+        && MetalClass::ManganeseRedox.accepts_donor(q_res);
+    let mod_mn_ok = is_mod && !MetalClass::ManganeseRedox.accepts_donor(t_res) && q_res == t_res;
+    if std_mn_ok || mod_mn_ok {
         qry_ms.query_mn_donors = qry_ms.query_mn_donors.saturating_add(1);
         qry_idx.mn.push(a_idx);
     }
-    if matches!(t_res, Residue::H | Residue::D | Residue::E)
-        && matches!(q_res, Residue::H | Residue::D | Residue::E)
+    if (matches!(t_res, Residue::H | Residue::D | Residue::E)
+        && matches!(q_res, Residue::H | Residue::D | Residue::E))
+        || (is_mod && q_res == t_res)
     {
         qry_ms.query_mn_strong_donors = qry_ms.query_mn_strong_donors.saturating_add(1);
     }
@@ -413,11 +432,15 @@ fn accepts_donor_for_metal(mc: pvault_3d::MetalClass, res: Residue, is_ss: bool)
     }
 }
 
-/// Returns `true` iff `res` is a canonical sidechain metal-coordinating donor (`H`, `C`, `D`, `E`),
-/// excluding backbone-only or weak polar contacts (`G`, `A`, `S`, `T`, `N`, `Q`, etc.) (`INV-W10-7`).
+/// Returns `true` iff `res` is a canonical sidechain metal-coordinating donor (`H`, `C`, `U`, `D`,
+/// `E`), excluding backbone-only or weak polar contacts (`G`, `A`, `S`, `T`, `N`, `Q`, etc.)
+/// (`INV-W10-7`, `INV-PDB-MODIFIED-DONOR-1`).
 #[inline]
 const fn is_canonical_sidechain_metal_donor(res: Residue) -> bool {
-    matches!(res, Residue::H | Residue::C | Residue::D | Residue::E)
+    matches!(
+        res,
+        Residue::H | Residue::C | Residue::U | Residue::D | Residue::E
+    )
 }
 
 /// Evaluates whether a `verified_3d` `BioLiP2` holo metal site component suffered active-site loss
@@ -523,13 +546,6 @@ fn wire_component_alkaline_carbonyl_donors(
     (tpl_carb_n, qry_carb_n, any_excised)
 }
 
-#[derive(Copy, Clone)]
-struct ComponentAtom {
-    atom_idx: usize,
-    template_res: Residue,
-    is_disulfide_cys: bool,
-}
-
 fn record_component_atom_against_query(
     ctx: &MetalSiteComponentEval<'_>,
     mc: pvault_3d::MetalClass,
@@ -537,9 +553,11 @@ fn record_component_atom_against_query(
     stats: &mut ComponentCmmStats,
     qry_idx: &mut ComponentDonorIndices,
 ) {
-    let is_donor = accepts_donor_for_metal(mc, atom.template_res, atom.is_disulfide_cys);
-    let is_canonical_donor = is_donor && is_canonical_sidechain_metal_donor(atom.template_res);
-    let is_soft_ch = matches!(atom.template_res, Residue::C | Residue::H) && !atom.is_disulfide_cys;
+    let is_donor = accepts_donor_for_metal(mc, atom.template_res, atom.is_disulfide_cys)
+        || atom.is_credited_modified_acidic;
+    let is_canonical_donor = atom.is_credited_modified_acidic
+        || (is_donor && is_canonical_sidechain_metal_donor(atom.template_res));
+    let is_soft_ch = is_soft_ch_or_sec_donor(atom.template_res) && !atom.is_disulfide_cys;
     if let Some(local_q) = ctx.proj.atom_to_construct_usize(atom.atom_idx)
         && let Some(&q_res) = ctx.win_slice.get(local_q)
     {
@@ -556,27 +574,25 @@ fn record_component_atom_against_query(
                     stats.spans.push(sp);
                 }
             }
-            if accepts_donor_for_metal(mc, q_res, false) {
+            let retained = if atom.is_credited_modified_acidic {
+                q_res == atom.template_res
+            } else {
+                accepts_donor_for_metal(mc, q_res, false)
+            };
+            if retained {
                 stats.retained_donors = stats.retained_donors.saturating_add(1);
             } else if is_canonical_donor {
                 stats.canonical_sidechain_donor_ablated = true;
             }
         }
         if is_soft_ch {
-            if matches!(q_res, Residue::C | Residue::H) {
+            if is_soft_ch_or_sec_donor(q_res) {
                 stats.soft_ch_retained = stats.soft_ch_retained.saturating_add(1);
             } else {
                 stats.soft_ch_ablated = true;
             }
         }
-        tally_query_cmm_donors(
-            &mut stats.qry_ms,
-            atom.template_res,
-            q_res,
-            atom.is_disulfide_cys,
-            atom.atom_idx,
-            qry_idx,
-        );
+        tally_query_cmm_donors(&mut stats.qry_ms, atom, q_res, qry_idx);
     } else {
         if is_donor {
             stats.any_donor_changed = true;
@@ -594,6 +610,7 @@ fn build_cmm_summaries_for_component(
     comp: &[u16],
     mc: pvault_3d::MetalClass,
     ctx: &MetalSiteComponentEval<'_>,
+    credited_modified_acidic: &[usize],
 ) -> ComponentCmmStats {
     let mut stats = ComponentCmmStats {
         tpl_ms: pvault_3d::MetalShellGeometrySummary::default(),
@@ -619,40 +636,31 @@ fn build_cmm_summaries_for_component(
         };
         let is_ss =
             t_res == Residue::C && ctx.template_sg_mask.get(a_idx).copied().unwrap_or(false);
-        let is_donor = accepts_donor_for_metal(mc, t_res, is_ss);
-        let is_soft_ch = matches!(t_res, Residue::C | Residue::H) && !is_ss;
+        let is_credited_modified_acidic = credited_modified_acidic.binary_search(&a_idx).is_ok();
+        let atom = ComponentAtom {
+            atom_idx: a_idx,
+            template_res: t_res,
+            is_disulfide_cys: is_ss,
+            is_credited_modified_acidic,
+        };
+        let is_donor = accepts_donor_for_metal(mc, t_res, is_ss) || is_credited_modified_acidic;
+        let is_soft_ch = is_soft_ch_or_sec_donor(t_res) && !is_ss;
         if is_soft_ch {
             stats.soft_ch_atoms.push(a_idx);
         } else if matches!(t_res, Residue::D | Residue::E) {
             stats.carboxylate_atoms.push(a_idx);
         }
-        tally_template_cmm_donors(
-            &mut stats.tpl_ms,
-            &mut stats.qry_ms,
-            t_res,
-            is_ss,
-            a_idx,
-            &mut tpl_idx,
-        );
+        tally_template_cmm_donors(&mut stats.tpl_ms, &mut stats.qry_ms, atom, &mut tpl_idx);
         if mc == pvault_3d::MetalClass::AlkalineEarthHard
             && !pvault_3d::MetalClass::AlkalineEarthHard.accepts_donor(t_res)
+            && !is_credited_modified_acidic
         {
             tpl_non_alk.push(a_idx);
         }
         if is_donor {
             stats.total_donors = stats.total_donors.saturating_add(1);
         }
-        record_component_atom_against_query(
-            ctx,
-            mc,
-            ComponentAtom {
-                atom_idx: a_idx,
-                template_res: t_res,
-                is_disulfide_cys: is_ss,
-            },
-            &mut stats,
-            &mut qry_idx,
-        );
+        record_component_atom_against_query(ctx, mc, atom, &mut stats, &mut qry_idx);
     }
 
     if mc == pvault_3d::MetalClass::AlkalineEarthHard {
@@ -715,6 +723,40 @@ fn filter_contacts_to_target_acc(
     }
 }
 
+fn push_metal_ligand_bucket<'a>(
+    p3d: &'a PrecomputedCluster3d,
+    target_acc: Option<&[u8; 16]>,
+    lig: &RebasedLigandContactEntry<'a>,
+    buckets: &mut TemplateLigandBuckets<'a>,
+) {
+    let dm_in_acc = target_acc.is_none_or(|acc| {
+        lig.direct_metal_contact_positions.iter().all(|&a| {
+            is_atom_in_ref_acc(
+                &p3d.resolved_3d.ref_segments,
+                acc,
+                usize::from(a),
+                p3d.atoms0.len(),
+            )
+        })
+    });
+    let dm_complete = lig.direct_metal_atoms_complete && dm_in_acc;
+    if lig.code.as_str() == "MG"
+        && let Some(scoped_atoms) =
+            filter_contacts_to_target_acc(p3d, target_acc, &lig.contact_positions)
+    {
+        buckets.catalytic_mg.push(RebasedLigandContactEntry {
+            code: lig.code,
+            chemistry: lig.chemistry,
+            contact_positions: std::borrow::Cow::Owned(scoped_atoms),
+            direct_metal_contact_positions: lig.direct_metal_contact_positions.clone(),
+            direct_metal_atoms_complete: dm_complete,
+        });
+    }
+    let mut metal_entry = lig.clone();
+    metal_entry.direct_metal_atoms_complete = dm_complete;
+    buckets.metals.push(metal_entry);
+}
+
 fn collect_template_ligand_buckets<'a, S: VaultStorage>(
     p3d_reader: Option<&'a StructureVaultReader<S>>,
     p3d: &'a PrecomputedCluster3d,
@@ -772,18 +814,7 @@ fn collect_template_ligand_buckets<'a, S: VaultStorage>(
             buckets.organics.push(lig.contact_positions.to_vec());
         }
         if pvault_3d::MetalClass::from_code(lig.code).is_some() {
-            if lig.code.as_str() == "MG"
-                && let Some(scoped_atoms) =
-                    filter_contacts_to_target_acc(p3d, target_acc.as_ref(), &lig.contact_positions)
-            {
-                buckets.catalytic_mg.push(RebasedLigandContactEntry {
-                    code: lig.code,
-                    chemistry: lig.chemistry,
-                    contact_positions: std::borrow::Cow::Owned(scoped_atoms),
-                    direct_metal_contact_positions: lig.direct_metal_contact_positions.clone(),
-                });
-            }
-            buckets.metals.push(lig.clone());
+            push_metal_ligand_bucket(p3d, target_acc.as_ref(), lig, &mut buckets);
         } else if lig.code.is_polyatomic_prosthetic_cofactor() {
             buckets.prosthetics.push(lig.clone());
         } else if matches!(
@@ -816,6 +847,7 @@ fn collect_template_ligand_buckets<'a, S: VaultStorage>(
                     chemistry: lig.chemistry,
                     contact_positions: std::borrow::Cow::Owned(scoped_atoms),
                     direct_metal_contact_positions: std::borrow::Cow::Borrowed(&[]),
+                    direct_metal_atoms_complete: false,
                 });
         }
     }
@@ -1026,6 +1058,14 @@ fn detect_source_a_excised_metals<S: VaultStorage>(
             COMPACT_METAL_SHELL_CB_MAX_SQ,
         );
         let component_count = components.len();
+        let credited_modified =
+            resolve_credited_modified_acidic_atoms(&ModifiedAcidicDirectMetalInput {
+                code: lig.code,
+                chemistry: lig.chemistry,
+                direct_metal_atoms: lig.direct_metal_contact_positions.as_ref(),
+                direct_metal_atoms_complete: lig.direct_metal_atoms_complete,
+                template_residues: res.template_res,
+            });
         for comp in &components {
             if !scope.is_site_scoped(comp, res.proj) {
                 continue;
@@ -1039,7 +1079,7 @@ fn detect_source_a_excised_metals<S: VaultStorage>(
             } else {
                 pvault_3d::ClusterOrganicSupport::Absent
             };
-            let stats = build_cmm_summaries_for_component(comp, mc, &eval_ctx);
+            let stats = build_cmm_summaries_for_component(comp, mc, &eval_ctx, &credited_modified);
             if !stats.any_donor_changed {
                 continue;
             }
@@ -1426,11 +1466,12 @@ fn evaluate_catalytic_substrate_component<S: VaultStorage>(
 /// DOMAK-scoped catalytic `MG` component (`INV-C6`).
 fn evaluate_catalytic_mg_component<S: VaultStorage>(
     comp: &[u16],
-    chem: RawLigandChemistryDesc,
+    lig: &RebasedLigandContactEntry<'_>,
     res: &LazyActiveSiteResources<'_, S>,
     win_slice: &[Residue],
     residue_map: Option<&DomainResidueMap>,
 ) -> Option<(u16, u16, Vec<ConstructSpan1>)> {
+    let chem = lig.chemistry;
     let eval_ctx = MetalSiteComponentEval {
         p3d: res.p3d,
         template_res: res.template_res,
@@ -1439,10 +1480,19 @@ fn evaluate_catalytic_mg_component<S: VaultStorage>(
         win_slice,
         residue_map,
     };
+    let credited_modified_acidic =
+        resolve_credited_modified_acidic_atoms(&ModifiedAcidicDirectMetalInput {
+            code: lig.code,
+            chemistry: chem,
+            direct_metal_atoms: lig.direct_metal_contact_positions.as_ref(),
+            direct_metal_atoms_complete: lig.direct_metal_atoms_complete,
+            template_residues: res.template_res,
+        });
     let stats = build_cmm_summaries_for_component(
         comp,
         pvault_3d::MetalClass::AlkalineEarthHard,
         &eval_ctx,
+        &credited_modified_acidic,
     );
     let tpl_alk = stats
         .tpl_ms
@@ -1610,7 +1660,7 @@ fn detect_source_c_catalytic_ligand_disruptions<S: VaultStorage>(
                 continue;
             }
             if let Some((retained_donors, total_donors, spans)) =
-                evaluate_catalytic_mg_component(&comp, lig.chemistry, res, win_slice, residue_map)
+                evaluate_catalytic_mg_component(&comp, lig, res, win_slice, residue_map)
             {
                 out.push(ExcisedActiveSiteEntry {
                     kind: ExcisedActiveSiteKind::CatalyticLigandContact,

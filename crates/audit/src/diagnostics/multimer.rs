@@ -262,8 +262,44 @@ impl CofactorTemplateAuthority {
     }
 }
 
+/// Closed 1-byte observed cofactor annotation surface state on a chain
+/// (`INV-W16-COFACTOR-SKIP-HOLO-HONESTY-1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum ObservedCofactorSurfaceState {
+    /// Zero cofactor or `pdb_holo` ligand annotations surfaced in `cofactors[]`.
+    #[default]
+    None = 1,
+    /// `cofactors[]` surfaces one or more `pdb_holo` small-molecule/inhibitor or unvetted metal
+    /// ligands, with zero biological prosthetic/folding/substrate annotations.
+    UnvettedOrInhibitorPdbHoloOnly = 2,
+    /// `cofactors[]` surfaces one or more biological cofactor/substrate annotations
+    /// (`tier.is_biological_cofactor()`).
+    BiologicalAnnotated = 3,
+}
+
+const _: () = assert!(core::mem::size_of::<ObservedCofactorSurfaceState>() == 1);
+const _: () = assert!(core::mem::size_of::<Option<ObservedCofactorSurfaceState>>() == 1);
+
+impl ObservedCofactorSurfaceState {
+    #[must_use]
+    pub(crate) fn from_cofactors(cofactors: &[CofactorAnnotationDto]) -> Self {
+        if cofactors.iter().any(|c| c.tier.is_biological_cofactor()) {
+            Self::BiologicalAnnotated
+        } else if cofactors
+            .iter()
+            .any(|c| c.provenance == crate::dto::CofactorProvenance::PdbHolo)
+        {
+            Self::UnvettedOrInhibitorPdbHoloOnly
+        } else {
+            Self::None
+        }
+    }
+}
+
 /// Closed 1-byte per-chain cofactor audit state replacing complex-wide bool-OR flattening
-/// (`INV-W12-COFACTOR-SSOT-1`, `INV-W9-SKIPPED-BIJECTION-2`, `INV-C6`).
+/// (`INV-W12-COFACTOR-SSOT-1`, `INV-W9-SKIPPED-BIJECTION-2`, `INV-C6`,
+/// `INV-W16-COFACTOR-SKIP-HOLO-HONESTY-1`).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) enum ChainCofactorAuditState {
@@ -291,6 +327,11 @@ pub(crate) enum ChainCofactorAuditState {
     /// or `MG` pocket; suppresses contradictory `COFACTOR_CHECK_SKIPPED` so
     /// `audit_checks.cofactors_and_metals` resolves cleanly to `Observation` (`INV-C6`).
     LigandContactDisrupted = 7,
+    /// Experimental holo crystal template observed small-molecule/inhibitor or unvetted metal
+    /// ligand(s) (`pdb_holo` in `cofactors[]` or holo/inhibitor `pocket_occupancy`) with 0 vetted
+    /// biological cofactors and no 1D cofactor motif; never mislabeled as an `"apo"` crystal
+    /// (`partial`, `INV-W16-COFACTOR-SKIP-HOLO-HONESTY-1`).
+    ExperimentalHoloUnvettedOrInhibitorOnly = 8,
 }
 
 const _: () = assert!(core::mem::size_of::<ChainCofactorAuditState>() == 1);
@@ -299,18 +340,22 @@ const _: () = assert!(core::mem::size_of::<Option<ChainCofactorAuditState>>() ==
 /// Cohesive per-chain cofactor evidence inputs for [`ChainCofactorAuditState::from_evidence`].
 #[derive(Copy, Clone, Debug)]
 pub(crate) struct ChainCofactorEvidenceInput {
-    pub(crate) has_annotations: bool,
+    pub(crate) surface_state: ObservedCofactorSurfaceState,
     pub(crate) has_excised_active_sites: bool,
     pub(crate) has_ligand_contact_disruptions: bool,
     pub(crate) holo_overlap: crate::structural_model::TemplateHoloOverlapOutcome,
     pub(crate) template_authority: CofactorTemplateAuthority,
+    pub(crate) pocket_occupancy: crate::structural_model::PocketOccupancyAuthority,
 }
 
 impl ChainCofactorAuditState {
     #[inline]
     #[must_use]
     pub(crate) const fn from_evidence(inp: ChainCofactorEvidenceInput) -> Self {
-        if inp.has_annotations {
+        if matches!(
+            inp.surface_state,
+            ObservedCofactorSurfaceState::BiologicalAnnotated
+        ) {
             Self::Annotated
         } else if inp.has_excised_active_sites {
             Self::ExcisedActiveSiteConflict
@@ -321,6 +366,16 @@ impl ChainCofactorAuditState {
             crate::structural_model::TemplateHoloOverlapOutcome::NonOverlappingTruncated
         ) {
             Self::TruncatedHoloTemplate
+        } else if !matches!(
+            inp.template_authority,
+            CofactorTemplateAuthority::PredictedOrNo3d
+        ) && (matches!(
+            inp.surface_state,
+            ObservedCofactorSurfaceState::UnvettedOrInhibitorPdbHoloOnly
+        ) || inp.pocket_occupancy.has_inhibitor()
+            || inp.pocket_occupancy.has_biological_cofactor())
+        {
+            Self::ExperimentalHoloUnvettedOrInhibitorOnly
         } else {
             match inp.template_authority {
                 CofactorTemplateAuthority::ExperimentalHighResApo => Self::ExperimentalHighResApo,
@@ -335,7 +390,10 @@ impl ChainCofactorAuditState {
     #[inline]
     #[must_use]
     pub(crate) const fn has_experimental_apo_authority(self) -> bool {
-        matches!(self, Self::ExperimentalHighResApo)
+        matches!(
+            self,
+            Self::ExperimentalHighResApo | Self::ExperimentalHoloUnvettedOrInhibitorOnly
+        )
     }
 
     #[inline]
@@ -347,6 +405,9 @@ impl ChainCofactorAuditState {
             }
             Self::TruncatedHoloTemplate => Some(
                 "Experimental holo template contains BioLiP2-filtered cofactor/metal ligand(s) that did not overlap the modeled construct region; apo compatibility cannot be asserted and cofactor requirements were not evaluated.",
+            ),
+            Self::ExperimentalHoloUnvettedOrInhibitorOnly => Some(
+                "Experimental holo crystal template observed small-molecule/inhibitor or unvetted metal ligand(s) (surfaced in cofactors[]) with 0 vetted BioLiP2 biological prosthetic/nucleotide cofactors and no 1D cofactor motif; physiological cofactor requirements remain partially evaluated.",
             ),
             Self::ExperimentalHighResApo => Some(
                 "Experimental high-resolution apo crystal template (<= 3.00 Å) observed 0 BioLiP2-filtered biological cofactors or vetted metals and no 1D cofactor motif; transient/weak reversible substrates or unmodeled ligands cannot be ruled out.",

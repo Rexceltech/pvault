@@ -762,6 +762,7 @@ struct ResolvedLigandSite<'a> {
     chemistry: RawLigandChemistryDesc,
     atoms: Cow<'a, [u16]>,
     direct_metal_atoms: Cow<'a, [u16]>,
+    direct_metal_atoms_complete: bool,
     originally_empty_contacts: bool,
 }
 
@@ -1310,6 +1311,86 @@ pub(crate) struct RebasedLigandContactEntry<'a> {
     pub(crate) chemistry: RawLigandChemistryDesc,
     pub(crate) contact_positions: Cow<'a, [u16]>,
     pub(crate) direct_metal_contact_positions: Cow<'a, [u16]>,
+    pub(crate) direct_metal_atoms_complete: bool,
+}
+
+/// Returns `true` iff `r` is a soft thiolate/selenolate residue (`Cys` or `Sec`/`Residue::U`;
+/// `INV-PDB-MODIFIED-DONOR-1`).
+#[inline]
+#[must_use]
+pub(super) const fn is_thiolate_or_selenolate(r: Residue) -> bool {
+    matches!(r, Residue::C | Residue::U)
+}
+
+/// Returns `true` iff `r` is a soft/borderline thiolate, selenolate, or imidazole anchor
+/// (`Cys`, `Sec`, `His`; `INV-PDB-MODIFIED-DONOR-1`).
+#[inline]
+#[must_use]
+pub(super) const fn is_soft_ch_or_sec_donor(r: Residue) -> bool {
+    matches!(r, Residue::C | Residue::U | Residue::H)
+}
+
+/// Cohesive input for [`resolve_credited_modified_acidic_atoms`] (`INV-PDB-MODIFIED-DONOR-1`).
+pub(super) struct ModifiedAcidicDirectMetalInput<'a> {
+    pub(super) code: CofactorCode,
+    pub(super) chemistry: RawLigandChemistryDesc,
+    pub(super) direct_metal_atoms: &'a [u16],
+    pub(super) direct_metal_atoms_complete: bool,
+    pub(super) template_residues: &'a [Residue],
+}
+
+/// Resolves template atom indices in `direct_metal_atoms` credited as modified acidic-oxygen
+/// metal donors (`KCX` -> `K`, `SEP`/`TPO`/`PTR` -> `S`/`T`/`Y`) via the exact monoatomic-metal
+/// pigeonhole excess invariant (`his_asp_glu_donors - direct_standard_hde_count`), failing closed
+/// on polyatomic clusters, incomplete/sliced/chimeric direct-metal sets, and unknown chemistry
+/// (`INV-PDB-MODIFIED-DONOR-1`, `INV-CMM-1`).
+///
+/// Returned indices are sorted ascending and strictly deduplicated for $O(\log k)$ membership checks.
+pub(super) fn resolve_credited_modified_acidic_atoms(
+    inp: &ModifiedAcidicDirectMetalInput<'_>,
+) -> Vec<usize> {
+    if !inp.code.is_monoatomic_biological_metal()
+        || !inp.direct_metal_atoms_complete
+        || inp.chemistry.min_dist_tenth_a == LIGAND_MIN_DIST_UNKNOWN
+        || inp.direct_metal_atoms.is_empty()
+    {
+        return Vec::new();
+    }
+    let mut unique_direct: Vec<usize> = inp
+        .direct_metal_atoms
+        .iter()
+        .map(|&a| usize::from(a))
+        .filter(|&a| a < inp.template_residues.len())
+        .collect();
+    unique_direct.sort_unstable();
+    unique_direct.dedup();
+    let direct_standard_hde_count = unique_direct
+        .iter()
+        .filter(|&&a| {
+            matches!(
+                inp.template_residues[a],
+                Residue::H | Residue::D | Residue::E
+            )
+        })
+        .count();
+    let unexplained_acidic =
+        usize::from(inp.chemistry.his_asp_glu_donors).saturating_sub(direct_standard_hde_count);
+    if unexplained_acidic == 0 {
+        return Vec::new();
+    }
+    let mut candidates: Vec<(bool, usize)> = unique_direct
+        .into_iter()
+        .filter_map(|a| {
+            let r = inp.template_residues[a];
+            matches!(r, Residue::K | Residue::S | Residue::T | Residue::Y)
+                .then_some((r != Residue::K, a))
+        })
+        .collect();
+    candidates.sort_unstable();
+    candidates.truncate(unexplained_acidic);
+    let mut credited: Vec<usize> = candidates.into_iter().map(|(_, a)| a).collect();
+    credited.sort_unstable();
+    credited
 }
 
 /// Iterates and rebases raw `PV3DCOF2` ligand entries for `p3d` into `p3d.atoms0` coordinates via
@@ -1361,19 +1442,23 @@ pub(crate) fn rebased_chain_ligand_entries<'a, S: VaultStorage>(
             if !originally_empty && contact_positions.is_empty() {
                 continue;
             }
+            let direct_metal_contact_positions =
+                rebase_positions(entry.direct_metal_contact_positions);
+            let direct_metal_atoms_complete =
+                direct_metal_contact_positions.len() == entry.direct_metal_contact_positions.len();
             out.push(RebasedLigandContactEntry {
                 code: entry.code,
                 chemistry: entry.chemistry,
                 contact_positions,
-                direct_metal_contact_positions: rebase_positions(
-                    entry.direct_metal_contact_positions,
-                ),
+                direct_metal_contact_positions,
+                direct_metal_atoms_complete,
             });
         }
     } else {
         // `p3d.resolved_3d.ligand_contacts` is already in `p3d.atoms0` coordinates for both
         // inline/staged uploads (`FullChain`) and `ResolvedP3dChain::slice_to_range` slices
         // (`Subrange`): never subtract `slice_start` a second time; only guard `< atoms_len`.
+        let is_full_chain = matches!(p3d.slice_frame(), P3dChainSliceFrame::FullChain);
         let bound_positions = |raw: &'a [u16]| -> Cow<'a, [u16]> {
             if raw.iter().all(|&pos| usize::from(pos) < atoms_len) {
                 Cow::Borrowed(raw)
@@ -1392,13 +1477,17 @@ pub(crate) fn rebased_chain_ligand_entries<'a, S: VaultStorage>(
             if !originally_empty && contact_positions.is_empty() {
                 continue;
             }
+            let direct_metal_contact_positions =
+                bound_positions(&entry.direct_metal_contact_positions);
+            let direct_metal_atoms_complete = is_full_chain
+                && direct_metal_contact_positions.len()
+                    == entry.direct_metal_contact_positions.len();
             out.push(RebasedLigandContactEntry {
                 code: entry.code,
                 chemistry: entry.chemistry,
                 contact_positions,
-                direct_metal_contact_positions: bound_positions(
-                    &entry.direct_metal_contact_positions,
-                ),
+                direct_metal_contact_positions,
+                direct_metal_atoms_complete,
             });
         }
     }
@@ -1771,6 +1860,7 @@ fn try_resolve_p3d_cof2_sites<'a, S: VaultStorage>(
             continue;
         }
         let originally_empty = entry.contact_positions.is_empty();
+        let orig_dm_len = entry.direct_metal_contact_positions.len();
         let mut atoms = rebase_slice_u16_positions(
             entry.contact_positions,
             is_subrange,
@@ -1801,11 +1891,13 @@ fn try_resolve_p3d_cof2_sites<'a, S: VaultStorage>(
             glycan_core_sites.push(atoms.clone());
         }
         if in_bio {
+            let direct_metal_atoms_complete = direct_metal_atoms.len() == orig_dm_len;
             sites.push(ResolvedLigandSite {
                 code: entry.code,
                 chemistry: entry.chemistry,
                 atoms,
                 direct_metal_atoms,
+                direct_metal_atoms_complete,
                 originally_empty_contacts: originally_empty,
             });
         }
@@ -1855,6 +1947,7 @@ fn try_resolve_inline_cof2_sites<'a>(
     if all_unknown_identical {
         return None;
     }
+    let is_full_chain = matches!(holo_ctx.slice_frame(), P3dChainSliceFrame::FullChain);
     let mut sites = Vec::with_capacity(bio_cofactors.len());
     let mut glycan_core_sites: Vec<Cow<'a, [u16]>> = Vec::new();
     let mut has_glycan_core = false;
@@ -1868,6 +1961,7 @@ fn try_resolve_inline_cof2_sites<'a>(
             continue;
         }
         let originally_empty = entry.contact_positions.is_empty();
+        let orig_dm_len = entry.direct_metal_contact_positions.len();
         let mut atoms: Cow<'a, [u16]> = Cow::Borrowed(&entry.contact_positions);
         let mut direct_metal_atoms: Cow<'a, [u16]> =
             Cow::Borrowed(&entry.direct_metal_contact_positions);
@@ -1886,11 +1980,14 @@ fn try_resolve_inline_cof2_sites<'a>(
             glycan_core_sites.push(atoms.clone());
         }
         if in_bio {
+            let direct_metal_atoms_complete =
+                is_full_chain && direct_metal_atoms.len() == orig_dm_len;
             sites.push(ResolvedLigandSite {
                 code: entry.code,
                 chemistry: entry.chemistry,
                 atoms,
                 direct_metal_atoms,
+                direct_metal_atoms_complete,
                 originally_empty_contacts: originally_empty,
             });
         }
@@ -1960,6 +2057,7 @@ fn resolve_ligand_sites<'a>(
                     chemistry: RawLigandChemistryDesc::UNKNOWN,
                     atoms: Cow::Borrowed(&[]),
                     direct_metal_atoms: Cow::Borrowed(&[]),
+                    direct_metal_atoms_complete: false,
                     originally_empty_contacts: true,
                 });
             }
@@ -1972,6 +2070,7 @@ fn resolve_ligand_sites<'a>(
                 chemistry: RawLigandChemistryDesc::UNKNOWN,
                 atoms: Cow::Owned(atoms),
                 direct_metal_atoms: Cow::Borrowed(&[]),
+                direct_metal_atoms_complete: false,
                 originally_empty_contacts: false,
             });
         }
@@ -2216,30 +2315,32 @@ fn tally_template_metal_donors(
     ms: &mut pvault_3d::MetalShellGeometrySummary,
     t_res: Residue,
     is_ss: bool,
+    is_credited_modified_acidic: bool,
 ) {
     use pvault_3d::MetalClass;
-    if MetalClass::TransitionThiolateImidazole.accepts_donor(t_res) && !is_ss {
+    let std_trans = MetalClass::TransitionThiolateImidazole.accepts_donor(t_res) && !is_ss;
+    if std_trans || is_credited_modified_acidic {
         ms.template_transition_donors = ms.template_transition_donors.saturating_add(1);
     }
     if MetalClass::IronSulfurCluster.accepts_donor(t_res) && !is_ss {
         ms.template_fes_donors = ms.template_fes_donors.saturating_add(1);
     }
-    if t_res == Residue::C && !is_ss {
+    if is_thiolate_or_selenolate(t_res) && !is_ss {
         ms.template_cys_donors = ms.template_cys_donors.saturating_add(1);
     }
-    if matches!(t_res, Residue::C | Residue::H) && !is_ss {
+    if is_soft_ch_or_sec_donor(t_res) && !is_ss {
         ms.template_soft_ch_donors = ms.template_soft_ch_donors.saturating_add(1);
     }
-    if MetalClass::AlkalineEarthHard.accepts_donor(t_res) {
+    if MetalClass::AlkalineEarthHard.accepts_donor(t_res) || is_credited_modified_acidic {
         ms.template_alkaline_donors = ms.template_alkaline_donors.saturating_add(1);
     }
-    if matches!(t_res, Residue::D | Residue::E) {
+    if matches!(t_res, Residue::D | Residue::E) || is_credited_modified_acidic {
         ms.template_acidic_de_donors = ms.template_acidic_de_donors.saturating_add(1);
     }
-    if MetalClass::ManganeseRedox.accepts_donor(t_res) {
+    if MetalClass::ManganeseRedox.accepts_donor(t_res) || is_credited_modified_acidic {
         ms.template_mn_donors = ms.template_mn_donors.saturating_add(1);
     }
-    if matches!(t_res, Residue::H | Residue::D | Residue::E) {
+    if matches!(t_res, Residue::H | Residue::D | Residue::E) || is_credited_modified_acidic {
         ms.template_mn_strong_donors = ms.template_mn_strong_donors.saturating_add(1);
     }
 }
@@ -2258,14 +2359,18 @@ fn tally_query_metal_donors(
     t_res: Residue,
     q_res: Residue,
     is_ss: bool,
+    is_credited_modified_acidic: bool,
     a_idx: usize,
     out: &mut QueryMetalDonorIndices,
 ) {
     use pvault_3d::MetalClass;
-    if MetalClass::TransitionThiolateImidazole.accepts_donor(t_res)
+    let std_trans_ok = MetalClass::TransitionThiolateImidazole.accepts_donor(t_res)
         && !is_ss
-        && MetalClass::TransitionThiolateImidazole.accepts_donor(q_res)
-    {
+        && MetalClass::TransitionThiolateImidazole.accepts_donor(q_res);
+    let mod_trans_ok = is_credited_modified_acidic
+        && !MetalClass::TransitionThiolateImidazole.accepts_donor(t_res)
+        && q_res == t_res;
+    if std_trans_ok || mod_trans_ok {
         ms.query_transition_donors = ms.query_transition_donors.saturating_add(1);
         out.trans.push(a_idx);
     }
@@ -2276,33 +2381,39 @@ fn tally_query_metal_donors(
         ms.query_fes_donors = ms.query_fes_donors.saturating_add(1);
         out.fes.push(a_idx);
     }
-    if t_res == Residue::C && !is_ss && q_res == Residue::C {
+    if is_thiolate_or_selenolate(t_res) && !is_ss && is_thiolate_or_selenolate(q_res) {
         ms.query_cys_donors = ms.query_cys_donors.saturating_add(1);
         out.cys.push(a_idx);
     }
-    if matches!(t_res, Residue::C | Residue::H)
-        && !is_ss
-        && matches!(q_res, Residue::C | Residue::H)
-    {
+    if is_soft_ch_or_sec_donor(t_res) && !is_ss && is_soft_ch_or_sec_donor(q_res) {
         ms.query_soft_ch_donors = ms.query_soft_ch_donors.saturating_add(1);
     }
-    if MetalClass::AlkalineEarthHard.accepts_donor(t_res)
-        && MetalClass::AlkalineEarthHard.accepts_donor(q_res)
-    {
+    let std_alk_ok = MetalClass::AlkalineEarthHard.accepts_donor(t_res)
+        && MetalClass::AlkalineEarthHard.accepts_donor(q_res);
+    let mod_alk_ok = is_credited_modified_acidic
+        && !MetalClass::AlkalineEarthHard.accepts_donor(t_res)
+        && q_res == t_res;
+    if std_alk_ok || mod_alk_ok {
         ms.query_alkaline_donors = ms.query_alkaline_donors.saturating_add(1);
         out.alk.push(a_idx);
     }
-    if matches!(t_res, Residue::D | Residue::E) && matches!(q_res, Residue::D | Residue::E) {
+    if (matches!(t_res, Residue::D | Residue::E) && matches!(q_res, Residue::D | Residue::E))
+        || (is_credited_modified_acidic && q_res == t_res)
+    {
         ms.query_acidic_de_donors = ms.query_acidic_de_donors.saturating_add(1);
     }
-    if MetalClass::ManganeseRedox.accepts_donor(t_res)
-        && MetalClass::ManganeseRedox.accepts_donor(q_res)
-    {
+    let std_mn_ok = MetalClass::ManganeseRedox.accepts_donor(t_res)
+        && MetalClass::ManganeseRedox.accepts_donor(q_res);
+    let mod_mn_ok = is_credited_modified_acidic
+        && !MetalClass::ManganeseRedox.accepts_donor(t_res)
+        && q_res == t_res;
+    if std_mn_ok || mod_mn_ok {
         ms.query_mn_donors = ms.query_mn_donors.saturating_add(1);
         out.mn.push(a_idx);
     }
-    if matches!(t_res, Residue::H | Residue::D | Residue::E)
-        && matches!(q_res, Residue::H | Residue::D | Residue::E)
+    if (matches!(t_res, Residue::H | Residue::D | Residue::E)
+        && matches!(q_res, Residue::H | Residue::D | Residue::E))
+        || (is_credited_modified_acidic && q_res == t_res)
     {
         ms.query_mn_strong_donors = ms.query_mn_strong_donors.saturating_add(1);
     }
@@ -2338,10 +2449,54 @@ fn wire_site_alkaline_carbonyl_donors(
     qry_alk_donors.extend_from_slice(&qry_carb);
 }
 
+fn finalize_site_metal_shell_and_span(
+    env: &SiteEvalEnv<'_>,
+    need_alkaline_burial: bool,
+    tpl_non_alk: &[usize],
+    tpl_alk_anchors: &[usize],
+    donor_idx: &mut QueryMetalDonorIndices,
+    mapped_q: &[usize],
+    ms: &mut pvault_3d::MetalShellGeometrySummary,
+) -> Option<ConstructSpan1> {
+    if need_alkaline_burial {
+        wire_site_alkaline_carbonyl_donors(
+            env,
+            tpl_non_alk,
+            tpl_alk_anchors,
+            ms,
+            &mut donor_idx.alk,
+        );
+    }
+    ms.compact_shells = pvault_3d::CompactShellFlags::EMPTY
+        .with_transition(has_compact_3donor_shell(env.atoms0, &donor_idx.trans))
+        .with_iron_sulfur(has_compact_3donor_shell(env.atoms0, &donor_idx.fes))
+        .with_linear_2cys(has_compact_2donor_shell(env.atoms0, &donor_idx.cys))
+        .with_manganese(has_compact_3donor_shell(env.atoms0, &donor_idx.mn))
+        .with_alkaline_earth(has_compact_3donor_shell(env.atoms0, &donor_idx.alk));
+    if need_alkaline_burial {
+        ms.alkaline_mean_ca_neighbors_10a = compute_alkaline_mean_ca_neighbors_10a(
+            env.atoms0,
+            &donor_idx.alk,
+            env.ca_blocks_if_large(),
+        );
+    }
+    mapped_q
+        .iter()
+        .min()
+        .zip(mapped_q.iter().max())
+        .and_then(|(&lo, &hi)| {
+            ConstructSpan1::from_raw_1based(
+                u16::try_from(lo.saturating_add(1)).unwrap_or(u16::MAX),
+                u16::try_from(hi.saturating_add(1)).unwrap_or(u16::MAX),
+            )
+        })
+}
+
 fn compute_site_stats(
     atoms: &[u16],
     env: &SiteEvalEnv<'_>,
     need_alkaline_burial: bool,
+    credited_modified_acidic: &[usize],
 ) -> SiteResidueStats {
     let mut ms = pvault_3d::MetalShellGeometrySummary::default();
     let (mut t_cys, mut q_cys, mut q_heme, mut mapped, mut exact) = (0, 0, 0, 0, 0);
@@ -2362,13 +2517,18 @@ fn compute_site_stats(
                 .get(a_idx)
                 .copied()
                 .unwrap_or(false);
+        let is_credited_modified_acidic = credited_modified_acidic.binary_search(&a_idx).is_ok();
         if t_res == Residue::C && !is_ss {
             has_unpaired_cys = true;
+        }
+        if is_thiolate_or_selenolate(t_res) && !is_ss {
             t_cys += 1;
         }
-        tally_template_metal_donors(&mut ms, t_res, is_ss);
+        tally_template_metal_donors(&mut ms, t_res, is_ss, is_credited_modified_acidic);
         if need_alkaline_burial {
-            if pvault_3d::MetalClass::AlkalineEarthHard.accepts_donor(t_res) {
+            if pvault_3d::MetalClass::AlkalineEarthHard.accepts_donor(t_res)
+                || is_credited_modified_acidic
+            {
                 tpl_alk_anchors.push(a_idx);
             } else {
                 tpl_non_alk.push(a_idx);
@@ -2382,10 +2542,18 @@ fn compute_site_stats(
             if q_res == t_res {
                 exact += 1;
             }
-            if t_res == Residue::C && !is_ss && q_res == Residue::C {
+            if is_thiolate_or_selenolate(t_res) && !is_ss && is_thiolate_or_selenolate(q_res) {
                 q_cys += 1;
             }
-            tally_query_metal_donors(&mut ms, t_res, q_res, is_ss, a_idx, &mut donor_idx);
+            tally_query_metal_donors(
+                &mut ms,
+                t_res,
+                q_res,
+                is_ss,
+                is_credited_modified_acidic,
+                a_idx,
+                &mut donor_idx,
+            );
             if pvault_3d::MetalLigandClass::PorphyrinHeme.accepts_donor(t_res)
                 && !is_ss
                 && pvault_3d::MetalLigandClass::PorphyrinHeme.accepts_donor(q_res)
@@ -2394,38 +2562,15 @@ fn compute_site_stats(
             }
         }
     }
-    if need_alkaline_burial {
-        wire_site_alkaline_carbonyl_donors(
-            env,
-            &tpl_non_alk,
-            &tpl_alk_anchors,
-            &mut ms,
-            &mut donor_idx.alk,
-        );
-    }
-    ms.compact_shells = pvault_3d::CompactShellFlags::EMPTY
-        .with_transition(has_compact_3donor_shell(env.atoms0, &donor_idx.trans))
-        .with_iron_sulfur(has_compact_3donor_shell(env.atoms0, &donor_idx.fes))
-        .with_linear_2cys(has_compact_2donor_shell(env.atoms0, &donor_idx.cys))
-        .with_manganese(has_compact_3donor_shell(env.atoms0, &donor_idx.mn))
-        .with_alkaline_earth(has_compact_3donor_shell(env.atoms0, &donor_idx.alk));
-    if need_alkaline_burial {
-        ms.alkaline_mean_ca_neighbors_10a = compute_alkaline_mean_ca_neighbors_10a(
-            env.atoms0,
-            &donor_idx.alk,
-            env.ca_blocks_if_large(),
-        );
-    }
-    let binding_span = mapped_q
-        .iter()
-        .min()
-        .zip(mapped_q.iter().max())
-        .and_then(|(&lo, &hi)| {
-            ConstructSpan1::from_raw_1based(
-                u16::try_from(lo.saturating_add(1)).unwrap_or(u16::MAX),
-                u16::try_from(hi.saturating_add(1)).unwrap_or(u16::MAX),
-            )
-        });
+    let binding_span = finalize_site_metal_shell_and_span(
+        env,
+        need_alkaline_burial,
+        &tpl_non_alk,
+        &tpl_alk_anchors,
+        &mut donor_idx,
+        &mapped_q,
+        &mut ms,
+    );
     SiteResidueStats {
         template_size: atoms.len(),
         metal_summary: ms,
@@ -2559,7 +2704,7 @@ fn evaluate_small_molecule_sites(
             }
             continue;
         }
-        let st = compute_site_stats(&site.atoms, env, false);
+        let st = compute_site_stats(&site.atoms, env, false, &[]);
         if st.mapped_count >= 1 {
             accepted.push(AcceptedSite {
                 site_idx: idx,
@@ -2646,7 +2791,7 @@ fn evaluate_organic_sites(
             }
             continue;
         }
-        let st = compute_site_stats(&site.atoms, env, false);
+        let st = compute_site_stats(&site.atoms, env, false, &[]);
         if st.mapped_count == 0 {
             continue;
         }
@@ -2783,10 +2928,19 @@ fn evaluate_single_metal_site(
         }
     });
     let val_dec = classify_metal_valence(code, site.chemistry, co_assisted);
+    let credited_modified =
+        resolve_credited_modified_acidic_atoms(&ModifiedAcidicDirectMetalInput {
+            code,
+            chemistry: site.chemistry,
+            direct_metal_atoms: site.direct_metal_atoms.as_ref(),
+            direct_metal_atoms_complete: site.direct_metal_atoms_complete,
+            template_residues: env.template_residues,
+        });
     let st = compute_site_stats(
         &site.atoms,
         env,
         mc == pvault_3d::MetalClass::AlkalineEarthHard,
+        &credited_modified,
     );
     if st.mapped_count == 0 {
         return None;
@@ -2877,7 +3031,7 @@ fn evaluate_metal_and_heme_sites(
                 accepted.push(acc);
             }
         } else if code.is_porphyrin_heme() {
-            let st = compute_site_stats(&sites[idx].atoms, env, false);
+            let st = compute_site_stats(&sites[idx].atoms, env, false, &[]);
             if st.mapped_count == 0 {
                 continue;
             }
@@ -2916,7 +3070,7 @@ fn evaluate_colocalized_molybdopterin_mo_sites(
         {
             continue;
         }
-        let st = compute_site_stats(&site.atoms, env, false);
+        let st = compute_site_stats(&site.atoms, env, false, &[]);
         if st.mapped_count == 0 {
             continue;
         }
@@ -3097,13 +3251,19 @@ fn finalize_accepted_sites(
                     }
                 }
                 if acc.is_direct_fes_3cys
-                    && env.template_residues.get(a_idx) == Some(&Residue::C)
+                    && env
+                        .template_residues
+                        .get(a_idx)
+                        .is_some_and(|&r| is_thiolate_or_selenolate(r))
                     && !env
                         .template_sg_disulfide_mask
                         .get(a_idx)
                         .copied()
                         .unwrap_or(false)
-                    && env.construct_residues.get(q_idx) == Some(&Residue::C)
+                    && env
+                        .construct_residues
+                        .get(q_idx)
+                        .is_some_and(|&r| is_thiolate_or_selenolate(r))
                 {
                     direct_fes_cys_q.push(q_idx);
                 }

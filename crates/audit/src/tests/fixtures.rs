@@ -95,7 +95,7 @@ pub(super) fn make_minimal_chain_dto(residues: &[Residue]) -> ChainViabilityDto 
         residues.len(),
         EvidenceCoverageDto::default(),
     );
-    ch.neff = Some(0.0);
+    ch.cluster_neff = Some(0.0);
     ch.has_signal_peptide = bio.has_signal_peptide;
     ch.signal_peptide_cleavage_pos = soluble_core_crop.signal_peptide_cleavage_pos;
     ch.tm_helices = bio.tm_helices;
@@ -169,7 +169,7 @@ fn derive_test_clade_and_fitness(
     crate::chain_eval::CladeEvalOutcome,
     crate::chain_eval::FitnessEvalOutcome,
 ) {
-    let neff = chain.neff.unwrap_or(0.0);
+    let neff = chain.msa_neff.or(chain.cluster_neff).unwrap_or(0.0);
     if chain.homolog_count >= 2 && neff > 1.5 {
         (
             crate::chain_eval::CladeEvalOutcome::Audited {

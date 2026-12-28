@@ -1655,11 +1655,31 @@ fn format_lookup_matches_payload(
     let fmt_opts = InlineLookupFormatOptions {
         include_vault_key: spec.include_vault_key,
     };
-    let previews: Vec<Value> = records
+    let mut previews: Vec<Value> = records
         .into_iter()
         .take(max_inline)
         .map(|rec| format_lookup_record_inline(rec, spec.mask, fmt_opts))
         .collect();
+    if spec.include_vault_key && previews.len() > 1 {
+        let mut seen_seqs: Vec<(usize, String)> = Vec::with_capacity(previews.len());
+        for (idx, item) in previews.iter_mut().enumerate() {
+            let Some(obj) = item.as_object_mut() else {
+                continue;
+            };
+            let Some(seq) = obj.get("sequence").and_then(Value::as_str) else {
+                continue;
+            };
+            if seq.is_empty() {
+                continue;
+            }
+            if let Some(&(first_idx, _)) = seen_seqs.iter().find(|(_, s)| s == seq) {
+                obj.remove("sequence");
+                obj.insert("sequence_same_as_match".to_owned(), json!(first_idx));
+            } else {
+                seen_seqs.push((idx, seq.to_owned()));
+            }
+        }
+    }
     let returned_count = previews.len();
     let limit_clamped =
         spec.requested_limit.get() > spec.capped_limit.get() && matched_count >= max_inline;
@@ -1705,5 +1725,85 @@ mod raw_aa_fallback_tests {
                 "'{not_seq}' must NOT trigger raw AA SeqHash fallback"
             );
         }
+    }
+
+    #[test]
+    fn federated_lookup_deduplicates_identical_inline_sequences_only_when_federated() {
+        use super::{
+            LookupMatchesPayloadSpec, LookupProjectionMask, format_lookup_matches_payload,
+        };
+        use pvault_core::biophysics::BiophysicsSummaryDto;
+        use pvault_query::service::SequenceLookupRecordDto;
+        use std::num::NonZeroU32;
+
+        let mk = |vault: &str, acc: &str, seq: &str| SequenceLookupRecordDto {
+            vault: Some(vault.to_owned()),
+            seq_id: 1,
+            cluster_id: 1,
+            is_centroid: true,
+            family_id: None,
+            family_name: None,
+            accession: acc.to_owned(),
+            description: "Rubisco".to_owned(),
+            tax_id: None,
+            taxon_label: None,
+            seq_len: u16::try_from(seq.len()).expect("len"),
+            canonical_span: None,
+            termini: pvault_query::service::TerminiFlagsDto::default(),
+            aligned_span: None,
+            pct_id_to_centroid: 100,
+            cov_to_centroid: 100,
+            has_3d: true,
+            conf_count: 1,
+            sequence: seq.to_owned(),
+            biophysics: BiophysicsSummaryDto::default(),
+            exact_mass: None,
+            matched_motifs: Vec::new(),
+        };
+        let same_seq = "MSPQTETKASVGFKAGVKDYKLTYYTPEYETKDTDILAAFRVTPQPGVPPEEAGAAVAAESSTGTWTTVWTDGLTSLDRYKGRCYHIEPVAGEENQYIAYVAYPLDLFEEGSVTNMFTSIVGNVFGFKALRALRLEDLRIPPAYVKTFQGPPHGIQVERDKLNKYGRPLLGCTIKPKLGLSAKNYGRAVYECLRGGLDFTKDDENVNSQPFMRWRDRFLFCAEAIYKAQAETGEIKGHYLNATAGTCEEMMKRAVFARELGVPIVMHDYLTGGFTANTSLAHYCRDNGLLLHIHRAMHAVIDRQKNHGMHFRVLAKALRLSGGDHIHAGTVVGKLEGEREITLGFVDLLRDDFIEKDRSRGIYFTQDWVSLPGVLPVASGGIHVWHMPALTEIFGDDSVLQFGGGTLGHPWGNAPGAVANRVALEACVQARNEGRDLAREGNEIIREACKWSPELAAACEVWKEIKFEFPAMDTV";
+        let diff_seq = "MKTVRQERLKSIVRILERSKEPVSGAQ";
+
+        let fed = format_lookup_matches_payload(
+            LookupMatchesPayloadSpec {
+                vault_label: "all",
+                mask: LookupProjectionMask::default(),
+                requested_limit: NonZeroU32::new(8).expect("nz"),
+                capped_limit: NonZeroU32::new(8).expect("nz"),
+                handle_id: None,
+                include_vault_key: true,
+            },
+            vec![
+                mk("sprot2503", "P00875", same_seq),
+                mk("uniref30_2601", "P00875", same_seq),
+                mk("pfam_a", "P00875/1-27", diff_seq),
+            ],
+        );
+        let matches = fed["matches"].as_array().expect("matches");
+        assert_eq!(matches[0]["sequence"].as_str(), Some(same_seq));
+        assert!(matches[0].get("sequence_same_as_match").is_none());
+        assert!(matches[1].get("sequence").is_none());
+        assert_eq!(matches[1]["sequence_same_as_match"].as_u64(), Some(0));
+        assert_eq!(matches[2]["sequence"].as_str(), Some(diff_seq));
+        assert!(matches[2].get("sequence_same_as_match").is_none());
+
+        // Single-vault lookup retains sequence verbatim on every entry.
+        let single = format_lookup_matches_payload(
+            LookupMatchesPayloadSpec {
+                vault_label: "sprot2503",
+                mask: LookupProjectionMask::default(),
+                requested_limit: NonZeroU32::new(8).expect("nz"),
+                capped_limit: NonZeroU32::new(8).expect("nz"),
+                handle_id: None,
+                include_vault_key: false,
+            },
+            vec![
+                mk("sprot2503", "P00875_A", same_seq),
+                mk("sprot2503", "P00875_B", same_seq),
+            ],
+        );
+        let s_matches = single["matches"].as_array().expect("single matches");
+        assert_eq!(s_matches[0]["sequence"].as_str(), Some(same_seq));
+        assert_eq!(s_matches[1]["sequence"].as_str(), Some(same_seq));
+        assert!(s_matches[1].get("sequence_same_as_match").is_none());
     }
 }

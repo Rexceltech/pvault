@@ -520,9 +520,12 @@ fn lane_c_low_occupancy_1n5u_hem_and_lysc_atp_monomer_multimer_parity() {
                 AuditSkippedCode::CofactorCheckSkipped,
                 &format!("{}_{mode}", c.tag),
             );
+            // INV-W16-COFACTOR-SKIP-HOLO-HONESTY-1: experimental holo crystal with surfaced
+            // `pdb_holo` low-occupancy/unvetted ligand maps `cofactors_and_metals` to `Partial`
+            // (never `"apo"` and never `NotEvaluated`).
             assert_eq!(
                 rep.audit_checks.cofactors_and_metals,
-                AuditCheckStatus::NotEvaluated
+                AuditCheckStatus::Partial
             );
         }
     }

@@ -3,10 +3,11 @@
 
 use super::ParsedStructureChain;
 use super::accumulator::{
-    BackboneAtomSlot, ChiAtomSlot, HetatmDonorKind, HetatmHeavyAtom, ResidueAccumulatorKey,
-    ResidueAtomHeader, SeqIdOrigin, hash_hetatm_instance_key, is_coordinating_sidechain_atom_bytes,
-    is_hydrogen_atom_bytes, is_primary_hetatm_alt_loc, is_sulfur_sidechain_atom_bytes,
-    normalize_alt_loc_byte, quantize_occupancy_bps,
+    BackboneAtomSlot, ChiAtomSlot, HetatmDonorKind, HetatmHeavyAtom, ModifiedSidechainDonorKind,
+    ResidueAccumulatorKey, ResidueAtomHeader, SeqIdOrigin, SidechainDonorFlags,
+    classify_modified_hetatm_sidechain_donor, hash_hetatm_instance_key,
+    is_coordinating_sidechain_atom_bytes, is_hydrogen_atom_bytes, is_primary_hetatm_alt_loc,
+    is_sulfur_sidechain_atom_bytes, normalize_alt_loc_byte, quantize_occupancy_bps,
 };
 use super::ascii::{parse_f32_fast_bytes, parse_i32_fast_bytes, parse_u16_fast_bytes};
 use super::assembly::{ParsedAssemblyGenRule, ParsedAssemblyOper, Se3Transform};
@@ -796,6 +797,31 @@ fn try_push_pdb_non_polymer_hetatm(
 }
 
 #[inline]
+fn classify_pdb_polymer_sidechain_donor(
+    is_hetatm: bool,
+    atom_name_bytes: &[u8],
+    line_bytes: &[u8],
+) -> (bool, SidechainDonorFlags) {
+    if is_hetatm {
+        let elem_bytes = line_bytes.get(76..78).unwrap_or(&[]);
+        let mod_kind = classify_modified_hetatm_sidechain_donor(atom_name_bytes, elem_bytes);
+        (
+            mod_kind != ModifiedSidechainDonorKind::None,
+            SidechainDonorFlags::from_modified_kind(mod_kind),
+        )
+    } else if is_coordinating_sidechain_atom_bytes(atom_name_bytes) {
+        let flags = if is_sulfur_sidechain_atom_bytes(atom_name_bytes) {
+            SidechainDonorFlags::SULFUR
+        } else {
+            SidechainDonorFlags::NONE
+        };
+        (true, flags)
+    } else {
+        (false, SidechainDonorFlags::NONE)
+    }
+}
+
+#[inline]
 fn push_pdb_atom_line(
     line: &str,
     state: &mut PdbStreamState,
@@ -845,9 +871,11 @@ fn push_pdb_atom_line(
     } else {
         None
     };
-    let is_coord_sc = slot_opt.is_none()
-        && state.current_model_num == 1
-        && is_coordinating_sidechain_atom_bytes(atom_name_bytes);
+    let (is_coord_sc, donor_flags) = if slot_opt.is_none() && state.current_model_num == 1 {
+        classify_pdb_polymer_sidechain_donor(is_hetatm, atom_name_bytes, bytes)
+    } else {
+        (false, SidechainDonorFlags::NONE)
+    };
     if slot_opt.is_none() && chi_slot_opt.is_none() && !is_coord_sc {
         return;
     }
@@ -904,8 +932,7 @@ fn push_pdb_atom_line(
             builder.push_chi_atom(hdr, chi_slot, [x, y, z]);
         }
         if is_coord_sc {
-            let is_sulfur = is_sulfur_sidechain_atom_bytes(atom_name_bytes);
-            builder.push_sidechain_atom_with_sulfur(hdr, [x, y, z], is_sulfur);
+            builder.push_sidechain_atom_with_flags(hdr, [x, y, z], donor_flags);
         }
     }
 }

@@ -3651,3 +3651,189 @@ END
         "Covalent HEC thioether Cys14 (1.81 Å SG-CAB) AND axial His18 (2.10 Å NE2-FE) must both enter direct_metal_contact_positions"
     );
 }
+
+#[test]
+fn test_track_b_kcx_rubisco_mmcif_and_pdb_extended_reach_and_altloc() {
+    // Rubisco-like MG site: KCX201 (CA at 11.5 Å > old 10.5 Å coarse cutoff, OQ1 at 2.15 Å from MG),
+    // ASP203 (OD1 at 2.10 Å), GLU204 (OE1 at 2.15 Å), plus transition-state analog CAP.
+    // Includes altLoc 'B' on KCX OQ1 to exercise INV-S1B-7 lockstep acidic-mask compaction.
+    let cif = br"data_8RUC
+_entry.id 8RUC
+loop_
+_entity_poly.entity_id
+_entity_poly.type
+_entity_poly.pdbx_strand_id
+1 'polypeptide(L)' A
+loop_
+_chem_comp.id
+_chem_comp.type
+KCX 'L-peptide linking'
+ASP 'L-peptide linking'
+GLU 'L-peptide linking'
+MG  NON-POLYMER
+CAP NON-POLYMER
+loop_
+_atom_site.group_PDB
+_atom_site.id
+_atom_site.type_symbol
+_atom_site.label_atom_id
+_atom_site.label_alt_id
+_atom_site.label_comp_id
+_atom_site.label_asym_id
+_atom_site.label_entity_id
+_atom_site.label_seq_id
+_atom_site.pdbx_PDB_ins_code
+_atom_site.Cartn_x
+_atom_site.Cartn_y
+_atom_site.Cartn_z
+_atom_site.B_iso_or_equiv
+_atom_site.auth_asym_id
+_atom_site.pdbx_PDB_model_num
+HETATM 1 N N . KCX A 1 201 ? 12.0 0.0 0.0 12.0 A 1
+HETATM 2 C CA . KCX A 1 201 ? 11.5 0.0 0.0 12.0 A 1
+HETATM 3 C C . KCX A 1 201 ? 11.0 1.4 0.0 12.0 A 1
+HETATM 4 N NZ . KCX A 1 201 ? 4.0 0.0 0.0 12.0 A 1
+HETATM 5 O OQ1 B KCX A 1 201 ? 8.0 8.0 8.0 12.0 A 1
+HETATM 6 O OQ1 A KCX A 1 201 ? 2.15 0.0 0.0 12.0 A 1
+ATOM   7 N N . ASP A 1 203 ? 0.0 5.5 0.0 12.0 A 1
+ATOM   8 C CA . ASP A 1 203 ? 0.0 4.5 0.0 12.0 A 1
+ATOM   9 C C . ASP A 1 203 ? 1.4 4.5 0.0 12.0 A 1
+ATOM  10 O OD1 . ASP A 1 203 ? 0.0 2.10 0.0 12.0 A 1
+ATOM  11 N N . GLU A 1 204 ? 0.0 0.0 5.5 12.0 A 1
+ATOM  12 C CA . GLU A 1 204 ? 0.0 0.0 4.5 12.0 A 1
+ATOM  13 C C . GLU A 1 204 ? 1.4 0.0 4.5 12.0 A 1
+ATOM  14 O OE1 . GLU A 1 204 ? 0.0 0.0 2.15 12.0 A 1
+HETATM 15 MG MG . MG B 2 . ? 0.0 0.0 0.0 10.0 A 1
+HETATM 16 O O1 . CAP C 3 . ? -2.2 0.0 0.0 11.0 A 1
+";
+    let cif_chains = parse_mmcif_bytes(cif, Some("8ruc.cif")).expect("parse KCX mmCIF");
+    assert_eq!(
+        cif_chains[0].models[0].residues,
+        vec![Residue::K, Residue::D, Residue::E]
+    );
+    let mg_cif = cif_chains[0]
+        .ligand_contacts
+        .iter()
+        .find(|l| l.code.as_str() == "MG")
+        .expect("MG in mmCIF");
+    assert_eq!(mg_cif.contact_positions, vec![0, 1, 2]);
+    assert_eq!(mg_cif.direct_metal_contact_positions, vec![0, 1, 2]);
+    assert_eq!(mg_cif.chemistry.his_asp_glu_donors, 3);
+    assert!(mg_cif.chemistry.donor_atom_count >= 3);
+
+    // Identical geometry in legacy PDB format (altLoc 'A' preferred over 'B').
+    let pdb = "\
+HETATM    1  N   KCX A 201      12.000   0.000   0.000  1.00 12.00           N
+HETATM    2  CA  KCX A 201      11.500   0.000   0.000  1.00 12.00           C
+HETATM    3  C   KCX A 201      11.000   1.400   0.000  1.00 12.00           C
+HETATM    4  NZ  KCX A 201       4.000   0.000   0.000  1.00 12.00           N
+HETATM    5  OQ1BKCX A 201       8.000   8.000   8.000  1.00 12.00           O
+HETATM    6  OQ1AKCX A 201       2.150   0.000   0.000  1.00 12.00           O
+ATOM      7  N   ASP A 203       0.000   5.500   0.000  1.00 12.00           N
+ATOM      8  CA  ASP A 203       0.000   4.500   0.000  1.00 12.00           C
+ATOM      9  C   ASP A 203       1.400   4.500   0.000  1.00 12.00           C
+ATOM     10  OD1 ASP A 203       0.000   2.100   0.000  1.00 12.00           O
+ATOM     11  N   GLU A 204       0.000   0.000   5.500  1.00 12.00           N
+ATOM     12  CA  GLU A 204       0.000   0.000   4.500  1.00 12.00           C
+ATOM     13  C   GLU A 204       1.400   0.000   4.500  1.00 12.00           C
+ATOM     14  OE1 GLU A 204       0.000   0.000   2.150  1.00 12.00           O
+TER
+HETATM   15 MG    MG A 500       0.000   0.000   0.000  1.00 10.00          MG
+HETATM   16  O1  CAP A 501      -2.200   0.000   0.000  1.00 11.00           O
+END
+";
+    let pdb_chains = parse_pdb_bytes(pdb.as_bytes(), Some("8ruc.pdb")).expect("parse KCX PDB");
+    assert_eq!(
+        pdb_chains[0].models[0].residues,
+        vec![Residue::K, Residue::D, Residue::E]
+    );
+    let mg_pdb = pdb_chains[0]
+        .ligand_contacts
+        .iter()
+        .find(|l| l.code.as_str() == "MG")
+        .expect("MG in PDB");
+    assert_eq!(mg_pdb.direct_metal_contact_positions, vec![0, 1, 2]);
+    assert_eq!(mg_pdb.chemistry.his_asp_glu_donors, 3);
+    assert!(mg_pdb.chemistry.donor_atom_count >= 3);
+}
+
+#[test]
+fn test_track_b_modified_ptm_mutual_exclusion_and_polyatomic_gating() {
+    // 1. SEP + TPO + PTR -> each increments his_asp_glu_donors on monoatomic MG;
+    //    HYP (mapped to P) & FME (mapped to M) -> 0 his_asp_glu_donors;
+    //    CGU (mapped to E) -> strictly 1 (zero double-counting);
+    //    CSO / CSD (mapped to C) -> strictly cys_donors (0 his_asp_glu_donors);
+    //    SEC (mapped to U) -> strictly cys_donors on ZN/SF4.
+    let pdb_mg = "\
+HETATM    1  N   SEP A   1       5.500   0.000   0.000  1.00 12.00           N
+HETATM    2  CA  SEP A   1       4.500   0.000   0.000  1.00 12.00           C
+HETATM    3  C   SEP A   1       4.500   1.400   0.000  1.00 12.00           C
+HETATM    4  O1P SEP A   1       2.100   0.000   0.000  1.00 12.00           O
+HETATM    5  N   CGU A   2       0.000   5.500   0.000  1.00 12.00           N
+HETATM    6  CA  CGU A   2       0.000   4.500   0.000  1.00 12.00           C
+HETATM    7  C   CGU A   2       1.400   4.500   0.000  1.00 12.00           C
+HETATM    8  OE1 CGU A   2       0.000   2.100   0.000  1.00 12.00           O
+HETATM    9  N   HYP A   3       0.000   0.000   5.500  1.00 12.00           N
+HETATM   10  CA  HYP A   3       0.000   0.000   4.500  1.00 12.00           C
+HETATM   11  C   HYP A   3       1.400   0.000   4.500  1.00 12.00           C
+HETATM   12  OD1 HYP A   3       0.000   0.000   2.100  1.00 12.00           O
+HETATM   13  N   CSO A   4      -5.500   0.000   0.000  1.00 12.00           N
+HETATM   14  CA  CSO A   4      -4.500   0.000   0.000  1.00 12.00           C
+HETATM   15  C   CSO A   4      -4.500   1.400   0.000  1.00 12.00           C
+HETATM   16  SG  CSO A   4      -2.300   0.000   0.000  1.00 12.00           S
+HETATM   17  OD  CSO A   4      -2.100   0.200   0.000  1.00 12.00           O
+TER
+HETATM   18 MG    MG A 500       0.000   0.000   0.000  1.00 10.00          MG
+END
+";
+    let chains_mg = parse_pdb_bytes(pdb_mg.as_bytes(), Some("ptm_mg.pdb")).expect("parse PTM MG");
+    let mg = chains_mg[0]
+        .ligand_contacts
+        .iter()
+        .find(|l| l.code.as_str() == "MG")
+        .expect("MG");
+    // SEP (+1) + CGU (+1, no double count) = 2; HYP (+0) and CSO (+0 to his_asp_glu, +1 to cys).
+    assert_eq!(mg.chemistry.his_asp_glu_donors, 2);
+    assert_eq!(mg.chemistry.cys_donors, 1);
+
+    // 2. Polyatomic SF4 cluster with 2 CYS + 1 SEC + 1 SEP contacting non-metal S1:
+    //    SEC increments cys_donors (total 3), while SEP must NOT increment his_asp_glu_donors on SF4!
+    let pdb_sf4 = "\
+ATOM      1  N   CYS A   1       5.500   0.000   0.000  1.00 12.00           N
+ATOM      2  CA  CYS A   1       4.500   0.000   0.000  1.00 12.00           C
+ATOM      3  C   CYS A   1       4.500   1.400   0.000  1.00 12.00           C
+ATOM      4  SG  CYS A   1       2.250   0.000   0.000  1.00 12.00           S
+ATOM      5  N   CYS A   2       0.000   5.500   0.000  1.00 12.00           N
+ATOM      6  CA  CYS A   2       0.000   4.500   0.000  1.00 12.00           C
+ATOM      7  C   CYS A   2       1.400   4.500   0.000  1.00 12.00           C
+ATOM      8  SG  CYS A   2       0.000   2.250   0.000  1.00 12.00           S
+HETATM    9  N   SEC A   3       0.000   0.000   5.500  1.00 12.00           N
+HETATM   10  CA  SEC A   3       0.000   0.000   4.500  1.00 12.00           C
+HETATM   11  C   SEC A   3       1.400   0.000   4.500  1.00 12.00           C
+HETATM   12 SE   SEC A   3       0.000   0.000   2.350  1.00 12.00          SE
+HETATM   13  N   SEP A   4      -5.500   0.000   0.000  1.00 12.00           N
+HETATM   14  CA  SEP A   4      -4.500   0.000   0.000  1.00 12.00           C
+HETATM   15  C   SEP A   4      -4.500   1.400   0.000  1.00 12.00           C
+HETATM   16  O1P SEP A   4      -2.200   0.000   0.000  1.00 12.00           O
+TER
+HETATM   17 FE1  SF4 A 500       0.000   0.000   0.000  1.00 10.00          FE
+HETATM   18 S1   SF4 A 500      -1.500   0.000   0.000  1.00 10.00           S
+END
+";
+    let chains_sf4 =
+        parse_pdb_bytes(pdb_sf4.as_bytes(), Some("sec_sf4.pdb")).expect("parse SEC SF4");
+    assert_eq!(
+        chains_sf4[0].models[0].residues,
+        vec![Residue::C, Residue::C, Residue::U, Residue::S]
+    );
+    let sf4 = chains_sf4[0]
+        .ligand_contacts
+        .iter()
+        .find(|l| l.code.as_str() == "SF4")
+        .expect("SF4");
+    assert_eq!(sf4.chemistry.cys_donors, 3);
+    assert_eq!(
+        sf4.chemistry.his_asp_glu_donors, 0,
+        "Polyatomic SF4 must never promote modified acidic SEP into his_asp_glu_donors"
+    );
+}

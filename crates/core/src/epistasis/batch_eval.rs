@@ -418,6 +418,7 @@ impl PreparedBatchEvaluator<'_> {
             multi_mutant_mode,
             epistemic_note: BatchLeaderboardMeta::build_epistemic_note(fitness_source, entries),
             score_unit: Some(BatchLeaderboardMeta::SCORE_UNIT_CALIBRATED_NATS.to_owned()),
+            score_thresholds_nats: Some(crate::epistasis::ScoreThresholdsNatsDto::canonical()),
             site_legend: BatchLeaderboardMeta::build_site_legend(entries),
         }
     }
