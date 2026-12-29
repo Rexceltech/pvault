@@ -21,17 +21,93 @@ pub const A3M_GOTOH_GAP_OPEN: i32 = -11;
 /// Standard NCBI BLAST / Altschul et al. (1997) BLOSUM62 affine gap-extension penalty (half-bits).
 pub const A3M_GOTOH_GAP_EXT: i32 = -1;
 
+/// Canonical `MMseqs2` `MsaFilter.cpp` (`Steinegger & Söding 2017`) match-column gap-open penalty
+/// (`PLTY_GAPOPEN = 6.0f` half-bits charged on the first deleted query column in a run).
+pub const MMSEQS_QSC_GAP_OPEN: i32 = -6;
+
+/// Canonical `MMseqs2` `MsaFilter.cpp` (`Steinegger & Söding 2017`) match-column gap-extension
+/// penalty (`PLTY_GAPEXTD = 1.0f` half-bit charged on each subsequent deleted column in a run).
+pub const MMSEQS_QSC_GAP_EXT: i32 = -1;
+
+/// Canonical `soedinglab/MMseqs2` `SubstitutionMatrix("blosum62.out", bitFactor = 2.0f, scoreBias = -0.2f)`
+/// integer half-bit matrix used by `filterresult` / `MsaFilter.cpp` (`result2profile.cpp:126`,
+/// `BaseMatrix.cpp:151`; `round(entry - 0.2)` over canonical 20-AA `Residue` order `A..Y`).
+///
+/// Always indexed strictly after `q_res.as_u8() < 20 && t_res.as_u8() < 20`.
+pub const MMSEQS_BLOSUM62_BIAS_M02: [[i8; 20]; 20] = [
+    // A   C   D   E   F   G   H   I   K   L   M   N   P   Q   R   S   T   V   W   Y
+    [
+        4, -1, -2, -1, -2, 0, -2, -2, -1, -2, -1, -2, -1, -1, -2, 1, 0, 0, -3, -2,
+    ], // A
+    [
+        -1, 8, -4, -4, -3, -3, -3, -1, -3, -1, -2, -3, -3, -3, -4, -1, -1, -1, -3, -3,
+    ], // C
+    [
+        -2, -4, 6, 1, -4, -2, -1, -3, -1, -4, -3, 1, -2, -1, -2, 0, -1, -3, -4, -3,
+    ], // D
+    [
+        -1, -4, 1, 5, -3, -2, 0, -3, 1, -3, -2, 0, -1, 2, 0, 0, -1, -3, -3, -2,
+    ], // E
+    [
+        -2, -3, -4, -3, 6, -3, -1, 0, -3, 0, 0, -3, -4, -3, -3, -3, -2, -1, 1, 3,
+    ], // F
+    [
+        0, -3, -2, -2, -3, 5, -2, -4, -2, -4, -3, -1, -2, -2, -3, 0, -2, -3, -3, -3,
+    ], // G
+    [
+        -2, -3, -1, 0, -1, -2, 7, -3, -1, -3, -2, 0, -2, 0, 0, -1, -2, -3, -3, 1,
+    ], // H
+    [
+        -2, -1, -3, -3, 0, -4, -3, 4, -3, 1, 1, -3, -3, -3, -3, -3, -1, 2, -3, -2,
+    ], // I
+    [
+        -1, -3, -1, 1, -3, -2, -1, -3, 4, -3, -2, 0, -1, 1, 2, 0, -1, -2, -3, -2,
+    ], // K
+    [
+        -2, -1, -4, -3, 0, -4, -3, 1, -3, 4, 2, -4, -3, -2, -2, -3, -1, 1, -2, -1,
+    ], // L
+    [
+        -1, -2, -3, -2, 0, -3, -2, 1, -2, 2, 5, -2, -3, -1, -2, -2, -1, 0, -2, -1,
+    ], // M
+    [
+        -2, -3, 1, 0, -3, -1, 0, -3, 0, -4, -2, 5, -2, 0, -1, 0, 0, -3, -4, -2,
+    ], // N
+    [
+        -1, -3, -2, -1, -4, -2, -2, -3, -1, -3, -3, -2, 7, -1, -2, -1, -1, -3, -4, -3,
+    ], // P
+    [
+        -1, -3, -1, 2, -3, -2, 0, -3, 1, -2, -1, 0, -1, 5, 1, 0, -1, -2, -2, -2,
+    ], // Q
+    [
+        -2, -4, -2, 0, -3, -3, 0, -3, 2, -2, -2, -1, -2, 1, 5, -1, -1, -3, -3, -2,
+    ], // R
+    [
+        1, -1, 0, 0, -3, 0, -1, -3, 0, -3, -2, 0, -1, 0, -1, 4, 1, -2, -3, -2,
+    ], // S
+    [
+        0, -1, -1, -1, -2, -2, -2, -1, -1, -1, -1, 0, -1, -1, -1, 1, 4, 0, -3, -2,
+    ], // T
+    [
+        0, -1, -3, -3, -1, -3, -3, 2, -2, 1, 0, -3, -3, -2, -3, -2, 0, 4, -3, -1,
+    ], // V
+    [
+        -3, -3, -4, -3, 1, -3, -3, -3, -3, -2, -2, -4, -4, -2, -3, -3, -3, -3, 10, 2,
+    ], // W
+    [
+        -2, -3, -3, -2, 3, -3, 1, -2, -2, -1, -1, -2, -3, -2, -2, -2, -2, -1, 2, 6,
+    ], // Y
+];
+
 /// Fixed-point per-column BLOSUM62 query alignment score in tenths of raw BLOSUM62 half-bit
 /// matrix units per aligned non-gap column (`1` unit = `0.1` half-bits/col = `0.05` nominal
 /// bits/col; exact ungapped scale `lambda_u / ln(2) ~= 0.4582` bits per matrix unit; `2 B`,
 /// `Copy`, exact `Ord`, zero `f32`/`NaN` ordering hazards).
 ///
-/// Inspired by `MMseqs2` `filterresult --qsc 0.8` (`Steinegger & Söding 2017`; `Mirdita et al. 2022`):
-/// note that upstream `MMseqs2` (`MsaFilter.cpp`, `bitFactor = 0.5`) and `hhfilter -qsc` express
-/// `--qsc` in nominal bits/col (`0.8` bits/col = `1.6` half-bits/col), whereas `pvault`'s calibrated
-/// defaults [`Self::MMSEQS_UNGAPPED_DEFAULT`] (`8` = `0.8` half-bits/col = `0.40` nominal bits/col)
-/// and [`Self::MMSEQS_GAPPED_FLOOR`] (`4` = `0.4` half-bits/col = `0.20` nominal bits/col) operate
-/// in raw BLOSUM62 half-bits/col to preserve remote-homolog depth in unpaired MSA filtering.
+/// Matches canonical `soedinglab/MMseqs2` `filterresult --qid 0 --qsc 0.8 --filter-min-enable 100`
+/// (`Steinegger & Söding 2017`; `Mirdita et al. 2022` `colabfold/mmseqs/search.py`): `MMseqs2`
+/// instantiates `SubstitutionMatrix("blosum62.out", bitFactor = 2.0f, scoreBias = -0.2f)` in
+/// half-bits and evaluates `MsaFilter.cpp` (`PLTY_GAPOPEN = 6`, `PLTY_GAPEXTD = 1`) against
+/// [`Self::MMSEQS_QSC_DEFAULT`] (`8` = `0.8` half-bits/col).
 #[repr(transparent)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct QscHalfBitsPerColX10(i16);
@@ -45,12 +121,10 @@ impl QscHalfBitsPerColX10 {
     /// Sentinel minimum value (`i16::MIN`), emitted for empty / all-gap rows (`non_gap_cols == 0`).
     pub const MIN: Self = Self(i16::MIN);
 
-    /// Calibrated ungapped BLOSUM62 half-bit/col floor (`0.8` raw half-bits/col = `0.40` nominal bits/col;
-    /// half the `0.8` bits/col `MMseqs2`/`hhfilter` cutoff to preserve remote-family MSA depth).
-    pub const MMSEQS_UNGAPPED_DEFAULT: Self = Self(8);
-
-    /// Calibrated gapped Gotoh (`-11/-1`) half-bit/col floor (`0.4` raw half-bits/col = `0.20` nominal bits/col).
-    pub const MMSEQS_GAPPED_FLOOR: Self = Self(4);
+    /// Canonical `MMseqs2` / `ColabFold` `filterresult --qsc 0.8` floor (`0.8` half-bits/col
+    /// evaluated on [`MMSEQS_BLOSUM62_BIAS_M02`] with [`MMSEQS_QSC_GAP_OPEN`] = `-6` and
+    /// [`MMSEQS_QSC_GAP_EXT`] = `-1`).
+    pub const MMSEQS_QSC_DEFAULT: Self = Self(8);
 
     /// Constructs directly from raw tenths of BLOSUM62 half-bits per column.
     #[inline]
@@ -129,13 +203,16 @@ pub struct ProjectedA3mMetrics {
     pub qid: u8,
     pub domain_cov: u8,
     pub non_gap_cols: u16,
+    pub non_gap_canonical_cols: u16,
     pub exact_canonical_matches: u16,
     pub x_cols: u16,
     pub aligned_query_span: Option<ConstructSpan1>,
     pub raw_ungapped_half_bits: i32,
     pub raw_gapped_half_bits: i32,
+    pub raw_mmseqs_qsc_half_bits: i32,
     pub qsc_ungapped: QscHalfBitsPerColX10,
     pub qsc_gapped: QscHalfBitsPerColX10,
+    pub qsc_mmseqs: QscHalfBitsPerColX10,
 }
 
 impl Default for ProjectedA3mMetrics {
@@ -151,13 +228,16 @@ impl ProjectedA3mMetrics {
         qid: 0,
         domain_cov: 0,
         non_gap_cols: 0,
+        non_gap_canonical_cols: 0,
         exact_canonical_matches: 0,
         x_cols: 0,
         aligned_query_span: None,
         raw_ungapped_half_bits: 0,
         raw_gapped_half_bits: 0,
+        raw_mmseqs_qsc_half_bits: 0,
         qsc_ungapped: QscHalfBitsPerColX10::MIN,
         qsc_gapped: QscHalfBitsPerColX10::MIN,
+        qsc_mmseqs: QscHalfBitsPerColX10::MIN,
     };
 }
 
@@ -208,6 +288,7 @@ pub fn compute_projected_a3m_metrics_ascii(
 #[derive(Copy, Clone)]
 struct A3mScanAccum {
     non_gap: usize,
+    non_gap_canonical: usize,
     exact_canonical: usize,
     dom_non_gap: usize,
     x_cols: usize,
@@ -215,6 +296,7 @@ struct A3mScanAccum {
     last_q: usize,
     raw_ungapped: i32,
     raw_gapped: i32,
+    raw_mmseqs_qsc: i32,
 }
 
 fn finalize_projected_a3m_metrics(
@@ -239,19 +321,26 @@ fn finalize_projected_a3m_metrics(
         qid,
         domain_cov,
         non_gap_cols: u16::try_from(acc.non_gap).unwrap_or(u16::MAX),
+        non_gap_canonical_cols: u16::try_from(acc.non_gap_canonical).unwrap_or(u16::MAX),
         exact_canonical_matches: u16::try_from(acc.exact_canonical).unwrap_or(u16::MAX),
         x_cols: u16::try_from(acc.x_cols).unwrap_or(u16::MAX),
         aligned_query_span,
         raw_ungapped_half_bits: acc.raw_ungapped,
         raw_gapped_half_bits: acc.raw_gapped,
+        raw_mmseqs_qsc_half_bits: acc.raw_mmseqs_qsc,
         qsc_ungapped: QscHalfBitsPerColX10::from_score_and_cols(acc.raw_ungapped, acc.non_gap),
         qsc_gapped: QscHalfBitsPerColX10::from_score_and_cols(acc.raw_gapped, acc.non_gap),
+        qsc_mmseqs: QscHalfBitsPerColX10::from_score_and_cols(
+            acc.raw_mmseqs_qsc,
+            acc.non_gap_canonical,
+        ),
     }
 }
 
 struct A3mScanState {
     q_col: usize,
     non_gap: usize,
+    non_gap_canonical: usize,
     exact_canonical: usize,
     dom_non_gap: usize,
     x_cols: usize,
@@ -259,8 +348,11 @@ struct A3mScanState {
     last_q: usize,
     raw_ungapped: i32,
     raw_gapped: i32,
+    raw_mmseqs_qsc: i32,
     pending_gap: i32,
+    pending_mmseqs_del: i32,
     in_del: bool,
+    in_mmseqs_del: bool,
 }
 
 impl A3mScanState {
@@ -268,6 +360,7 @@ impl A3mScanState {
         Self {
             q_col: 0,
             non_gap: 0,
+            non_gap_canonical: 0,
             exact_canonical: 0,
             dom_non_gap: 0,
             x_cols: 0,
@@ -275,8 +368,11 @@ impl A3mScanState {
             last_q: 0,
             raw_ungapped: 0,
             raw_gapped: 0,
+            raw_mmseqs_qsc: 0,
             pending_gap: 0,
+            pending_mmseqs_del: 0,
             in_del: false,
+            in_mmseqs_del: false,
         }
     }
 
@@ -299,14 +395,48 @@ impl A3mScanState {
         self.raw_ungapped = self.raw_ungapped.saturating_add(sc);
         self.raw_gapped = self.raw_gapped.saturating_add(sc);
         self.non_gap += 1;
-        if t_res == q_res && t_res.as_u8() < 20 {
-            self.exact_canonical += 1;
+        if t_res.as_u8() < 20 {
+            if self.non_gap_canonical > 0 {
+                self.raw_mmseqs_qsc = self.raw_mmseqs_qsc.saturating_add(self.pending_mmseqs_del);
+                self.pending_mmseqs_del = 0;
+            }
+            self.in_mmseqs_del = false;
+            self.non_gap_canonical += 1;
+            if q_res.as_u8() < 20 {
+                let mm_sc = i32::from(MMSEQS_BLOSUM62_BIAS_M02[q_res.as_usize()][t_res.as_usize()]);
+                self.raw_mmseqs_qsc = self.raw_mmseqs_qsc.saturating_add(mm_sc);
+            }
+            if t_res == q_res {
+                self.exact_canonical += 1;
+            }
         }
         if let Some((ds0, de0)) = dom_bounds
             && self.q_col >= ds0
             && self.q_col < de0
         {
             self.dom_non_gap += 1;
+        }
+        self.q_col += 1;
+    }
+
+    #[inline]
+    fn record_deletion_col(&mut self, q_res: Residue) {
+        if self.first_q.is_some() {
+            if !self.in_del {
+                self.pending_gap = self.pending_gap.saturating_add(A3M_GOTOH_GAP_OPEN);
+                self.in_del = true;
+            }
+            self.pending_gap = self.pending_gap.saturating_add(A3M_GOTOH_GAP_EXT);
+        }
+        if self.non_gap_canonical > 0 && q_res.as_u8() < 20 {
+            if self.in_mmseqs_del {
+                self.pending_mmseqs_del =
+                    self.pending_mmseqs_del.saturating_add(MMSEQS_QSC_GAP_EXT);
+            } else {
+                self.pending_mmseqs_del =
+                    self.pending_mmseqs_del.saturating_add(MMSEQS_QSC_GAP_OPEN);
+                self.in_mmseqs_del = true;
+            }
         }
         self.q_col += 1;
     }
@@ -351,14 +481,7 @@ fn scan_projected_a3m_metrics_inner(
             break;
         }
         if b == b'-' || b == b'.' {
-            if st.first_q.is_some() {
-                if !st.in_del {
-                    st.pending_gap = st.pending_gap.saturating_add(A3M_GOTOH_GAP_OPEN);
-                    st.in_del = true;
-                }
-                st.pending_gap = st.pending_gap.saturating_add(A3M_GOTOH_GAP_EXT);
-            }
-            st.q_col += 1;
+            st.record_deletion_col(query_res_at(st.q_col));
         } else if b == b'X' {
             // IUPAC-IUBMB (1984) unobserved scaffold-gap column: advance `q_col` and record
             // `x_cols` without counting coverage, identity, score, or breaking active deletions.
@@ -383,6 +506,7 @@ fn scan_projected_a3m_metrics_inner(
         dom_bounds,
         A3mScanAccum {
             non_gap: st.non_gap,
+            non_gap_canonical: st.non_gap_canonical,
             exact_canonical: st.exact_canonical,
             dom_non_gap: st.dom_non_gap,
             x_cols: st.x_cols,
@@ -390,6 +514,7 @@ fn scan_projected_a3m_metrics_inner(
             last_q: st.last_q,
             raw_ungapped: st.raw_ungapped,
             raw_gapped: st.raw_gapped,
+            raw_mmseqs_qsc: st.raw_mmseqs_qsc,
         },
     )
 }
@@ -667,6 +792,62 @@ mod tests {
         Some((ung, gap, non_gap))
     }
 
+    /// Independent 2-pass reference `MMseqs2` `MsaFilter.cpp:265-287` scorer (match columns only,
+    /// `MMSEQS_BLOSUM62_BIAS_M02`, `PLTY_GAPOPEN = 6`, `PLTY_GAPEXTD = 1`, `ANY` for `>= 20`).
+    fn reference_two_pass_mmseqs_qsc(query: &[Residue], a3m: &[u8]) -> Option<(i32, usize)> {
+        let mut match_cols: Vec<u8> = Vec::with_capacity(query.len());
+        for &b in a3m {
+            if b.is_ascii_lowercase() {
+                continue;
+            }
+            if match_cols.len() >= query.len() {
+                break;
+            }
+            if b.is_ascii_uppercase() || b == b'-' || b == b'.' {
+                match_cols.push(b);
+            }
+        }
+        let mut first = None;
+        let mut last = 0usize;
+        let mut nres = 0usize;
+        for (i, &b) in match_cols.iter().enumerate() {
+            if b.is_ascii_uppercase() && Residue::from_ascii(b).is_some_and(|r| r.as_u8() < 20) {
+                if first.is_none() {
+                    first = Some(i);
+                }
+                last = i;
+                nres += 1;
+            }
+        }
+        let fq = first?;
+        let mut qsc_sum = 0i32;
+        let mut gapk = 0usize;
+        for (i, &b) in match_cols[fq..=last].iter().enumerate() {
+            let col = fq + i;
+            let q_res = query[col];
+            if b == b'-' || b == b'.' {
+                if q_res.as_u8() < 20 {
+                    if gapk > 0 {
+                        qsc_sum = qsc_sum.saturating_add(MMSEQS_QSC_GAP_EXT);
+                    } else {
+                        qsc_sum = qsc_sum.saturating_add(MMSEQS_QSC_GAP_OPEN);
+                    }
+                    gapk += 1;
+                }
+            } else if let Some(t_res) = Residue::from_ascii(b)
+                && t_res.as_u8() < 20
+            {
+                gapk = 0;
+                if q_res.as_u8() < 20 {
+                    qsc_sum = qsc_sum.saturating_add(i32::from(
+                        MMSEQS_BLOSUM62_BIAS_M02[q_res.as_usize()][t_res.as_usize()],
+                    ));
+                }
+            }
+        }
+        Some((qsc_sum, nres))
+    }
+
     #[test]
     fn qsc_fixed_point_rounding_units_and_bounds() {
         assert_eq!(
@@ -677,9 +858,9 @@ mod tests {
             QscHalfBitsPerColX10::from_score_and_cols(0, 10),
             QscHalfBitsPerColX10::ZERO
         );
-        // 8 half-bits across 10 cols = 0.8 half-bits/col = 0.40 bits/col
+        // 8 half-bits across 10 cols = 0.8 half-bits/col = MMseqs2 --qsc 0.8
         let q = QscHalfBitsPerColX10::from_score_and_cols(8, 10);
-        assert_eq!(q, QscHalfBitsPerColX10::MMSEQS_UNGAPPED_DEFAULT);
+        assert_eq!(q, QscHalfBitsPerColX10::MMSEQS_QSC_DEFAULT);
         assert_eq!(q.raw_half_bits_x10(), 8);
         assert!((q.as_half_bits_per_col() - 0.8).abs() < 1e-6);
         assert!((q.as_bits_per_col() - 0.40).abs() < 1e-6);
@@ -708,6 +889,39 @@ mod tests {
     }
 
     #[test]
+    fn mmseqs_blosum62_bias_m02_symmetry_and_canonical_entries() {
+        for i in 0..20 {
+            for j in 0..20 {
+                assert_eq!(
+                    MMSEQS_BLOSUM62_BIAS_M02[i][j], MMSEQS_BLOSUM62_BIAS_M02[j][i],
+                    "MMSEQS_BLOSUM62_BIAS_M02 must be symmetric at ({i}, {j})"
+                );
+            }
+        }
+        // Spot-check canonical MMseqs2 SubstitutionMatrix("blosum62.out", 2.0f, -0.2f) entries
+        assert_eq!(
+            MMSEQS_BLOSUM62_BIAS_M02[Residue::A.as_usize()][Residue::A.as_usize()],
+            4
+        );
+        assert_eq!(
+            MMSEQS_BLOSUM62_BIAS_M02[Residue::C.as_usize()][Residue::C.as_usize()],
+            8
+        );
+        assert_eq!(
+            MMSEQS_BLOSUM62_BIAS_M02[Residue::W.as_usize()][Residue::W.as_usize()],
+            10
+        );
+        assert_eq!(
+            MMSEQS_BLOSUM62_BIAS_M02[Residue::D.as_usize()][Residue::E.as_usize()],
+            1
+        );
+        assert_eq!(
+            MMSEQS_BLOSUM62_BIAS_M02[Residue::I.as_usize()][Residue::V.as_usize()],
+            2
+        );
+    }
+
+    #[test]
     fn single_pass_metrics_match_two_pass_and_pssm_gotoh_bit_for_bit() {
         let q_ascii = b"ACDEFGHIKLMNPQRSTVWY";
         let q_res = residues_from_ascii(q_ascii);
@@ -732,6 +946,11 @@ mod tests {
             b"ACDEFGHIKLMNPQRSTVWYtrailing",
             b"leadACDEFGHIKLMNPQRSTVWY",
             b"ACDE-a-b-c-NPQRSTVWY",
+            b"ACDE-aaa-KLMNPQRSTVW",
+            b"B---FGHIKLMNPQRSTVWY",
+            b"ACDEFGHIKLMNPQRS---B",
+            b"BBBBBBBBBBBBBBBBBBBB",
+            b"U-O-Z-J-ACDEFGHIKLMN",
         ];
 
         for &a3m in cases {
@@ -741,6 +960,26 @@ mod tests {
                 m_res, m_asc,
                 "ASCII and Residue entry points must match on {a3m:?}"
             );
+
+            if let Some((ref_mm, ref_nres)) = reference_two_pass_mmseqs_qsc(&q_res, a3m) {
+                assert_eq!(
+                    m_res.raw_mmseqs_qsc_half_bits, ref_mm,
+                    "mmseqs qsc raw mismatch on {a3m:?}"
+                );
+                assert_eq!(
+                    usize::from(m_res.non_gap_canonical_cols),
+                    ref_nres,
+                    "mmseqs canonical nres mismatch on {a3m:?}"
+                );
+                assert_eq!(
+                    m_res.qsc_mmseqs,
+                    QscHalfBitsPerColX10::from_score_and_cols(ref_mm, ref_nres),
+                    "mmseqs qsc fixed-point mismatch on {a3m:?}"
+                );
+            } else {
+                assert_eq!(m_res.non_gap_canonical_cols, 0);
+                assert_eq!(m_res.qsc_mmseqs, QscHalfBitsPerColX10::MIN);
+            }
 
             if let Some((ref_ung, ref_gap, ref_ng)) = reference_two_pass_gotoh_scores(&q_res, a3m) {
                 assert_eq!(
@@ -811,7 +1050,8 @@ mod tests {
         // 293 / 293 = 100% identity over observed cols (NOT 293/460 = 63%!)
         assert_eq!(m.qid, 100);
         assert_eq!(m.qsc_ungapped, m.qsc_gapped);
-        assert!(m.qsc_gapped > QscHalfBitsPerColX10::MMSEQS_UNGAPPED_DEFAULT);
+        assert!(m.qsc_gapped > QscHalfBitsPerColX10::MMSEQS_QSC_DEFAULT);
+        assert!(m.qsc_mmseqs > QscHalfBitsPerColX10::MMSEQS_QSC_DEFAULT);
 
         // Indel profile keeps deletion run continuous across `-X-`
         let indel = compute_projected_indel_profile(20, b"ACDE-X-HIKLMNPQRSTVW");
@@ -845,5 +1085,34 @@ mod tests {
         assert_eq!(m.non_gap_cols, 5);
         assert_eq!(m.exact_canonical_matches, 5);
         assert_eq!(m.aligned_query_span, Some(dom));
+    }
+
+    #[test]
+    fn mmseqs_qsc_handles_non_canonical_query_residues_without_oob_and_matches_reference() {
+        // Query containing legal non-canonical IUPAC codes X, U, O, B, Z, J
+        let q_ascii = b"AXCUOBZJDEFGHIKLMNPQ";
+        let q_res = residues_from_ascii(q_ascii);
+        let cases: &[&[u8]] = &[
+            b"ACDEFGHIKLMNPQRSTVWY",
+            b"A---DEFG-aaa-IKLMNPQ",
+            b"B---DEFGHIKLMNPQ---Z",
+            b"AXCUOBZJDEFGHIKLMNPQ",
+            b"A-------DEFGHIKLMNPQ",
+        ];
+        for &a3m in cases {
+            let m = compute_projected_a3m_metrics(&q_res, a3m, None);
+            let m_asc = compute_projected_a3m_metrics_ascii(q_ascii, a3m, None);
+            assert_eq!(m, m_asc);
+            if let Some((ref_mm, ref_nres)) = reference_two_pass_mmseqs_qsc(&q_res, a3m) {
+                assert_eq!(m.raw_mmseqs_qsc_half_bits, ref_mm, "case {a3m:?}");
+                assert_eq!(usize::from(m.non_gap_canonical_cols), ref_nres);
+                assert_eq!(
+                    m.qsc_mmseqs,
+                    QscHalfBitsPerColX10::from_score_and_cols(ref_mm, ref_nres)
+                );
+            } else {
+                assert_eq!(m.qsc_mmseqs, QscHalfBitsPerColX10::MIN);
+            }
+        }
     }
 }

@@ -447,8 +447,8 @@ fn test_dedup_identical_seq_projections_collapses_identical_rescues_and_keeps_di
             non_gap_cols: 10,
             x_cols: 0,
             aligned_query_span: ConstructSpan1::from_raw_1based(1, 20),
-            qsc_ungapped: QscHalfBitsPerColX10::MMSEQS_UNGAPPED_DEFAULT,
-            qsc_gapped: QscHalfBitsPerColX10::MMSEQS_GAPPED_FLOOR,
+            qsc_gapped: QscHalfBitsPerColX10::MMSEQS_QSC_DEFAULT,
+            qsc_mmseqs: QscHalfBitsPerColX10::MMSEQS_QSC_DEFAULT,
         }
     };
 
@@ -2169,8 +2169,8 @@ fn build_test_scored_projected_row(
         non_gap_cols: m.non_gap_cols,
         x_cols: m.x_cols,
         aligned_query_span: m.aligned_query_span,
-        qsc_ungapped: m.qsc_ungapped,
         qsc_gapped: m.qsc_gapped,
+        qsc_mmseqs: m.qsc_mmseqs,
     }
 }
 
@@ -2807,7 +2807,7 @@ fn test_subsumption_preserves_partial_overlap_and_ignores_qsc_failing_decoys() {
         );
         assert!(
             !super::projection::MemberQscFilterPolicy::UNPAIRED_DEFAULT
-                .passes(row.qsc_ungapped, row.qsc_gapped),
+                .passes(row.qsc_mmseqs, row.qsc_gapped),
             "decoy row must fail unpaired qsc gate"
         );
         spans.push(row);
@@ -3006,5 +3006,598 @@ fn test_disjoint_dominant_domain_cannot_starve_shadow_pruning_reps() {
     assert_eq!(
         kept_barcodes, 0,
         "1,200 disjoint 60%-cov Domain A rows must NOT starve 55%-cov Domain B-overlapping reps out of shadow-pruning"
+    );
+}
+
+#[test]
+fn test_mmseqs_qsc_gate_rejects_shifted_lrr_deletions_and_protects_shallow_families() {
+    // 100-aa query; build shifted LRR-like rows with unbiased ungapped ~0.9 half-bits/col
+    // (`>= 0.8` under the retired local heuristic) PLUS 2 internal deletion runs (`-6` open each)
+    // so canonical MMseqs2 MsaFilter.cpp (`MMSEQS_BLOSUM62_BIAS_M02`, `PLTY_GAPOPEN=6`,
+    // `PLTY_GAPEXTD=1`, `--qsc 0.8`) strictly rejects them when >= 100 rows exist, while leaving
+    // shallow (< 100 row) families completely unthinned (`--filter-min-enable 100`).
+    let q_pat = b"ALSKDIELVNPQRTGYHFMW";
+    let q: Vec<u8> = q_pat.iter().copied().cycle().take(100).collect();
+
+    let make_shifted_row = |i: usize| -> Vec<u8> {
+        let mut s = q.clone();
+        // Mutate ~75% of positions to conservative/neutral residues so unbiased ungapped sits near
+        // ~0.8..0.9 half-bits/col while biased MMseqs2 (-0.2) minus 2 deletion opens (-12) drops < 0.8.
+        let mut_pool = b"STVAGDNQEK";
+        for p in 0..100 {
+            if p % 4 != 0 {
+                s[p] = mut_pool[(p + i) % mut_pool.len()];
+            }
+        }
+        // Two 2-aa internal deletion runs (2 * (-6 - 1) = -14 half-bits)
+        s[30] = b'-';
+        s[31] = b'-';
+        s[65] = b'-';
+        s[66] = b'-';
+        // Make every row uniquely identifiable across 0..30 without altering qsc_mmseqs < 0.8
+        s[i] = if s[i] == b'C' { b'H' } else { b'C' };
+        s
+    };
+
+    let sample_shifted = make_shifted_row(0);
+    let m_shifted =
+        pvault_core::search::compute_projected_a3m_metrics_ascii(&q, &sample_shifted, None);
+    assert!(
+        m_shifted.qsc_mmseqs < QscHalfBitsPerColX10::MMSEQS_QSC_DEFAULT,
+        "Shifted LRR row must fall below canonical MMseqs2 --qsc 0.8 (got {:?})",
+        m_shifted.qsc_mmseqs
+    );
+
+    // 1) Shallow family (30 rows < --filter-min-enable 100): MUST keep all shifted rows unthinned.
+    let shallow_rows: Vec<ExportedA3mRow> = (0..30usize)
+        .map(|i| ExportedA3mRow {
+            seq_id: SeqId::new(u32::try_from(i + 1).expect("id")),
+            header: format!(">shifted_{i}"),
+            a3m_ascii: make_shifted_row(i),
+        })
+        .collect();
+    let shallow_kept = filter_and_stratify_projected_rows(&q, shallow_rows, 500);
+    assert_eq!(
+        shallow_kept.len(),
+        30,
+        "Shallow family (< 100 rows) must bypass --qsc 0.8 via --filter-min-enable 100"
+    );
+
+    // 2) Deep family (110 clean rows + 30 shifted rows >= 100): MUST reject all 30 shifted rows.
+    let mut deep_rows: Vec<ExportedA3mRow> = Vec::with_capacity(140);
+    let alt_aa = b"DEKRNQSTVWYAFGHILMP";
+    for i in 0..110usize {
+        let mut seq = q.clone();
+        seq[i % 100] = alt_aa[i % alt_aa.len()];
+        seq[(i * 7 + 3) % 100] = alt_aa[(i + 5) % alt_aa.len()];
+        deep_rows.push(ExportedA3mRow {
+            seq_id: SeqId::new(u32::try_from(i + 1).expect("id")),
+            header: format!(">clean_{i}"),
+            a3m_ascii: seq,
+        });
+    }
+    for i in 0..30usize {
+        deep_rows.push(ExportedA3mRow {
+            seq_id: SeqId::new(u32::try_from(200 + i).expect("id")),
+            header: format!(">shifted_{i}"),
+            a3m_ascii: make_shifted_row(i),
+        });
+    }
+    let deep_kept = filter_and_stratify_projected_rows(&q, deep_rows, 500);
+    let shifted_kept = deep_kept
+        .iter()
+        .filter(|r| r.header.starts_with(">shifted_"))
+        .count();
+    assert_eq!(
+        shifted_kept, 0,
+        "All shifted rows failing canonical MMseqs2 --qsc 0.8 must be rejected at >= 100 rows"
+    );
+}
+
+#[test]
+fn test_realign_accepts_cleaner_local_sw_trim_without_dropped_cols_tax() -> anyhow::Result<()> {
+    use super::projection::{
+        DirectPssmRealignSpec, RealignPostGuard, realign_projected_member_if_beneficial,
+    };
+    use pvault_core::search::QueryPssmProfile;
+    use pvault_core::types::{EmittedRowSpan, Residue, TopologyMode};
+    use pvault_storage::backend::{LocalMmapStorage, VaultStorage};
+    use pvault_storage::reader::{TransitiveQueryContext, VaultReader};
+    use pvault_storage::writer::VaultWriter;
+    use pvault_test_utils::parse_stockholm_stream;
+    use std::io::Cursor;
+
+    // 40-aa query: 34-aa conserved core + 6-aa C-terminal flank (`WWWWWW`).
+    let core_seq = b"ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQ";
+    let mut query_ascii = Vec::from(core_seq.as_slice());
+    query_ascii.extend_from_slice(b"WWWWWW");
+    let q_res: Vec<Residue> = query_ascii
+        .iter()
+        .map(|&b| Residue::from_ascii(b).expect("aa"))
+        .collect();
+    let pssm = QueryPssmProfile::from_query_blosum62_prior(&q_res);
+
+    // Centroid matches query exactly; member matches the 34-aa core cleanly (with 0 gaps) and has
+    // 6 weakly mismatched C-terminal residues (`DDDDDD`, BLOSUM62(W, D) = -4 -> -24 half-bits)
+    // plus an artificial transitive deletion in the starting projected A3M row. Under the retired
+    // `+2 * dropped_cols` tax, dropping 6 weakly aligned columns required +12 extra half-bits;
+    // under canonical Gotoh local SW, ANY strict score improvement (`direct_score > trans_score`)
+    // is accepted directly!
+    let mut member_seq = Vec::from(core_seq.as_slice());
+    member_seq.extend_from_slice(b"DDDDDD");
+
+    let sto = format!(
+        "# STOCKHOLM 1.0\n#=GF AC PF99999\nCENTROID/1-40 {}\nMEMBER1/1-40  {}\n//\n",
+        std::str::from_utf8(&query_ascii)?,
+        std::str::from_utf8(&member_seq)?,
+    );
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("realign_test.pvault");
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))?;
+    writer.finish(&path)?;
+
+    let storage = LocalMmapStorage::open(&path)?;
+    let reader = VaultReader::open(storage)?;
+    let cid = pvault_core::types::ClusterId::ZERO;
+    let meta = reader
+        .index_view()
+        .cluster_meta(cid)
+        .expect("cluster 0 meta");
+    let profile = reader.unpack_centroid_profile(cid)?;
+    let block_bytes = reader
+        .storage()
+        .fetch_extent(meta.delta_extent().expect("extent"))?;
+    let q_to_c = pvault_core::types::SequenceDelta {
+        start_pos: 0,
+        ops: vec![pvault_core::types::DeltaOp::Match {
+            len: core::num::NonZeroU16::new(40).expect("nz"),
+        }],
+    };
+    let tctx = TransitiveQueryContext {
+        cluster_id: cid,
+        meta: &meta,
+        profile: &profile,
+        query: &q_res,
+        q_to_c: &q_to_c,
+        block_bytes: &block_bytes,
+    };
+
+    // Transitive projection carrying a minor mismatch tail (`AAA` vs `WWW`, -9 half-bits) and a
+    // single 1-aa internal deletion (`-12`) so direct Local SW trims the 6-aa non-homologous
+    // C-terminal tail and removes the internal gap, yielding direct_score > trans_score.
+    let mut seq_buf = b"ACDEFGHIKLMNPQ-STVWYACDEFGHIKLMNPQAAAAAA".to_vec();
+    let trans_score_before = pssm.score_a3m_row_gotoh_unbiased(&seq_buf);
+    let mut row_span = EmittedRowSpan::full_length(40);
+    let mut direct_scratch = Vec::new();
+    let member_sid = SeqId::new(meta.first_seq_id + 1).expect("member sid");
+
+    let replaced = realign_projected_member_if_beneficial(
+        &DirectPssmRealignSpec {
+            reader: &reader,
+            tctx: &tctx,
+            pssm: &pssm,
+            domain_span: None,
+            seq_id: member_sid,
+            seq_len: 40,
+            post_guard: RealignPostGuard::None,
+        },
+        &mut seq_buf,
+        0,
+        &mut row_span,
+        &mut direct_scratch,
+    );
+    let direct_score_after = pssm.score_a3m_row_gotoh_unbiased(&seq_buf);
+    assert!(
+        replaced,
+        "Canonical Gotoh realignment must accept cleaner gapless Local SW trim without +2*dropped_cols tax"
+    );
+    assert!(
+        direct_score_after > trans_score_before,
+        "Accepted direct alignment score ({direct_score_after}) must strictly beat transitive ({trans_score_before})"
+    );
+    let prof_after = pvault_core::search::compute_projected_indel_profile(40, &seq_buf);
+    assert_eq!(
+        prof_after.total_internal_indels(),
+        0,
+        "Direct Local SW realignment must eliminate the spurious transitive internal deletion"
+    );
+    Ok(())
+}
+
+fn count_span_ge50_in_prefix(
+    indices: &[usize],
+    spans: &[ScoredProjectedRowSpan],
+    bufs: &[Vec<u8>],
+    s0: usize,
+    e0: usize,
+) -> usize {
+    let min_obs = (e0 - s0).div_ceil(2);
+    indices
+        .iter()
+        .filter(|&&idx| {
+            spans[idx].seq(bufs)[s0..e0]
+                .iter()
+                .filter(|&&b| b != b'-')
+                .count()
+                >= min_obs
+        })
+        .count()
+}
+
+fn push_mutated_span_rows(
+    query: &[u8],
+    chunk: &mut crate::reader::A3mChunkSlab,
+    spans: &mut Vec<ScoredProjectedRowSpan>,
+    spec: (u32, usize, usize, usize, usize, Option<u16>, &str),
+) {
+    use pvault_core::types::ConstructSpan1;
+    let (base_id, count, s0, e0, step, dom_group, prefix) = spec;
+    let alphabet = b"ACDEFGHIKLMNPQRSTVWY";
+    let span1 = ConstructSpan1::from_raw_1based(
+        u16::try_from(s0 + 1).expect("s1"),
+        u16::try_from(e0).expect("e1"),
+    );
+    for i in 0..count {
+        let mut s = vec![b'-'; query.len()];
+        s[s0..e0].copy_from_slice(&query[s0..e0]);
+        let offset = if step >= 6 { i % step } else { 0 };
+        for p in ((s0 + offset)..e0).step_by(step) {
+            let h = (u64::from(base_id)
+                .wrapping_add(i as u64 + 1)
+                .wrapping_mul(0x517C_C1B7_2722_0A95))
+                ^ ((p as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let c = alphabet[usize::try_from((h ^ (h >> 17)) % 20).unwrap_or(0)];
+            s[p] = if step >= 6 && c == query[p] {
+                alphabet[(p + i + 1) % 20]
+            } else {
+                c
+            };
+        }
+        spans.push(build_test_scored_projected_row(
+            query,
+            chunk,
+            base_id + u32::try_from(i).expect("u32"),
+            &format!("{prefix}_{i}"),
+            &s,
+            span1,
+            dom_group,
+        ));
+    }
+}
+
+#[test]
+fn test_src_like_multidomain_front_load_balances_sh3_sh2_with_58pct_kinase() {
+    use super::ClonePruneCeiling;
+    use super::projection::{WithinClusterPruneStats, select_stratified_and_front_loaded_indices};
+    use crate::reader::A3mChunkSlab;
+
+    // SRC_2SRC geometry (L = 450): SH3 = [0..62], SH2 = [68..165], Kinase = [185..445] (58% >= 50%).
+    // ZERO rows have qcov < 50%, yet SH3/SH2 have 150 <80%-ID + 450 80..88%-ID full-length orthologs
+    // while Kinase has an additional 2,000 <80%-ID standalone rows.
+    let q_len = 450usize;
+    let alphabet = b"ACDEFGHIKLMNPQRSTVWY";
+    let query: Vec<u8> = (0..q_len).map(|i| alphabet[(i * 7 + 3) % 20]).collect();
+    let mut chunk = A3mChunkSlab::default();
+    let mut spans = Vec::with_capacity(2_600);
+    push_mutated_span_rows(
+        &query,
+        &mut chunk,
+        &mut spans,
+        (1, 150, 0, q_len, 3, Some(0), "FL_DIV"),
+    );
+    push_mutated_span_rows(
+        &query,
+        &mut chunk,
+        &mut spans,
+        (1_000, 450, 0, q_len, 7, Some(0), "FL_MOD"),
+    );
+    push_mutated_span_rows(
+        &query,
+        &mut chunk,
+        &mut spans,
+        (5_000, 2_000, 185, 445, 3, Some(0), "KIN"),
+    );
+
+    let bufs = [chunk.buf];
+    let ordered = select_stratified_and_front_loaded_indices(
+        q_len,
+        &mut spans,
+        &bufs,
+        10_000,
+        WithinClusterPruneStats::default(),
+        ClonePruneCeiling::Disabled,
+    );
+    assert_eq!(
+        ordered.len(),
+        spans.len(),
+        "Front-loader must be a lossless permutation"
+    );
+    let top512 = &ordered[..512];
+    let sh3_top512 = count_span_ge50_in_prefix(top512, &spans, &bufs, 0, 62);
+    let sh2_top512 = count_span_ge50_in_prefix(top512, &spans, &bufs, 68, 165);
+    let fl_div_in_top512 = top512.iter().filter(|&&idx| idx < 150).count();
+    assert!(
+        sh3_top512 >= 450 && sh2_top512 >= 450,
+        "SRC_2SRC-like 58%-cov Kinase flood must not starve SH3/SH2 in top512 (sh3={sh3_top512}, sh2={sh2_top512})"
+    );
+    assert_eq!(
+        fl_div_in_top512, 150,
+        "All 150 <80%-ID full-length diverse lineages must be preserved in top512 (got {fl_div_in_top512})"
+    );
+}
+
+#[test]
+fn test_braf_like_multidomain_front_load_balances_rbd_crd_and_blocks_tier2_clone_flood() {
+    use super::ClonePruneCeiling;
+    use super::projection::{WithinClusterPruneStats, select_stratified_and_front_loaded_indices};
+    use crate::reader::A3mChunkSlab;
+    use pvault_core::types::ConstructSpan1;
+
+    // BRAF_766 geometry (L = 766): RBD [154..227], CRD [233..280], Kinase [456..717] (34% cov).
+    // Include 300 <80%-ID full-length + 100 mutually >=96%-ID Tier2 clones + 300 distinct 80..88%-ID
+    // full-length + 1,500 <80%-ID standalone Kinase.
+    let q_len = 766usize;
+    let alphabet = b"ACDEFGHIKLMNPQRSTVWY";
+    let query: Vec<u8> = (0..q_len).map(|i| alphabet[(i * 11 + 5) % 20]).collect();
+    let full_span = ConstructSpan1::from_raw_1based(1, 766).expect("full");
+    let mut chunk = A3mChunkSlab::default();
+    let mut spans = Vec::with_capacity(2_200);
+    push_mutated_span_rows(
+        &query,
+        &mut chunk,
+        &mut spans,
+        (1, 300, 0, q_len, 3, Some(0), "FL_DIV"),
+    );
+
+    let mut clone_base = query.clone();
+    for p in (0..q_len).step_by(6) {
+        clone_base[p] = alphabet[(p + 3) % 20];
+    }
+    let clone_start = spans.len();
+    for i in 0..100u32 {
+        let mut s = clone_base.clone();
+        let p = (i as usize) * 7 % q_len;
+        let cand = alphabet[(p + 11 + (i as usize)) % 20];
+        s[p] = if cand == clone_base[p] {
+            alphabet[(p + 12 + (i as usize)) % 20]
+        } else {
+            cand
+        };
+        spans.push(build_test_scored_projected_row(
+            &query,
+            &mut chunk,
+            500 + i,
+            &format!("CLONE_T2_{i}"),
+            &s,
+            Some(full_span),
+            Some(0),
+        ));
+    }
+    let clone_end = spans.len();
+    push_mutated_span_rows(
+        &query,
+        &mut chunk,
+        &mut spans,
+        (2_000, 300, 0, q_len, 6, Some(0), "FL_MOD"),
+    );
+    push_mutated_span_rows(
+        &query,
+        &mut chunk,
+        &mut spans,
+        (5_000, 1_500, 456, 717, 3, Some(1), "KIN"),
+    );
+
+    let bufs = [chunk.buf];
+    let ordered = select_stratified_and_front_loaded_indices(
+        q_len,
+        &mut spans,
+        &bufs,
+        10_000,
+        WithinClusterPruneStats::default(),
+        ClonePruneCeiling::Disabled,
+    );
+    assert_eq!(ordered.len(), spans.len());
+    let top512 = &ordered[..512];
+    let rbd_top512 = count_span_ge50_in_prefix(top512, &spans, &bufs, 154, 227);
+    let crd_top512 = count_span_ge50_in_prefix(top512, &spans, &bufs, 233, 280);
+    let clones_in_top512 = top512
+        .iter()
+        .filter(|&&idx| idx >= clone_start && idx < clone_end)
+        .count();
+    assert!(
+        rbd_top512 >= 470 && crd_top512 >= 470,
+        "BRAF_766-like RBD/CRD must be balanced in top512 (rbd={rbd_top512}, crd={crd_top512})"
+    );
+    assert!(
+        clones_in_top512 <= 5,
+        "Unified accepted_rep_slots must prevent mutually >=96%-ID Tier2 clones from flooding top512 (got {clones_in_top512})"
+    );
+}
+
+#[test]
+fn test_single_domain_25aa_tail_avoids_ratchet_and_preserves_meff80_top512() {
+    use super::ClonePruneCeiling;
+    use super::projection::{WithinClusterPruneStats, select_stratified_and_front_loaded_indices};
+    use crate::reader::A3mChunkSlab;
+    use pvault_core::types::ConstructSpan1;
+
+    // Single-domain 300-aa protein with a 25-aa N-terminal signal peptide [0..25] + 275-aa mature
+    // core [25..300] (92% cov). Put 300 88%-ID full-length clones BEFORE 500 <80%-ID diverse
+    // mature-core homologs: has_column_depth_imbalance (`min_imbalance_span = 30 > 25`) MUST stay
+    // on the single-domain fast path so diverse <80%-ID core homologs fill top512 without ratcheting!
+    let q_len = 300usize;
+    let alphabet = b"ACDEFGHIKLMNPQRSTVWY";
+    let query: Vec<u8> = (0..q_len).map(|i| alphabet[(i * 13 + 7) % 20]).collect();
+    let full_span = ConstructSpan1::from_raw_1based(1, 300).expect("full");
+    let core_span = ConstructSpan1::from_raw_1based(26, 300).expect("core");
+    let mut chunk = A3mChunkSlab::default();
+    let mut spans = Vec::with_capacity(801);
+
+    // Query-like anchor row 0
+    spans.push(build_test_scored_projected_row(
+        &query,
+        &mut chunk,
+        1,
+        "ANCHOR",
+        &query,
+        Some(full_span),
+        Some(0),
+    ));
+    // 300 full-length 88%-ID near-clones of row 0 (each mutating 30/300 = 10% positions -> 90% ID -> Tier 3)
+    for i in 0..300u32 {
+        let mut s = query.clone();
+        for k in 0..30usize {
+            let p = (k * 10 + (i as usize)) % q_len;
+            s[p] = alphabet[(p + (i as usize) + 1) % 20];
+        }
+        spans.push(build_test_scored_projected_row(
+            &query,
+            &mut chunk,
+            10 + i,
+            &format!("TAIL_CLONE_{i}"),
+            &s,
+            Some(full_span),
+            Some(0),
+        ));
+    }
+    // 500 <80%-ID diverse mature-core homologs covering [25..300] (275/300 = 91% cov)
+    for i in 0..500u32 {
+        let mut s = vec![b'-'; q_len];
+        s[25..300].copy_from_slice(&query[25..300]);
+        for p in (25..300).step_by(3) {
+            let h = (u64::from(i + 1_000).wrapping_mul(0x517C_C1B7_2722_0A95))
+                ^ ((p as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            s[p] = alphabet[usize::try_from((h ^ (h >> 17)) % 20).unwrap_or(0)];
+        }
+        spans.push(build_test_scored_projected_row(
+            &query,
+            &mut chunk,
+            1_000 + i,
+            &format!("CORE_DIV_{i}"),
+            &s,
+            Some(core_span),
+            Some(0),
+        ));
+    }
+
+    let bufs = [chunk.buf];
+    let ordered = select_stratified_and_front_loaded_indices(
+        q_len,
+        &mut spans,
+        &bufs,
+        10_000,
+        WithinClusterPruneStats::default(),
+        ClonePruneCeiling::Disabled,
+    );
+    let diverse_core_in_top512 = ordered[..512].iter().filter(|&&idx| idx >= 301).count();
+    assert!(
+        diverse_core_in_top512 >= 490,
+        "25-aa signal-peptide tail must NOT trigger multi-domain ratchet or displace <80%-ID diverse core homologs (got {diverse_core_in_top512}/512)"
+    );
+}
+
+#[test]
+fn test_multidomain_front_load_terminates_cleanly_with_tier3_only_residual_deficit() {
+    use super::ClonePruneCeiling;
+    use super::projection::{WithinClusterPruneStats, select_stratified_and_front_loaded_indices};
+    use crate::reader::A3mChunkSlab;
+    use pvault_core::types::ConstructSpan1;
+
+    // Adversarial termination case: 400-aa two-domain query where Domain A [0..120] has ONLY
+    // 10 diverse rows + 200 >=95%-ID Tier3 clones (unable to satisfy Pass A or Pass B once depth=10)
+    // while Domain B [150..400] has 200 diverse rows. Must terminate cleanly in <= 64 levels
+    // and return an exact permutation of all rows!
+    let q_len = 400usize;
+    let alphabet = b"ACDEFGHIKLMNPQRSTVWY";
+    let query: Vec<u8> = (0..q_len).map(|i| alphabet[(i * 7 + 1) % 20]).collect();
+    let span_a = ConstructSpan1::from_raw_1based(1, 120).expect("domA");
+    let span_b = ConstructSpan1::from_raw_1based(151, 400).expect("domB");
+    let mut chunk = A3mChunkSlab::default();
+    let mut spans = Vec::with_capacity(410);
+
+    for i in 0..10u32 {
+        let mut s = vec![b'-'; q_len];
+        s[0..120].copy_from_slice(&query[0..120]);
+        for p in (0..120).step_by(3) {
+            let h = (u64::from(i + 1).wrapping_mul(0x517C_C1B7_2722_0A95))
+                ^ ((p as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            s[p] = alphabet[usize::try_from((h ^ (h >> 17)) % 20).unwrap_or(0)];
+        }
+        spans.push(build_test_scored_projected_row(
+            &query,
+            &mut chunk,
+            1 + i,
+            &format!("DOMA_DIV_{i}"),
+            &s,
+            Some(span_a),
+            Some(1),
+        ));
+    }
+    let clone_ref = spans[0].seq(core::slice::from_ref(&chunk.buf)).to_vec();
+    for i in 0..200u32 {
+        let mut s = clone_ref.clone();
+        let p = (i as usize) % 120;
+        let c1 = alphabet[(p + (i as usize) + 3) % 20];
+        s[p] = if c1 == clone_ref[p] {
+            alphabet[(p + (i as usize) + 4) % 20]
+        } else {
+            c1
+        };
+        if i >= 120 {
+            let p2 = (p + 17) % 120;
+            let c2 = alphabet[(p2 + (i as usize) + 7) % 20];
+            s[p2] = if c2 == clone_ref[p2] {
+                alphabet[(p2 + (i as usize) + 8) % 20]
+            } else {
+                c2
+            };
+        }
+        spans.push(build_test_scored_projected_row(
+            &query,
+            &mut chunk,
+            100 + i,
+            &format!("DOMA_T3_{i}"),
+            &s,
+            Some(span_a),
+            Some(1),
+        ));
+    }
+    for i in 0..200u32 {
+        let mut s = vec![b'-'; q_len];
+        s[150..400].copy_from_slice(&query[150..400]);
+        for p in (150..400).step_by(3) {
+            let h = (u64::from(i + 1_000).wrapping_mul(0x94D0_49BB_1331_11EB))
+                ^ ((p as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9));
+            s[p] = alphabet[usize::try_from((h ^ (h >> 19)) % 20).unwrap_or(0)];
+        }
+        spans.push(build_test_scored_projected_row(
+            &query,
+            &mut chunk,
+            1_000 + i,
+            &format!("DOMB_DIV_{i}"),
+            &s,
+            Some(span_b),
+            Some(0),
+        ));
+    }
+
+    let bufs = [chunk.buf];
+    let ordered = select_stratified_and_front_loaded_indices(
+        q_len,
+        &mut spans,
+        &bufs,
+        10_000,
+        WithinClusterPruneStats::default(),
+        ClonePruneCeiling::Disabled,
+    );
+    assert_eq!(ordered.len(), spans.len());
+    let mut sorted = ordered.clone();
+    sorted.sort_unstable();
+    sorted.dedup();
+    assert_eq!(
+        sorted.len(),
+        spans.len(),
+        "Output must be an exact bijection"
     );
 }

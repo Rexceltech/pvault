@@ -152,35 +152,36 @@ pub(crate) fn build_cluster_expansion_pssm<S: VaultStorage>(
 
 /// Per-member post-expansion BLOSUM62 `qsc` quality-gate policy (`INV-CF-MEMBER-QSC-GATE-1`).
 ///
-/// Inspired by `MMseqs2` `msa.sh` (`filterresult --qid 0 --qsc 0.8 --filter-min-enable 100`):
-/// note that upstream `MMseqs2` (`MsaFilter.cpp`, `bitFactor = 0.5`) / `api.colabfold.com`
-/// express `--qsc 0.8` in nominal bits/col (`0.80` nominal bits/col = `1.6` half-bits/col),
-/// whereas `pvault` intentionally uses `0.8` **raw BLOSUM62 half-bits/col** (`0.40` nominal
-/// bits/col ungapped, **2x looser** than upstream `MMseqs2` `--qsc 0.8` to preserve remote-homolog
-/// depth) paired with a gapped Gotoh `-11/-1` floor of `0.4` raw half-bits/col (`0.20` nominal
-/// bits/col) for unpaired `uniref.a3m`, and a gentle drifted/negative-`qsc` guard (`>= 0.0`
-/// half-bits/col) for paired `pair.a3m` faithful to upstream `pair.sh`.
+/// Matches canonical `soedinglab/MMseqs2` `filterresult --qid 0 --qsc 0.8 --filter-min-enable 100`
+/// (`Steinegger & Söding 2017`; `Mirdita et al. 2022` `colabfold/mmseqs/search.py`):
+/// - Unpaired `uniref.a3m` (`UNPAIRED_DEFAULT`): enforces canonical `MMseqs2` `MsaFilter.cpp`
+///   `qsc_mmseqs >= 0.8` half-bits/col (`MMSEQS_BLOSUM62_BIAS_M02`, `PLTY_GAPOPEN = 6`,
+///   `PLTY_GAPEXTD = 1`) paired with the local Smith-Waterman non-negativity invariant
+///   `qsc_gapped >= 0.0`, bypassed below `100` coverage-passing rows (`--filter-min-enable 100`).
+/// - Paired `pair.a3m` (`PAIRED_DEFAULT`): applies the gentle non-negative local Gotoh guard
+///   (`qsc_gapped >= 0.0`), preserving sparse eukaryotic pairing depth faithful to upstream `pair.sh`.
+///
 /// See [`pvault_core::search::QscHalfBitsPerColX10`] for the canonical unit definition.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct MemberQscFilterPolicy {
-    pub(crate) min_ungapped_qsc: QscHalfBitsPerColX10,
+    pub(crate) min_primary_qsc: QscHalfBitsPerColX10,
     pub(crate) min_gapped_qsc: QscHalfBitsPerColX10,
     pub(crate) filter_min_enable: usize,
 }
 
 impl MemberQscFilterPolicy {
-    /// Dual-boundary unpaired `uniref.a3m` quality gate (`0.8` half-bits/col ungapped AND `0.4`
-    /// half-bits/col gapped, disabled below `100` coverage-passing unique rows).
+    /// Canonical `MMseqs2` unpaired `uniref.a3m` quality gate (`qsc_mmseqs >= 0.8` half-bits/col
+    /// AND `qsc_gapped >= 0.0`, disabled below `100` coverage-passing rows).
     pub(crate) const UNPAIRED_DEFAULT: Self = Self {
-        min_ungapped_qsc: QscHalfBitsPerColX10::MMSEQS_UNGAPPED_DEFAULT,
-        min_gapped_qsc: QscHalfBitsPerColX10::MMSEQS_GAPPED_FLOOR,
+        min_primary_qsc: QscHalfBitsPerColX10::MMSEQS_QSC_DEFAULT,
+        min_gapped_qsc: QscHalfBitsPerColX10::ZERO,
         filter_min_enable: 100,
     };
 
     /// Gentle paired `pair.a3m` drifted/negative-`qsc` guard (`>= 0.0` half-bits/col gapped)
     /// preserving sparse eukaryotic pairing depth.
     pub(crate) const PAIRED_DEFAULT: Self = Self {
-        min_ungapped_qsc: QscHalfBitsPerColX10::MIN,
+        min_primary_qsc: QscHalfBitsPerColX10::MIN,
         min_gapped_qsc: QscHalfBitsPerColX10::ZERO,
         filter_min_enable: 0,
     };
@@ -189,10 +190,10 @@ impl MemberQscFilterPolicy {
     #[must_use]
     pub(crate) const fn passes(
         self,
-        qsc_ungapped: QscHalfBitsPerColX10,
+        qsc_primary: QscHalfBitsPerColX10,
         qsc_gapped: QscHalfBitsPerColX10,
     ) -> bool {
-        qsc_ungapped.raw_half_bits_x10() >= self.min_ungapped_qsc.raw_half_bits_x10()
+        qsc_primary.raw_half_bits_x10() >= self.min_primary_qsc.raw_half_bits_x10()
             && qsc_gapped.raw_half_bits_x10() >= self.min_gapped_qsc.raw_half_bits_x10()
     }
 }
@@ -290,8 +291,8 @@ pub(super) struct ScoredProjectedRowSpan {
     pub(super) non_gap_cols: u16,
     pub(super) x_cols: u16,
     pub(super) aligned_query_span: Option<ConstructSpan1>,
-    pub(super) qsc_ungapped: QscHalfBitsPerColX10,
     pub(super) qsc_gapped: QscHalfBitsPerColX10,
+    pub(super) qsc_mmseqs: QscHalfBitsPerColX10,
 }
 
 impl ScoredProjectedRowSpan {
@@ -428,7 +429,7 @@ impl WithinClusterPruneStats {
         self.total = self.total.saturating_add(1);
         let passes_domain = row.domain_cov >= 50 && row.non_gap_cols >= 20;
         let passes_qsc =
-            MemberQscFilterPolicy::UNPAIRED_DEFAULT.passes(row.qsc_ungapped, row.qsc_gapped);
+            MemberQscFilterPolicy::UNPAIRED_DEFAULT.passes(row.qsc_mmseqs, row.qsc_gapped);
         if row.qcov >= 50 {
             self.qcov_ge_50 = self.qcov_ge_50.saturating_add(1);
             if passes_qsc {
@@ -1046,8 +1047,8 @@ pub(crate) fn filter_and_stratify_projected_rows(
                 non_gap_cols: m.non_gap_cols,
                 x_cols: m.x_cols,
                 aligned_query_span: m.aligned_query_span,
-                qsc_ungapped: m.qsc_ungapped,
                 qsc_gapped: m.qsc_gapped,
+                qsc_mmseqs: m.qsc_mmseqs,
             });
         }
     }
@@ -1126,8 +1127,8 @@ pub(crate) fn filter_and_stratify_projected_rows_with_ceiling(
             non_gap_cols: m.non_gap_cols,
             x_cols: m.x_cols,
             aligned_query_span: m.aligned_query_span,
-            qsc_ungapped: m.qsc_ungapped,
             qsc_gapped: m.qsc_gapped,
+            qsc_mmseqs: m.qsc_mmseqs,
         });
     }
     let mut slabs = [slab];
@@ -1212,7 +1213,7 @@ fn collect_eligible_full_length_rows(
         .into_iter()
         .filter(|&idx| {
             let r = scored_rows[idx];
-            MemberQscFilterPolicy::UNPAIRED_DEFAULT.passes(r.qsc_ungapped, r.qsc_gapped)
+            MemberQscFilterPolicy::UNPAIRED_DEFAULT.passes(r.qsc_mmseqs, r.qsc_gapped)
         })
         .collect()
 }
@@ -1551,10 +1552,55 @@ fn interleave_buckets_full_cov_first(
     out
 }
 
+/// Computes total observed per-column coverage depth across `indices` over `slab`.
+fn compute_total_col_depth(slab: &NormalizedMatchSlab, indices: &[usize]) -> Vec<u32> {
+    let mut total_col_depth = vec![0u32; slab.query_len];
+    for &idx in indices {
+        add_row_match_cols_to_depth(slab, idx, &mut total_col_depth);
+    }
+    total_col_depth
+}
+
+/// Returns `true` iff `indices` exhibits genuine multi-domain column depth imbalance: either any
+/// row has `qcov < 50`, or a contiguous run of `>= (query_len / 10).clamp(30, 50).min(query_len)`
+/// observed columns has depth `< max_col_depth / 2`. Excludes `20–29 aa` single-domain signal
+/// peptides and terminal fraying while catching `SH3`/`SH2` (`SRC_2SRC`), `RBD`/`CRD` (`BRAF_766`),
+/// and `D2`/`D3` (`1YGY_A`).
+fn has_column_depth_imbalance(
+    scored_rows: &[ScoredProjectedRowSpan],
+    query_len: usize,
+    indices: &[usize],
+    total_col_depth: &[u32],
+) -> bool {
+    if query_len == 0 || indices.len() <= 1 {
+        return false;
+    }
+    if indices.iter().any(|&idx| scored_rows[idx].qcov < 50) {
+        return true;
+    }
+    let max_depth = total_col_depth.iter().copied().max().unwrap_or(0);
+    if max_depth < 2 {
+        return false;
+    }
+    let min_imbalance_span = (query_len / 10).clamp(30, 50).min(query_len);
+    let mut run = 0usize;
+    for &d in total_col_depth {
+        if d > 0 && d.saturating_mul(2) < max_depth {
+            run += 1;
+            if run >= min_imbalance_span {
+                return true;
+            }
+        } else {
+            run = 0;
+        }
+    }
+    false
+}
+
 /// Canonical `MMseqs2` / `HHblits` per-column `-diff` row selection (Remmert et al. 2012;
 /// Steinegger & Söding 2017, `MMSEQS_MSA_DIFF = 3_000`) retiring the ad-hoc 16-row domain floor.
-/// Reduces bit-identically to 10-bucket `compute_stratified_cluster_quotas` on single-domain
-/// queries where all passing rows satisfy `qcov >= 50` (`INV-CF-PERCOL-DIFF-BALANCER-1`).
+/// Reduces bit-identically to 10-bucket `compute_stratified_cluster_quotas` on column-balanced
+/// single-domain queries (`INV-CF-PERCOL-DIFF-BALANCER-1`).
 fn select_stratified_column_balanced(
     scored_rows: &[ScoredProjectedRowSpan],
     slab: &NormalizedMatchSlab,
@@ -1562,11 +1608,9 @@ fn select_stratified_column_balanced(
     bucket_caps: &[usize; 10],
     max_total: usize,
 ) -> Vec<usize> {
-    let has_partial_domain = buckets
-        .iter()
-        .flatten()
-        .any(|&idx| scored_rows[idx].qcov < 50);
-    if !has_partial_domain || slab.query_len == 0 {
+    let all_indices: Vec<usize> = buckets.iter().flatten().copied().collect();
+    let total_col_depth = compute_total_col_depth(slab, &all_indices);
+    if !has_column_depth_imbalance(scored_rows, slab.query_len, &all_indices, &total_col_depth) {
         let mut selected_indices = Vec::with_capacity(max_total);
         let bucket_quotas = compute_stratified_cluster_quotas(bucket_caps, max_total);
         for (bucket, quota) in buckets.iter().zip(bucket_quotas) {
@@ -1638,68 +1682,6 @@ fn select_stratified_column_balanced(
     selected_indices
 }
 
-/// Orders `selected_indices` prior to Tier-1 (`<= 1,024` `< 80%`-ID reps) diversity front-loading:
-/// single-domain queries keep canonical `row_idx` order; multi-domain queries sort candidates by
-/// `qcov DESC` (so genuine full-length multi-domain orthologs enter first) and water-fill every
-/// row through per-column `col_depth` up to `MAX_FRONT_LOADED_DIVERSE_REPS = 1,024` so every
-/// domain receives balanced representation inside the AF2/Boltz-2 top-512 attention window
-/// (`INV-CF-PERCOL-DIFF-BALANCER-1`).
-fn order_selected_for_front_load(
-    scored_rows: &[ScoredProjectedRowSpan],
-    slab: &NormalizedMatchSlab,
-    mut selected_indices: Vec<usize>,
-) -> Vec<usize> {
-    selected_indices.sort_unstable();
-    let has_partial_domain = selected_indices
-        .iter()
-        .any(|&idx| scored_rows[idx].qcov < 50);
-    if !has_partial_domain || slab.query_len == 0 || selected_indices.len() <= 1 {
-        return selected_indices;
-    }
-
-    let query_len = slab.query_len;
-    // Order full-length multi-domain bridging homologs ahead of domain-specific fragments,
-    // preserving deterministic cluster/row order on equal coverage bands.
-    selected_indices.sort_unstable_by(|&a, &b| {
-        scored_rows[b]
-            .qcov
-            .cmp(&scored_rows[a].qcov)
-            .then_with(|| a.cmp(&b))
-    });
-
-    let mut col_depth = vec![0u32; query_len];
-    let mut ordered = Vec::with_capacity(selected_indices.len());
-    let mut placed = vec![false; selected_indices.len()];
-    let tier1_cap = u32::try_from(MAX_FRONT_LOADED_DIVERSE_REPS).unwrap_or(1_024);
-    let step = 16u32;
-    let mut level = step;
-    while level <= tier1_cap {
-        let mut any_remaining = false;
-        for (pos, &idx) in selected_indices.iter().enumerate() {
-            if placed[pos] {
-                continue;
-            }
-            any_remaining = true;
-            let (s0, e0) = row_aligned_span0(&scored_rows[idx], query_len);
-            if span_has_column_deficit(&col_depth, s0, e0, level) {
-                placed[pos] = true;
-                add_row_match_cols_to_depth(slab, idx, &mut col_depth);
-                ordered.push(idx);
-            }
-        }
-        if !any_remaining {
-            break;
-        }
-        level = level.saturating_add(step);
-    }
-    for (pos, &idx) in selected_indices.iter().enumerate() {
-        if !placed[pos] {
-            ordered.push(idx);
-        }
-    }
-    ordered
-}
-
 /// Minimum high-identity (`80–100%`) bucket row count required before high-ID `>= 95%` clone
 /// pruning activates on `100..999`-row MSAs (`INV-CF-HIGH-ID-CLONE-PRUNE-1`).
 const HIGH_ID_CLONE_PRUNE_MIN_ROWS: usize = 64;
@@ -1708,6 +1690,16 @@ const HIGH_ID_CLONE_PRUNE_MIN_ROWS: usize = 64;
 /// pruning and within-cluster `>= 90%` clone collapse, matching `MMseqs2` `result2msa
 /// --max-seq-id 0.95 --filter-min-enable 1000` (`INV-CF-HIGH-ID-CLONE-PRUNE-1`).
 const ALL_BUCKET_CLONE_PRUNE_MIN_ROWS: usize = 1_000;
+
+#[derive(Copy, Clone)]
+struct WithinClusterRowRef {
+    slab_idx: usize,
+    row_idx: usize,
+    passes_qsc: bool,
+    non_gap_cols: u16,
+    qsc_gapped: QscHalfBitsPerColX10,
+    x_cols: u16,
+}
 
 /// Per-cluster L1-cache-resident coverage-descending `>= 90%`-ID (`9/10`) SIMD near-duplicate
 /// pruning executed right after decoding a cluster's members when `total_selected >= 1,000`
@@ -1722,40 +1714,39 @@ fn prune_within_cluster_near_duplicates(
     if query_len == 0 || total_rows < 4 {
         return WithinClusterPruneStats::default();
     }
-    let mut flat_refs: Vec<(usize, usize, bool, u16, QscHalfBitsPerColX10, u16)> =
-        Vec::with_capacity(total_rows);
+    let mut flat_refs: Vec<WithinClusterRowRef> = Vec::with_capacity(total_rows);
     for (s_idx, slab) in slabs.iter().enumerate() {
         for (r_idx, row) in slab.rows.iter().enumerate() {
             let passes_qsc =
-                MemberQscFilterPolicy::UNPAIRED_DEFAULT.passes(row.qsc_ungapped, row.qsc_gapped);
-            flat_refs.push((
-                s_idx,
-                r_idx,
+                MemberQscFilterPolicy::UNPAIRED_DEFAULT.passes(row.qsc_mmseqs, row.qsc_gapped);
+            flat_refs.push(WithinClusterRowRef {
+                slab_idx: s_idx,
+                row_idx: r_idx,
                 passes_qsc,
-                row.non_gap_cols,
-                row.qsc_gapped,
-                row.x_cols,
-            ));
+                non_gap_cols: row.non_gap_cols,
+                qsc_gapped: row.qsc_gapped,
+                x_cols: row.x_cols,
+            });
         }
     }
     // Order `qsc`-passing, higher observed non-X coverage, higher `qsc_gapped`, fewer `X` columns
     // strictly ahead so clean full-length homologs always represent `X`-masked copies.
-    flat_refs.sort_unstable_by_key(|&(s_idx, r_idx, passes_qsc, ng, qsc, x_cols)| {
+    flat_refs.sort_unstable_by_key(|r| {
         (
-            core::cmp::Reverse(passes_qsc),
-            core::cmp::Reverse(ng),
-            core::cmp::Reverse(qsc),
-            x_cols,
-            s_idx,
-            r_idx,
+            core::cmp::Reverse(r.passes_qsc),
+            core::cmp::Reverse(r.non_gap_cols),
+            core::cmp::Reverse(r.qsc_gapped),
+            r.x_cols,
+            r.slab_idx,
+            r.row_idx,
         )
     });
 
     let mut norm_data: Vec<u8> = Vec::with_capacity(total_rows.saturating_mul(query_len));
     let mut non_gap_counts: Vec<u16> = Vec::with_capacity(total_rows);
-    for &(s_idx, r_idx, _, _, _, _) in &flat_refs {
-        let slab = &slabs[s_idx];
-        let span = slab.rows[r_idx].span;
+    for r in &flat_refs {
+        let slab = &slabs[r.slab_idx];
+        let span = slab.rows[r.row_idx].span;
         let start = span.seq_start as usize;
         let end = start + (span.seq_len as usize);
         NormalizedMatchSlab::push_normalized_seq(
@@ -1782,8 +1773,8 @@ fn prune_within_cluster_near_duplicates(
     }
     let mut keep_flags: Vec<Vec<bool>> = slabs.iter().map(|s| vec![false; s.rows.len()]).collect();
     for slot in kept_slots {
-        let (s_idx, r_idx, _, _, _, _) = flat_refs[slot];
-        keep_flags[s_idx][r_idx] = true;
+        let r = flat_refs[slot];
+        keep_flags[r.slab_idx][r.row_idx] = true;
     }
     let mut stats = WithinClusterPruneStats::default();
     for (slab, flags) in slabs.iter_mut().zip(keep_flags) {
@@ -1818,7 +1809,7 @@ fn apply_unpaired_qsc_gate(
     let mut rejected = Vec::new();
     for idx in unique_cov_passing {
         let r = scored_rows[idx];
-        if policy.passes(r.qsc_ungapped, r.qsc_gapped) {
+        if policy.passes(r.qsc_mmseqs, r.qsc_gapped) {
             passing.push(idx);
         } else {
             rejected.push(idx);
@@ -1834,8 +1825,8 @@ fn apply_unpaired_qsc_gate(
         non_neg.sort_unstable_by_key(|&idx| {
             let r = scored_rows[idx];
             (
+                core::cmp::Reverse(r.qsc_mmseqs),
                 core::cmp::Reverse(r.qsc_gapped),
-                core::cmp::Reverse(r.qsc_ungapped),
                 core::cmp::Reverse(r.qcov),
                 core::cmp::Reverse(r.qid),
                 idx,
@@ -2030,8 +2021,8 @@ pub(super) fn select_stratified_and_front_loaded_indices(
         );
     }
 
-    let front_load_order = order_selected_for_front_load(scored_rows, &slab, selected_indices);
-    front_load_diverse_projected_indices_with_slab(&slab, front_load_order)
+    selected_indices.sort_unstable();
+    front_load_diverse_projected_indices_with_slab(scored_rows, &slab, selected_indices)
 }
 
 /// Maximum `< 90%`-pruning representatives tracked per sequence-identity bucket during over-cap
@@ -2562,11 +2553,22 @@ pub(super) fn materialize_unfiltered_scored_projected_slab<S: VaultStorage>(
 /// `HHfilter`-style diversity front-loading (`INV-CF-HHFILTER-FRONTLOAD-2`).
 const MAX_FRONT_LOADED_DIVERSE_REPS: usize = 1_024;
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum DiversityFrontLoadTier {
-    Tier1Diverse,
-    Tier2Moderate,
-    Tier3Duplicate,
+    Tier1Diverse = 1,
+    Tier2Moderate = 2,
+    Tier3Duplicate = 3,
+}
+
+#[derive(Copy, Clone, Debug)]
+struct FrontLoadCandidateState {
+    row_idx: usize,
+    non_gap_cols: usize,
+    span0: (usize, usize),
+    checked_reps: usize,
+    max_tier: DiversityFrontLoadTier,
+    placed: bool,
 }
 
 fn front_load_diverse_with_slot_fn(
@@ -2606,10 +2608,10 @@ fn front_load_diverse_with_slot_fn(
                 cand_cols,
                 slab.row_cols(rep_slot),
             );
-            if matches * 10 >= denom * 9 {
+            if matches.saturating_mul(10) >= denom.saturating_mul(9) {
                 tier = DiversityFrontLoadTier::Tier3Duplicate;
                 break;
-            } else if matches * 5 >= denom * 4 {
+            } else if matches.saturating_mul(5) >= denom.saturating_mul(4) {
                 tier = DiversityFrontLoadTier::Tier2Moderate;
             }
         }
@@ -2633,11 +2635,369 @@ fn front_load_diverse_with_slot_fn(
     tier1_indices
 }
 
+struct MultidomainFrontLoadCtx<'a> {
+    slab: &'a NormalizedMatchSlab,
+    total_col_depth: &'a [u32],
+    min_shared_cols: usize,
+    accepted_col_depth: Vec<u32>,
+    accepted_rep_slots: Vec<usize>,
+    candidates: Vec<FrontLoadCandidateState>,
+    front_loaded: Vec<usize>,
+}
+
+impl<'a> MultidomainFrontLoadCtx<'a> {
+    fn new(
+        scored_rows: &[ScoredProjectedRowSpan],
+        slab: &'a NormalizedMatchSlab,
+        selected_indices: &[usize],
+        total_col_depth: &'a [u32],
+    ) -> Self {
+        let query_len = slab.query_len;
+        let mut candidates: Vec<FrontLoadCandidateState> = selected_indices
+            .iter()
+            .map(|&row_idx| FrontLoadCandidateState {
+                row_idx,
+                non_gap_cols: slab.row_non_gap(row_idx),
+                span0: row_aligned_span0(&scored_rows[row_idx], query_len),
+                checked_reps: 0,
+                max_tier: DiversityFrontLoadTier::Tier1Diverse,
+                placed: false,
+            })
+            .collect();
+        // Canonical `MsaFilter.cpp:210` (`sortPairDesc` on `nres[k]`): longest multi-domain
+        // bridging orthologs are evaluated ahead of single-domain fragments.
+        candidates.sort_unstable_by(|a, b| {
+            b.non_gap_cols
+                .cmp(&a.non_gap_cols)
+                .then_with(|| a.row_idx.cmp(&b.row_idx))
+        });
+        Self {
+            slab,
+            total_col_depth,
+            min_shared_cols: 16.min(query_len).max(1),
+            accepted_col_depth: vec![0u32; query_len],
+            accepted_rep_slots: Vec::with_capacity(
+                selected_indices.len().min(MAX_FRONT_LOADED_DIVERSE_REPS),
+            ),
+            candidates,
+            front_loaded: Vec::with_capacity(selected_indices.len()),
+        }
+    }
+
+    fn evaluate_candidate_tier(&mut self, cand_pos: usize) -> DiversityFrontLoadTier {
+        let cand = &mut self.candidates[cand_pos];
+        if cand.max_tier == DiversityFrontLoadTier::Tier3Duplicate {
+            cand.checked_reps = self.accepted_rep_slots.len();
+            return DiversityFrontLoadTier::Tier3Duplicate;
+        }
+        let cand_non_gap = cand.non_gap_cols;
+        let cand_cols = self.slab.row_cols(cand.row_idx);
+        let mut tier = cand.max_tier;
+        for &rep_slot in &self.accepted_rep_slots[cand.checked_reps..] {
+            let denom = cand_non_gap.min(self.slab.row_non_gap(rep_slot));
+            if denom < self.min_shared_cols {
+                continue;
+            }
+            let (_, matches) = pvault_core::simd::count_shared_non_gap_and_matches(
+                cand_cols,
+                self.slab.row_cols(rep_slot),
+            );
+            if matches.saturating_mul(10) >= denom.saturating_mul(9) {
+                tier = DiversityFrontLoadTier::Tier3Duplicate;
+                break;
+            } else if matches.saturating_mul(5) >= denom.saturating_mul(4) {
+                tier = DiversityFrontLoadTier::Tier2Moderate;
+            }
+        }
+        cand.checked_reps = self.accepted_rep_slots.len();
+        cand.max_tier = tier;
+        tier
+    }
+
+    fn row_has_observed_deficit(
+        &self,
+        row_idx: usize,
+        span0: (usize, usize),
+        active_deficit: &[bool],
+        min_deficit: usize,
+    ) -> bool {
+        let cols = self.slab.row_cols(row_idx);
+        let mut hits = 0usize;
+        for col in span0.0..span0.1 {
+            if active_deficit[col] && cols[col] != b'-' {
+                hits += 1;
+                if hits >= min_deficit {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn build_pass_a_deficit(
+        &self,
+        level: u32,
+        active_deficit: &mut [bool],
+        prefix: &mut [usize],
+    ) -> usize {
+        prefix[0] = 0;
+        let mut count = 0usize;
+        for col in 0..self.slab.query_len {
+            let is_def = self.accepted_col_depth[col] < level
+                && self.accepted_col_depth[col] < self.total_col_depth[col];
+            active_deficit[col] = is_def;
+            count += usize::from(is_def);
+            prefix[col + 1] = count;
+        }
+        count
+    }
+
+    fn build_pass_b_deficit(
+        &self,
+        level: u32,
+        min_run_len: usize,
+        active_deficit: &mut [bool],
+        prefix: &mut [usize],
+    ) -> usize {
+        let q_len = self.slab.query_len;
+        active_deficit.fill(false);
+        let mut col = 0usize;
+        while col < q_len {
+            let is_def = self.accepted_col_depth[col] < level
+                && self.accepted_col_depth[col] < self.total_col_depth[col];
+            if !is_def {
+                col += 1;
+                continue;
+            }
+            let run_start = col;
+            while col < q_len
+                && self.accepted_col_depth[col] < level
+                && self.accepted_col_depth[col] < self.total_col_depth[col]
+            {
+                col += 1;
+            }
+            if col - run_start >= min_run_len {
+                active_deficit[run_start..col].fill(true);
+            }
+        }
+        prefix[0] = 0;
+        let mut count = 0usize;
+        for (idx, &is_def) in active_deficit.iter().enumerate() {
+            count += usize::from(is_def);
+            prefix[idx + 1] = count;
+        }
+        count
+    }
+
+    fn refresh_prefix_from_mask(active_deficit: &[bool], prefix: &mut [usize]) {
+        prefix[0] = 0;
+        let mut acc = 0usize;
+        for (idx, &is_def) in active_deficit.iter().enumerate() {
+            acc += usize::from(is_def);
+            prefix[idx + 1] = acc;
+        }
+    }
+
+    fn accept_candidate_and_refresh(
+        &mut self,
+        cand_pos: usize,
+        level: u32,
+        min_run_len: Option<usize>,
+        active_deficit: &mut [bool],
+        prefix: &mut [usize],
+        remaining_deficit: &mut usize,
+    ) {
+        let row_idx = self.candidates[cand_pos].row_idx;
+        self.candidates[cand_pos].placed = true;
+        self.front_loaded.push(row_idx);
+        if self.accepted_rep_slots.len() < MAX_FRONT_LOADED_DIVERSE_REPS {
+            self.accepted_rep_slots.push(row_idx);
+        }
+        let mut any_saturated = false;
+        for (col, &b) in self.slab.row_cols(row_idx).iter().enumerate() {
+            if b == b'-' {
+                continue;
+            }
+            let next_d = self.accepted_col_depth[col].saturating_add(1);
+            self.accepted_col_depth[col] = next_d;
+            if active_deficit[col] && (next_d >= level || next_d >= self.total_col_depth[col]) {
+                active_deficit[col] = false;
+                *remaining_deficit = remaining_deficit.saturating_sub(1);
+                any_saturated = true;
+            }
+        }
+        if any_saturated {
+            if let Some(min_run) = min_run_len {
+                *remaining_deficit =
+                    self.build_pass_b_deficit(level, min_run, active_deficit, prefix);
+            } else if *remaining_deficit > 0 {
+                Self::refresh_prefix_from_mask(active_deficit, prefix);
+            }
+        }
+    }
+
+    fn run_level_pass(
+        &mut self,
+        level: u32,
+        allowed_tier: DiversityFrontLoadTier,
+        min_run_len: Option<usize>,
+        active_deficit: &mut [bool],
+        prefix: &mut [usize],
+    ) -> usize {
+        let mut remaining_deficit = match min_run_len {
+            Some(min_run) => self.build_pass_b_deficit(level, min_run, active_deficit, prefix),
+            None => self.build_pass_a_deficit(level, active_deficit, prefix),
+        };
+        let min_active = min_run_len.unwrap_or(1);
+        if remaining_deficit < min_active {
+            return 0;
+        }
+        let mut placed_count = 0usize;
+        for pos in 0..self.candidates.len() {
+            if self.front_loaded.len() >= MAX_FRONT_LOADED_DIVERSE_REPS
+                || remaining_deficit < min_active
+            {
+                break;
+            }
+            let cand = self.candidates[pos];
+            if cand.placed || cand.max_tier > allowed_tier || cand.non_gap_cols == 0 {
+                continue;
+            }
+            let min_deficit = (cand.non_gap_cols / 4).clamp(1, 16);
+            if prefix[cand.span0.1].saturating_sub(prefix[cand.span0.0]) < min_deficit {
+                continue;
+            }
+            if !self.row_has_observed_deficit(cand.row_idx, cand.span0, active_deficit, min_deficit)
+            {
+                continue;
+            }
+            if self.evaluate_candidate_tier(pos) > allowed_tier {
+                continue;
+            }
+            self.accept_candidate_and_refresh(
+                pos,
+                level,
+                min_run_len,
+                active_deficit,
+                prefix,
+                &mut remaining_deficit,
+            );
+            placed_count += 1;
+        }
+        placed_count
+    }
+
+    fn next_monotonic_level(
+        &self,
+        level: u32,
+        step: u32,
+        cap: u32,
+        placed_in_level: usize,
+    ) -> Option<u32> {
+        if level >= cap {
+            return None;
+        }
+        if placed_in_level > 0 {
+            return Some(level.saturating_add(step).min(cap));
+        }
+        let mut min_above = u32::MAX;
+        for (&acc, &tot) in self
+            .accepted_col_depth
+            .iter()
+            .zip(self.total_col_depth.iter())
+        {
+            let target = tot.min(cap);
+            if acc >= level && acc < target {
+                min_above = min_above.min(acc);
+            }
+        }
+        if min_above == u32::MAX {
+            return None;
+        }
+        Some(
+            min_above
+                .saturating_add(step)
+                .max(level.saturating_add(step))
+                .min(cap),
+        )
+    }
+
+    fn finish(mut self) -> Vec<usize> {
+        let mut tail: Vec<(DiversityFrontLoadTier, usize, usize)> = Vec::with_capacity(
+            self.candidates
+                .len()
+                .saturating_sub(self.front_loaded.len()),
+        );
+        for cand in self.candidates {
+            if !cand.placed {
+                tail.push((cand.max_tier, cand.non_gap_cols, cand.row_idx));
+            }
+        }
+        tail.sort_unstable_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
+        self.front_loaded.extend(tail.into_iter().map(|t| t.2));
+        self.front_loaded
+    }
+}
+
 fn front_load_diverse_projected_indices_with_slab(
+    scored_rows: &[ScoredProjectedRowSpan],
     slab: &NormalizedMatchSlab,
     selected_indices: Vec<usize>,
 ) -> Vec<usize> {
-    front_load_diverse_with_slot_fn(slab, selected_indices, |_pos, row_idx| row_idx)
+    if selected_indices.len() <= 1 || slab.query_len == 0 {
+        return selected_indices;
+    }
+    let total_col_depth = compute_total_col_depth(slab, &selected_indices);
+    if !has_column_depth_imbalance(
+        scored_rows,
+        slab.query_len,
+        &selected_indices,
+        &total_col_depth,
+    ) {
+        return front_load_diverse_with_slot_fn(slab, selected_indices, |_pos, row_idx| row_idx);
+    }
+
+    let q_len = slab.query_len;
+    let cap = u32::try_from(MAX_FRONT_LOADED_DIVERSE_REPS).unwrap_or(1_024);
+    let step = 16u32;
+    let min_pass_b_deficit_cols = (q_len / 10).clamp(20, 40).min(q_len);
+    let mut ctx =
+        MultidomainFrontLoadCtx::new(scored_rows, slab, &selected_indices, &total_col_depth);
+    let mut active_deficit = vec![false; q_len];
+    let mut prefix = vec![0usize; q_len + 1];
+    let mut level = step;
+
+    while ctx.front_loaded.len() < MAX_FRONT_LOADED_DIVERSE_REPS {
+        let placed_a = ctx.run_level_pass(
+            level,
+            DiversityFrontLoadTier::Tier1Diverse,
+            None,
+            &mut active_deficit,
+            &mut prefix,
+        );
+        let placed_b = if ctx.front_loaded.len() < MAX_FRONT_LOADED_DIVERSE_REPS {
+            ctx.run_level_pass(
+                level,
+                DiversityFrontLoadTier::Tier2Moderate,
+                Some(min_pass_b_deficit_cols),
+                &mut active_deficit,
+                &mut prefix,
+            )
+        } else {
+            0
+        };
+        let Some(next_level) = ctx.next_monotonic_level(level, step, cap, placed_a + placed_b)
+        else {
+            break;
+        };
+        level = next_level;
+    }
+
+    ctx.finish()
 }
 
 /// Reorders `selected_indices` into 3 priority tiers without dropping any rows:
@@ -2856,17 +3216,8 @@ pub(crate) fn realign_projected_member_if_beneficial<S: VaultStorage>(
             .pssm
             .score_a3m_row_gotoh_unbiased(&seq_buf[seq_start..]);
         let direct_score = spec.pssm.score_a3m_row_gotoh_unbiased(direct_scratch);
-        // Guard against local SW trimming weakly-conserved homologous terminal strands (e.g.
-        // β1/β4 sheet edges or heterodimer interface helices) for marginal score gains, while
-        // still accepting genuine non-homologous flanking-domain clipping (`>= 2` half-bits/col,
-        // i.e. `>= 1.0 bit/col` gain per dropped query column).
-        let dropped_cols = trans_profile
-            .non_gap_cols
-            .saturating_sub(direct_profile.non_gap_cols);
-        let required_score = trans_score.saturating_add(i32::from(dropped_cols).saturating_mul(2));
-        let improves = direct_score > required_score
-            || (dropped_cols == 0
-                && direct_score == trans_score
+        let improves = direct_score > trans_score
+            || (direct_score == trans_score
                 && direct_profile.total_internal_indels() < trans_profile.total_internal_indels());
         if improves {
             seq_buf.truncate(seq_start);
@@ -3006,8 +3357,8 @@ fn decode_single_projected_member_into_slab<S: VaultStorage>(
         non_gap_cols: m.non_gap_cols,
         x_cols: m.x_cols,
         aligned_query_span: m.aligned_query_span,
-        qsc_ungapped: m.qsc_ungapped,
         qsc_gapped: m.qsc_gapped,
+        qsc_mmseqs: m.qsc_mmseqs,
     });
     Ok(())
 }
