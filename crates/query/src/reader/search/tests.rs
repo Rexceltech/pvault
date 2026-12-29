@@ -2175,6 +2175,92 @@ fn excised_host_containment_enforces_pass2_evalue_and_simd_floor_on_widened_host
 }
 
 #[test]
+fn excised_host_containment_verified_twilight_clause_enforces_monotonic_evalue_and_density_floor()
+-> anyhow::Result<()> {
+    use super::{
+        CentroidLengthPolicy, ExcisedHostContainmentConfig, HomologSearchContext,
+        HomologSearchParams,
+    };
+    use pvault_core::search::{
+        CompositionBiasMode, EValueThreshold, HomologSearchPassMode, KarlinAltschulStats,
+    };
+    use pvault_core::types::TopologyMode;
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::reader::VaultReader;
+    use pvault_storage::writer::VaultWriter;
+    use pvault_test_utils::parse_stockholm_stream;
+    use std::io::Cursor;
+
+    let query = make_random_decoy_seq(0xA55A_1234_5678_9ABC, 121);
+    let sto = make_excised_host_cluster_sto("PF_TWILIGHT", "seq1", &query, &[]);
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("host_twilight.pvault");
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))?;
+    writer.finish(&path)?;
+    let reader = VaultReader::open(LocalMmapStorage::open(&path)?)?;
+
+    let params = HomologSearchParams {
+        min_pct_id: 20,
+        max_e_value: None,
+        comp_bias: CompositionBiasMode::LocalSlidingWindow20,
+        pass_mode: HomologSearchPassMode::TwoPassForced,
+        centroid_len_policy: CentroidLengthPolicy::AdaptiveExcisedHostContainment(
+            ExcisedHostContainmentConfig::COLABFOLD_DEFAULT,
+        ),
+        ..HomologSearchParams::default()
+    };
+    let mut ctx = HomologSearchContext::new(&reader, &query, &params);
+    ctx.set_host_containment_window(
+        ctx.native_max_centroid_len.saturating_add(1),
+        ExcisedHostContainmentConfig::COLABFOLD_DEFAULT.max_host_len,
+        ExcisedHostContainmentConfig::COLABFOLD_DEFAULT,
+    );
+
+    let verified_twilight_ka = KarlinAltschulStats {
+        raw_score: 110,
+        bit_score: 46.38,
+        e_value: 2.48e-4,
+    };
+    assert!(
+        ctx.passes_host_containment_gate(939, 96, 121, verified_twilight_ka),
+        "Statistically verified twilight host hit (E <= 1e-3, bits/col >= 0.25, cov >= 50%) must pass"
+    );
+    let marginal_low_density_ka = KarlinAltschulStats {
+        raw_score: 85,
+        bit_score: 42.35,
+        e_value: 5e-3,
+    };
+    assert!(
+        !ctx.passes_host_containment_gate(939, 90, 121, marginal_low_density_ka),
+        "Marginal 1e-3 < E <= 1e-2 hit below 0.45 bits/col must remain rejected"
+    );
+    let flat_sponge_ka = KarlinAltschulStats {
+        raw_score: 120,
+        bit_score: 60.0,
+        e_value: 1e-10,
+    };
+    assert!(
+        !ctx.passes_host_containment_gate(1_500, 90, 300, flat_sponge_ka),
+        "Low-density (< 0.25 bits/col) sponge on long domain must remain rejected"
+    );
+
+    let mut strict_params = params.clone();
+    strict_params.max_e_value = Some(EValueThreshold::new(1e-8).expect("ev"));
+    let mut strict_ctx = HomologSearchContext::new(&reader, &query, &strict_params);
+    strict_ctx.set_host_containment_window(
+        strict_ctx.native_max_centroid_len.saturating_add(1),
+        ExcisedHostContainmentConfig::COLABFOLD_DEFAULT.max_host_len,
+        ExcisedHostContainmentConfig::COLABFOLD_DEFAULT,
+    );
+    assert!(
+        !strict_ctx.passes_host_containment_gate(939, 96, 121, verified_twilight_ka),
+        "Caller max_e_value=1e-8 must monotonically reject E=1.09e-6 verified-twilight host hit"
+    );
+    Ok(())
+}
+
+#[test]
 fn excised_host_containment_zero_overhead_guards_on_domain_slice_and_long_queries()
 -> anyhow::Result<()> {
     use super::{

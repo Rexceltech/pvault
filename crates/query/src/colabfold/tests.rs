@@ -1049,7 +1049,7 @@ fn colabfold_nofilter_mode_retains_pruned_rows_and_honors_32768_ceiling() -> any
         filtered.member_slab.len()
     );
     assert_eq!(unfiltered.member_slab.len(), 12);
-    assert_eq!(super::MAX_COLABFOLD_NOFILTER_MSA_ROWS, 32_768);
+    assert_eq!(super::MAX_COLABFOLD_NOFILTER_MSA_ROWS, 65_536);
     Ok(())
 }
 

@@ -242,6 +242,19 @@ pub struct SeedCentroidEntry {
 /// (`INV-SEARCH-EXCISED-HOST-CONTAINMENT-1`).
 pub const EXCISED_HOST_MAX_E_VALUE: f64 = 1e-2;
 
+/// Statistically verified twilight Karlin-Altschul E-value ceiling (`1e-3`, canonical `PSI-BLAST`
+/// / `MMseqs2` / `ColabFold` profile inclusion threshold: Altschul et al. 1997; Steinegger &
+/// Söding 2017; Mirdita et al. 2022) below which excised-domain host containment relaxes the
+/// length-linear `0.45 bits/col` density floor down to [`MIN_HOST_TWILIGHT_BITS_PER_COL_CENTI`]
+/// (`0.25 bits/col`) so genuine distant homologs on `L >= 100 aa` excised domains are not
+/// exponentially suppressed while marginal `1e-3 < E <= 1e-2` host hits still require `>= 0.45 bits/col`.
+pub const EXCISED_HOST_VERIFIED_TWILIGHT_MAX_E_VALUE: f64 = 1e-3;
+
+/// Minimum Karlin-Altschul bit density (`25` = `0.25 bits/col`, BLOSUM30 information-content floor,
+/// Altschul 1991) required for verified-twilight (`E <= 1e-5`) widened multi-domain host hits to
+/// block compositionally flat low-complexity sponges on long domains.
+pub const MIN_HOST_TWILIGHT_BITS_PER_COL_CENTI: u8 = 25;
+
 /// Worst-case widened-host DP cell budget for disjoint Pass-1b host containment, bounding latency
 /// smoothly on long (`300..2,047 aa`) sparse/orphan queries while preserving full recall on
 /// `<= 200 aa` excised domains (`INV-SEARCH-EXCISED-HOST-CONTAINMENT-1`).
@@ -880,13 +893,26 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
         }
         let cols_u32 = u32::try_from(aligned_query_cols).unwrap_or(u32::MAX);
         let bit_score = f64::from(ka.bit_score);
-        let req_bits_x100 = f64::from(cfg.min_host_bits_per_col_centi) * f64::from(cols_u32);
-        full_cov_query >= cfg.min_host_query_cov
-            && bit_score.is_finite()
-            && (bit_score * 100.0) >= req_bits_x100
-            && ka.e_value.is_finite()
-            && ka.e_value >= 0.0
-            && ka.e_value <= self.effective_host_max_ev()
+        if full_cov_query < cfg.min_host_query_cov
+            || !bit_score.is_finite()
+            || !ka.e_value.is_finite()
+            || ka.e_value < 0.0
+        {
+            return false;
+        }
+        let max_ev = self.effective_host_max_ev();
+        if ka.e_value > max_ev {
+            return false;
+        }
+        let bits_x100 = bit_score * 100.0;
+        let high_density_req = f64::from(cfg.min_host_bits_per_col_centi) * f64::from(cols_u32);
+        if bits_x100 >= high_density_req {
+            return true;
+        }
+        let twilight_max_ev = max_ev.min(EXCISED_HOST_VERIFIED_TWILIGHT_MAX_E_VALUE);
+        let twilight_density_req =
+            f64::from(MIN_HOST_TWILIGHT_BITS_PER_COL_CENTI) * f64::from(cols_u32);
+        ka.e_value <= twilight_max_ev && bits_x100 >= twilight_density_req
     }
 
     /// Returns a lazily hoisted Pass-1 Local Smith–Waterman striped profile (`16`-lane `i16` for

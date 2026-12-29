@@ -133,16 +133,17 @@ pub(crate) fn synthesize_paired_msa_with_precomputed<S: VaultStorage>(
     );
 
     // Prioritize higher chain coverage (`present_chains` desc), then mean_pct_id desc, then TaxId asc.
-    // Under `ColabFoldFilterMode::Filtered`, retain modest (+25%) Stage-2 headroom capped at
-    // `MAX_COLABFOLD_MSA_ROWS` so post-filter/post-dedup `pair.a3m` can still saturate `cap`
-    // (`INV-MSA-PAIR-PERCHAIN-DEDUP-3`).
+    // Enforce a single joint Stage-2 decode budget (`winning + ambiguous <= stage2_total_budget <= 65,536`):
+    // under `Filtered`, grant `2x` pre-overlap/pre-dedup headroom capped at `MAX_COLABFOLD_NOFILTER_MSA_ROWS`
+    // (matching unpaired `decode_budget`) while reserving `winning` seeds for `InterChainPmiModel`.
     let max_mode_rows = options.filter_mode.max_msa_rows() as usize;
     let cap = (query.max_paired_rows.get() as usize).min(max_mode_rows);
-    let stage2_cap = match options.filter_mode {
-        super::ColabFoldFilterMode::Filtered => cap.saturating_add(cap / 4).min(max_mode_rows),
-        super::ColabFoldFilterMode::NoFilter => cap,
+    let max_nofilter_rows = super::MAX_COLABFOLD_NOFILTER_MSA_ROWS as usize;
+    let stage2_total_budget = match options.filter_mode {
+        super::ColabFoldFilterMode::Filtered => cap.saturating_mul(2).min(max_nofilter_rows),
+        super::ColabFoldFilterMode::NoFilter => cap.min(max_nofilter_rows),
     };
-    sort_and_cap_stage2_species(&mut winning, &mut ambiguous, stage2_cap);
+    sort_and_cap_stage2_species(&mut winning, &mut ambiguous, stage2_total_budget);
 
     if winning.is_empty() && ambiguous.is_empty() {
         let num_chains_u16 = u16::try_from(chains.len()).unwrap_or(0);
@@ -185,7 +186,7 @@ pub(crate) fn synthesize_paired_msa_with_precomputed<S: VaultStorage>(
 fn sort_and_cap_stage2_species(
     winning: &mut pairing::WinningParalogSet,
     ambiguous: &mut pairing::AmbiguousSpeciesCsr,
-    cap: usize,
+    total_budget: usize,
 ) {
     winning.species.sort_unstable_by(|a, b| {
         b.present_chains
@@ -200,8 +201,58 @@ fn sort_and_cap_stage2_species(
             .then_with(|| b.best_mean_pct_id.cmp(&a.best_mean_pct_id))
             .then_with(|| a.tax_id.cmp(&b.tax_id))
     });
-    winning.species.truncate(cap);
-    ambiguous.species.truncate(cap);
+    if winning
+        .species
+        .len()
+        .saturating_add(ambiguous.species.len())
+        <= total_budget
+    {
+        return;
+    }
+
+    // Reserve up to `2 * MIN_PMI_SEED_ROWS` (128) unambiguous/operon `winning` species when the
+    // budget permits so high-identity `ambiguous` species never starve `InterChainPmiModel` below
+    // `MIN_PMI_SEED_ROWS` (64) on >65,536-species paralog-rich superfamilies.
+    let pmi_seed_reserve_cap = MIN_PMI_SEED_ROWS.saturating_mul(2);
+    let mut win_keep = if total_budget >= pmi_seed_reserve_cap {
+        winning.species.len().min(pmi_seed_reserve_cap)
+    } else {
+        0
+    };
+    let mut amb_keep = 0usize;
+
+    while win_keep.saturating_add(amb_keep) < total_budget {
+        match (
+            winning.species.get(win_keep),
+            ambiguous.species.get(amb_keep),
+        ) {
+            (Some(w), Some(a)) => {
+                let ord = w
+                    .present_chains
+                    .cmp(&a.present_chains)
+                    .then_with(|| w.mean_pct_id.cmp(&a.best_mean_pct_id))
+                    .then_with(|| a.tax_id.cmp(&w.tax_id));
+                if ord.is_ge() {
+                    win_keep += 1;
+                } else {
+                    amb_keep += 1;
+                }
+            }
+            (Some(_), None) => {
+                let rem = total_budget - win_keep - amb_keep;
+                win_keep = winning.species.len().min(win_keep.saturating_add(rem));
+                break;
+            }
+            (None, Some(_)) => {
+                let rem = total_budget - win_keep - amb_keep;
+                amb_keep = ambiguous.species.len().min(amb_keep.saturating_add(rem));
+                break;
+            }
+            (None, None) => break,
+        }
+    }
+    winning.species.truncate(win_keep);
+    ambiguous.species.truncate(amb_keep);
 }
 
 #[inline]

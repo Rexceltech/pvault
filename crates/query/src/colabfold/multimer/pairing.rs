@@ -177,12 +177,50 @@ impl AccessionSerial {
     }
 }
 
+/// Closed 1-byte classification distinguishing native/full-length multi-domain host orthologs
+/// from partial host fragments (`centroid_len > 2 * query_len && mem_cov < 80`) that carry elevated
+/// risk of aligning strictly outside an excised query domain window (`size_of::<Option<_>>() == 1`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub(super) enum CandidateHostSpanClass {
+    /// Native-length cluster (`centroid_len <= 2 * query_len`) or full-length host ortholog (`mem_cov >= 80`).
+    NativeOrFullHost = 1,
+    /// Partial member on a multi-domain host cluster (`centroid_len > 2 * query_len && mem_cov < 80`).
+    PartialHostFragment = 2,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<CandidateHostSpanClass>>() == 1);
+
+/// Minimum centroid coverage (`80%`) classifying a multi-domain host cluster member as a full-length
+/// ortholog rather than a partial domain fragment (`CandidateHostSpanClass::NativeOrFullHost`).
+const FULL_HOST_MIN_MEM_COV: u16 = 80;
+
+impl CandidateHostSpanClass {
+    #[inline]
+    #[must_use]
+    pub(super) const fn classify(query_len: u16, centroid_len: u16, mem_cov: u16) -> Self {
+        if centroid_len > query_len.saturating_mul(2) && mem_cov < FULL_HOST_MIN_MEM_COV {
+            Self::PartialHostFragment
+        } else {
+            Self::NativeOrFullHost
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub(super) const fn is_native_or_full_host(self) -> bool {
+        matches!(self, Self::NativeOrFullHost)
+    }
+}
+
 /// Candidate homolog metadata gathered before rANS decoding during multimer pairing.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(super) struct ChainTaxCandidate {
     pub(super) seq_id: SeqId,
     pub(super) cluster_id: ClusterId,
     pub(super) pct_id: u8,
+    pub(super) mem_cov: u8,
+    pub(super) host_span_class: CandidateHostSpanClass,
     pub(super) operon_ns: Option<AccessionSerialNamespace>,
     pub(super) acc_rank: u64,
 }
@@ -197,13 +235,49 @@ impl ChainTaxCandidate {
         cluster_id: ClusterId,
         pct_id: u8,
     ) -> Self {
+        Self::with_host_span_cov(
+            seq_id,
+            cluster_id,
+            pct_id,
+            CandidateHostSpanClass::NativeOrFullHost,
+            100,
+        )
+    }
+
+    #[inline]
+    pub(super) const fn with_host_span_cov(
+        seq_id: SeqId,
+        cluster_id: ClusterId,
+        pct_id: u8,
+        host_span_class: CandidateHostSpanClass,
+        mem_cov: u8,
+    ) -> Self {
         Self {
             seq_id,
             cluster_id,
             pct_id,
+            mem_cov,
+            host_span_class,
             operon_ns: None,
             acc_rank: 0,
         }
+    }
+
+    #[inline]
+    pub(super) const fn is_native_or_full_host(&self) -> bool {
+        self.host_span_class.is_native_or_full_host()
+    }
+
+    /// Canonical descending priority order within a chain/species slot:
+    /// `(host_span_class == NativeOrFullHost desc, pct_id desc, mem_cov desc, seq_id asc)`.
+    #[inline]
+    pub(super) fn cmp_slot_priority_desc(&self, other: &Self) -> std::cmp::Ordering {
+        other
+            .is_native_or_full_host()
+            .cmp(&self.is_native_or_full_host())
+            .then_with(|| other.pct_id.cmp(&self.pct_id))
+            .then_with(|| other.mem_cov.cmp(&self.mem_cov))
+            .then_with(|| self.seq_id.get().cmp(&other.seq_id.get()))
     }
 
     #[inline]
@@ -556,8 +630,7 @@ impl ChainTaxCsr {
         lca_entries.sort_unstable_by(|a, b| {
             a.tax_id
                 .cmp(&b.tax_id)
-                .then_with(|| b.cand.pct_id.cmp(&a.cand.pct_id))
-                .then_with(|| a.cand.seq_id.cmp(&b.cand.seq_id))
+                .then_with(|| a.cand.cmp_slot_priority_desc(&b.cand))
         });
         lca_entries.dedup_by_key(|e| e.tax_id);
 
@@ -842,7 +915,7 @@ impl WinningParalogSet {
         clippy::cast_possible_truncation,
         reason = "species count is bounded by distinct TaxIds in the vault (<= u32::MAX)"
     )]
-    fn push_tuple(
+    pub(super) fn push_tuple(
         &mut self,
         tax_id: TaxId,
         mean_pct_id: u8,
@@ -908,7 +981,7 @@ impl AmbiguousSpeciesCsr {
         clippy::cast_possible_truncation,
         reason = "species and candidate tuple counts are bounded by vault TaxIds (<= u32::MAX)"
     )]
-    fn push_species_flat_tuples(
+    pub(super) fn push_species_flat_tuples(
         &mut self,
         tax_id: TaxId,
         present_chains: u8,
@@ -1367,10 +1440,19 @@ fn build_chain_tax_csr_from_input(
             if matches!(taxon_kind, ClassifiedMemberTaxon::Excluded) {
                 continue;
             }
+            let host_span_class =
+                CandidateHostSpanClass::classify(input.query_len, meta.centroid_len, mem_cov);
+            let mem_cov_u8 = u8::try_from(mem_cov.min(100)).unwrap_or(100);
             buckets.record(
                 taxon_kind,
                 tier,
-                ChainTaxCandidate::without_operon_serial(seq_id, hit.cluster_id, composite_qid),
+                ChainTaxCandidate::with_host_span_cov(
+                    seq_id,
+                    hit.cluster_id,
+                    composite_qid,
+                    host_span_class,
+                    mem_cov_u8,
+                ),
             );
         }
     }
@@ -1777,8 +1859,11 @@ struct SpeciesDispatchCtx<'a> {
 
 #[derive(Copy, Clone)]
 struct AltTupleKey {
+    sum_host_slots: u32,
     sum_pct: u32,
+    alt_is_native_or_full_host: bool,
     alt_pct: u8,
+    alt_mem_cov: u8,
     alt_seq_id: u32,
     canonical_rank: usize,
     base: usize,
@@ -1830,9 +1915,7 @@ struct SpeciesPairingOutputs<'a> {
 fn select_homomer_best_candidate(list: &[ChainTaxCandidate]) -> Option<ChainTaxCandidate> {
     let mut best: Option<ChainTaxCandidate> = None;
     for &c in list {
-        let is_better = best.is_none_or(|cur| {
-            c.pct_id > cur.pct_id || (c.pct_id == cur.pct_id && c.seq_id.get() < cur.seq_id.get())
-        });
+        let is_better = best.is_none_or(|cur| c.cmp_slot_priority_desc(&cur).is_lt());
         if is_better {
             best = Some(c);
         }
@@ -2662,7 +2745,7 @@ fn populate_deduped_sorted_active_slots(
             a.seq_id
                 .get()
                 .cmp(&b.seq_id.get())
-                .then_with(|| b.pct_id.cmp(&a.pct_id))
+                .then_with(|| a.cmp_slot_priority_desc(b))
                 .then_with(|| a.cluster_id.cmp(&b.cluster_id))
         });
         let mut write_idx = start;
@@ -2676,11 +2759,8 @@ fn populate_deduped_sorted_active_slots(
             }
         }
         scratch.dedup_cands.truncate(write_idx);
-        scratch.dedup_cands[start..write_idx].sort_unstable_by(|a, b| {
-            b.pct_id
-                .cmp(&a.pct_id)
-                .then_with(|| a.seq_id.get().cmp(&b.seq_id.get()))
-        });
+        scratch.dedup_cands[start..write_idx]
+            .sort_unstable_by(ChainTaxCandidate::cmp_slot_priority_desc);
         scratch.dedup_ranges[slot] = (start, write_idx);
     }
 }
@@ -2706,10 +2786,7 @@ fn compute_stage2_canonical_slot_plan(
                     let la = scratch.dedup_slot(a);
                     let lb = scratch.dedup_slot(b);
                     for (ca, cb) in la.iter().zip(lb.iter()) {
-                        let ord = cb
-                            .pct_id
-                            .cmp(&ca.pct_id)
-                            .then_with(|| ca.seq_id.get().cmp(&cb.seq_id.get()));
+                        let ord = ca.cmp_slot_priority_desc(cb);
                         if ord != std::cmp::Ordering::Equal {
                             return ord;
                         }
@@ -2725,37 +2802,49 @@ fn compute_stage2_canonical_slot_plan(
     Stage2CanonicalSlotPlan { order, rank }
 }
 
+#[derive(Copy, Clone, Default)]
+struct DisjointAccum {
+    host_slots: u32,
+    pct: u32,
+    mem_cov: u32,
+}
+
 struct PrimaryDisjointSearch<'a> {
     num_active: usize,
     canonical_order: [usize; MAX_PAIRING_CHAINS],
     slot_caps: [usize; MAX_PAIRING_CHAINS],
+    suffix_max_host_slots: [u32; MAX_PAIRING_CHAINS + 1],
     suffix_max_pct: [u32; MAX_PAIRING_CHAINS + 1],
     ctx: SpeciesPairingCtx<'a>,
     expansion: &'a SpeciesExpansionMap,
     scratch: &'a SpeciesEnumerationScratch,
     assigned: [Option<ChainTaxCandidate>; MAX_PAIRING_CHAINS],
     nodes_visited: usize,
-    best_weighted_pct: u32,
+    best_acc: DisjointAccum,
     best_operon_span: Option<u64>,
     best_canonical_seq_ids: [u32; MAX_PAIRING_CHAINS],
     best_tuple: [Option<ChainTaxCandidate>; MAX_PAIRING_CHAINS],
 }
 
 impl PrimaryDisjointSearch<'_> {
-    fn search(&mut self, depth: usize, cur_weighted_pct: u32) {
+    fn search(&mut self, depth: usize, acc: DisjointAccum) {
         if self.nodes_visited >= MAX_DISJOINT_ASSIGN_NODES {
             return;
         }
         self.nodes_visited += 1;
 
-        if self.best_tuple[0].is_some()
-            && cur_weighted_pct.saturating_add(self.suffix_max_pct[depth]) < self.best_weighted_pct
-        {
-            return;
+        if self.best_tuple[0].is_some() {
+            let max_host = acc
+                .host_slots
+                .saturating_add(self.suffix_max_host_slots[depth]);
+            let max_pct = acc.pct.saturating_add(self.suffix_max_pct[depth]);
+            if (max_host, max_pct) < (self.best_acc.host_slots, self.best_acc.pct) {
+                return;
+            }
         }
 
         if depth == self.num_active {
-            self.consider_leaf(cur_weighted_pct);
+            self.consider_leaf(acc);
             return;
         }
 
@@ -2770,8 +2859,14 @@ impl PrimaryDisjointSearch<'_> {
                 continue;
             }
             self.assigned[slot] = Some(cand);
-            let next_pct = cur_weighted_pct.saturating_add(u32::from(cand.pct_id) * mult);
-            self.search(depth + 1, next_pct);
+            let next_acc = DisjointAccum {
+                host_slots: acc
+                    .host_slots
+                    .saturating_add(u32::from(cand.is_native_or_full_host()) * mult),
+                pct: acc.pct.saturating_add(u32::from(cand.pct_id) * mult),
+                mem_cov: acc.mem_cov.saturating_add(u32::from(cand.mem_cov) * mult),
+            };
+            self.search(depth + 1, next_acc);
             self.assigned[slot] = None;
         }
     }
@@ -2787,7 +2882,7 @@ impl PrimaryDisjointSearch<'_> {
         false
     }
 
-    fn consider_leaf(&mut self, cur_weighted_pct: u32) {
+    fn consider_leaf(&mut self, acc: DisjointAccum) {
         let mut canonical_seq_ids = [u32::MAX; MAX_PAIRING_CHAINS];
         for (d, &slot) in self.canonical_order[..self.num_active].iter().enumerate() {
             let Some(cand) = self.assigned[slot] else {
@@ -2796,28 +2891,31 @@ impl PrimaryDisjointSearch<'_> {
             canonical_seq_ids[d] = cand.seq_id.get();
         }
 
-        let Some(first_best) = self.best_tuple[0] else {
-            self.best_weighted_pct = cur_weighted_pct;
-            self.best_operon_span = None;
-            self.best_canonical_seq_ids = canonical_seq_ids;
-            self.best_tuple = self.assigned;
-            return;
-        };
-        let _ = first_best;
-
-        if cur_weighted_pct > self.best_weighted_pct {
-            self.best_weighted_pct = cur_weighted_pct;
+        if self.best_tuple[0].is_none() {
+            self.best_acc = acc;
             self.best_operon_span = None;
             self.best_canonical_seq_ids = canonical_seq_ids;
             self.best_tuple = self.assigned;
             return;
         }
-        if cur_weighted_pct < self.best_weighted_pct {
-            return;
+
+        let primary_ord =
+            (acc.host_slots, acc.pct).cmp(&(self.best_acc.host_slots, self.best_acc.pct));
+        match primary_ord {
+            std::cmp::Ordering::Greater => {
+                self.best_acc = acc;
+                self.best_operon_span = None;
+                self.best_canonical_seq_ids = canonical_seq_ids;
+                self.best_tuple = self.assigned;
+                return;
+            }
+            std::cmp::Ordering::Less => return,
+            std::cmp::Ordering::Equal => {}
         }
 
-        // Exact weighted_pct tie: lazily resolve symmetric chromosomal operon span diameter
-        // when operon-eligible, then break remaining ties by ascending canonical_seq_ids.
+        // Exact (host_slots, pct) tie: lazily resolve symmetric chromosomal
+        // operon span diameter when operon-eligible, then prefer higher mem_cov, then
+        // break remaining ties by ascending canonical_seq_ids.
         if self.ctx.operon_gate.is_eligible() {
             let best_span = if let Some(s) = self.best_operon_span {
                 s
@@ -2828,6 +2926,7 @@ impl PrimaryDisjointSearch<'_> {
             };
             let cand_span = self.eval_operon_span(&self.assigned);
             if cand_span < best_span {
+                self.best_acc = acc;
                 self.best_operon_span = Some(cand_span);
                 self.best_canonical_seq_ids = canonical_seq_ids;
                 self.best_tuple = self.assigned;
@@ -2838,7 +2937,19 @@ impl PrimaryDisjointSearch<'_> {
             }
         }
 
+        match acc.mem_cov.cmp(&self.best_acc.mem_cov) {
+            std::cmp::Ordering::Greater => {
+                self.best_acc = acc;
+                self.best_canonical_seq_ids = canonical_seq_ids;
+                self.best_tuple = self.assigned;
+                return;
+            }
+            std::cmp::Ordering::Less => return,
+            std::cmp::Ordering::Equal => {}
+        }
+
         if canonical_seq_ids < self.best_canonical_seq_ids {
+            self.best_acc = acc;
             self.best_canonical_seq_ids = canonical_seq_ids;
             self.best_tuple = self.assigned;
         }
@@ -2871,14 +2982,18 @@ fn select_permutation_invariant_primary_tuple(
         return false;
     }
     // Zero-lookup O(U) fast path when every slot's top candidate is pairwise distinct and
-    // either non-prokaryotic or free of equal-pct_id ties at the top.
+    // either non-prokaryotic or free of equal-(host_span_class, pct_id) ties at the top.
     let mut fast_ok = true;
     for slot in 0..num_active {
         let list = scratch.dedup_slot(slot);
         let Some(&top) = list.first() else {
             return false;
         };
-        if ctx.operon_gate.is_eligible() && list.get(1).is_some_and(|c| c.pct_id == top.pct_id) {
+        if ctx.operon_gate.is_eligible()
+            && list
+                .get(1)
+                .is_some_and(|c| c.host_span_class == top.host_span_class && c.pct_id == top.pct_id)
+        {
             fast_ok = false;
             break;
         }
@@ -2904,39 +3019,47 @@ fn select_permutation_invariant_primary_tuple(
         }
         let mut cap = (num_active + 1).min(list.len());
         if ctx.operon_gate.is_eligible() {
-            let boundary_pct = list[cap - 1].pct_id;
+            let boundary = list[cap - 1];
             let plateau_cap = list.len().min(MAX_OPERON_TIE_PLATEAU);
-            while cap < plateau_cap && list[cap].pct_id >= boundary_pct {
+            while cap < plateau_cap
+                && list[cap].host_span_class == boundary.host_span_class
+                && list[cap].pct_id >= boundary.pct_id
+            {
                 cap += 1;
             }
         }
         *slot_cap = cap;
     }
 
+    let mut suffix_max_host_slots = [0u32; MAX_PAIRING_CHAINS + 1];
     let mut suffix_max_pct = [0u32; MAX_PAIRING_CHAINS + 1];
     for depth in (0..num_active).rev() {
         let slot = canonical.order[depth];
-        let top_pct = u32::from(scratch.dedup_slot(slot)[0].pct_id);
+        let top = scratch.dedup_slot(slot)[0];
+        let mult = expansion.slot_multiplicities[slot];
+        suffix_max_host_slots[depth] = suffix_max_host_slots[depth + 1]
+            .saturating_add(u32::from(top.is_native_or_full_host()) * mult);
         suffix_max_pct[depth] =
-            suffix_max_pct[depth + 1].saturating_add(top_pct * expansion.slot_multiplicities[slot]);
+            suffix_max_pct[depth + 1].saturating_add(u32::from(top.pct_id) * mult);
     }
 
     let mut searcher = PrimaryDisjointSearch {
         num_active,
         canonical_order: canonical.order,
         slot_caps,
+        suffix_max_host_slots,
         suffix_max_pct,
         ctx,
         expansion,
         scratch,
         assigned: [None; MAX_PAIRING_CHAINS],
         nodes_visited: 0,
-        best_weighted_pct: 0,
+        best_acc: DisjointAccum::default(),
         best_operon_span: None,
         best_canonical_seq_ids: [u32::MAX; MAX_PAIRING_CHAINS],
         best_tuple: [None; MAX_PAIRING_CHAINS],
     };
-    searcher.search(0, 0);
+    searcher.search(0, DisjointAccum::default());
 
     for slot in 0..num_active {
         let Some(cand) = searcher.best_tuple[slot] else {
@@ -3115,6 +3238,14 @@ fn append_high_arity_alternative_tuples(
             }
             let base = scratch.alt_flat.len();
             scratch.alt_flat.extend_from_slice(&scratch.repaired_tmp);
+            let sum_host_slots: u32 = scratch
+                .repaired_tmp
+                .iter()
+                .enumerate()
+                .map(|(slot, c)| {
+                    u32::from(c.is_native_or_full_host()) * expansion.slot_multiplicities[slot]
+                })
+                .sum();
             let sum_pct: u32 = scratch
                 .repaired_tmp
                 .iter()
@@ -3122,8 +3253,11 @@ fn append_high_arity_alternative_tuples(
                 .map(|(slot, c)| u32::from(c.pct_id) * expansion.slot_multiplicities[slot])
                 .sum();
             scratch.alt_keys.push(AltTupleKey {
+                sum_host_slots,
                 sum_pct,
+                alt_is_native_or_full_host: alt_cand.is_native_or_full_host(),
                 alt_pct: alt_cand.pct_id,
+                alt_mem_cov: alt_cand.mem_cov,
                 alt_seq_id: alt_cand.seq_id.get(),
                 canonical_rank: canonical.rank[vary_slot],
                 base,
@@ -3133,9 +3267,15 @@ fn append_high_arity_alternative_tuples(
     }
 
     scratch.alt_keys.sort_unstable_by(|a, b| {
-        b.sum_pct
-            .cmp(&a.sum_pct)
+        b.sum_host_slots
+            .cmp(&a.sum_host_slots)
+            .then_with(|| b.sum_pct.cmp(&a.sum_pct))
+            .then_with(|| {
+                b.alt_is_native_or_full_host
+                    .cmp(&a.alt_is_native_or_full_host)
+            })
             .then_with(|| b.alt_pct.cmp(&a.alt_pct))
+            .then_with(|| b.alt_mem_cov.cmp(&a.alt_mem_cov))
             .then_with(|| a.alt_seq_id.cmp(&b.alt_seq_id))
             .then_with(|| a.canonical_rank.cmp(&b.canonical_rank))
     });
