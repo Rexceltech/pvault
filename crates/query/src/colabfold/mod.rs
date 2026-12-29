@@ -76,11 +76,11 @@ pub const MAX_PAIRING_CHAINS: usize = MAX_COLABFOLD_CHAINS;
 /// and operon/species pairing normalization.
 pub(crate) const UNIREF_WRAPPER_PREFIXES: [&str; 3] = ["UniRef100_", "UniRef90_", "UniRef50_"];
 
-/// Hard ceiling on decoded MSA rows returned by a single filtered `ColabFold` synthesis call (`16,384`).
-pub const MAX_COLABFOLD_MSA_ROWS: u32 = 16_384;
+/// Hard ceiling on decoded MSA rows returned by a single filtered `ColabFold` synthesis call (`32,768`).
+pub const MAX_COLABFOLD_MSA_ROWS: u32 = 32_768;
 
-/// Bounded safety ceiling on decoded MSA rows returned under `ColabFoldFilterMode::NoFilter` (`32,768`).
-pub const MAX_COLABFOLD_NOFILTER_MSA_ROWS: u32 = 32_768;
+/// Bounded safety ceiling on decoded MSA rows returned under `ColabFoldFilterMode::NoFilter` (`65,536`).
+pub const MAX_COLABFOLD_NOFILTER_MSA_ROWS: u32 = 65_536;
 
 /// Default top-$K$ homologous clusters merged per chain (`2,048`, retaining 100% of Pass 1 + Pass 2 aligned clusters).
 pub const DEFAULT_MAX_CLUSTERS: NonZeroU16 = match NonZeroU16::new(2_048) {
@@ -88,14 +88,14 @@ pub const DEFAULT_MAX_CLUSTERS: NonZeroU16 = match NonZeroU16::new(2_048) {
     None => unreachable!(),
 };
 
-/// Default per-cluster row cap (`1,024`, preventing any single large cluster from monopolizing the 10,000-row budget).
+/// Default per-cluster row cap (`1,024`, preventing any single large cluster from monopolizing the merged row budget).
 pub const DEFAULT_MAX_SEQS_PER_CLUSTER: NonZeroU32 = match NonZeroU32::new(1_024) {
     Some(v) => v,
     None => unreachable!(),
 };
 
-/// Default total row cap across merged clusters (`10,000`, matching full-depth `api.colabfold.com` MSAs).
-pub const DEFAULT_MAX_TOTAL_SEQS: NonZeroU32 = match NonZeroU32::new(10_000) {
+/// Default total row cap across merged clusters (`32,768`, matching full-depth `api.colabfold.com` multi-domain & operon MSAs).
+pub const DEFAULT_MAX_TOTAL_SEQS: NonZeroU32 = match NonZeroU32::new(32_768) {
     Some(v) => v,
     None => unreachable!(),
 };
@@ -148,7 +148,7 @@ pub enum ColabFoldFilterMode {
     /// and Tier-1 diversity front-loading up to [`MAX_COLABFOLD_MSA_ROWS`].
     #[default]
     Filtered = 1,
-    /// Bypasses diversity/stratification pruning up to [`MAX_COLABFOLD_NOFILTER_MSA_ROWS`] (`32,768`).
+    /// Bypasses diversity/stratification pruning up to [`MAX_COLABFOLD_NOFILTER_MSA_ROWS`] (`65,536`).
     NoFilter = 2,
 }
 
@@ -166,7 +166,7 @@ impl ColabFoldFilterMode {
     }
 
     /// Returns the default `max_seqs` budget applied when a wire request omits `max_seqs`
-    /// (`10,000` under `Filtered`, `32,768` under `NoFilter` so stock `colabfold_batch --filter 0`
+    /// (`32,768` under `Filtered`, `65,536` under `NoFilter` so stock `colabfold_batch --filter 0`
     /// clients unlock the full `NoFilter` ceiling without passing a proprietary `max_seqs` param).
     #[inline]
     #[must_use]

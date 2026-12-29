@@ -20,6 +20,8 @@ fn make_operon_cand(seq_id: u32, cid: ClusterId, pct_id: u8, acc_rank: u64) -> C
         seq_id: SeqId::new(seq_id).unwrap(),
         cluster_id: cid,
         pct_id,
+        mem_cov: 100,
+        host_span_class: super::pairing::CandidateHostSpanClass::NativeOrFullHost,
         operon_ns: Some(AccessionSerialNamespace::RefSeqNp),
         acc_rank,
     }
@@ -609,6 +611,8 @@ fn test_operon_bridged_component_rejection_and_cross_namespace_guard() {
             seq_id: SeqId::new(1).unwrap(),
             cluster_id: cid,
             pct_id: 90,
+            mem_cov: 100,
+            host_span_class: super::pairing::CandidateHostSpanClass::NativeOrFullHost,
             operon_ns: Some(AccessionSerialNamespace::RefSeqNp),
             acc_rank: 100,
         },
@@ -616,6 +620,8 @@ fn test_operon_bridged_component_rejection_and_cross_namespace_guard() {
             seq_id: SeqId::new(2).unwrap(),
             cluster_id: cid,
             pct_id: 90,
+            mem_cov: 100,
+            host_span_class: super::pairing::CandidateHostSpanClass::NativeOrFullHost,
             operon_ns: Some(AccessionSerialNamespace::RefSeqYp),
             acc_rank: 101,
         },
@@ -2419,4 +2425,244 @@ fn tar_nul_sections_emits_uniprot_ox_only_on_real_non_dummy_paired_rows() {
             ">UniRef100_Q77777/1-6",
         ]
     );
+}
+
+#[test]
+fn colabfold_row_ceilings_and_filter_mode_defaults_match_32k_and_65k() {
+    use super::super::{
+        ColabFoldFilterMode, DEFAULT_MAX_SEQS_PER_CLUSTER, DEFAULT_MAX_TOTAL_SEQS,
+        MAX_COLABFOLD_MSA_ROWS, MAX_COLABFOLD_NOFILTER_MSA_ROWS,
+    };
+
+    assert_eq!(DEFAULT_MAX_TOTAL_SEQS.get(), 32_768);
+    assert_eq!(MAX_COLABFOLD_MSA_ROWS, 32_768);
+    assert_eq!(MAX_COLABFOLD_NOFILTER_MSA_ROWS, 65_536);
+    assert_eq!(DEFAULT_MAX_SEQS_PER_CLUSTER.get(), 1_024);
+    assert_eq!(ColabFoldFilterMode::Filtered.max_msa_rows(), 32_768);
+    assert_eq!(
+        ColabFoldFilterMode::Filtered.default_max_msa_rows().get(),
+        32_768
+    );
+    assert_eq!(ColabFoldFilterMode::NoFilter.max_msa_rows(), 65_536);
+    assert_eq!(
+        ColabFoldFilterMode::NoFilter.default_max_msa_rows().get(),
+        65_536
+    );
+}
+
+#[test]
+fn stage2_joint_cap_bounds_total_and_reserves_pmi_winning_seeds() {
+    use super::pairing::{AmbiguousSpeciesCsr, WinningParalogSet};
+    use super::{MIN_PMI_SEED_ROWS, sort_and_cap_stage2_species};
+
+    let cid = ClusterId::new(1).expect("cid");
+    let c1 = ChainTaxCandidate::without_operon_serial(SeqId::new(1).expect("s1"), cid, 90);
+    let c2 = ChainTaxCandidate::without_operon_serial(SeqId::new(2).expect("s2"), cid, 90);
+    let c3 = ChainTaxCandidate::without_operon_serial(SeqId::new(3).expect("s3"), cid, 85);
+
+    // 150 lower-identity unambiguous `winning` species + 300 higher-identity `ambiguous` species
+    // capped at joint budget 200 (>= 2 * MIN_PMI_SEED_ROWS = 128).
+    let mut winning = WinningParalogSet::new(2);
+    let mut ambiguous = AmbiguousSpeciesCsr::new(2);
+    for i in 1..=150u32 {
+        let tid = TaxId::new(i).expect("tid");
+        winning.push_tuple(tid, 40, 2, 0b11, &[Some(c1), Some(c2)]);
+    }
+    for i in 1001..=1300u32 {
+        let tid = TaxId::new(i).expect("tid");
+        ambiguous.push_species_flat_tuples(
+            tid,
+            2,
+            0b11,
+            &[Some(c1), Some(c2), Some(c1), Some(c3)],
+            &[95, 90],
+        );
+    }
+
+    sort_and_cap_stage2_species(&mut winning, &mut ambiguous, 200);
+    assert_eq!(
+        winning.species.len() + ambiguous.species.len(),
+        200,
+        "joint Stage-2 cap must strictly equal budget when total exceeds budget"
+    );
+    assert_eq!(
+        winning.species.len(),
+        MIN_PMI_SEED_ROWS * 2,
+        "PMI seed reservation must retain 2 * MIN_PMI_SEED_ROWS (128) winning seeds"
+    );
+    assert_eq!(ambiguous.species.len(), 72);
+
+    // Sub-threshold budget (< 128) falls back cleanly to pure priority merge without underflow.
+    let mut win_small = WinningParalogSet::new(2);
+    let mut amb_small = AmbiguousSpeciesCsr::new(2);
+    for i in 1..=20u32 {
+        win_small.push_tuple(
+            TaxId::new(i).expect("tid"),
+            50,
+            2,
+            0b11,
+            &[Some(c1), Some(c2)],
+        );
+        amb_small.push_species_flat_tuples(
+            TaxId::new(100 + i).expect("tid"),
+            2,
+            0b11,
+            &[Some(c1), Some(c2), Some(c1), Some(c3)],
+            &[80, 75],
+        );
+    }
+    sort_and_cap_stage2_species(&mut win_small, &mut amb_small, 10);
+    assert_eq!(win_small.species.len(), 0);
+    assert_eq!(amb_small.species.len(), 10);
+}
+
+#[test]
+fn host_span_class_prioritizes_full_host_orthologs_over_partial_fragments_and_is_permutation_invariant()
+ {
+    use super::pairing::{
+        AmbiguousSpeciesCsr, CandidateHostSpanClass, WinningParalogSet,
+        append_species_paralog_candidates,
+    };
+
+    assert_eq!(
+        CandidateHostSpanClass::classify(121, 939, 95),
+        CandidateHostSpanClass::NativeOrFullHost
+    );
+    assert_eq!(
+        CandidateHostSpanClass::classify(121, 939, 55),
+        CandidateHostSpanClass::PartialHostFragment
+    );
+    assert_eq!(
+        CandidateHostSpanClass::classify(121, 200, 55),
+        CandidateHostSpanClass::NativeOrFullHost
+    );
+
+    let cid = ClusterId::new(1).expect("cid");
+    // Partial host fragment has higher raw pct_id (95%) than full-length host ortholog (72%),
+    // yet full-length host ortholog MUST win primary tuple selection across both chain permutations.
+    let partial_frag = ChainTaxCandidate::with_host_span_cov(
+        SeqId::new(10).expect("s10"),
+        cid,
+        95,
+        CandidateHostSpanClass::PartialHostFragment,
+        55,
+    );
+    let full_ortholog = ChainTaxCandidate::with_host_span_cov(
+        SeqId::new(20).expect("s20"),
+        cid,
+        72,
+        CandidateHostSpanClass::NativeOrFullHost,
+        96,
+    );
+    let shared_collision = ChainTaxCandidate::with_host_span_cov(
+        SeqId::new(20).expect("s20"),
+        cid,
+        99,
+        CandidateHostSpanClass::NativeOrFullHost,
+        98,
+    );
+    let partner_full_hi_cov = ChainTaxCandidate::with_host_span_cov(
+        SeqId::new(30).expect("s30"),
+        cid,
+        80,
+        CandidateHostSpanClass::NativeOrFullHost,
+        94,
+    );
+    let partner_full_lo_cov = ChainTaxCandidate::with_host_span_cov(
+        SeqId::new(25).expect("s25"),
+        cid,
+        80,
+        CandidateHostSpanClass::NativeOrFullHost,
+        82,
+    );
+
+    let tid = TaxId::new(562).expect("tid");
+    let ctx = SpeciesPairingCtx {
+        strategy: ParalogPairingStrategy::BestIdentity,
+        operon_gate: OperonTaxonomyEligibility::NonProkaryoticForbidden,
+        lazy_meta: None,
+    };
+
+    // Permutation A: (chain0, chain1) with cross-chain SeqId(20) collision forcing PrimaryDisjointSearch
+    let mut win_a = WinningParalogSet::new(2);
+    let mut amb_a = AmbiguousSpeciesCsr::new(2);
+    let c0_list = [partial_frag, full_ortholog];
+    let c1_list = [shared_collision, partner_full_lo_cov, partner_full_hi_cov];
+    append_species_paralog_candidates(tid, &[&c0_list, &c1_list], ctx, &mut win_a, &mut amb_a);
+
+    // Permutation B: (chain1, chain0)
+    let mut win_b = WinningParalogSet::new(2);
+    let mut amb_b = AmbiguousSpeciesCsr::new(2);
+    append_species_paralog_candidates(tid, &[&c1_list, &c0_list], ctx, &mut win_b, &mut amb_b);
+
+    assert_eq!(amb_a.species.len(), 1);
+    assert_eq!(amb_b.species.len(), 1);
+    let primary_a = amb_a.tuple_slice(amb_a.tuple_range(0).start);
+    let primary_b = amb_b.tuple_slice(amb_b.tuple_range(0).start);
+
+    // Optimal disjoint NativeOrFullHost tuple is (full_ortholog=20, partner_full_hi_cov=30)
+    // because picking partial_frag(10) drops weighted_host_slots from 2 -> 1, and between
+    // equal-pct partner_full_hi_cov(cov=94) vs partner_full_lo_cov(cov=82), higher mem_cov wins!
+    assert_eq!(primary_a[0].expect("c0").seq_id.get(), 20);
+    assert_eq!(primary_a[1].expect("c1").seq_id.get(), 30);
+    assert_eq!(primary_b[0].expect("c0").seq_id.get(), 30);
+    assert_eq!(primary_b[1].expect("c1").seq_id.get(), 20);
+
+    // Partial-only fallback: when NO full-length host member exists, partial fragment still survives.
+    let mut win_fb = WinningParalogSet::new(2);
+    let mut amb_fb = AmbiguousSpeciesCsr::new(2);
+    let p_only = [partial_frag];
+    let p_partner = [partner_full_hi_cov];
+    append_species_paralog_candidates(tid, &[&p_only, &p_partner], ctx, &mut win_fb, &mut amb_fb);
+    assert_eq!(win_fb.species.len(), 1);
+    assert_eq!(win_fb.tuple_slice(0)[0].expect("c0").seq_id.get(), 10);
+}
+
+#[test]
+fn host_span_class_high_arity_alternative_ranking_prefers_full_host() {
+    use super::pairing::{
+        AmbiguousSpeciesCsr, CandidateHostSpanClass, WinningParalogSet,
+        append_species_paralog_candidates,
+    };
+
+    let cid = ClusterId::new(1).expect("cid");
+    let tid = TaxId::new(562).expect("tid");
+    let ctx = SpeciesPairingCtx {
+        strategy: ParalogPairingStrategy::BestIdentity,
+        operon_gate: OperonTaxonomyEligibility::NonProkaryoticForbidden,
+        lazy_meta: None,
+    };
+    let mk = |id: u32, pct: u8, cls: CandidateHostSpanClass, cov: u8| {
+        ChainTaxCandidate::with_host_span_cov(SeqId::new(id).expect("sid"), cid, pct, cls, cov)
+    };
+    let s0 = [
+        mk(101, 90, CandidateHostSpanClass::NativeOrFullHost, 95),
+        mk(102, 85, CandidateHostSpanClass::PartialHostFragment, 55),
+    ];
+    let s1 = [
+        mk(201, 90, CandidateHostSpanClass::NativeOrFullHost, 95),
+        mk(202, 84, CandidateHostSpanClass::PartialHostFragment, 55),
+    ];
+    let s2 = [
+        mk(301, 90, CandidateHostSpanClass::NativeOrFullHost, 95),
+        mk(302, 83, CandidateHostSpanClass::PartialHostFragment, 55),
+    ];
+    let s3 = [
+        mk(401, 90, CandidateHostSpanClass::NativeOrFullHost, 95),
+        mk(402, 82, CandidateHostSpanClass::PartialHostFragment, 55),
+    ];
+    let s4 = [
+        mk(501, 90, CandidateHostSpanClass::NativeOrFullHost, 95),
+        mk(502, 60, CandidateHostSpanClass::NativeOrFullHost, 92),
+    ];
+    let mut win_5 = WinningParalogSet::new(5);
+    let mut amb_5 = AmbiguousSpeciesCsr::new(5);
+    append_species_paralog_candidates(tid, &[&s0, &s1, &s2, &s3, &s4], ctx, &mut win_5, &mut amb_5);
+    assert_eq!(amb_5.species.len(), 1);
+    let range_5 = amb_5.tuple_range(0);
+    assert_eq!(range_5.len(), 5);
+    // First alternative tuple (index 1, right after primary) MUST pick slot 4's NativeOrFullHost
+    // runner-up (SeqId 502) despite lower pct_id (60% vs 85%) because it preserves all 5 full-host slots!
+    let alt_best = amb_5.tuple_slice(range_5.start + 1);
+    assert_eq!(alt_best[4].expect("c4").seq_id.get(), 502);
 }
