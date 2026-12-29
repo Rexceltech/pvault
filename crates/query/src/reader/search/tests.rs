@@ -2698,3 +2698,485 @@ fn finalize_multidomain_recalls_shallow_accessory_domain_despite_full_length_ort
         );
     }
 }
+
+fn build_synthetic_pass3_vault(
+    dir: &std::path::Path,
+    centroids: &[Vec<pvault_core::types::Residue>],
+) -> anyhow::Result<std::path::PathBuf> {
+    use pvault_core::types::TopologyMode;
+    use pvault_storage::writer::VaultWriter;
+    let path = dir.join("pass3_test.pvault");
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    for (idx, seq) in centroids.iter().enumerate() {
+        add_test_cluster(&mut writer, idx, seq.clone(), false)?;
+    }
+    writer.finish(&path)?;
+    Ok(path)
+}
+
+fn mk_pass3_full_match_hit(
+    cid: u32,
+    q_len: u16,
+    e_value: f64,
+    score: i32,
+) -> super::TransitiveClusterHit {
+    use pvault_core::types::{
+        CentroidColSpan1, ClusterId, ConstructSpan1, DeltaOp, SeqId, SequenceDelta,
+    };
+    let len_nz = std::num::NonZeroU16::new(q_len).expect("nonzero");
+    super::TransitiveClusterHit {
+        cluster_id: ClusterId::new(cid).expect("cid"),
+        centroid_seq_id: SeqId::new(cid).expect("sid"),
+        alignment_score: score,
+        bit_score: (score as f32) * 0.4,
+        e_value,
+        pct_id_to_query: 35,
+        pct_id_aligned: 35,
+        core_pct_id: 35,
+        cov_query: 100,
+        cov_target: 100,
+        query_span: ConstructSpan1::from_raw_1based(1, q_len).expect("span"),
+        centroid_span: CentroidColSpan1::from_raw_1based(1, q_len).expect("cspan"),
+        centroid_len: q_len,
+        member_count: 1,
+        aln_len: u32::from(q_len),
+        matches_1d: q_len / 3,
+        mismatches_1d: q_len - (q_len / 3),
+        gap_opens: 0,
+        cigar: format!("{q_len}M"),
+        query_to_centroid: SequenceDelta {
+            start_pos: 0,
+            ops: vec![DeltaOp::Match { len: len_nz }],
+        },
+    }
+}
+
+#[test]
+fn pass3_trigger_skips_saturated_and_fires_on_shallow_globally() -> anyhow::Result<()> {
+    use super::dp_refine::Pass3TriggerDecision;
+    use super::{HomologSearchContext, HomologSearchParams};
+    use pvault_core::search::HomologSearchPassMode;
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::reader::VaultReader;
+
+    // 1. Build a vault with 160 mutually diverse (< 80% ID) centroids of length 160.
+    let q_long = make_random_decoy_seq(0x1111_2222_3333_4444, 160);
+    let mut centroids: Vec<Vec<pvault_core::types::Residue>> = Vec::with_capacity(160);
+    for i in 0..160u64 {
+        centroids.push(make_random_decoy_seq(
+            0x9E37_79B9_7F4A_7C15u64.wrapping_mul(i + 1),
+            160,
+        ));
+    }
+    let tmp = tempfile::tempdir()?;
+    let vault_path = build_synthetic_pass3_vault(tmp.path(), &centroids)?;
+    let reader = VaultReader::open(LocalMmapStorage::open(&vault_path)?)?;
+
+    let mk_ctx = |q: &[pvault_core::types::Residue], mode: HomologSearchPassMode| {
+        let params = HomologSearchParams {
+            pass_mode: mode,
+            ..HomologSearchParams::default()
+        };
+        (params, q.to_vec())
+    };
+
+    // 1a. SinglePassFast skips in O(1); pass2_added == 0 or marginal-only frontier skips.
+    let shallow_hits: Vec<_> = (0..24u32)
+        .map(|cid| mk_pass3_full_match_hit(cid, 160, 1e-6, 200 - cid.cast_signed()))
+        .collect();
+    {
+        let (p, q) = mk_ctx(&q_long, HomologSearchPassMode::SinglePassFast);
+        let ctx = HomologSearchContext::new(&reader, &q, &p);
+        assert_eq!(
+            ctx.classify_pass3_trigger(&shallow_hits, 10, 14).0,
+            Pass3TriggerDecision::SkipByPassMode
+        );
+    }
+    for mode in [
+        HomologSearchPassMode::TwoPassAdaptive,
+        HomologSearchPassMode::TwoPassForced,
+    ] {
+        let (p, q) = mk_ctx(&q_long, mode);
+        let ctx = HomologSearchContext::new(&reader, &q, &p);
+        assert_eq!(
+            ctx.classify_pass3_trigger(&shallow_hits, 24, 0).0,
+            Pass3TriggerDecision::SkipNoQualifiedFrontier
+        );
+        let mut marginal_frontier = shallow_hits.clone();
+        for h in &mut marginal_frontier[12..] {
+            h.e_value = 5e-2;
+        }
+        assert_eq!(
+            ctx.classify_pass3_trigger(&marginal_frontier, 12, 12).0,
+            Pass3TriggerDecision::SkipNoQualifiedFrontier
+        );
+        // 1b. Shallow hits fire globally on BOTH TwoPassAdaptive & TwoPassForced.
+        let (dec, meff) = ctx.classify_pass3_trigger(&shallow_hits, 10, 14);
+        assert!(dec.should_run() && dec.is_shallow());
+        if mode == HomologSearchPassMode::TwoPassAdaptive {
+            assert_eq!(dec, Pass3TriggerDecision::RunShallowMeff);
+            assert!(meff < 100.0 && meff > 1.0);
+        } else {
+            assert_eq!(dec, Pass3TriggerDecision::RunForcedShallowClusters);
+        }
+    }
+
+    // 1c. Intermediate family (150 diverse centroids, L = 160): TwoPassAdaptive skips
+    // (Meff_80 >= 100), while TwoPassForced fires RunForcedShallowClusters (< 512 clusters).
+    let mid_hits: Vec<_> = (0..150u32)
+        .map(|cid| mk_pass3_full_match_hit(cid, 160, 1e-8, 500 - cid.cast_signed()))
+        .collect();
+    {
+        let (p, q) = mk_ctx(&q_long, HomologSearchPassMode::TwoPassAdaptive);
+        let ctx = HomologSearchContext::new(&reader, &q, &p);
+        let (dec, meff) = ctx.classify_pass3_trigger(&mid_hits, 50, 100);
+        assert_eq!(dec, Pass3TriggerDecision::SkipSaturatedFamily);
+        assert!(meff >= 100.0, "expected Meff_80 >= 100, got {meff}");
+    }
+    {
+        let (p, q) = mk_ctx(&q_long, HomologSearchPassMode::TwoPassForced);
+        let ctx = HomologSearchContext::new(&reader, &q, &p);
+        assert_eq!(
+            ctx.classify_pass3_trigger(&mid_hits, 50, 100).0,
+            Pass3TriggerDecision::RunForcedShallowClusters
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn pass3_trigger_forced_depth_and_short_domain_thresholds() -> anyhow::Result<()> {
+    use super::dp_refine::Pass3TriggerDecision;
+    use super::{HomologSearchContext, HomologSearchParams};
+    use pvault_core::search::HomologSearchPassMode;
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::reader::VaultReader;
+
+    let q_long = make_random_decoy_seq(0x1111_2222_3333_4444, 160);
+    let q_short = q_long[..90].to_vec();
+    let centroids: Vec<Vec<pvault_core::types::Residue>> = (0..540u64)
+        .map(|i| make_random_decoy_seq(0x9E37_79B9_7F4A_7C15u64.wrapping_mul(i + 1), 160))
+        .collect();
+    let tmp = tempfile::tempdir()?;
+    let vault_path = build_synthetic_pass3_vault(tmp.path(), &centroids)?;
+    let reader = VaultReader::open(LocalMmapStorage::open(&vault_path)?)?;
+
+    // 1. Deep family (540 diverse clusters): TwoPassForced fires RunForcedShallowMembers when
+    // member_count = 1 (512 < 10_000), and skips SkipSaturatedFamily when member_count = 25 (>= 10_000).
+    let mut deep_hits: Vec<_> = (0..540u32)
+        .map(|cid| mk_pass3_full_match_hit(cid, 160, 1e-8, 900 - cid.cast_signed()))
+        .collect();
+    {
+        let p = HomologSearchParams {
+            pass_mode: HomologSearchPassMode::TwoPassForced,
+            ..HomologSearchParams::default()
+        };
+        let ctx = HomologSearchContext::new(&reader, &q_long, &p);
+        let (dec_mem, _) = ctx.classify_pass3_trigger(&deep_hits, 200, 340);
+        assert_eq!(dec_mem, Pass3TriggerDecision::RunForcedShallowMembers);
+        assert!(!dec_mem.is_shallow());
+        for h in &mut deep_hits {
+            h.member_count = 25;
+        }
+        let (dec_sat, meff_sat) = ctx.classify_pass3_trigger(&deep_hits, 200, 340);
+        assert_eq!(dec_sat, Pass3TriggerDecision::SkipSaturatedFamily);
+        assert!(meff_sat >= 100.0);
+    }
+
+    // 2. Short domain (L = 90 <= 120) under TwoPassAdaptive: 120 diverse clusters (< 400,
+    // Meff_80 ~ 120 < 150) fires RunShallowShortDomain, while 420 diverse clusters skips.
+    let short_shallow: Vec<_> = (0..120u32)
+        .map(|cid| mk_pass3_full_match_hit(cid, 90, 1e-6, 300 - cid.cast_signed()))
+        .collect();
+    let short_sat: Vec<_> = (0..420u32)
+        .map(|cid| mk_pass3_full_match_hit(cid, 90, 1e-6, 600 - cid.cast_signed()))
+        .collect();
+    {
+        let p = HomologSearchParams {
+            pass_mode: HomologSearchPassMode::TwoPassAdaptive,
+            ..HomologSearchParams::default()
+        };
+        let ctx = HomologSearchContext::new(&reader, &q_short, &p);
+        let (dec_sh, meff_sh) = ctx.classify_pass3_trigger(&short_shallow, 60, 60);
+        assert_eq!(dec_sh, Pass3TriggerDecision::RunShallowShortDomain);
+        assert!((100.0..150.0).contains(&meff_sh));
+        let (dec_sat, meff_sat) = ctx.classify_pass3_trigger(&short_sat, 200, 220);
+        assert_eq!(dec_sat, Pass3TriggerDecision::SkipSaturatedFamily);
+        assert!(meff_sat >= 100.0);
+    }
+    Ok(())
+}
+
+#[test]
+fn pass3_trigger_clone_dedup_tandem_repeats_and_permutation_invariance() -> anyhow::Result<()> {
+    use super::dp_refine::{Pass3TriggerDecision, dedup_and_sort_qualified_hits};
+    use super::{HomologSearchContext, HomologSearchParams};
+    use pvault_core::search::HomologSearchPassMode;
+    use pvault_core::types::{ConstructSpan1, DeltaOp, SequenceDelta};
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::reader::VaultReader;
+
+    let q_long = make_random_decoy_seq(0x1111_2222_3333_4444, 160);
+    let centroids: Vec<Vec<pvault_core::types::Residue>> = (0..320u64)
+        .map(|i| make_random_decoy_seq(0x9E37_79B9_7F4A_7C15u64.wrapping_mul(i + 1), 160))
+        .collect();
+    let tmp = tempfile::tempdir()?;
+    let vault_path = build_synthetic_pass3_vault(tmp.path(), &centroids)?;
+    let reader = VaultReader::open(LocalMmapStorage::open(&vault_path)?)?;
+
+    // 1. Clone-heavy vault (200 identical centroids -> Meff_80 == 1.0) fires Pass 3.
+    let tmp_clones = tempfile::tempdir()?;
+    let clone_vault = build_synthetic_pass3_vault(tmp_clones.path(), &vec![q_long.clone(); 200])?;
+    let clone_reader = VaultReader::open(LocalMmapStorage::open(&clone_vault)?)?;
+    let clone_hits: Vec<_> = (0..200u32)
+        .map(|cid| mk_pass3_full_match_hit(cid, 160, 1e-10, 400 - cid.cast_signed()))
+        .collect();
+    {
+        let p = HomologSearchParams {
+            pass_mode: HomologSearchPassMode::TwoPassAdaptive,
+            ..HomologSearchParams::default()
+        };
+        let ctx = HomologSearchContext::new(&clone_reader, &q_long, &p);
+        let (dec, meff) = ctx.classify_pass3_trigger(&clone_hits, 50, 150);
+        assert_eq!(dec, Pass3TriggerDecision::RunShallowMeff);
+        assert!(
+            (meff - 1.0).abs() < 1e-3,
+            "200 identical centroids must collapse to Meff_80 = 1.0, got {meff}"
+        );
+    }
+
+    // 2. Tandem-repeat ClusterId deduplication: 16 distinct clusters x 7 disjoint 20-aa spans = 112 hits
+    // must deduplicate to 16 unique clusters (Meff_80 <= 16.0 < 100.0) and fire Pass 3.
+    let mut repeat_hits = Vec::with_capacity(112);
+    for cid in 0..16u32 {
+        for rep in 0..7u16 {
+            let s0 = rep * 22;
+            let mut h = mk_pass3_full_match_hit(cid, 160, 1e-6, 300 - i32::from(rep));
+            h.query_span = ConstructSpan1::from_raw_1based(s0 + 1, s0 + 20).expect("span");
+            h.query_to_centroid = SequenceDelta {
+                start_pos: s0,
+                ops: vec![DeltaOp::Match {
+                    len: std::num::NonZeroU16::new(20).expect("20"),
+                }],
+            };
+            repeat_hits.push(h);
+        }
+    }
+    assert_eq!(dedup_and_sort_qualified_hits(&repeat_hits, 1e-3).len(), 16);
+    let p_adaptive = HomologSearchParams {
+        pass_mode: HomologSearchPassMode::TwoPassAdaptive,
+        ..HomologSearchParams::default()
+    };
+    let ctx = HomologSearchContext::new(&reader, &q_long, &p_adaptive);
+    let (dec, meff) = ctx.classify_pass3_trigger(&repeat_hits, 56, 56);
+    assert_eq!(dec, Pass3TriggerDecision::RunShallowMeff);
+    assert!(
+        meff <= 16.0,
+        "deduplicated tandem-repeat Meff_80 must be <= 16.0, got {meff}"
+    );
+
+    // 3. Permutation invariance for > 256 clusters (300 unique clusters): reversed & rotated slices
+    // must yield bit-identical (Pass3TriggerDecision, meff_80.to_bits()) and non-zero Meff_80.
+    let hits_300: Vec<_> = (0..300u32)
+        .map(|cid| mk_pass3_full_match_hit(cid, 160, 1e-7, 700 - cid.cast_signed()))
+        .collect();
+    let mut hits_rev = hits_300.clone();
+    hits_rev.reverse();
+    let mut hits_rot = hits_300.clone();
+    hits_rot.rotate_left(137);
+    let base = ctx.classify_pass3_trigger(&hits_300, 0, 300);
+    let rev = ctx.classify_pass3_trigger(&hits_rev, 0, 300);
+    let rot = ctx.classify_pass3_trigger(&hits_rot, 0, 300);
+    assert_eq!(base.0, Pass3TriggerDecision::SkipSaturatedFamily);
+    assert!(base.1 >= 100.0);
+    assert_eq!(base.0, rev.0);
+    assert_eq!(base.0, rot.0);
+    assert_eq!(base.1.to_bits(), rev.1.to_bits());
+    assert_eq!(base.1.to_bits(), rot.1.to_bits());
+    Ok(())
+}
+
+#[test]
+fn pass3_anti_drift_rejects_marginal_evalue_seeds() -> anyhow::Result<()> {
+    use super::prefilter::{ProfilePassOrigin, select_qualified_seed_indices};
+    use super::{HomologSearchContext, HomologSearchParams};
+    use pvault_core::search::HomologSearchPassMode;
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::reader::VaultReader;
+
+    let q = make_random_decoy_seq(0xABCD_1234_5678_90EF, 100);
+    let centroids: Vec<_> = (0..80u64)
+        .map(|i| make_random_decoy_seq(0x517C_C1B7_2722_0A95u64.wrapping_mul(i + 1), 100))
+        .collect();
+    let tmp = tempfile::tempdir()?;
+    let vault_path = build_synthetic_pass3_vault(tmp.path(), &centroids)?;
+    let reader = VaultReader::open(LocalMmapStorage::open(&vault_path)?)?;
+    let params = HomologSearchParams {
+        pass_mode: HomologSearchPassMode::TwoPassForced,
+        ..HomologSearchParams::default()
+    };
+    let ctx = HomologSearchContext::new(&reader, &q, &params);
+
+    // 1. All-marginal / NaN / negative frontier hits yield 0 seeds under Pass3Frontier & PostA2Followup.
+    let mut bad_hits = vec![
+        mk_pass3_full_match_hit(0, 100, 1e-10, 200),
+        mk_pass3_full_match_hit(1, 100, 5e-2, 120),
+        mk_pass3_full_match_hit(2, 100, f64::NAN, 110),
+        mk_pass3_full_match_hit(3, 100, -1.0, 105),
+    ];
+    for origin in [
+        ProfilePassOrigin::Pass3Frontier { frontier_offset: 1 },
+        ProfilePassOrigin::PostA2Followup { pre_a2_hits: 1 },
+    ] {
+        assert!(select_qualified_seed_indices(&bad_hits, origin, 1e-3).is_empty());
+        let mut cache = std::collections::HashMap::new();
+        let collected = ctx.collect_pass2_seed_centroids(&bad_hits, origin, &mut cache);
+        assert!(collected.seed_centroids.is_empty());
+    }
+
+    // 2. Filter-before-stride: 60 marginal (5e-2) frontier hits followed by 3 qualified (1e-5) hits
+    // must retain all 3 qualified frontier hits without striding them away.
+    let mut mixed_hits = vec![mk_pass3_full_match_hit(0, 100, 1e-9, 300)];
+    for cid in 1..=60u32 {
+        mixed_hits.push(mk_pass3_full_match_hit(
+            cid,
+            100,
+            5e-2,
+            150 - cid.cast_signed(),
+        ));
+    }
+    for cid in 61..=63u32 {
+        mixed_hits.push(mk_pass3_full_match_hit(cid, 100, 1e-5, 80));
+    }
+    let selected = select_qualified_seed_indices(
+        &mixed_hits,
+        ProfilePassOrigin::Pass3Frontier { frontier_offset: 1 },
+        1e-3,
+    );
+    let frontier_idxs: Vec<usize> = selected
+        .iter()
+        .filter(|&&(_, is_f)| is_f)
+        .map(|&(i, _)| i)
+        .collect();
+    assert_eq!(frontier_idxs, vec![61, 62, 63]);
+
+    // 3. Zero-offset frontier (pass1_len == 0 envdb / pre_a2_hits == 0 ultra-orphan):
+    // must still enforce E <= 1e-3 AND populate non-empty frontier_seed_positions.
+    bad_hits.push(mk_pass3_full_match_hit(4, 100, 1e-6, 140));
+    for origin in [
+        ProfilePassOrigin::Pass3Frontier { frontier_offset: 0 },
+        ProfilePassOrigin::PostA2Followup { pre_a2_hits: 0 },
+    ] {
+        let mut cache = std::collections::HashMap::new();
+        let collected = ctx.collect_pass2_seed_centroids(&bad_hits, origin, &mut cache);
+        assert_eq!(
+            collected.seed_centroids.len(),
+            2,
+            "only the 2 E <= 1e-3 hits (cid 0 and cid 4) may seed zero-offset {origin:?}"
+        );
+        assert_eq!(
+            collected.frontier_seed_positions,
+            vec![0, 1],
+            "zero-offset {origin:?} must mark every qualified local seed as frontier"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn pass3_transitive_intermediate_cluster_discovery_adaptive_and_forced() -> anyhow::Result<()> {
+    use super::dp_refine::{OrphanFallbackPolicy, run_window_homolog_search_with_stats};
+    use super::{HomologSearchParams, VaultSearchExt};
+    use pvault_core::search::{CompositionBiasMode, HomologSearchPassMode};
+    use pvault_core::types::{Residue, SeqId};
+    use pvault_storage::backend::LocalMmapStorage;
+    use pvault_storage::reader::VaultReader;
+    use roaring::RoaringBitmap;
+
+    // Construct a 3-hop evolutionary chain on a 90-aa protein where:
+    //   - Query -> A (cid 0): ~75% ID (Pass 1 discovers A)
+    //   - A -> B (cid 1): shares conserved motif with A (~45% ID to Q, ~60% to A -> Pass 2 discovers B at E <= 1e-3)
+    //   - B -> C (cid 2): shares motif with B (~35% ID to Q, ~60% to B -> Pass 3 discovers C via B)
+    // Plus 50 unrelated decoys to keep vault non-trivial and test selectivity.
+    let q = make_random_decoy_seq(0x2026_1228_CAFE_BABE, 90);
+    let mutate_positions =
+        |src: &[Residue], start: usize, end: usize, step: usize, shift: usize| {
+            let mut out = src.to_vec();
+            for pos in (start..end).step_by(step) {
+                let idx = (out[pos].as_usize() + shift) % 20;
+                out[pos] = Residue::ALL[idx];
+            }
+            out
+        };
+    let seq_a = mutate_positions(&q, 0, 90, 4, 3); // 75% ID to Q
+    let seq_b = mutate_positions(&seq_a, 1, 90, 3, 5); // ~50% ID to Q, ~67% ID to A
+    let seq_c = mutate_positions(&seq_b, 2, 90, 4, 7); // ~38% ID to Q, ~75% ID to B
+    let mut centroids = vec![seq_a, seq_b, seq_c];
+    for i in 0..40u64 {
+        centroids.push(make_random_decoy_seq(
+            0xDEAD_BEEF_0000_0001u64.wrapping_add(i * 997),
+            90,
+        ));
+    }
+    let tmp = tempfile::tempdir()?;
+    let vault_path = build_synthetic_pass3_vault(tmp.path(), &centroids)?;
+    let reader = VaultReader::open(LocalMmapStorage::open(&vault_path)?)?;
+
+    // Both TwoPassAdaptive and TwoPassForced recover C (cid 2) with zero decoy false positives.
+    for mode in [
+        HomologSearchPassMode::TwoPassAdaptive,
+        HomologSearchPassMode::TwoPassForced,
+    ] {
+        let params = HomologSearchParams {
+            min_pct_id: 20,
+            comp_bias: CompositionBiasMode::LocalSlidingWindow20,
+            pass_mode: mode,
+            ..HomologSearchParams::default()
+        };
+        let (hits, _) = run_window_homolog_search_with_stats(
+            &reader,
+            &q,
+            &params,
+            params.resolved_centroid_len_bounds(q.len()),
+            q.len(),
+            OrphanFallbackPolicy::Disabled,
+        );
+        assert!(
+            hits.iter().any(|h| h.cluster_id.get() == 2),
+            "{mode:?} must discover transitive cluster C (cid=2), got cids={:?}",
+            hits.iter().map(|h| h.cluster_id.get()).collect::<Vec<_>>()
+        );
+        assert!(
+            hits.iter().all(|h| h.cluster_id.get() <= 2),
+            "{mode:?} must emit 0 unrelated decoy false positives"
+        );
+    }
+
+    // Tenant isolation (`candidate_seqs`): masking out cid=2 prevents C from appearing under Pass 3.
+    let mut allowed = RoaringBitmap::new();
+    let seq_a_id = reader
+        .index_view()
+        .cluster_meta(pvault_core::types::ClusterId::new(0).expect("c0"))
+        .expect("meta0")
+        .first_seq_id;
+    let seq_b_id = reader
+        .index_view()
+        .cluster_meta(pvault_core::types::ClusterId::new(1).expect("c1"))
+        .expect("meta1")
+        .first_seq_id;
+    allowed.insert(SeqId::new(seq_a_id).expect("s0").get());
+    allowed.insert(SeqId::new(seq_b_id).expect("s1").get());
+    let masked_params = HomologSearchParams {
+        min_pct_id: 20,
+        comp_bias: CompositionBiasMode::LocalSlidingWindow20,
+        pass_mode: HomologSearchPassMode::TwoPassAdaptive,
+        candidate_seqs: Some(&allowed),
+        ..HomologSearchParams::default()
+    };
+    let masked_hits = reader.search_homologous_clusters_with_params(&q, &masked_params);
+    assert!(
+        masked_hits.iter().all(|h| h.cluster_id.get() != 2),
+        "tenant candidate_seqs mask must strictly exclude cluster C in Pass 3"
+    );
+    Ok(())
+}

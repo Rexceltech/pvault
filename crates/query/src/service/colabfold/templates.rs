@@ -52,7 +52,15 @@ enum P3dJoinChainVisit {
 
 /// Primary direct `.p3d` candidate buffer budget (distinct `(seq_hash64, span_len)` slots)
 /// before evaluating Kabsch-verified 1D+3Di alignments (`INV-TEMPLATE-P3DJOIN-CLUSTER-PROBE-3`).
-const MAX_DIRECT_TEMPLATE_CANDIDATES: usize = 96;
+const MAX_DIRECT_TEMPLATE_CANDIDATES: usize = 160;
+/// Minimum distinct candidate proteins from direct + PSSM discovery below which the bounded
+/// full-vault `3Di` structural fallback (`search_3di_homologs_with_projected_atoms`) activates
+/// (`INV-CF-TPL300-BOUNDED-FALLBACK-4`). Decoupled from [`MAX_COLABFOLD_M8_HITS_PER_CHAIN`] (`300`)
+/// so well-covered queries incur `0 ms` extra 3Di scan overhead.
+pub(super) const TEMPLATE_3DI_FALLBACK_MIN_DISTINCT_PROTEINS: usize = 50;
+/// Bounded candidate limit passed to `search_3di_homologs_with_projected_atoms` when the 3Di
+/// fallback activates (`INV-CF-TPL300-BOUNDED-FALLBACK-4`).
+pub(super) const TEMPLATE_3DI_FALLBACK_LIMIT: u32 = 64;
 /// Maximum matched `.pvault` clusters probed via `.p3djoin` v10 `clusters_with_3d` / `cluster_pdb_entries`.
 const MAX_P3DJOIN_CLUSTER_PROBES: usize = 512;
 /// Maximum matched `.pvault` clusters harvested via `.p3djoin` v10 into Stage-1 PSSM Local SW
@@ -524,16 +532,123 @@ fn seed_direct_p3d_candidate_buf<'a>(
     (buf, query_len_u16, min_template_len)
 }
 
+const EXACT_3MER_BUCKET_COUNT: usize = 8_000;
+const INTRUSIVE_EMPTY_HEAD: u32 = u32::MAX;
+
+/// Flat 1D CSR + intrusive 8,000-bucket exact 3-mer inverted index for linear-time monomer
+/// PDB70 (`>= 75%` ID) redundancy screening up to `MAX_COLABFOLD_M8_HITS_PER_CHAIN = 300`
+/// (`INV-CF-TPL300-BOUNDED-FALLBACK-4`).
+pub(super) struct AdmittedPdb70Csr {
+    seq_offsets: Vec<u32>,
+    seq_data: Vec<Residue>,
+    kmer_lens: Vec<u16>,
+    heads: Vec<u32>,
+    next: Vec<u32>,
+    admitted_idx: Vec<u16>,
+    overlap_counts: Vec<u16>,
+    touched: Vec<u16>,
+}
+
+impl AdmittedPdb70Csr {
+    pub(super) fn with_capacity(max_templates: usize) -> Self {
+        let mut seq_offsets = Vec::with_capacity(max_templates.saturating_add(1));
+        seq_offsets.push(0);
+        Self {
+            seq_offsets,
+            seq_data: Vec::with_capacity(max_templates.saturating_mul(128)),
+            kmer_lens: Vec::with_capacity(max_templates),
+            heads: vec![INTRUSIVE_EMPTY_HEAD; EXACT_3MER_BUCKET_COUNT],
+            next: Vec::with_capacity(max_templates.saturating_mul(128)),
+            admitted_idx: Vec::with_capacity(max_templates.saturating_mul(128)),
+            overlap_counts: Vec::with_capacity(max_templates),
+            touched: Vec::with_capacity(max_templates),
+        }
+    }
+
+    pub(super) fn is_redundant(
+        &mut self,
+        cand_seq: &[Residue],
+        cand_3mers: &[u16],
+        scratch: &mut pvault_core::search::AlignerScratch,
+    ) -> bool {
+        if cand_seq.len() < 15 || cand_3mers.is_empty() || self.kmer_lens.is_empty() {
+            return false;
+        }
+        let cand_kmer_len = cand_3mers.len();
+        for &kmer in cand_3mers {
+            let mut node = self
+                .heads
+                .get(usize::from(kmer))
+                .copied()
+                .unwrap_or(INTRUSIVE_EMPTY_HEAD);
+            while node != INTRUSIVE_EMPTY_HEAD {
+                let n_idx = node as usize;
+                let adm = self.admitted_idx[n_idx];
+                let slot = &mut self.overlap_counts[usize::from(adm)];
+                if *slot == 0 {
+                    self.touched.push(adm);
+                }
+                *slot = slot.saturating_add(1);
+                node = self.next[n_idx];
+            }
+        }
+        let mut redundant = false;
+        for &adm in &self.touched {
+            let adm_usize = usize::from(adm);
+            let overlap = usize::from(self.overlap_counts[adm_usize]);
+            let adm_kmer_len = usize::from(self.kmer_lens[adm_usize]);
+            let min_kmers = cand_kmer_len.min(adm_kmer_len);
+            if min_kmers > 0 && overlap.saturating_mul(100) >= min_kmers.saturating_mul(35) {
+                let s = self.seq_offsets[adm_usize] as usize;
+                let e = self.seq_offsets[adm_usize + 1] as usize;
+                let adm_seq = &self.seq_data[s..e];
+                if pvault_core::search::align_pct_id_pass1(cand_seq, adm_seq, scratch)
+                    .is_some_and(|pct| pct >= 75)
+                {
+                    redundant = true;
+                    break;
+                }
+            }
+        }
+        for adm in self.touched.drain(..) {
+            self.overlap_counts[usize::from(adm)] = 0;
+        }
+        redundant
+    }
+
+    pub(super) fn push(&mut self, seq: &[Residue], kmers: &[u16]) {
+        let Ok(adm_idx) = u16::try_from(self.kmer_lens.len()) else {
+            return;
+        };
+        self.seq_data.extend_from_slice(seq);
+        let end_off = u32::try_from(self.seq_data.len()).unwrap_or(u32::MAX);
+        self.seq_offsets.push(end_off);
+        self.kmer_lens
+            .push(u16::try_from(kmers.len()).unwrap_or(u16::MAX));
+        self.overlap_counts.push(0);
+        for &kmer in kmers {
+            let bucket = usize::from(kmer);
+            if let Some(head_slot) = self.heads.get_mut(bucket)
+                && let Ok(node_id) = u32::try_from(self.next.len())
+            {
+                self.next.push(*head_slot);
+                self.admitted_idx.push(adm_idx);
+                *head_slot = node_id;
+            }
+        }
+    }
+}
+
 struct TemplateDedupState {
     max_templates: usize,
     cap_per_protein: usize,
     cap_near_self: usize,
-    apply_pdb70_cluster: bool,
     primary: Vec<P3dStructuralSearchHitDto>,
-    seen_seq_keys: Vec<(u64, u16)>,
-    seen_template_ids: Vec<String>,
+    seen_chain_ids: HashSet<u32>,
+    seen_seq_keys: HashSet<(u64, u16)>,
+    seen_template_ids: HashSet<String>,
     seen_protein_counts: std::collections::HashMap<String, usize>,
-    admitted_pdb70: Vec<(Vec<Residue>, Vec<u16>)>,
+    admitted_pdb70: Option<AdmittedPdb70Csr>,
     near_self_count: usize,
     overflow: Vec<P3dStructuralSearchHitDto>,
 }
@@ -549,16 +664,13 @@ impl TemplateDedupState {
             max_templates: policy.template_limit,
             cap_per_protein,
             cap_near_self: policy.near_self_primary_cap.max(1),
-            apply_pdb70_cluster,
             primary: Vec::with_capacity(policy.template_limit),
-            seen_seq_keys: Vec::with_capacity(policy.template_limit),
-            seen_template_ids: Vec::with_capacity(policy.template_limit),
+            seen_chain_ids: HashSet::with_capacity(policy.template_limit.saturating_mul(2)),
+            seen_seq_keys: HashSet::with_capacity(policy.template_limit),
+            seen_template_ids: HashSet::with_capacity(policy.template_limit),
             seen_protein_counts: std::collections::HashMap::with_capacity(policy.template_limit),
-            admitted_pdb70: if apply_pdb70_cluster {
-                Vec::with_capacity(policy.template_limit)
-            } else {
-                Vec::new()
-            },
+            admitted_pdb70: apply_pdb70_cluster
+                .then(|| AdmittedPdb70Csr::with_capacity(policy.template_limit)),
             near_self_count: 0,
             overflow: Vec::new(),
         }
@@ -577,9 +689,7 @@ impl TemplateDedupState {
         hit: P3dStructuralSearchHitDto,
         scratch: &mut pvault_core::search::AlignerScratch,
     ) -> bool {
-        if self.primary.iter().any(|h| h.chain_id == hit.chain_id)
-            || self.overflow.iter().any(|h| h.chain_id == hit.chain_id)
-        {
+        if !self.seen_chain_ids.insert(hit.chain_id) {
             return false;
         }
         let template_id = Self::hit_template_id(&hit);
@@ -613,8 +723,7 @@ impl TemplateDedupState {
             seq_key_opt = Some(key);
             protein_key_opt = Some(protein_key);
         }
-        if self.apply_pdb70_cluster
-            && let Some(reader) = p3d
+        if let (Some(csr), Some(reader)) = (self.admitted_pdb70.as_mut(), p3d)
             && let Some(cand_seq) =
                 VaultService::<pvault_storage::backend::LocalMmapStorage>::unpack_aligned_target_slice(
                     reader, &hit,
@@ -624,19 +733,14 @@ impl TemplateDedupState {
                 VaultService::<pvault_storage::backend::LocalMmapStorage>::extract_sorted_exact_3mers(
                     &cand_seq,
                 );
-            if VaultService::<pvault_storage::backend::LocalMmapStorage>::is_redundant_pdb70_member(
-                &cand_seq,
-                &cand_3mers,
-                &self.admitted_pdb70,
-                scratch,
-            ) {
+            if csr.is_redundant(&cand_seq, &cand_3mers, scratch) {
                 self.overflow.push(hit);
                 return false;
             }
-            self.admitted_pdb70.push((cand_seq, cand_3mers));
+            csr.push(&cand_seq, &cand_3mers);
         }
         if let Some(key) = seq_key_opt {
-            self.seen_seq_keys.push(key);
+            self.seen_seq_keys.insert(key);
         }
         if let Some(protein_key) = protein_key_opt {
             *self.seen_protein_counts.entry(protein_key).or_insert(0) += 1;
@@ -644,7 +748,7 @@ impl TemplateDedupState {
         if is_near_self {
             self.near_self_count += 1;
         }
-        self.seen_template_ids.push(template_id);
+        self.seen_template_ids.insert(template_id);
         self.primary.push(hit);
         self.primary.len() >= self.max_templates
     }
@@ -658,10 +762,9 @@ impl TemplateDedupState {
                 break;
             }
             let template_id = Self::hit_template_id(&hit);
-            if self.seen_template_ids.contains(&template_id) {
+            if !self.seen_template_ids.insert(template_id) {
                 continue;
             }
-            self.seen_template_ids.push(template_id);
             self.primary.push(hit);
         }
         self.primary
@@ -1477,7 +1580,7 @@ impl<S: VaultStorage> VaultService<S> {
         seen.len()
     }
 
-    fn extract_sorted_exact_3mers(residues: &[Residue]) -> Vec<u16> {
+    pub(super) fn extract_sorted_exact_3mers(residues: &[Residue]) -> Vec<u16> {
         if residues.len() < 3 {
             return Vec::new();
         }
@@ -1499,7 +1602,8 @@ impl<S: VaultStorage> VaultService<S> {
         out
     }
 
-    fn count_sorted_u16_overlap(a: &[u16], b: &[u16]) -> usize {
+    #[cfg(test)]
+    pub(super) fn count_sorted_u16_overlap(a: &[u16], b: &[u16]) -> usize {
         let (mut i, mut j, mut hits) = (0usize, 0usize, 0usize);
         while i < a.len() && j < b.len() {
             match a[i].cmp(&b[j]) {
@@ -1533,7 +1637,8 @@ impl<S: VaultStorage> VaultService<S> {
         }
     }
 
-    fn is_redundant_pdb70_member(
+    #[cfg(test)]
+    pub(super) fn is_redundant_pdb70_member(
         cand_seq: &[Residue],
         cand_3mers: &[u16],
         admitted: &[(Vec<Residue>, Vec<u16>)],
@@ -1823,9 +1928,8 @@ impl<S: VaultStorage> VaultService<S> {
         let view = p3d.index_view();
         let db_num_seqs = view.chains().len() as u64;
         let distinct_proteins = Self::count_distinct_candidate_proteins(view.chains(), &candidates);
-        if distinct_proteins < max_templates {
-            let limit = NonZeroU32::new(MAX_COLABFOLD_M8_HITS_PER_CHAIN.saturating_add(14))
-                .unwrap_or(NonZeroU32::MIN);
+        if distinct_proteins < TEMPLATE_3DI_FALLBACK_MIN_DISTINCT_PROTEINS {
+            let limit = NonZeroU32::new(TEMPLATE_3DI_FALLBACK_LIMIT).unwrap_or(NonZeroU32::MIN);
             if let Ok(mut extra_hits) =
                 p3d.search_3di_homologs_with_projected_atoms(&ProjectedStructuralSearchSpec {
                     input: search_seed.as_query_input(query_residues),

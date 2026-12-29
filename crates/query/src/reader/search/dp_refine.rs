@@ -5,7 +5,7 @@ use super::evalue_policy::{
     ShortQuerySweepPolicy,
 };
 use super::prefilter::{
-    EXCISED_HOST_SEED_WINDOW_MARGIN, OrphanCentroidRange, OrphanRangeScanSpec,
+    EXCISED_HOST_SEED_WINDOW_MARGIN, OrphanCentroidRange, OrphanRangeScanSpec, ProfilePassOrigin,
     ProfilePassShortlistSpec, ProfilePassTier, TwilightAcceptancePolicy,
     aligned_target_window_from_delta,
 };
@@ -13,8 +13,12 @@ use super::{
     CentroidLengthPolicy, ClusterFacetFilter, ExcisedHostContainmentConfig, HomologSearchContext,
     HomologSearchParams, MAX_PASS1_PROFILE_SEEDS, MAX_PASS2_SYNCMER_SEEDS, MAX_REPEATS_PER_CLUSTER,
     MAX_UNCOVERED_DOMAIN_SPANS, MIN_UNCOVERED_DOMAIN_LEN, PASS2_TWILIGHT_MIN_COV,
-    PASS2_TWILIGHT_MIN_PCT_ID, PASS2_TWILIGHT_MIN_QUERY_COV, SeedCentroidEntry,
-    TransitiveClusterHit, VaultSearchExt, spans1_overlap,
+    PASS2_TWILIGHT_MIN_PCT_ID, PASS2_TWILIGHT_MIN_QUERY_COV, PASS3_FORCED_SATURATION_CLUSTERS,
+    PASS3_FORCED_SATURATION_MEMBERS, PASS3_MEFF_MAX_COLS, PASS3_MEFF_SAMPLE_CAP,
+    PASS3_SATURATION_MEFF80_THRESHOLD, PASS3_SHORT_QUERY_MAX_LEN,
+    PASS3_SHORT_QUERY_MEFF80_THRESHOLD, PASS3_SHORT_QUERY_SHALLOW_CLUSTERS, SeedCentroidEntry,
+    TransitiveClusterHit, VaultSearchExt, is_pass3_profile_qualified, select_strided_indices,
+    spans1_overlap,
 };
 use crate::reader::CentroidProfile;
 use crate::reader::epistasis_pool::select_diverse_cluster_member_ids;
@@ -819,6 +823,160 @@ pub(crate) fn build_member_enriched_query_pssm<S: VaultStorage>(
             row_meta: &accum.row_meta,
         },
     )
+}
+
+/// Closed 1-byte ADT classifying why conditional iterative Pass 3 executes or skips
+/// (`INV-PASS3-CONDITIONAL-MEFF-1`, `INV-PASS3-ANTI-DRIFT-2`,
+/// `size_of::<Option<Pass3TriggerDecision>>() == 1`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(super) enum Pass3TriggerDecision {
+    /// Pass mode is `SinglePassFast` (`0 ns` skip).
+    SkipByPassMode = 1,
+    /// `pass2_added == 0`, query `< 5 aa`, empty hits, or zero frontier hits satisfy `E <= 1e-3`.
+    SkipNoQualifiedFrontier = 2,
+    /// Post-Pass-2 cluster-deduplicated centroid `Meff_80` already satisfies AF2/ColabFold saturation.
+    SkipSaturatedFamily = 3,
+    /// Caller explicitly requested `ThreePassIterative` and at least one frontier hit passes `E <= 1e-3`.
+    RunForcedThreePass = 4,
+    /// Post-Pass-2 cluster-deduplicated centroid `Meff_80 < 100.0` (`TwoPassAdaptive | TwoPassForced`).
+    RunShallowMeff = 5,
+    /// Short domain (`L <= 120 aa`) with `< 400` unique `E <= 1e-3` clusters and `centroid_meff_80 < 150.0`.
+    RunShallowShortDomain = 6,
+    /// `TwoPassForced` with `< 512` unique `E <= 1e-3` clusters (uses `Pass3FrontierSparse` `32`-seed budget).
+    RunForcedShallowClusters = 7,
+    /// `TwoPassForced` with `>= 512` unique `E <= 1e-3` clusters but `< 10_000` total members across the top `512` (uses fast `Pass3FrontierDense` budget).
+    RunForcedShallowMembers = 8,
+}
+
+const _: () = assert!(core::mem::size_of::<Option<Pass3TriggerDecision>>() == 1);
+
+impl Pass3TriggerDecision {
+    #[inline]
+    #[must_use]
+    pub(super) const fn should_run(self) -> bool {
+        matches!(
+            self,
+            Self::RunForcedThreePass
+                | Self::RunShallowMeff
+                | Self::RunShallowShortDomain
+                | Self::RunForcedShallowClusters
+                | Self::RunForcedShallowMembers
+        )
+    }
+
+    #[inline]
+    #[must_use]
+    pub(super) const fn is_shallow(self) -> bool {
+        matches!(
+            self,
+            Self::RunShallowMeff | Self::RunShallowShortDomain | Self::RunForcedShallowClusters
+        )
+    }
+}
+
+#[inline]
+fn cmp_hit_rep_best_first(
+    a: &TransitiveClusterHit,
+    b: &TransitiveClusterHit,
+) -> core::cmp::Ordering {
+    b.alignment_score
+        .cmp(&a.alignment_score)
+        .then_with(|| b.pct_id_aligned.cmp(&a.pct_id_aligned))
+        .then_with(|| b.cov_query.cmp(&a.cov_query))
+        .then_with(|| a.cluster_id.get().cmp(&b.cluster_id.get()))
+        .then_with(|| a.query_span.start().cmp(&b.query_span.start()))
+}
+
+/// Deduplicates `E <= max_e_value` hits by `ClusterId` (preventing `MAX_REPEATS_PER_CLUSTER = 8`
+/// tandem repeats from inflating `Meff_80` or `qual_cluster_count`) and sorts unique cluster
+/// representatives by a strict permutation-invariant total order (`INV-PASS3-CONDITIONAL-MEFF-1`).
+pub(super) fn dedup_and_sort_qualified_hits(
+    hits: &[TransitiveClusterHit],
+    max_e_value: f64,
+) -> Vec<usize> {
+    let mut best_by_cluster: std::collections::HashMap<ClusterId, usize> =
+        std::collections::HashMap::with_capacity(hits.len().min(1_024));
+    for (idx, hit) in hits.iter().enumerate() {
+        if !is_pass3_profile_qualified(hit, max_e_value) {
+            continue;
+        }
+        match best_by_cluster.get_mut(&hit.cluster_id) {
+            Some(slot) if cmp_hit_rep_best_first(hit, &hits[*slot]).is_lt() => *slot = idx,
+            Some(_) => {}
+            None => {
+                best_by_cluster.insert(hit.cluster_id, idx);
+            }
+        }
+    }
+    let mut unique_indices: Vec<usize> = best_by_cluster.into_values().collect();
+    unique_indices.sort_unstable_by(|&ia, &ib| cmp_hit_rep_best_first(&hits[ia], &hits[ib]));
+    unique_indices
+}
+
+fn project_centroid_delta_into_sampled_row(
+    delta: &SequenceDelta,
+    centroid_aa: &[Residue],
+    q_to_sample_col: &[u16],
+    row_out: &mut [u8],
+) -> bool {
+    let q_len = q_to_sample_col.len();
+    let mut q_pos = usize::from(delta.start_pos);
+    let mut c_pos = 0usize;
+    let mut mapped_canon = false;
+    for op in &delta.ops {
+        match op {
+            DeltaOp::Match { len } => {
+                let n = usize::from(len.get());
+                for off in 0..n {
+                    let qi = q_pos.saturating_add(off);
+                    let ci = c_pos.saturating_add(off);
+                    if qi < q_len
+                        && let Some(&res) = centroid_aa.get(ci)
+                    {
+                        let s_col = q_to_sample_col[qi];
+                        if s_col != u16::MAX {
+                            let aa = res.as_u8();
+                            if aa < 20 {
+                                row_out[usize::from(s_col)] = aa;
+                                mapped_canon = true;
+                            }
+                        }
+                    }
+                }
+                q_pos = q_pos.saturating_add(n);
+                c_pos = c_pos.saturating_add(n);
+            }
+            DeltaOp::Substitute { ranks } => {
+                let n = ranks.len();
+                for off in 0..n {
+                    let qi = q_pos.saturating_add(off);
+                    let ci = c_pos.saturating_add(off);
+                    if qi < q_len
+                        && let Some(&res) = centroid_aa.get(ci)
+                    {
+                        let s_col = q_to_sample_col[qi];
+                        if s_col != u16::MAX {
+                            let aa = res.as_u8();
+                            if aa < 20 {
+                                row_out[usize::from(s_col)] = aa;
+                                mapped_canon = true;
+                            }
+                        }
+                    }
+                }
+                q_pos = q_pos.saturating_add(n);
+                c_pos = c_pos.saturating_add(n);
+            }
+            DeltaOp::Delete { len } => {
+                q_pos = q_pos.saturating_add(usize::from(len.get()));
+            }
+            DeltaOp::Insert { residues } => {
+                c_pos = c_pos.saturating_add(residues.len());
+            }
+        }
+    }
+    mapped_canon
 }
 
 /// Closed policy governing whether a search window is permitted to trigger the A2 adaptive
@@ -1689,26 +1847,140 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
         }
     }
 
-    pub(super) fn should_run_pass3(
+    /// Computes cluster-deduplicated exact Ekeberg (2013) `Meff_80` strictly from `mmap`'d
+    /// `CentroidArena` over at most `256 × 256` (`<= 64 KiB`) strided entries with zero Section 5
+    /// `.pvpack` I/O (`INV-PASS3-CONDITIONAL-MEFF-1`).
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_precision_loss,
+        reason = "centroid_data_offset maps into host slice; unique cluster count clamped <= u32::MAX for f32 upper bound"
+    )]
+    pub(super) fn estimate_centroid_meff80(
         &self,
         hits: &[TransitiveClusterHit],
-        pass2_added: usize,
-    ) -> bool {
-        if pass2_added == 0 || self.query.len() < 5 || hits.is_empty() {
-            return false;
+        sorted_qual_indices: &[usize],
+    ) -> f32 {
+        let q_len = self.query.len();
+        if q_len == 0 || sorted_qual_indices.is_empty() {
+            return 0.0;
         }
-        match self.params.pass_mode {
-            HomologSearchPassMode::SinglePassFast | HomologSearchPassMode::TwoPassAdaptive => false,
-            HomologSearchPassMode::TwoPassForced => {
-                hits.len() < 512
-                    || hits
-                        .iter()
-                        .take(512)
-                        .fold(0u32, |acc, h| acc.saturating_add(h.member_count))
-                        < 10_000
+        let sample_positions =
+            select_strided_indices(sorted_qual_indices.len(), PASS3_MEFF_SAMPLE_CAP);
+        let col_positions = select_strided_indices(q_len, PASS3_MEFF_MAX_COLS);
+        let l_cols = col_positions.len();
+        if sample_positions.is_empty() || l_cols == 0 {
+            return 0.0;
+        }
+        let mut q_to_sample_col = vec![u16::MAX; q_len];
+        for (s_col, &qi) in col_positions.iter().enumerate() {
+            q_to_sample_col[qi] = u16::try_from(s_col).unwrap_or(u16::MAX);
+        }
+
+        let view = self.reader.index_view();
+        let arena = view.centroid_arena();
+        let mut flat_msa = vec![
+            crate::reader::epistasis_pool::FLAT_MSA_GAP_BYTE;
+            sample_positions.len().saturating_mul(l_cols)
+        ];
+        let mut centroid_buf: Vec<Residue> = Vec::with_capacity(q_len.min(512));
+        let mut valid_rows = 0usize;
+
+        for pos in sample_positions {
+            let hit = &hits[sorted_qual_indices[pos]];
+            let Some(meta) = view.cluster_meta(hit.cluster_id) else {
+                continue;
+            };
+            let len = meta.centroid_len as usize;
+            let off = meta.centroid_data_offset as usize;
+            let aa_bytes = packed_5bit_byte_len(len);
+            let Some(slice) = arena.get(off..off + aa_bytes) else {
+                continue;
+            };
+            if !pvault_core::packed::unpack_residues_5bit_into(slice, len, &mut centroid_buf) {
+                continue;
             }
-            HomologSearchPassMode::ThreePassIterative => true,
+            let row_start = valid_rows * l_cols;
+            let row_out = &mut flat_msa[row_start..row_start + l_cols];
+            if project_centroid_delta_into_sampled_row(
+                &hit.query_to_centroid,
+                &centroid_buf,
+                &q_to_sample_col,
+                row_out,
+            ) {
+                valid_rows += 1;
+            } else {
+                row_out.fill(crate::reader::epistasis_pool::FLAT_MSA_GAP_BYTE);
+            }
         }
+        if valid_rows == 0 {
+            return 0.0;
+        }
+        let neff = crate::reader::conservation::compute_ekeberg_weights_and_neff(
+            &flat_msa[..valid_rows * l_cols],
+            valid_rows,
+            l_cols,
+        )
+        .neff;
+        if !neff.is_finite() || neff < 0.0 {
+            return 0.0;
+        }
+        neff.min(sorted_qual_indices.len() as f32)
+    }
+
+    /// Evaluates whether conditional iterative Pass 3 should execute after Pass 2 (or host Pass 2b /
+    /// A2 rescue) using canonical `E <= 1e-3` frontier qualification and cluster-deduplicated
+    /// Ekeberg `Meff_80` saturation (`INV-PASS3-CONDITIONAL-MEFF-1`, `INV-PASS3-ANTI-DRIFT-2`).
+    pub(super) fn classify_pass3_trigger(
+        &self,
+        hits: &[TransitiveClusterHit],
+        frontier_offset: usize,
+        pass2_added: usize,
+    ) -> (Pass3TriggerDecision, f32) {
+        if matches!(self.params.pass_mode, HomologSearchPassMode::SinglePassFast) {
+            return (Pass3TriggerDecision::SkipByPassMode, 0.0);
+        }
+        if pass2_added == 0 || self.query.len() < 5 || hits.is_empty() {
+            return (Pass3TriggerDecision::SkipNoQualifiedFrontier, 0.0);
+        }
+        let max_ev = self.effective_pass3_max_e_value();
+        let offset = frontier_offset.min(hits.len());
+        let has_qual_frontier = hits[offset..]
+            .iter()
+            .any(|h| is_pass3_profile_qualified(h, max_ev));
+        if !has_qual_frontier {
+            return (Pass3TriggerDecision::SkipNoQualifiedFrontier, 0.0);
+        }
+        if matches!(
+            self.params.pass_mode,
+            HomologSearchPassMode::ThreePassIterative
+        ) {
+            return (Pass3TriggerDecision::RunForcedThreePass, 0.0);
+        }
+        let sorted_qual = dedup_and_sort_qualified_hits(hits, max_ev);
+        let qual_cluster_count = sorted_qual.len();
+        if matches!(self.params.pass_mode, HomologSearchPassMode::TwoPassForced) {
+            if qual_cluster_count < PASS3_FORCED_SATURATION_CLUSTERS {
+                return (Pass3TriggerDecision::RunForcedShallowClusters, 0.0);
+            }
+            let top_qual_members = sorted_qual
+                .iter()
+                .take(PASS3_FORCED_SATURATION_CLUSTERS)
+                .fold(0u32, |acc, &idx| acc.saturating_add(hits[idx].member_count));
+            if top_qual_members < PASS3_FORCED_SATURATION_MEMBERS {
+                return (Pass3TriggerDecision::RunForcedShallowMembers, 0.0);
+            }
+        }
+        let meff_80 = self.estimate_centroid_meff80(hits, &sorted_qual);
+        if meff_80 < PASS3_SATURATION_MEFF80_THRESHOLD {
+            return (Pass3TriggerDecision::RunShallowMeff, meff_80);
+        }
+        if self.query.len() <= PASS3_SHORT_QUERY_MAX_LEN
+            && qual_cluster_count < PASS3_SHORT_QUERY_SHALLOW_CLUSTERS
+            && meff_80 < PASS3_SHORT_QUERY_MEFF80_THRESHOLD
+        {
+            return (Pass3TriggerDecision::RunShallowShortDomain, meff_80);
+        }
+        (Pass3TriggerDecision::SkipSaturatedFamily, meff_80)
     }
 
     fn push_pass2_candidate_hits(
@@ -1865,11 +2137,12 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
         &self,
         hits: &mut Vec<TransitiveClusterHit>,
         seen_clusters: &mut RoaringBitmap,
-        frontier_offset: usize,
+        origin: ProfilePassOrigin,
+        shallow_pass3: bool,
         seed_cache: &mut std::collections::HashMap<ClusterId, SeedCentroidEntry>,
     ) -> usize {
-        let tier = ProfilePassTier::classify(hits, frontier_offset);
-        let collected = self.collect_pass2_seed_centroids(hits, frontier_offset, seed_cache);
+        let tier = ProfilePassTier::classify(hits, origin, shallow_pass3);
+        let collected = self.collect_pass2_seed_centroids(hits, origin, seed_cache);
         if collected.seed_centroids.is_empty() {
             return 0;
         }
@@ -1897,12 +2170,13 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
                 })
             })
             .collect();
-        let max_extra_native =
-            if frontier_offset == 0 && seed_refs.len() < ULTRA_SHALLOW_PASS2_STAGE0_CLUSTER_GATE {
-                MAX_PASS2_SYNCMER_SEEDS.saturating_sub(seed_refs.len())
-            } else {
-                0
-            };
+        let max_extra_native = if !origin.is_pass3_or_followup()
+            && seed_refs.len() < ULTRA_SHALLOW_PASS2_STAGE0_CLUSTER_GATE
+        {
+            MAX_PASS2_SYNCMER_SEEDS.saturating_sub(seed_refs.len())
+        } else {
+            0
+        };
         let extra_native_seeds = collect_sparse_pass2_native_member_seeds(
             self.reader,
             &local_clusters,
@@ -1911,6 +2185,8 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
             15.min(self.query.len()).max(1),
             self.native_max_centroid_len,
         );
+        // Strictly centroid-anchored iterative PSSM (`INV-PSSM-MEMBER-ENRICHED-SEED-1`:
+        // zero `.pvpack` member injection inside iterative `run_profile_pass`).
         let pssm = QueryPssmProfile::from_seed_centroids(self.query, &seed_refs);
         let shortlist_spec = ProfilePassShortlistSpec {
             seed_centroids: &collected.seed_centroids,
@@ -2040,7 +2316,8 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
         if hits.is_empty() && self.params.external_seed_centroids.is_empty() {
             return QueryPssmProfile::from_query_blosum62_prior(self.query);
         }
-        let collected = self.collect_pass2_seed_centroids(hits, 0, seed_cache);
+        let collected =
+            self.collect_pass2_seed_centroids(hits, ProfilePassOrigin::Pass2, seed_cache);
         if collected.seed_centroids.is_empty() {
             return QueryPssmProfile::from_query_blosum62_prior(self.query);
         }
@@ -2179,8 +2456,25 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
         if a2_added > 0 {
             sort_homolog_hits(&mut hits[pre_a2_hits..]);
         }
-        let followup_added = if a2_added > 0 && pre_a2_hits < sweep_policy.range_b_hit_ceiling {
-            self.run_profile_pass(hits, seen_clusters, pre_a2_hits, seed_cache)
+        let max_ev = self.effective_pass3_max_e_value();
+        let has_qual_a2 = a2_added > 0
+            && hits[pre_a2_hits..]
+                .iter()
+                .any(|h| is_pass3_profile_qualified(h, max_ev));
+        let run_followup = has_qual_a2
+            && (pre_a2_hits < sweep_policy.range_b_hit_ceiling
+                || self
+                    .classify_pass3_trigger(hits, pre_a2_hits, a2_added)
+                    .0
+                    .should_run());
+        let followup_added = if run_followup {
+            self.run_profile_pass(
+                hits,
+                seen_clusters,
+                ProfilePassOrigin::PostA2Followup { pre_a2_hits },
+                true,
+                seed_cache,
+            )
         } else {
             0
         };
@@ -2509,16 +2803,37 @@ fn run_adaptive_host_containment_stage<S: VaultStorage>(
     if ctx.should_run_pass2(hits) {
         seed_cache.reserve(MAX_PASS1_PROFILE_SEEDS * 2);
         let host_pass1_len = hits.len();
-        let host_pass2_added = ctx.run_profile_pass(hits, seen_clusters, 0, seed_cache);
-        if ctx.should_run_pass3(hits, host_pass2_added) {
-            let _ = ctx.run_profile_pass(hits, seen_clusters, host_pass1_len, seed_cache);
+        let host_pass2_added = ctx.run_profile_pass(
+            hits,
+            seen_clusters,
+            ProfilePassOrigin::Pass2,
+            false,
+            seed_cache,
+        );
+        let (p3_dec, _) = ctx.classify_pass3_trigger(hits, host_pass1_len, host_pass2_added);
+        if p3_dec.should_run() {
+            let _ = ctx.run_profile_pass(
+                hits,
+                seen_clusters,
+                ProfilePassOrigin::Pass3Frontier {
+                    frontier_offset: host_pass1_len,
+                },
+                p3_dec.is_shallow(),
+                seed_cache,
+            );
         }
         // If native Pass 1 had zero seeds, also let rescued host seeds sweep the native length
         // band `native_min..=native_max` once to recover distant single-domain twilight homologs.
         if pre_host_hits_len == 0 && !hits.is_empty() {
             ctx.min_centroid_len = native_min;
             ctx.max_centroid_len = native_max;
-            let _ = ctx.run_profile_pass(hits, seen_clusters, 0, seed_cache);
+            let _ = ctx.run_profile_pass(
+                hits,
+                seen_clusters,
+                ProfilePassOrigin::Pass2,
+                false,
+                seed_cache,
+            );
         }
     }
     ctx.min_centroid_len = native_min;
@@ -2555,9 +2870,24 @@ pub(super) fn run_window_homolog_search_with_stats<S: VaultStorage>(
         initialized_tracking = true;
         seed_cache.reserve(MAX_PASS1_PROFILE_SEEDS * 2);
         let pass1_len = hits.len();
-        let pass2_added = ctx.run_profile_pass(&mut hits, &mut seen_clusters, 0, &mut seed_cache);
-        if ctx.should_run_pass3(&hits, pass2_added) {
-            let _ = ctx.run_profile_pass(&mut hits, &mut seen_clusters, pass1_len, &mut seed_cache);
+        let pass2_added = ctx.run_profile_pass(
+            &mut hits,
+            &mut seen_clusters,
+            ProfilePassOrigin::Pass2,
+            false,
+            &mut seed_cache,
+        );
+        let (p3_dec, _) = ctx.classify_pass3_trigger(&hits, pass1_len, pass2_added);
+        if p3_dec.should_run() {
+            let _ = ctx.run_profile_pass(
+                &mut hits,
+                &mut seen_clusters,
+                ProfilePassOrigin::Pass3Frontier {
+                    frontier_offset: pass1_len,
+                },
+                p3_dec.is_shallow(),
+                &mut seed_cache,
+            );
         }
     }
     // Phase B: if post-native search is still sparse on an eligible excised domain, run disjoint

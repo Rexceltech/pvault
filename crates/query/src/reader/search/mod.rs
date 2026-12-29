@@ -122,6 +122,58 @@ pub(super) const MAX_REPEATS_PER_CLUSTER: usize = 8;
 pub(super) const MAX_UNCOVERED_DOMAIN_SPANS: usize = 4;
 pub(super) const MIN_UNCOVERED_DOMAIN_LEN: usize = 40;
 
+/// Canonical PSI-BLAST / `MMseqs2` profile inclusion E-value ceiling (`1e-3`, Altschul et al.
+/// 1997; Steinegger & Söding 2017; Mirdita et al. 2022) strictly enforced on Pass-3 and
+/// Post-A2 follow-up seed centroids to prevent iterative profile drift (`INV-PASS3-ANTI-DRIFT-2`).
+pub(super) const PASS3_PROFILE_INCLUSION_MAX_E_VALUE: f64 = 1.0e-3;
+
+/// Canonical `AlphaFold2` / `ColabFold` folding-saturation diversity threshold (`Meff_80 >= 100`,
+/// Morcos et al. 2011; Ekeberg et al. 2013; Jumper et al. 2021; Mirdita et al. 2022) below which
+/// conditional iterative Pass 3 activates (`INV-PASS3-CONDITIONAL-MEFF-1`).
+pub(super) const PASS3_SATURATION_MEFF80_THRESHOLD: f32 = 100.0;
+
+/// Short-domain query length boundary (`<= 120 aa`) where open-syncmer (`k = 7`) sparsity permits
+/// a secondary shallow-short Pass-3 trigger when unique qualified clusters `< 400` and
+/// `centroid_meff_80 < 150.0` (`INV-PASS3-CONDITIONAL-MEFF-1`).
+pub(super) const PASS3_SHORT_QUERY_MAX_LEN: usize = 120;
+
+/// Maximum unique `E <= 1e-3` cluster count for the shallow-short (`L <= 120 aa`) Pass-3 trigger,
+/// cleanly skipping deeply saturated short families (`1UBQ`, `1APS`, `2CRE_A`).
+pub(super) const PASS3_SHORT_QUERY_SHALLOW_CLUSTERS: usize = 400;
+
+/// Elevated `centroid_meff_80` ceiling (`150.0`) paired with [`PASS3_SHORT_QUERY_SHALLOW_CLUSTERS`]
+/// strictly on short (`L <= 120 aa`) queries.
+pub(super) const PASS3_SHORT_QUERY_MEFF80_THRESHOLD: f32 = 150.0;
+
+/// Maximum strided cluster centroids projected into the flat L2-resident Ekeberg `Meff_80` matrix
+/// during conditional Pass-3 saturation checking (`<= 64 KiB`, zero `.pvpack` I/O).
+pub(super) const PASS3_MEFF_SAMPLE_CAP: usize = 256;
+
+/// Maximum strided query columns projected into the flat L2-resident Ekeberg `Meff_80` matrix
+/// (`<= 256 * 256 = 64 KiB` even on `4,096 aa` giant queries).
+pub(super) const PASS3_MEFF_MAX_COLS: usize = 256;
+
+/// Under recall-maximizing [`HomologSearchPassMode::TwoPassForced`] (`colabfold` `uniref.a3m`,
+/// `pair.a3m` Stage 1, `pvault search --pass-mode two_pass`), Pass 3 also executes whenever unique
+/// `E <= 1e-3` cluster depth is `< 512` OR total member count across the top `512` qualified
+/// clusters is `< 10_000` (preserving deep co-evolution and taxonomic-pairing depth on `UniRef30`
+/// where 30%-clustered centroids have `centroid_meff_80 ≈ qual_cluster_count`, while still skipping
+/// deeply saturated families like `2V9S_A`, `BRAF_766`, and `1YGY_A` with `0 ms` extra search).
+pub(super) const PASS3_FORCED_SATURATION_CLUSTERS: usize = 512;
+pub(super) const PASS3_FORCED_SATURATION_MEMBERS: u32 = 10_000;
+
+/// Returns `true` iff `hit` satisfies the fail-closed canonical Pass-3 profile inclusion gate
+/// (`finite`, `>= 0.0`, `<= max_e_value`; `INV-PASS3-ANTI-DRIFT-2`).
+#[inline]
+#[must_use]
+pub(super) fn is_pass3_profile_qualified(hit: &TransitiveClusterHit, max_e_value: f64) -> bool {
+    hit.e_value.is_finite()
+        && hit.e_value >= 0.0
+        && max_e_value.is_finite()
+        && max_e_value >= 0.0
+        && hit.e_value <= max_e_value
+}
+
 /// Returns `true` iff two 1-based inclusive query spans `[s_a, e_a]` and `[s_b, e_b]`
 /// overlap by more than `max_slack_aa` residues or `>= 20%` of the shorter span.
 #[inline]
@@ -869,6 +921,24 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
     #[inline]
     pub(super) fn effective_host_max_ev(&self) -> f64 {
         evalue_policy::Pass2EValuePolicy::effective_host_cap_for(self.params.max_e_value)
+    }
+
+    /// Returns the effective Pass-3 / Post-A2 profile inclusion E-value ceiling:
+    /// `min(1e-3, user_max_e_value)` further clamped by `effective_host_max_ev` when in widened
+    /// multi-domain host containment (`INV-PASS3-ANTI-DRIFT-2`).
+    #[inline]
+    pub(super) fn effective_pass3_max_e_value(&self) -> f64 {
+        let base = self
+            .params
+            .max_e_value
+            .map_or(PASS3_PROFILE_INCLUSION_MAX_E_VALUE, |u| {
+                u.get().min(PASS3_PROFILE_INCLUSION_MAX_E_VALUE)
+            });
+        if self.is_in_widened_host_pass() {
+            base.min(self.effective_host_max_ev())
+        } else {
+            base
+        }
     }
 
     /// Enforces the uniform host-containment quality & E-value gate on any widened host hit

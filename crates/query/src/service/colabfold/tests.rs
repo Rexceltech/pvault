@@ -2839,3 +2839,102 @@ fn test_msa_qc_summary_exact_percentiles_x_masked_and_non_poisoning_unique() {
     assert_eq!(qc.low_cov_count, 2);
     assert_eq!(qc.x_masked_count, 2);
 }
+
+#[test]
+fn template_m8_emits_up_to_300_valid_hits_while_capping_cifs_at_4_and_decoupling_3di() {
+    use super::templates::{
+        AdmittedPdb70Csr, TEMPLATE_3DI_FALLBACK_LIMIT, TEMPLATE_3DI_FALLBACK_MIN_DISTINCT_PROTEINS,
+        TemplateDedupPolicy,
+    };
+    use super::{MAX_COLABFOLD_CIF_TEMPLATES_PER_CHAIN, MAX_COLABFOLD_M8_HITS_PER_CHAIN};
+    use pvault_core::types::Residue;
+
+    assert_eq!(MAX_COLABFOLD_M8_HITS_PER_CHAIN, 300);
+    assert_eq!(MAX_COLABFOLD_CIF_TEMPLATES_PER_CHAIN, 4);
+    assert_eq!(TEMPLATE_3DI_FALLBACK_MIN_DISTINCT_PROTEINS, 50);
+    assert_eq!(TEMPLATE_3DI_FALLBACK_LIMIT, 64);
+
+    // 1. Verify AdmittedPdb70Csr intrusive 8,000-bucket 3-mer inverted index matches the exact
+    // two-pointer reference (`is_redundant_pdb70_member`) bit-for-bit across 320 sequences
+    // (mix of diverse chains, near-clones >= 75% ID, and short < 15 aa edge cases).
+    let mut csr = AdmittedPdb70Csr::with_capacity(MAX_COLABFOLD_M8_HITS_PER_CHAIN as usize);
+    let mut ref_admitted: Vec<(Vec<Residue>, Vec<u16>)> = Vec::new();
+    let mut scratch = pvault_core::search::AlignerScratch::default();
+
+    let mut state = 0x5A17_9C2D_E3F1_4B81u64;
+    let mut next_aa = || -> Residue {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        Residue::ALL[((state >> 32) as usize) % 20]
+    };
+
+    let mut seqs: Vec<Vec<Residue>> = Vec::with_capacity(320);
+    for i in 0..320usize {
+        if i == 5 {
+            // Short < 15 aa edge case (must never be flagged redundant).
+            seqs.push((0..12).map(|_| next_aa()).collect());
+        } else if i > 10 && i % 7 == 0 {
+            // Near-clone (~90% ID) of an earlier diverse sequence.
+            let mut clone = seqs[i - 8].clone();
+            if clone.len() >= 20 {
+                clone[3] = Residue::ALL[(clone[3].as_usize() + 1) % 20];
+                clone[11] = Residue::ALL[(clone[11].as_usize() + 2) % 20];
+            }
+            seqs.push(clone);
+        } else {
+            seqs.push((0..80).map(|_| next_aa()).collect());
+        }
+    }
+
+    for seq in &seqs {
+        let kmers =
+            VaultService::<pvault_storage::backend::LocalMmapStorage>::extract_sorted_exact_3mers(
+                seq,
+            );
+        let got = csr.is_redundant(seq, &kmers, &mut scratch);
+        let expected =
+            VaultService::<pvault_storage::backend::LocalMmapStorage>::is_redundant_pdb70_member(
+                seq,
+                &kmers,
+                &ref_admitted,
+                &mut scratch,
+            );
+        assert_eq!(
+            got, expected,
+            "AdmittedPdb70Csr must be bit-identical to count_sorted_u16_overlap reference"
+        );
+        if !got {
+            csr.push(seq, &kmers);
+            ref_admitted.push((seq.clone(), kmers));
+        }
+    }
+    assert!(
+        ref_admitted.len() > 250,
+        "expected > 250 non-redundant sequences admitted, got {}",
+        ref_admitted.len()
+    );
+
+    // 2. Verify dedup_template_hits_by_sequence scales cleanly up to 300 distinct hits without duplicates.
+    let candidates: Vec<P3dStructuralSearchHitDto> = (0..340u32)
+        .map(|i| {
+            let b0 = char::from(b'a' + ((i / 26) % 26) as u8);
+            let b1 = char::from(b'a' + (i % 26) as u8);
+            let acc = format!("1{b0}{b1}a_A");
+            make_cf_test_hit(i, &acc, 1, 80, 1, 80)
+        })
+        .collect();
+    let deduped =
+        VaultService::<pvault_storage::backend::LocalMmapStorage>::dedup_template_hits_by_sequence(
+            None,
+            &[],
+            candidates,
+            TemplateDedupPolicy::for_colabfold_chain(
+                MAX_COLABFOLD_M8_HITS_PER_CHAIN as usize,
+                false,
+            ),
+        );
+    assert_eq!(deduped.len(), 300);
+    let uniq_ids: std::collections::HashSet<u32> = deduped.iter().map(|h| h.chain_id).collect();
+    assert_eq!(uniq_ids.len(), 300);
+}

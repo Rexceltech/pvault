@@ -36,8 +36,10 @@ pub use templates::{
     split_colabfold_template_and_chain,
 };
 
-/// Maximum 13-column `pdb70.m8` structural template rows emitted per query chain (`INV-CF-EXP-TEMPLATES-3`).
-pub const MAX_COLABFOLD_M8_HITS_PER_CHAIN: u32 = 50;
+/// Maximum 13-column `pdb70.m8` structural template rows emitted per query chain
+/// (`INV-CF-EXP-TEMPLATES-3`, `INV-CF-TPL300-BOUNDED-FALLBACK-4`, matching upstream
+/// `api.colabfold.com` `mmseqs search --max-seqs 300`).
+pub const MAX_COLABFOLD_M8_HITS_PER_CHAIN: u32 = 300;
 
 /// Maximum `<template_id>.cif` 3D coordinate files embedded per query chain (`INV-CF-EXP-TEMPLATES-3`).
 pub const MAX_COLABFOLD_CIF_TEMPLATES_PER_CHAIN: usize = 4;

@@ -82,7 +82,7 @@ pub(crate) struct PssmP1dSearchConfig {
 impl PssmP1dSearchConfig {
     pub(crate) const DEFAULT: Self = Self {
         stage1_dp_cap: 1_024,
-        returned_hit_cap: 224,
+        returned_hit_cap: 320,
         chains_per_protein_cap: 1,
         e_value_ceiling: 1.0,
     };

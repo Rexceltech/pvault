@@ -6,7 +6,7 @@ use super::{
     MAX_PASS2_COHORT_BUCKETS, MAX_PASS2_COHORT_SIZE, MAX_PASS2_STAGE1_CANDIDATES,
     MAX_PASS2_SYNCMER_SEEDS, PackedClusterVote, SHORTLIST_CAP_SINGLE_PASS,
     SPARSE_PASS1_HIT_THRESHOLD, SeedCentroidEntry, Stage0ClusterCandidate, TransitiveClusterHit,
-    select_strided_indices,
+    is_pass3_profile_qualified, select_strided_indices,
 };
 use pvault_core::packed::{packed_5bit_byte_len, unpack_residues_5bit_into};
 use pvault_core::search::{
@@ -62,6 +62,39 @@ pub(super) struct OrphanRangeScanSpec<'a> {
     pub(super) top_k: usize,
 }
 
+/// Explicit caller-supplied provenance for `run_profile_pass`, separating Pass 2 from
+/// `E <= 1e-3`-gated Conditional/Forced Pass 3 and Post-A2 Follow-Up (`INV-PASS3-ANTI-DRIFT-2`).
+///
+/// Pass role, seed E-value gating, and frontier membership are never inferred from `offset == 0`,
+/// preventing `pass1_len == 0` (`envdb`) and `pre_a2_hits == 0` ultra-orphan misclassification.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(super) enum ProfilePassOrigin {
+    /// Initial Pass-2 profile expansion seeded from Pass-1 hits.
+    Pass2,
+    /// Iterative Pass-3 expansion seeded strictly from `E <= effective_pass3_max_ev` hits,
+    /// treating `hits[frontier_offset..]` as the newly discovered Pass-2 frontier.
+    Pass3Frontier { frontier_offset: usize },
+    /// Bounded Post-A2 follow-up expansion seeded strictly from `E <= effective_pass3_max_ev`
+    /// hits, treating `hits[pre_a2_hits..]` as the newly rescued A2 frontier.
+    PostA2Followup { pre_a2_hits: usize },
+}
+
+impl ProfilePassOrigin {
+    #[inline]
+    pub(super) const fn is_pass3_or_followup(self) -> bool {
+        !matches!(self, Self::Pass2)
+    }
+
+    #[inline]
+    pub(super) const fn frontier_offset(self) -> usize {
+        match self {
+            Self::Pass2 => 0,
+            Self::Pass3Frontier { frontier_offset } => frontier_offset,
+            Self::PostA2Followup { pre_a2_hits } => pre_a2_hits,
+        }
+    }
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(super) enum ProfilePassTier {
     Pass2Standard,
@@ -73,15 +106,19 @@ pub(super) enum ProfilePassTier {
 
 impl ProfilePassTier {
     #[inline]
-    pub(super) fn classify(hits: &[TransitiveClusterHit], frontier_offset: usize) -> Self {
+    pub(super) fn classify(
+        hits: &[TransitiveClusterHit],
+        origin: ProfilePassOrigin,
+        shallow_pass3: bool,
+    ) -> Self {
         let is_sparse = is_sparse_hit_set(hits);
-        if frontier_offset == 0 {
+        if !origin.is_pass3_or_followup() {
             if is_sparse {
                 Self::Pass2Sparse
             } else {
                 Self::Pass2Standard
             }
-        } else if is_sparse {
+        } else if is_sparse || shallow_pass3 {
             Self::Pass3FrontierSparse
         } else if hits.len() >= 128 {
             Self::Pass3FrontierDense
@@ -106,6 +143,16 @@ impl ProfilePassTier {
     #[inline]
     const fn is_pass3_dense(self) -> bool {
         matches!(self, Self::Pass3FrontierDense)
+    }
+
+    #[inline]
+    const fn frontier_syncmer_seed_cap(self) -> usize {
+        match self {
+            Self::Pass3FrontierStandard | Self::Pass3FrontierDense => MAX_PASS2_SYNCMER_SEEDS / 2,
+            Self::Pass3FrontierSparse | Self::Pass2Standard | Self::Pass2Sparse => {
+                MAX_PASS2_SYNCMER_SEEDS
+            }
+        }
     }
 
     /// Returns adaptive A1 consensus-anchored + query-anchored PSSM Open Syncmer expansion
@@ -343,20 +390,27 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
     pub(super) fn collect_pass2_seed_centroids(
         &self,
         hits: &[TransitiveClusterHit],
-        frontier_offset: usize,
+        origin: ProfilePassOrigin,
         seed_cache: &mut std::collections::HashMap<ClusterId, SeedCentroidEntry>,
     ) -> CollectedPass2Seeds {
         let view = self.reader.index_view();
         let arena = view.centroid_arena();
-        let seed_indices = select_frontier_seed_indices(hits.len(), frontier_offset);
+        let effective_pass3_max_ev = self.effective_pass3_max_e_value();
+        let seed_indices = select_qualified_seed_indices(hits, origin, effective_pass3_max_ev);
+        if origin.is_pass3_or_followup() && seed_indices.is_empty() {
+            return CollectedPass2Seeds {
+                seed_centroids: Vec::new(),
+                frontier_seed_positions: Vec::new(),
+                local_seed_clusters: Vec::new(),
+            };
+        }
         let ext_len = self
             .params
             .external_seed_centroids
             .len()
             .min(MAX_PASS1_PROFILE_SEEDS);
         let mut local_seeds = Vec::with_capacity(seed_indices.len());
-        for idx in seed_indices {
-            let is_frontier = frontier_offset > 0 && idx >= frontier_offset;
+        for (idx, is_frontier) in seed_indices {
             let hit = &hits[idx];
             if let Some(cached) = seed_cache.get(&hit.cluster_id) {
                 let mut entry = cached.clone();
@@ -466,7 +520,7 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
         let syncmer_indices: Vec<usize> = if shortlist_spec.tier.is_pass3_frontier() {
             select_strided_indices(
                 shortlist_spec.frontier_seed_positions.len(),
-                MAX_PASS2_SYNCMER_SEEDS / 2,
+                shortlist_spec.tier.frontier_syncmer_seed_cap(),
             )
             .into_iter()
             .map(|r| shortlist_spec.frontier_seed_positions[r])
@@ -898,6 +952,67 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
     }
 }
 
+/// Filters `hits` strictly by [`is_pass3_profile_qualified`] *before* strided selection under
+/// `Pass3Frontier` / `PostA2Followup`, marking every selected `idx >= offset` as frontier
+/// regardless of whether `offset == 0` (`INV-PASS3-ANTI-DRIFT-2`).
+pub(super) fn select_qualified_seed_indices(
+    hits: &[TransitiveClusterHit],
+    origin: ProfilePassOrigin,
+    effective_pass3_max_ev: f64,
+) -> Vec<(usize, bool)> {
+    if !origin.is_pass3_or_followup() {
+        return select_strided_indices(
+            hits.len().min(MAX_PASS1_PROFILE_POOL),
+            MAX_PASS1_PROFILE_SEEDS,
+        )
+        .into_iter()
+        .map(|idx| (idx, false))
+        .collect();
+    }
+    let offset = origin.frontier_offset().min(hits.len());
+    let mut qual_frontier: Vec<usize> = Vec::with_capacity(
+        hits.len()
+            .saturating_sub(offset)
+            .min(MAX_PASS1_PROFILE_POOL),
+    );
+    for (idx, hit) in hits.iter().enumerate().skip(offset) {
+        if is_pass3_profile_qualified(hit, effective_pass3_max_ev) {
+            qual_frontier.push(idx);
+            if qual_frontier.len() >= MAX_PASS1_PROFILE_POOL {
+                break;
+            }
+        }
+    }
+    if qual_frontier.is_empty() {
+        return Vec::new();
+    }
+    let mut qual_core: Vec<usize> = Vec::with_capacity(offset.min(MAX_PASS1_PROFILE_POOL));
+    for (idx, hit) in hits.iter().enumerate().take(offset) {
+        if is_pass3_profile_qualified(hit, effective_pass3_max_ev) {
+            qual_core.push(idx);
+            if qual_core.len() >= MAX_PASS1_PROFILE_POOL {
+                break;
+            }
+        }
+    }
+    let core_quota = (MAX_PASS1_PROFILE_SEEDS / 4).min(qual_core.len());
+    let frontier_quota = MAX_PASS1_PROFILE_SEEDS
+        .saturating_sub(core_quota)
+        .min(qual_frontier.len());
+
+    let frontier_sel = select_strided_indices(qual_frontier.len(), frontier_quota);
+    let core_sel = select_strided_indices(qual_core.len(), core_quota);
+    let mut out = Vec::with_capacity(frontier_sel.len() + core_sel.len());
+    for rel in frontier_sel {
+        out.push((qual_frontier[rel], true));
+    }
+    for rel in core_sel {
+        out.push((qual_core[rel], false));
+    }
+    out
+}
+
+#[cfg(test)]
 pub(super) fn select_frontier_seed_indices(hits_len: usize, frontier_offset: usize) -> Vec<usize> {
     if frontier_offset == 0 || frontier_offset >= hits_len {
         return select_strided_indices(
