@@ -82,14 +82,17 @@ pub const MAX_COLABFOLD_MSA_ROWS: u32 = 32_768;
 /// Bounded safety ceiling on decoded MSA rows returned under `ColabFoldFilterMode::NoFilter` (`65,536`).
 pub const MAX_COLABFOLD_NOFILTER_MSA_ROWS: u32 = 65_536;
 
-/// Default top-$K$ homologous clusters merged per chain (`2,048`, retaining 100% of Pass 1 + Pass 2 aligned clusters).
-pub const DEFAULT_MAX_CLUSTERS: NonZeroU16 = match NonZeroU16::new(2_048) {
+/// Default top-$K$ homologous clusters merged per chain (`4,096`, aligned with `SHORTLIST_CAP_TWO_PASS`
+/// so native and disjoint multi-domain host clusters are retained without premature truncation).
+pub const DEFAULT_MAX_CLUSTERS: NonZeroU16 = match NonZeroU16::new(4_096) {
     Some(v) => v,
     None => unreachable!(),
 };
 
-/// Default per-cluster row cap (`1,024`, preventing any single large cluster from monopolizing the merged row budget).
-pub const DEFAULT_MAX_SEQS_PER_CLUSTER: NonZeroU32 = match NonZeroU32::new(1_024) {
+/// Default per-cluster row cap (`4,096`, scaled proportionally with `DEFAULT_MAX_TOTAL_SEQS = 32,768`
+/// under strict water-filling so giant `UniRef30` superfamily clusters unlock full diversity without
+/// starving smaller clusters).
+pub const DEFAULT_MAX_SEQS_PER_CLUSTER: NonZeroU32 = match NonZeroU32::new(4_096) {
     Some(v) => v,
     None => unreachable!(),
 };

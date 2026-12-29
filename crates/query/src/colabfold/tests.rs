@@ -3205,6 +3205,135 @@ fn test_realign_accepts_cleaner_local_sw_trim_without_dropped_cols_tax() -> anyh
     Ok(())
 }
 
+#[test]
+fn test_realign_preserves_homologous_termini_and_replaces_negative_transitive_monotonically()
+-> anyhow::Result<()> {
+    use super::projection::{
+        DirectPssmRealignSpec, RealignPostGuard, realign_projected_member_if_beneficial,
+    };
+    use pvault_core::search::QueryPssmProfile;
+    use pvault_core::types::{DeltaOp, EmittedRowSpan, Residue, SequenceDelta, TopologyMode};
+    use pvault_storage::backend::{LocalMmapStorage, VaultStorage};
+    use pvault_storage::reader::{TransitiveQueryContext, VaultReader};
+    use pvault_storage::writer::VaultWriter;
+    use pvault_test_utils::parse_stockholm_stream;
+    use std::io::Cursor;
+
+    let core_seq = b"ACDEFGHIKLMNPQRSTVWYACDEFGHIKL";
+    let mut query_ascii = Vec::from(core_seq.as_slice());
+    query_ascii.extend_from_slice(b"AAAAAAAAAA");
+    let q_res: Vec<Residue> = query_ascii
+        .iter()
+        .map(|&b| Residue::from_ascii(b).expect("aa"))
+        .collect();
+    let pssm = QueryPssmProfile::from_query_blosum62_prior(&q_res);
+
+    // 30-aa conserved core + 10-aa weakly divergent homologous C-terminus (-1.0 half-bit/col).
+    let mut member_seq = Vec::from(core_seq.as_slice());
+    member_seq.extend_from_slice(b"EEEEEEEEEE");
+    let sto = format!(
+        "# STOCKHOLM 1.0\n#=GF AC PF99998\nCENTROID/1-40 {}\nMEMBER1/1-40  {}\n//\n",
+        std::str::from_utf8(&query_ascii)?,
+        std::str::from_utf8(&member_seq)?,
+    );
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("realign_margin_test.pvault");
+    let mut writer = VaultWriter::new(TopologyMode::Monolithic);
+    parse_stockholm_stream(Cursor::new(sto.as_bytes()), |c| writer.add_cluster(c))?;
+    writer.finish(&path)?;
+
+    let reader = VaultReader::open(LocalMmapStorage::open(&path)?)?;
+    let cid = pvault_core::types::ClusterId::ZERO;
+    let meta = reader.index_view().cluster_meta(cid).expect("meta");
+    let profile = reader.unpack_centroid_profile(cid)?;
+    let block_bytes = reader
+        .storage()
+        .fetch_extent(meta.delta_extent().expect("extent"))?;
+    let q_to_c = SequenceDelta {
+        start_pos: 0,
+        ops: vec![DeltaOp::Match {
+            len: core::num::NonZeroU16::new(40).expect("nz"),
+        }],
+    };
+    let tctx = TransitiveQueryContext {
+        cluster_id: cid,
+        meta: &meta,
+        profile: &profile,
+        query: &q_res,
+        q_to_c: &q_to_c,
+        block_bytes: &block_bytes,
+    };
+    let spec = DirectPssmRealignSpec {
+        reader: &reader,
+        tctx: &tctx,
+        pssm: &pssm,
+        domain_span: None,
+        seq_id: SeqId::new(meta.first_seq_id + 1).expect("member sid"),
+        seq_len: 40,
+        post_guard: RealignPostGuard::None,
+    };
+    let mut direct_scratch = Vec::new();
+
+    // 1. Weakly divergent homologous C-terminus (-1.0 half-bit/col across 10 cols) must be preserved.
+    let mut seq_buf = member_seq;
+    seq_buf[0] = b'-';
+    let mut row_span = EmittedRowSpan::full_length(40);
+    assert!(
+        !realign_projected_member_if_beneficial(
+            &spec,
+            &mut seq_buf,
+            0,
+            &mut row_span,
+            &mut direct_scratch
+        ),
+        "Local SW trimming a -1.0 half-bit/col homologous terminus must be blocked by +2*dropped_cols"
+    );
+
+    // 2. Negative-scoring misaligned transitive projection must be monotonically replaced.
+    let mut broken_trans = b"WWWWWWWWWW-WWWWWWWWWW-WWWWWWWWWW-EEEEEEEEE".to_vec();
+    broken_trans.truncate(40);
+    assert!(pssm.score_a3m_row_gotoh_unbiased_signed(&broken_trans) < 0);
+    assert_eq!(pssm.score_a3m_row_gotoh_unbiased(&broken_trans), 0);
+    let mut broken_span = EmittedRowSpan::full_length(40);
+    assert!(
+        realign_projected_member_if_beneficial(
+            &spec,
+            &mut broken_trans,
+            0,
+            &mut broken_span,
+            &mut direct_scratch
+        ),
+        "Negative-scoring misaligned transitive projection must be monotonically replaced by positive Local SW"
+    );
+    assert!(pssm.score_a3m_row_gotoh_unbiased_signed(&broken_trans) > 0);
+    Ok(())
+}
+
+#[test]
+fn test_member_qsc_filter_policy_unpaired_vs_paired_defaults() {
+    use super::projection::MemberQscFilterPolicy;
+    use pvault_core::search::QscHalfBitsPerColX10;
+
+    // `UNPAIRED_DEFAULT` pairs verbatim `--qsc 0.8` with `0.4` half-bits/col (0.20 nominal bits/col)
+    // Gotoh insertion guard while `PAIRED_DEFAULT` stays `0.0`.
+    assert!(MemberQscFilterPolicy::UNPAIRED_DEFAULT.passes(
+        QscHalfBitsPerColX10::MMSEQS_QSC_DEFAULT,
+        QscHalfBitsPerColX10::MMSEQS_GAPPED_FLOOR,
+    ));
+    assert!(!MemberQscFilterPolicy::UNPAIRED_DEFAULT.passes(
+        QscHalfBitsPerColX10::MMSEQS_QSC_DEFAULT,
+        QscHalfBitsPerColX10::from_half_bits_x10(3),
+    ));
+    assert!(!MemberQscFilterPolicy::UNPAIRED_DEFAULT.passes(
+        QscHalfBitsPerColX10::from_half_bits_x10(7),
+        QscHalfBitsPerColX10::MMSEQS_GAPPED_FLOOR,
+    ));
+    assert!(
+        MemberQscFilterPolicy::PAIRED_DEFAULT
+            .passes(QscHalfBitsPerColX10::MIN, QscHalfBitsPerColX10::ZERO)
+    );
+}
+
 fn count_span_ge50_in_prefix(
     indices: &[usize],
     spans: &[ScoredProjectedRowSpan],

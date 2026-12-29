@@ -98,7 +98,7 @@ impl GiantQueryBudgetTier {
     #[must_use]
     pub const fn orphan_fallback_top_k(self) -> usize {
         match self {
-            Self::StandardLe2048 => 512,
+            Self::StandardLe2048 => 1_024,
             Self::Long2049To4096 => 256,
             Self::UltraLongGt4096 => 128,
         }
@@ -154,13 +154,14 @@ pub(super) const PASS3_MEFF_SAMPLE_CAP: usize = 256;
 pub(super) const PASS3_MEFF_MAX_COLS: usize = 256;
 
 /// Under recall-maximizing [`HomologSearchPassMode::TwoPassForced`] (`colabfold` `uniref.a3m`,
-/// `pair.a3m` Stage 1, `pvault search --pass-mode two_pass`), Pass 3 also executes whenever unique
-/// `E <= 1e-3` cluster depth is `< 512` OR total member count across the top `512` qualified
-/// clusters is `< 10_000` (preserving deep co-evolution and taxonomic-pairing depth on `UniRef30`
-/// where 30%-clustered centroids have `centroid_meff_80 ≈ qual_cluster_count`, while still skipping
-/// deeply saturated families like `2V9S_A`, `BRAF_766`, and `1YGY_A` with `0 ms` extra search).
+/// `pair.a3m` Stage 1, `pvault search --pass-mode two_pass`), Pass 3 executes whenever unique
+/// `E`-qualified cluster depth is `< 512`, OR total member count across the top `512` qualified
+/// clusters is `< 10_000`, OR qualified cluster count is `< 2_048` and Pass 2 introduced at least
+/// `10%` newly qualified unique clusters (canonical PSI-BLAST non-converged frontier criterion,
+/// Altschul et al. 1997), while skipping already-saturated/converged giant families at `0 ms`.
 pub(super) const PASS3_FORCED_SATURATION_CLUSTERS: usize = 512;
 pub(super) const PASS3_FORCED_SATURATION_MEMBERS: u32 = 10_000;
+pub(super) const PASS3_FORCED_MAX_CLUSTERS: usize = 2_048;
 
 /// Returns `true` iff `hit` satisfies the fail-closed canonical Pass-3 profile inclusion gate
 /// (`finite`, `>= 0.0`, `<= max_e_value`; `INV-PASS3-ANTI-DRIFT-2`).
@@ -407,6 +408,11 @@ pub struct ExcisedHostContainmentConfig {
     pub min_host_query_cov: u8,
     /// Minimum Karlin-Altschul bit density in hundredths of bits per aligned column (`45` = `0.45`).
     pub min_host_bits_per_col_centi: u8,
+    /// Query-length ceiling (`<= 256 aa` on `COLABFOLD_DEFAULT`, `0` on `DISCOVERY_AND_AUDIT_DEFAULT`)
+    /// below which recall-maximizing `TwoPassForced | ThreePassIterative` unconditionally runs
+    /// disjoint Phase-B multi-domain host containment after Phase A completes
+    /// (`INV-SEARCH-MODULAR-HOST-CONTAINMENT-2`; Bashton & Chothia 2007; Ekman et al. 2005).
+    pub modular_domain_unconditional_max_len: u16,
 }
 
 impl ExcisedHostContainmentConfig {
@@ -418,6 +424,7 @@ impl ExcisedHostContainmentConfig {
         trigger_min_members: 4_000,
         min_host_query_cov: 50,
         min_host_bits_per_col_centi: 45,
+        modular_domain_unconditional_max_len: 256,
     };
 
     /// Canonical preset for 4-surface homolog discovery (CLI, MCP, REST/Web, SDK) & Construct Audit.
@@ -428,6 +435,7 @@ impl ExcisedHostContainmentConfig {
         trigger_min_members: 256,
         min_host_query_cov: 50,
         min_host_bits_per_col_centi: 45,
+        modular_domain_unconditional_max_len: 0,
     };
 
     #[inline]
@@ -923,27 +931,37 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
         evalue_policy::Pass2EValuePolicy::effective_host_cap_for(self.params.max_e_value)
     }
 
-    /// Returns the effective Pass-3 / Post-A2 profile inclusion E-value ceiling:
-    /// `min(1e-3, user_max_e_value)` further clamped by `effective_host_max_ev` when in widened
-    /// multi-domain host containment (`INV-PASS3-ANTI-DRIFT-2`).
+    /// Returns the effective Pass-3 / Post-A2 profile inclusion E-value ceiling
+    /// (`INV-PASS3-ANTI-DRIFT-2`):
+    /// - Under `TwoPassForced | ThreePassIterative`: smooth, strictly monotonic log-linear taper
+    ///   from `EXCISED_HOST_MAX_E_VALUE` (`1e-2`) at `L <= 65` down to
+    ///   `PASS3_PROFILE_INCLUSION_MAX_E_VALUE` (`1e-3`) at `L >= 100`, clamped by
+    ///   `user_max_e_value` (continuous across Phase A native Pass 3 and Phase B host Pass 3b with
+    ///   zero `1e-1` profile drift).
+    /// - Under `TwoPassAdaptive | SinglePassFast`: fixed `min(1e-3, user_max_e_value)`.
     #[inline]
     pub(super) fn effective_pass3_max_e_value(&self) -> f64 {
-        let base = self
-            .params
+        let base_cap = match self.params.pass_mode {
+            HomologSearchPassMode::TwoPassForced | HomologSearchPassMode::ThreePassIterative => {
+                evalue_policy::short_query_log_linear_ev_cap_between(
+                    self.full_query_len,
+                    evalue_policy::ORPHAN_ALIGNED_PCT_SHOULDER_LEN,
+                    EXCISED_HOST_MAX_E_VALUE,
+                    PASS3_PROFILE_INCLUSION_MAX_E_VALUE,
+                )
+            }
+            HomologSearchPassMode::SinglePassFast | HomologSearchPassMode::TwoPassAdaptive => {
+                PASS3_PROFILE_INCLUSION_MAX_E_VALUE
+            }
+        };
+        self.params
             .max_e_value
-            .map_or(PASS3_PROFILE_INCLUSION_MAX_E_VALUE, |u| {
-                u.get().min(PASS3_PROFILE_INCLUSION_MAX_E_VALUE)
-            });
-        if self.is_in_widened_host_pass() {
-            base.min(self.effective_host_max_ev())
-        } else {
-            base
-        }
+            .map_or(base_cap, |u| u.get().min(base_cap))
     }
 
     /// Enforces the uniform host-containment quality & E-value gate on any widened host hit
     /// (`centroid_len > native_max_centroid_len`) across Pass 1b, Pass 2, Pass 3, and A2
-    /// (`INV-SEARCH-EXCISED-HOST-CONTAINMENT-1`).
+    /// (`INV-SEARCH-EXCISED-HOST-CONTAINMENT-1`, `INV-SEARCH-MODULAR-HOST-CONTAINMENT-2`).
     #[inline]
     pub(super) fn passes_host_containment_gate(
         &self,
@@ -975,13 +993,19 @@ impl<'a, S: VaultStorage> HomologSearchContext<'a, S> {
             return false;
         }
         let bits_x100 = bit_score * 100.0;
+        let twilight_density_req =
+            f64::from(MIN_HOST_TWILIGHT_BITS_PER_COL_CENTI) * f64::from(cols_u32);
+        if matches!(
+            self.params.pass_mode,
+            HomologSearchPassMode::TwoPassForced | HomologSearchPassMode::ThreePassIterative
+        ) {
+            return bits_x100 >= twilight_density_req;
+        }
         let high_density_req = f64::from(cfg.min_host_bits_per_col_centi) * f64::from(cols_u32);
         if bits_x100 >= high_density_req {
             return true;
         }
         let twilight_max_ev = max_ev.min(EXCISED_HOST_VERIFIED_TWILIGHT_MAX_E_VALUE);
-        let twilight_density_req =
-            f64::from(MIN_HOST_TWILIGHT_BITS_PER_COL_CENTI) * f64::from(cols_u32);
         ka.e_value <= twilight_max_ev && bits_x100 >= twilight_density_req
     }
 

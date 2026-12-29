@@ -2075,8 +2075,27 @@ impl QueryPssmProfile {
         self.score_a3m_row_gotoh_with_bias(a3m_row, CompositionBiasMode::Disabled)
     }
 
+    /// Evaluates the exact **unclamped signed** local core-span Gotoh objective without local
+    /// composition bias, preserving strict monotonicity when comparing negative-scoring misaligned
+    /// transitive projections against positive-scoring Local Smith–Waterman realignments
+    /// (`INV-REALIGN-TERMINAL-MARGIN-1`).
+    #[must_use]
+    pub fn score_a3m_row_gotoh_unbiased_signed(&self, a3m_row: &[u8]) -> i32 {
+        self.score_a3m_row_gotoh_signed_with_bias(a3m_row, CompositionBiasMode::Disabled)
+    }
+
     #[must_use]
     fn score_a3m_row_gotoh_with_bias(&self, a3m_row: &[u8], comp_bias: CompositionBiasMode) -> i32 {
+        self.score_a3m_row_gotoh_signed_with_bias(a3m_row, comp_bias)
+            .max(0)
+    }
+
+    #[must_use]
+    fn score_a3m_row_gotoh_signed_with_bias(
+        &self,
+        a3m_row: &[u8],
+        comp_bias: CompositionBiasMode,
+    ) -> i32 {
         let q_len = self.len();
         if q_len == 0 || a3m_row.is_empty() {
             return 0;
@@ -2146,7 +2165,7 @@ impl QueryPssmProfile {
             }
         }
 
-        total_score.max(0)
+        total_score
     }
 
     /// Returns the lazily initialized unbiased column-outer vertical Farrar striped 16-bit SIMD profile

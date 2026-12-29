@@ -2437,7 +2437,7 @@ fn colabfold_row_ceilings_and_filter_mode_defaults_match_32k_and_65k() {
     assert_eq!(DEFAULT_MAX_TOTAL_SEQS.get(), 32_768);
     assert_eq!(MAX_COLABFOLD_MSA_ROWS, 32_768);
     assert_eq!(MAX_COLABFOLD_NOFILTER_MSA_ROWS, 65_536);
-    assert_eq!(DEFAULT_MAX_SEQS_PER_CLUSTER.get(), 1_024);
+    assert_eq!(DEFAULT_MAX_SEQS_PER_CLUSTER.get(), 4_096);
     assert_eq!(ColabFoldFilterMode::Filtered.max_msa_rows(), 32_768);
     assert_eq!(
         ColabFoldFilterMode::Filtered.default_max_msa_rows().get(),

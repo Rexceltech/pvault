@@ -4,9 +4,9 @@ use super::dp_refine::{NarrowedClusterScan, classify_cluster_scan_scope};
 use super::{
     HomologSearchContext, MAX_PASS1_PROFILE_POOL, MAX_PASS1_PROFILE_SEEDS,
     MAX_PASS2_COHORT_BUCKETS, MAX_PASS2_COHORT_SIZE, MAX_PASS2_STAGE1_CANDIDATES,
-    MAX_PASS2_SYNCMER_SEEDS, PackedClusterVote, SHORTLIST_CAP_SINGLE_PASS,
-    SPARSE_PASS1_HIT_THRESHOLD, SeedCentroidEntry, Stage0ClusterCandidate, TransitiveClusterHit,
-    is_pass3_profile_qualified, select_strided_indices,
+    MAX_PASS2_SYNCMER_SEEDS, PackedClusterVote, SPARSE_PASS1_HIT_THRESHOLD, SeedCentroidEntry,
+    Stage0ClusterCandidate, TransitiveClusterHit, is_pass3_profile_qualified,
+    select_strided_indices,
 };
 use pvault_core::packed::{packed_5bit_byte_len, unpack_residues_5bit_into};
 use pvault_core::search::{
@@ -60,6 +60,98 @@ pub(super) struct OrphanRangeScanSpec<'a> {
     pub(super) range: OrphanCentroidRange,
     pub(super) min_diag_floor: u16,
     pub(super) top_k: usize,
+    /// Optional length split (`<= compact_upper` vs `> compact_upper`) partitioning the Range-A
+    /// L1D-resident `TopK` selector into two equal-budget bands so random giant-host 3-mer peaks
+    /// cannot crowd out compact/moderate orthologs (`INV-A2-LENGTH-STRATIFIED-TOPK-1`).
+    pub(super) compact_upper_len: Option<u16>,
+}
+
+/// L1D-resident thread-local `TopK` accumulator for single-pass A2 `CentroidArena` streaming:
+/// either a single selector (`<= 8 KiB`) or a dual-band `(compact, giant)` pair (`<= 16 KiB`)
+/// preventing giant-host variance eviction (`INV-A2-LENGTH-STRATIFIED-TOPK-1`).
+enum OrphanTopKAccumulator {
+    Single(pvault_core::sort::TopKU64Selector),
+    DualBand {
+        compact_upper: u16,
+        compact: pvault_core::sort::TopKU64Selector,
+        giant: pvault_core::sort::TopKU64Selector,
+    },
+}
+
+impl OrphanTopKAccumulator {
+    fn new(top_k: usize, compact_upper_len: Option<u16>, max_centroid_len: u16) -> Self {
+        match compact_upper_len {
+            Some(upper) if top_k >= 2 && upper < max_centroid_len => {
+                let compact_cap = top_k / 2;
+                let giant_cap = top_k - compact_cap;
+                Self::DualBand {
+                    compact_upper: upper,
+                    compact: pvault_core::sort::TopKU64Selector::with_capacity(compact_cap),
+                    giant: pvault_core::sort::TopKU64Selector::with_capacity(giant_cap),
+                }
+            }
+            _ => Self::Single(pvault_core::sort::TopKU64Selector::with_capacity(top_k)),
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, len: u16, inv_score: u32, raw_cid: u32) {
+        match self {
+            Self::Single(sel) => sel.push(inv_score, raw_cid),
+            Self::DualBand {
+                compact_upper,
+                compact,
+                giant,
+            } => {
+                if len <= *compact_upper {
+                    compact.push(inv_score, raw_cid);
+                } else {
+                    giant.push(inv_score, raw_cid);
+                }
+            }
+        }
+    }
+
+    fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Single(a), Self::Single(b)) => {
+                Self::Single(pvault_core::sort::TopKU64Selector::merge(a, b))
+            }
+            (
+                Self::DualBand {
+                    compact_upper,
+                    compact: ca,
+                    giant: ga,
+                },
+                Self::DualBand {
+                    compact: cb,
+                    giant: gb,
+                    ..
+                },
+            ) => Self::DualBand {
+                compact_upper,
+                compact: pvault_core::sort::TopKU64Selector::merge(ca, cb),
+                giant: pvault_core::sort::TopKU64Selector::merge(ga, gb),
+            },
+            (lhs, _) => lhs,
+        }
+    }
+
+    fn into_id_sorted_usize_vec(self) -> Vec<usize> {
+        match self {
+            Self::Single(sel) => sel.into_id_sorted_usize_vec(),
+            Self::DualBand { compact, giant, .. } => {
+                let mut merged = compact.into_id_sorted_usize_vec();
+                let giant_ids = giant.into_id_sorted_usize_vec();
+                if !giant_ids.is_empty() {
+                    merged.extend(giant_ids);
+                    merged.sort_unstable();
+                    merged.dedup();
+                }
+                merged
+            }
+        }
+    }
 }
 
 /// Explicit caller-supplied provenance for `run_profile_pass`, separating Pass 2 from
@@ -141,18 +233,9 @@ impl ProfilePassTier {
     }
 
     #[inline]
-    const fn is_pass3_dense(self) -> bool {
-        matches!(self, Self::Pass3FrontierDense)
-    }
-
-    #[inline]
     const fn frontier_syncmer_seed_cap(self) -> usize {
-        match self {
-            Self::Pass3FrontierStandard | Self::Pass3FrontierDense => MAX_PASS2_SYNCMER_SEEDS / 2,
-            Self::Pass3FrontierSparse | Self::Pass2Standard | Self::Pass2Sparse => {
-                MAX_PASS2_SYNCMER_SEEDS
-            }
-        }
+        let _ = self;
+        MAX_PASS2_SYNCMER_SEEDS
     }
 
     /// Returns adaptive A1 consensus-anchored + query-anchored PSSM Open Syncmer expansion
@@ -666,8 +749,6 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
         let candidate_seqs = self.params.candidate_seqs;
         let shortlist_cap = if shortlist_spec.tier.is_sparse() {
             self.pass2_sparse_shortlist_cap()
-        } else if shortlist_spec.tier.is_pass3_dense() {
-            (self.shortlist_cap() / 2).max(SHORTLIST_CAP_SINGLE_PASS)
         } else {
             self.shortlist_cap()
         };
@@ -773,7 +854,13 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
         let merged_sel = (0..num_chunks)
             .into_par_iter()
             .fold(
-                || pvault_core::sort::TopKU64Selector::with_capacity(spec.top_k),
+                || {
+                    OrphanTopKAccumulator::new(
+                        spec.top_k,
+                        spec.compact_upper_len,
+                        self.max_centroid_len,
+                    )
+                },
                 |mut sel, chunk_idx| {
                     let start_c = range_start.saturating_add(chunk_idx.saturating_mul(chunk_len));
                     let end_c = start_c.saturating_add(chunk_len).min(range_end);
@@ -802,8 +889,14 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
                 },
             )
             .reduce(
-                || pvault_core::sort::TopKU64Selector::with_capacity(spec.top_k),
-                pvault_core::sort::TopKU64Selector::merge,
+                || {
+                    OrphanTopKAccumulator::new(
+                        spec.top_k,
+                        spec.compact_upper_len,
+                        self.max_centroid_len,
+                    )
+                },
+                OrphanTopKAccumulator::merge,
             );
         merged_sel.into_id_sorted_usize_vec()
     }
@@ -813,7 +906,7 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
         spec: &OrphanRangeScanSpec<'_>,
         start_c: usize,
         end_c: usize,
-        sel: &mut pvault_core::sort::TopKU64Selector,
+        sel: &mut OrphanTopKAccumulator,
     ) {
         let Ok(start_raw) = u32::try_from(start_c) else {
             return;
@@ -869,7 +962,7 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
             };
             let diag_score = spec.pssm_prefilter.score_packed_5bit(slice, len);
             if diag_score >= spec.min_diag_floor {
-                sel.push(u32::from(u16::MAX - diag_score), raw_cid);
+                sel.push(len, u32::from(u16::MAX - diag_score), raw_cid);
             }
         }
     }
@@ -878,7 +971,7 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
         &self,
         spec: &OrphanRangeScanSpec<'_>,
         bounds: RangeBChunkBounds,
-        sel: &mut pvault_core::sort::TopKU64Selector,
+        sel: &mut OrphanTopKAccumulator,
     ) {
         let RangeBChunkBounds {
             start_c,
@@ -946,7 +1039,7 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
             };
             let diag_score = spec.pssm_prefilter.score_packed_5bit(slice, len);
             if diag_score >= spec.min_diag_floor {
-                sel.push(u32::from(u16::MAX - diag_score), raw_cid);
+                sel.push(len, u32::from(u16::MAX - diag_score), raw_cid);
             }
         }
     }

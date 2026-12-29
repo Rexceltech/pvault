@@ -126,6 +126,11 @@ impl QscHalfBitsPerColX10 {
     /// [`MMSEQS_QSC_GAP_EXT`] = `-1`).
     pub const MMSEQS_QSC_DEFAULT: Self = Self(8);
 
+    /// Companion Gotoh (`-11/-1`) gapped quality floor (`0.4` raw BLOSUM62 half-bits/col = `0.20`
+    /// nominal bits/col) guarding unpaired `uniref.a3m` rows against high-insertion transitive
+    /// projection drift that bypasses deletion-only `MMseqs2` `MsaFilter.cpp` (`INV-CF-MEMBER-QSC-GATE-1`).
+    pub const MMSEQS_GAPPED_FLOOR: Self = Self(4);
+
     /// Constructs directly from raw tenths of BLOSUM62 half-bits per column.
     #[inline]
     #[must_use]

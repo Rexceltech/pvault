@@ -4,10 +4,15 @@ use super::{ComplexPairingDiagOutcome, ComplexPairingEvaluation, MultimerPairing
 use crate::dto::{ChainViabilityDto, CofactorAnnotationDto, SharedPdbAssemblyDto};
 use pvault_core::types::{ClusterId, SeqId, TaxId};
 use pvault_query::colabfold::{
-    CladeProjectionCache, DEFAULT_MAX_CLUSTERS, MAX_DISCORDANT_OUTLIER_CLADE_SPECIES,
-    MajorCladeAnchor, MultimerPairingSummary, MultimerPairingWithTaxa, SynthesizedPairedMsa,
+    CladeProjectionCache, MAX_DISCORDANT_OUTLIER_CLADE_SPECIES, MajorCladeAnchor,
+    MultimerPairingSummary, MultimerPairingWithTaxa, SynthesizedPairedMsa,
     is_synthetic_or_vector_tax_id,
 };
+
+/// Audit-scoped cluster cap for `build_chain_member_clade_profile`, decoupled from `ColabFold`
+/// `DEFAULT_MAX_CLUSTERS` to preserve bit-identical Construct Audit clade profiles and bound
+/// deduplication work.
+const AUDIT_MULTIMER_CLADE_MAX_CLUSTERS: usize = 2_048;
 use pvault_storage::backend::VaultStorage;
 
 /// Minimum 1D sequence identity (`>= 80%`) for a verified co-complex experimental PDB assembly.
@@ -713,7 +718,7 @@ fn build_chain_member_clade_profile(
 ) -> ChainMemberCladeProfile {
     admitted_taxa_scratch.clear();
     let mut profile = ChainMemberCladeProfile::default();
-    let cap = usize::from(DEFAULT_MAX_CLUSTERS.get());
+    let cap = AUDIT_MULTIMER_CLADE_MAX_CLUSTERS;
     let mut seen_cids: Vec<ClusterId> = Vec::with_capacity(hits.len().min(cap));
 
     for hit in hits.iter().take(cap) {

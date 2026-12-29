@@ -856,9 +856,9 @@ fn test_fused_pass3_quartet_into_writer_bit_identical_and_duplicate_mid_last_win
         "Fused Pass 3 VaultWriter sink and callback sink must produce bit-for-bit identical .pvault archives"
     );
 
-    assert_eq!(DEFAULT_MAX_CLUSTERS.get(), 2_048);
+    assert_eq!(DEFAULT_MAX_CLUSTERS.get(), 4_096);
     assert_eq!(DEFAULT_MAX_TOTAL_SEQS.get(), 32_768);
-    assert_eq!(DEFAULT_MAX_SEQS_PER_CLUSTER.get(), 1_024);
+    assert_eq!(DEFAULT_MAX_SEQS_PER_CLUSTER.get(), 4_096);
     assert_eq!(MAX_COLABFOLD_MSA_ROWS, 32_768);
 
     Ok(())

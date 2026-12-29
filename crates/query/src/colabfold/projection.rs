@@ -156,8 +156,9 @@ pub(crate) fn build_cluster_expansion_pssm<S: VaultStorage>(
 /// (`Steinegger & Söding 2017`; `Mirdita et al. 2022` `colabfold/mmseqs/search.py`):
 /// - Unpaired `uniref.a3m` (`UNPAIRED_DEFAULT`): enforces canonical `MMseqs2` `MsaFilter.cpp`
 ///   `qsc_mmseqs >= 0.8` half-bits/col (`MMSEQS_BLOSUM62_BIAS_M02`, `PLTY_GAPOPEN = 6`,
-///   `PLTY_GAPEXTD = 1`) paired with the local Smith-Waterman non-negativity invariant
-///   `qsc_gapped >= 0.0`, bypassed below `100` coverage-passing rows (`--filter-min-enable 100`).
+///   `PLTY_GAPEXTD = 1`) paired with the companion Gotoh (`-11/-1`) insertion-aware quality floor
+///   `qsc_gapped >= 0.4` half-bits/col (`0.20` nominal bits/col), bypassed below `100`
+///   coverage-passing rows (`--filter-min-enable 100`).
 /// - Paired `pair.a3m` (`PAIRED_DEFAULT`): applies the gentle non-negative local Gotoh guard
 ///   (`qsc_gapped >= 0.0`), preserving sparse eukaryotic pairing depth faithful to upstream `pair.sh`.
 ///
@@ -171,10 +172,11 @@ pub(crate) struct MemberQscFilterPolicy {
 
 impl MemberQscFilterPolicy {
     /// Canonical `MMseqs2` unpaired `uniref.a3m` quality gate (`qsc_mmseqs >= 0.8` half-bits/col
-    /// AND `qsc_gapped >= 0.0`, disabled below `100` coverage-passing rows).
+    /// AND `qsc_gapped >= 0.4` half-bits/col = `0.20` nominal bits/col, disabled below `100`
+    /// coverage-passing rows).
     pub(crate) const UNPAIRED_DEFAULT: Self = Self {
         min_primary_qsc: QscHalfBitsPerColX10::MMSEQS_QSC_DEFAULT,
-        min_gapped_qsc: QscHalfBitsPerColX10::ZERO,
+        min_gapped_qsc: QscHalfBitsPerColX10::MMSEQS_GAPPED_FLOOR,
         filter_min_enable: 100,
     };
 
@@ -3214,10 +3216,23 @@ pub(crate) fn realign_projected_member_if_beneficial<S: VaultStorage>(
 
         let trans_score = spec
             .pssm
-            .score_a3m_row_gotoh_unbiased(&seq_buf[seq_start..]);
-        let direct_score = spec.pssm.score_a3m_row_gotoh_unbiased(direct_scratch);
-        let improves = direct_score > trans_score
-            || (direct_score == trans_score
+            .score_a3m_row_gotoh_unbiased_signed(&seq_buf[seq_start..]);
+        let direct_score = spec
+            .pssm
+            .score_a3m_row_gotoh_unbiased_signed(direct_scratch);
+        // Guard against Local-SW trimming weakly conserved homologous terminal strands/helices
+        // for marginal score gains while preserving monotonicity on negative-scoring misaligned
+        // transitive projections (`INV-REALIGN-TERMINAL-MARGIN-1`, Robinson & Robinson 1991;
+        // Henikoff & Henikoff 1992): zero-column-loss fixes incur zero margin, while dropping
+        // columns requires > 2.0 half-bits/col (1.0 bit/col, strictly exceeding the ~-1.0
+        // half-bit/col random background expectation).
+        let dropped_cols = trans_profile
+            .non_gap_cols
+            .saturating_sub(direct_profile.non_gap_cols);
+        let required_score = trans_score.saturating_add(i32::from(dropped_cols).saturating_mul(2));
+        let improves = direct_score > required_score
+            || (dropped_cols == 0
+                && direct_score == trans_score
                 && direct_profile.total_internal_indels() < trans_profile.total_internal_indels());
         if improves {
             seq_buf.truncate(seq_start);

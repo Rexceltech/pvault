@@ -13,9 +13,9 @@ use super::{
     CentroidLengthPolicy, ClusterFacetFilter, ExcisedHostContainmentConfig, HomologSearchContext,
     HomologSearchParams, MAX_PASS1_PROFILE_SEEDS, MAX_PASS2_SYNCMER_SEEDS, MAX_REPEATS_PER_CLUSTER,
     MAX_UNCOVERED_DOMAIN_SPANS, MIN_UNCOVERED_DOMAIN_LEN, PASS2_TWILIGHT_MIN_COV,
-    PASS2_TWILIGHT_MIN_PCT_ID, PASS2_TWILIGHT_MIN_QUERY_COV, PASS3_FORCED_SATURATION_CLUSTERS,
-    PASS3_FORCED_SATURATION_MEMBERS, PASS3_MEFF_MAX_COLS, PASS3_MEFF_SAMPLE_CAP,
-    PASS3_SATURATION_MEFF80_THRESHOLD, PASS3_SHORT_QUERY_MAX_LEN,
+    PASS2_TWILIGHT_MIN_PCT_ID, PASS2_TWILIGHT_MIN_QUERY_COV, PASS3_FORCED_MAX_CLUSTERS,
+    PASS3_FORCED_SATURATION_CLUSTERS, PASS3_FORCED_SATURATION_MEMBERS, PASS3_MEFF_MAX_COLS,
+    PASS3_MEFF_SAMPLE_CAP, PASS3_SATURATION_MEFF80_THRESHOLD, PASS3_SHORT_QUERY_MAX_LEN,
     PASS3_SHORT_QUERY_MEFF80_THRESHOLD, PASS3_SHORT_QUERY_SHALLOW_CLUSTERS, SeedCentroidEntry,
     TransitiveClusterHit, VaultSearchExt, is_pass3_profile_qualified, select_strided_indices,
     spans1_overlap,
@@ -845,8 +845,12 @@ pub(super) enum Pass3TriggerDecision {
     RunShallowShortDomain = 6,
     /// `TwoPassForced` with `< 512` unique `E <= 1e-3` clusters (uses `Pass3FrontierSparse` `32`-seed budget).
     RunForcedShallowClusters = 7,
-    /// `TwoPassForced` with `>= 512` unique `E <= 1e-3` clusters but `< 10_000` total members across the top `512` (uses fast `Pass3FrontierDense` budget).
+    /// `TwoPassForced` with `>= 512` unique `E`-qualified clusters but `< 10_000` total members across the top `512` (uses `Pass3FrontierDense` budget).
     RunForcedShallowMembers = 8,
+    /// `TwoPassForced` with `< 2_048` unique `E`-qualified clusters whose Pass-2 frontier introduced
+    /// `>= 10%` newly qualified unique clusters (canonical PSI-BLAST non-converged frontier;
+    /// routes via `is_shallow() == false` -> `Pass3FrontierDense` at full shortlist/seed capacity).
+    RunForcedUnconvergedFrontier = 9,
 }
 
 const _: () = assert!(core::mem::size_of::<Option<Pass3TriggerDecision>>() == 1);
@@ -862,6 +866,7 @@ impl Pass3TriggerDecision {
                 | Self::RunShallowShortDomain
                 | Self::RunForcedShallowClusters
                 | Self::RunForcedShallowMembers
+                | Self::RunForcedUnconvergedFrontier
         )
     }
 
@@ -873,6 +878,31 @@ impl Pass3TriggerDecision {
             Self::RunShallowMeff | Self::RunShallowShortDomain | Self::RunForcedShallowClusters
         )
     }
+}
+
+/// Counts unique `E`-qualified `ClusterId`s newly introduced in `hits[offset..]` strictly disjoint
+/// from qualified `ClusterId`s in `hits[..offset]` (`0 <= result <= unique_qualified_total`),
+/// guaranteeing repeat- and permutation-invariance (`INV-PASS3-CONDITIONAL-MEFF-1`).
+pub(super) fn count_unique_new_qualified_frontier_clusters(
+    hits: &[TransitiveClusterHit],
+    offset: usize,
+    max_e_value: f64,
+) -> usize {
+    let clamped = offset.min(hits.len());
+    let mut core_cids = RoaringBitmap::new();
+    for hit in &hits[..clamped] {
+        if is_pass3_profile_qualified(hit, max_e_value) {
+            core_cids.insert(hit.cluster_id.get());
+        }
+    }
+    let mut new_frontier_cids = RoaringBitmap::new();
+    for hit in &hits[clamped..] {
+        if is_pass3_profile_qualified(hit, max_e_value) && !core_cids.contains(hit.cluster_id.get())
+        {
+            new_frontier_cids.insert(hit.cluster_id.get());
+        }
+    }
+    usize::try_from(new_frontier_cids.len()).unwrap_or(usize::MAX)
 }
 
 #[inline]
@@ -1655,7 +1685,7 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
 
     /// Returns `Some(cfg)` iff this primary full-query search context is eligible to execute
     /// disjoint Pass-1b excised-domain multi-domain host containment on `hits`
-    /// (`INV-SEARCH-EXCISED-HOST-CONTAINMENT-1`).
+    /// (`INV-SEARCH-EXCISED-HOST-CONTAINMENT-1`, `INV-SEARCH-MODULAR-HOST-CONTAINMENT-2`).
     pub(super) fn eligible_host_containment_config(
         &self,
         hits: &[TransitiveClusterHit],
@@ -1668,8 +1698,15 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
         if self.query.len() != self.full_query_len
             || !cfg.is_eligible_for_query(self.query.len(), self.reader.entity_kind())
             || self.native_max_centroid_len >= cfg.max_host_len
-            || !cfg.hits_are_sparse(hits)
         {
+            return None;
+        }
+        let unconditional_modular = matches!(
+            self.params.pass_mode,
+            HomologSearchPassMode::TwoPassForced | HomologSearchPassMode::ThreePassIterative
+        ) && self.query.len()
+            <= usize::from(cfg.modular_domain_unconditional_max_len);
+        if !unconditional_modular && !cfg.hits_are_sparse(hits) {
             return None;
         }
         Some(cfg)
@@ -1968,6 +2005,13 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
                 .fold(0u32, |acc, &idx| acc.saturating_add(hits[idx].member_count));
             if top_qual_members < PASS3_FORCED_SATURATION_MEMBERS {
                 return (Pass3TriggerDecision::RunForcedShallowMembers, 0.0);
+            }
+            if qual_cluster_count < PASS3_FORCED_MAX_CLUSTERS {
+                let new_frontier =
+                    count_unique_new_qualified_frontier_clusters(hits, offset, max_ev);
+                if new_frontier.saturating_mul(10) >= qual_cluster_count {
+                    return (Pass3TriggerDecision::RunForcedUnconvergedFrontier, 0.0);
+                }
             }
         }
         let meff_80 = self.estimate_centroid_meff80(hits, &sorted_qual);
@@ -2341,6 +2385,17 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
         seen_clusters: &mut RoaringBitmap,
         hits: &mut Vec<TransitiveClusterHit>,
     ) -> usize {
+        let compact_upper_len = match range {
+            OrphanCentroidRange::RangeAMultiMember { .. }
+                if self.max_centroid_len > self.native_max_centroid_len =>
+            {
+                let upper = u16::try_from(self.query.len().saturating_mul(4))
+                    .unwrap_or(u16::MAX)
+                    .min(self.max_centroid_len);
+                (upper < self.max_centroid_len).then_some(upper)
+            }
+            _ => None,
+        };
         let candidates = self.scan_orphan_centroid_range(&OrphanRangeScanSpec {
             view: sweep.view,
             pssm_prefilter: sweep.pssm_prefilter,
@@ -2348,6 +2403,7 @@ impl<S: VaultStorage> HomologSearchContext<'_, S> {
             range,
             min_diag_floor: sweep.min_diag_floor,
             top_k: sweep.top_k,
+            compact_upper_len,
         });
         if candidates.is_empty() {
             return 0;
@@ -2782,62 +2838,77 @@ fn extract_undersampled_domain_segments(
     collect_deficit_segments(&col_member_depth, threshold, max_seg_len)
 }
 
+struct AdaptiveHostStageState<'a> {
+    hits: &'a mut Vec<TransitiveClusterHit>,
+    pass1_tier_end: &'a mut usize,
+    seen_clusters: &'a mut RoaringBitmap,
+    seed_cache: &'a mut std::collections::HashMap<ClusterId, SeedCentroidEntry>,
+    initialized_tracking: &'a mut bool,
+}
+
 fn run_adaptive_host_containment_stage<S: VaultStorage>(
     ctx: &mut HomologSearchContext<'_, S>,
     cfg: ExcisedHostContainmentConfig,
-    hits: &mut Vec<TransitiveClusterHit>,
-    seen_clusters: &mut RoaringBitmap,
-    seed_cache: &mut std::collections::HashMap<ClusterId, SeedCentroidEntry>,
-    initialized_tracking: &mut bool,
+    state: &mut AdaptiveHostStageState<'_>,
 ) {
     let native_min = ctx.min_centroid_len;
     let native_max = ctx.native_max_centroid_len;
-    let pre_host_hits_len = hits.len();
-    let pass1b_added = ctx.run_disjoint_host_containment_pass1b(cfg, hits, seen_clusters);
-    *initialized_tracking = true;
+    let pre_host_hits_len = state.hits.len();
+    let pass1b_added =
+        ctx.run_disjoint_host_containment_pass1b(cfg, state.hits, state.seen_clusters);
+    *state.initialized_tracking = true;
+    // Keep Tier 1 (`hits[..pass1_tier_end]`: direct BLOSUM62 Pass 1 + Pass 1b) strictly ahead of
+    // Tier 2 (`hits[pass1_tier_end..]`: iterative PSSM Pass 2/3/A2) so profile-scaled multi-domain
+    // hosts never displace direct native orthologs in heterodimer pairing or template seeding.
     if pass1b_added > 0 {
-        sort_homolog_hits(hits);
+        let tier_end = (*state.pass1_tier_end).min(state.hits.len());
+        state.hits[tier_end..].rotate_right(pass1b_added);
+        *state.pass1_tier_end = tier_end + pass1b_added;
+        sort_homolog_hits(&mut state.hits[..*state.pass1_tier_end]);
     }
     // Run disjoint host Pass 2b / 3b strictly over `(native_max + 1)..=cfg.max_host_len` so
     // `200..4,096 aa` proteins never evict native-length clusters from Stage-0/1 TopK shortlists.
-    if ctx.should_run_pass2(hits) {
-        seed_cache.reserve(MAX_PASS1_PROFILE_SEEDS * 2);
-        let host_pass1_len = hits.len();
+    if ctx.should_run_pass2(state.hits) {
+        state.seed_cache.reserve(MAX_PASS1_PROFILE_SEEDS * 2);
+        let host_pass1_len = state.hits.len();
         let host_pass2_added = ctx.run_profile_pass(
-            hits,
-            seen_clusters,
+            state.hits,
+            state.seen_clusters,
             ProfilePassOrigin::Pass2,
             false,
-            seed_cache,
+            state.seed_cache,
         );
-        let (p3_dec, _) = ctx.classify_pass3_trigger(hits, host_pass1_len, host_pass2_added);
+        let (p3_dec, _) = ctx.classify_pass3_trigger(state.hits, host_pass1_len, host_pass2_added);
         if p3_dec.should_run() {
             let _ = ctx.run_profile_pass(
-                hits,
-                seen_clusters,
+                state.hits,
+                state.seen_clusters,
                 ProfilePassOrigin::Pass3Frontier {
                     frontier_offset: host_pass1_len,
                 },
                 p3_dec.is_shallow(),
-                seed_cache,
+                state.seed_cache,
             );
         }
         // If native Pass 1 had zero seeds, also let rescued host seeds sweep the native length
         // band `native_min..=native_max` once to recover distant single-domain twilight homologs.
-        if pre_host_hits_len == 0 && !hits.is_empty() {
+        if pre_host_hits_len == 0 && !state.hits.is_empty() {
             ctx.min_centroid_len = native_min;
             ctx.max_centroid_len = native_max;
             let _ = ctx.run_profile_pass(
-                hits,
-                seen_clusters,
+                state.hits,
+                state.seen_clusters,
                 ProfilePassOrigin::Pass2,
                 false,
-                seed_cache,
+                state.seed_cache,
             );
         }
     }
     ctx.min_centroid_len = native_min;
     ctx.max_centroid_len = cfg.max_host_len;
+    if state.hits.len() > *state.pass1_tier_end {
+        sort_homolog_hits(&mut state.hits[*state.pass1_tier_end..]);
+    }
 }
 
 pub(super) fn run_window_homolog_search_with_stats<S: VaultStorage>(
@@ -2857,6 +2928,7 @@ pub(super) fn run_window_homolog_search_with_stats<S: VaultStorage>(
     );
     let mut hits = ctx.run_pass1();
     sort_homolog_hits(&mut hits);
+    let mut pass1_tier_end = hits.len();
     let mut seen_clusters = RoaringBitmap::new();
     let mut seed_cache = std::collections::HashMap::new();
     let mut initialized_tracking = false;
@@ -2893,14 +2965,14 @@ pub(super) fn run_window_homolog_search_with_stats<S: VaultStorage>(
     // Phase B: if post-native search is still sparse on an eligible excised domain, run disjoint
     // multi-domain host containment strictly over `(native_max + 1)..=cfg.max_host_len`.
     if let Some(cfg) = ctx.eligible_host_containment_config(&hits) {
-        run_adaptive_host_containment_stage(
-            &mut ctx,
-            cfg,
-            &mut hits,
-            &mut seen_clusters,
-            &mut seed_cache,
-            &mut initialized_tracking,
-        );
+        let mut stage_state = AdaptiveHostStageState {
+            hits: &mut hits,
+            pass1_tier_end: &mut pass1_tier_end,
+            seen_clusters: &mut seen_clusters,
+            seed_cache: &mut seed_cache,
+            initialized_tracking: &mut initialized_tracking,
+        };
+        run_adaptive_host_containment_stage(&mut ctx, cfg, &mut stage_state);
     }
     let orphan_trigger = ctx.classify_orphan_sweep_trigger(&hits, orphan_policy);
     let orphan_stats = if orphan_trigger.is_enabled() {
@@ -2924,6 +2996,11 @@ pub(super) fn run_window_homolog_search_with_stats<S: VaultStorage>(
             &mut seed_cache,
         );
         ctx.max_centroid_len = saved_max_len;
+        if stats.range_a_added + stats.range_b_added + stats.followup_added > 0
+            && hits.len() > pass1_tier_end
+        {
+            sort_homolog_hits(&mut hits[pass1_tier_end..]);
+        }
         stats
     } else {
         OrphanScanStats::SKIPPED

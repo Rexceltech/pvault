@@ -47,27 +47,47 @@ pub(super) const SHORT_QUERY_TAPER_MAX_LEN: usize = 100;
 /// down to `1e-3` at `L = 100`.
 pub(super) const ORPHAN_ALIGNED_PCT_SHOULDER_LEN: usize = 65;
 
-/// Log-linear interpolation from `PASS2_TWILIGHT_MAX_E_VALUE` (`1e-1`) at `L <= shoulder_len`
-/// down to `PASS2_DEEP_TWILIGHT_MAX_E_VALUE` (`1e-3`) at `L >= SHORT_QUERY_TAPER_MAX_LEN` (`100`),
-/// strictly monotonically non-increasing and continuous at both endpoints.
+/// Smooth, strictly monotonic log-linear E-value interpolation from `upper_ev` at
+/// `query_len <= shoulder_len` down to `lower_ev` at `query_len >= SHORT_QUERY_TAPER_MAX_LEN` (`100`).
 #[inline]
 #[must_use]
 #[expect(
     clippy::cast_precision_loss,
     reason = "query lengths <= 100 fit exactly in f64 mantissa"
 )]
-pub(super) fn short_query_log_linear_ev_cap(query_len: usize, shoulder_len: usize) -> f64 {
+pub(super) fn short_query_log_linear_ev_cap_between(
+    query_len: usize,
+    shoulder_len: usize,
+    upper_ev: f64,
+    lower_ev: f64,
+) -> f64 {
     debug_assert!(shoulder_len < SHORT_QUERY_TAPER_MAX_LEN);
+    debug_assert!(upper_ev >= lower_ev && lower_ev > 0.0);
     if query_len <= shoulder_len {
-        return PASS2_TWILIGHT_MAX_E_VALUE;
+        return upper_ev;
     }
     if query_len >= SHORT_QUERY_TAPER_MAX_LEN {
-        return PASS2_DEEP_TWILIGHT_MAX_E_VALUE;
+        return lower_ev;
     }
     let span = (SHORT_QUERY_TAPER_MAX_LEN - shoulder_len) as f64;
     let frac = (query_len - shoulder_len) as f64 / span;
-    // log10(1e-1) = -1.0, log10(1e-3) = -3.0 => 10^(-1.0 - 2.0 * frac)
-    10.0_f64.powf(-1.0 - 2.0 * frac)
+    let log_hi = upper_ev.log10();
+    let log_lo = lower_ev.log10();
+    10.0_f64.powf(log_hi + (log_lo - log_hi) * frac)
+}
+
+/// Log-linear interpolation from `PASS2_TWILIGHT_MAX_E_VALUE` (`1e-1`) at `L <= shoulder_len`
+/// down to `PASS2_DEEP_TWILIGHT_MAX_E_VALUE` (`1e-3`) at `L >= SHORT_QUERY_TAPER_MAX_LEN` (`100`),
+/// strictly monotonically non-increasing and continuous at both endpoints.
+#[inline]
+#[must_use]
+pub(super) fn short_query_log_linear_ev_cap(query_len: usize, shoulder_len: usize) -> f64 {
+    short_query_log_linear_ev_cap_between(
+        query_len,
+        shoulder_len,
+        PASS2_TWILIGHT_MAX_E_VALUE,
+        PASS2_DEEP_TWILIGHT_MAX_E_VALUE,
+    )
 }
 
 /// Single Source of Truth (SSOT) for Karlin–Altschul E-value ceilings and matching pre-DP raw
@@ -111,16 +131,26 @@ impl Pass2EValuePolicy {
 
     /// Computes the effective A2 `OrphanCentroidSweep` global-coverage E-value ceiling, always
     /// clamped by `user_max_e_value` if specified.
+    ///
+    /// Under `TwoPassForced | ThreePassIterative`, hits with `pct_id_aligned >= min_pct_id` taper
+    /// smoothly from `1e-1` at `L <= 65` down to `EXCISED_HOST_MAX_E_VALUE` (`1e-2`) at `L >= 100`
+    /// (aligned with downstream canonical `MMseqs2 --qsc 0.8` + `qsc_gapped >= 0.4` filtering),
+    /// while `< min_pct_id`, partial-coverage hits, and all `TwoPassAdaptive | SinglePassFast`
+    /// queries remain strictly at `<= 1e-3`.
     #[inline]
     #[must_use]
     fn orphan_global_ev_cap(&self, meets_min_pct_id: bool) -> f64 {
         let base = if self.short_query_relaxation_enabled() {
-            let shoulder = if meets_min_pct_id {
-                ORPHAN_ALIGNED_PCT_SHOULDER_LEN
+            if meets_min_pct_id {
+                short_query_log_linear_ev_cap_between(
+                    self.full_query_len,
+                    ORPHAN_ALIGNED_PCT_SHOULDER_LEN,
+                    PASS2_TWILIGHT_MAX_E_VALUE,
+                    EXCISED_HOST_MAX_E_VALUE,
+                )
             } else {
-                SHORT_QUERY_TAPER_MIN_LEN
-            };
-            short_query_log_linear_ev_cap(self.full_query_len, shoulder)
+                short_query_log_linear_ev_cap(self.full_query_len, SHORT_QUERY_TAPER_MIN_LEN)
+            }
         } else {
             PASS2_DEEP_TWILIGHT_MAX_E_VALUE
         };
@@ -618,6 +648,67 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn evalue_policy_generalized_taper_and_forced_a2_cap() {
+        for &(hi, lo) in &[(1e-2_f64, 1e-3_f64), (1e-1_f64, 1e-2_f64)] {
+            let mut prev = f64::INFINITY;
+            for l in 1..=200 {
+                let cap = short_query_log_linear_ev_cap_between(
+                    l,
+                    ORPHAN_ALIGNED_PCT_SHOULDER_LEN,
+                    hi,
+                    lo,
+                );
+                assert!(cap <= prev + 1e-15);
+                prev = cap;
+            }
+            assert!(
+                (short_query_log_linear_ev_cap_between(
+                    ORPHAN_ALIGNED_PCT_SHOULDER_LEN,
+                    ORPHAN_ALIGNED_PCT_SHOULDER_LEN,
+                    hi,
+                    lo,
+                ) - hi)
+                    .abs()
+                    < 1e-12
+            );
+            assert!(
+                (short_query_log_linear_ev_cap_between(
+                    100,
+                    ORPHAN_ALIGNED_PCT_SHOULDER_LEN,
+                    hi,
+                    lo,
+                ) - lo)
+                    .abs()
+                    < 1e-12
+            );
+        }
+        // TwoPassForced A2 meets_min_pct_id accepts 5e-3 at L=101 while <min_pct_id rejects >1e-3
+        let forced_101 = make_policy(101, 20, HomologSearchPassMode::TwoPassForced, None, false);
+        assert!(forced_101.passes_final_e_value_gate(
+            SearchEValueStage::Pass2Pssm(TwilightAcceptancePolicy::OrphanCentroidSweep),
+            &FinalEValueGateInput {
+                centroid_len: 300,
+                ka_e_value: 5e-3,
+                effective_pct: 25,
+                pct_id_aligned: 25,
+                passes_global_cov: true,
+                passes_domain_unit: false,
+            },
+        ));
+        assert!(!forced_101.passes_final_e_value_gate(
+            SearchEValueStage::Pass2Pssm(TwilightAcceptancePolicy::OrphanCentroidSweep),
+            &FinalEValueGateInput {
+                centroid_len: 300,
+                ka_e_value: 5e-3,
+                effective_pct: 15,
+                pct_id_aligned: 15,
+                passes_global_cov: true,
+                passes_domain_unit: false,
+            },
+        ));
     }
 
     #[test]
