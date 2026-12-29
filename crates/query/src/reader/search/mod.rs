@@ -626,19 +626,72 @@ pub(crate) fn span_has_column_deficit(
     false
 }
 
-/// Generic per-column `--diff` (`MMSEQS_SEARCH_DIFF = 1_000`) coverage-balanced truncation
-/// preserving up to `locked_prefix_len` leading exact-member anchors while seeding column depth
-/// from them (`INV-CF-PERCOL-DIFF-BALANCER-1`, `INV-E59-SEARCH-SSOT-1`).
+/// Computes exact per-column cluster-unit depths over `spans` via an $O(N + L)$ difference array.
+fn compute_span_col_depths(query_len: usize, spans: &[(usize, usize)]) -> Vec<u32> {
+    let mut diff = vec![0i64; query_len + 1];
+    for &(s0, e0) in spans {
+        if s0 < e0 {
+            diff[s0] += 1;
+            diff[e0] -= 1;
+        }
+    }
+    let mut depth = vec![0u32; query_len];
+    let mut acc = 0i64;
+    for col in 0..query_len {
+        acc += diff[col];
+        depth[col] = u32::try_from(acc.max(0)).unwrap_or(u32::MAX);
+    }
+    depth
+}
+
+/// Computes the next strictly monotonic waterfill target level across unkept spans.
+fn next_span_waterfill_level(
+    spans: &[(usize, usize)],
+    kept: &[bool],
+    col_depth: &[u32],
+    level: u32,
+    step: u32,
+    effective_diff: u32,
+) -> Option<u32> {
+    if level >= effective_diff {
+        return None;
+    }
+    let mut next_min = u32::MAX;
+    for (idx, &(s0, e0)) in spans.iter().enumerate() {
+        if kept[idx] || s0 >= e0 {
+            continue;
+        }
+        for &d in &col_depth[s0..e0] {
+            next_min = next_min.min(d);
+        }
+    }
+    if next_min >= effective_diff {
+        return None;
+    }
+    Some(
+        next_min
+            .saturating_add(step)
+            .max(level.saturating_add(step))
+            .min(effective_diff),
+    )
+}
+
+/// Generic cluster-unit (`weight = 1`, exact `MMseqs2 filterresult --diff 1000`) progressive
+/// per-column water-filling truncation preserving up to `locked_prefix_len` leading exact-member
+/// anchors while seeding column depth from them (`INV-CF-PERCOL-DIFF-BALANCER-1`,
+/// `INV-E59-SEARCH-SSOT-1`, `INV-SEARCH-CLUSTER-DIFF-7`).
 ///
-/// Reduces to a zero-work no-op when `items.len() <= max_items`.
+/// Uses an $O(N + L)$ difference-array pre-pass that reduces directly to `items.truncate(max_items)`
+/// whenever the leading `max_items` already cover every column to `min(effective_diff, total_depth)`,
+/// and tracks live coverable column deficit per waterfill level for early exit.
 pub fn select_column_balanced_by_span<T, F>(
     query_len: usize,
     items: &mut Vec<T>,
     max_items: usize,
     locked_prefix_len: usize,
-    span_and_weight: F,
+    span_of: F,
 ) where
-    F: Fn(&T) -> (ConstructSpan1, u32),
+    F: Fn(&T) -> ConstructSpan1,
 {
     if items.len() <= max_items {
         return;
@@ -647,45 +700,86 @@ pub fn select_column_balanced_by_span<T, F>(
         items.truncate(max_items);
         return;
     }
-    let search_diff = dp_refine::MMSEQS_SEARCH_DIFF;
+    let effective_diff =
+        dp_refine::MMSEQS_SEARCH_DIFF.min(u32::try_from(max_items).unwrap_or(u32::MAX));
+    let spans: Vec<(usize, usize)> = items
+        .iter()
+        .map(|item| {
+            let span = span_of(item);
+            (
+                usize::from(span.start_1based() - 1).min(query_len),
+                usize::from(span.end_1based()).min(query_len),
+            )
+        })
+        .collect();
+    let total_col_depth = compute_span_col_depths(query_len, &spans);
+    let prefix_col_depth = compute_span_col_depths(query_len, &spans[..max_items]);
+    if prefix_col_depth
+        .iter()
+        .zip(&total_col_depth)
+        .all(|(&p, &t)| p >= effective_diff.min(t))
+    {
+        items.truncate(max_items);
+        return;
+    }
+
     let mut col_depth = vec![0u32; query_len];
     let mut kept = vec![false; items.len()];
     let mut kept_count = 0usize;
-
     let locked = locked_prefix_len.min(max_items).min(items.len());
     for idx in 0..locked {
         kept[idx] = true;
         kept_count += 1;
-        let (span, weight) = span_and_weight(&items[idx]);
-        let s0 = usize::from(span.start_1based() - 1).min(query_len);
-        let e0 = usize::from(span.end_1based()).min(query_len);
-        let w = weight.max(1);
+        let (s0, e0) = spans[idx];
         for slot in &mut col_depth[s0..e0] {
-            *slot = slot.saturating_add(w);
+            *slot = slot.saturating_add(1);
         }
     }
 
-    for (idx, item) in items.iter().enumerate().skip(locked) {
-        if kept_count >= max_items {
-            break;
-        }
-        let (span, weight) = span_and_weight(item);
-        let s0 = usize::from(span.start_1based() - 1).min(query_len);
-        let e0 = usize::from(span.end_1based()).min(query_len);
-        if span_has_column_deficit(&col_depth, s0, e0, search_diff) {
-            kept[idx] = true;
-            kept_count += 1;
-            let w = weight.max(1);
-            for slot in &mut col_depth[s0..e0] {
-                *slot = slot.saturating_add(w);
+    let step = (effective_diff / 32).max(1);
+    let mut level = next_span_waterfill_level(&spans, &kept, &col_depth, 0, step, effective_diff)
+        .unwrap_or(effective_diff);
+
+    while kept_count < max_items {
+        let mut remaining_coverable = col_depth
+            .iter()
+            .zip(&total_col_depth)
+            .filter(|&(&d, &tot)| d < level && d < tot)
+            .count();
+        for idx in locked..items.len() {
+            if kept_count >= max_items || remaining_coverable == 0 {
+                break;
+            }
+            if kept[idx] {
+                continue;
+            }
+            let (s0, e0) = spans[idx];
+            if span_has_column_deficit(&col_depth, s0, e0, level) {
+                kept[idx] = true;
+                kept_count += 1;
+                for col in s0..e0 {
+                    let cap = level.min(total_col_depth[col]);
+                    let was_deficit = col_depth[col] < cap;
+                    col_depth[col] = col_depth[col].saturating_add(1);
+                    if was_deficit && col_depth[col] >= cap {
+                        remaining_coverable = remaining_coverable.saturating_sub(1);
+                    }
+                }
             }
         }
+        let Some(next_level) =
+            next_span_waterfill_level(&spans, &kept, &col_depth, level, step, effective_diff)
+        else {
+            break;
+        };
+        level = next_level;
     }
-    for (idx, flag) in kept.iter_mut().enumerate() {
+
+    for flag in kept.iter_mut().skip(locked) {
         if kept_count >= max_items {
             break;
         }
-        if !*flag && idx < items.len() {
+        if !*flag {
             *flag = true;
             kept_count += 1;
         }
@@ -694,17 +788,17 @@ pub fn select_column_balanced_by_span<T, F>(
     items.retain(|_| keep_iter.next().unwrap_or(false));
 }
 
-/// Retains up to `max_clusters` matched clusters using canonical per-column `--diff`
-/// (`MMSEQS_SEARCH_DIFF = 1_000`) coverage admission so lower-scoring standalone minor-domain
-/// clusters are preserved when a giant superfamily exceeds `max_clusters`
-/// (`INV-CF-PERCOL-DIFF-BALANCER-1`, `INV-E59-SEARCH-SSOT-1`).
+/// Retains up to `max_clusters` matched clusters using canonical cluster-unit per-column `--diff`
+/// (`MMSEQS_SEARCH_DIFF = 1_000`) progressive water-filling so lower-scoring standalone
+/// minor-domain clusters are preserved when a giant superfamily exceeds `max_clusters`
+/// (`INV-CF-PERCOL-DIFF-BALANCER-1`, `INV-E59-SEARCH-SSOT-1`, `INV-SEARCH-CLUSTER-DIFF-7`).
 pub fn select_column_balanced_clusters(
     query_len: usize,
     matched_clusters: &mut Vec<TransitiveClusterHit>,
     max_clusters: usize,
 ) {
     select_column_balanced_by_span(query_len, matched_clusters, max_clusters, 0, |hit| {
-        (hit.query_span, hit.member_count)
+        hit.query_span
     });
 }
 

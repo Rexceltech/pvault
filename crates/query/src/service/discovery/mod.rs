@@ -1526,7 +1526,7 @@ impl<S: VaultStorage> VaultService<S> {
                 &mut prov,
                 max_provenance_clusters,
                 locked_exact,
-                |h| (h.query_span, h.member_count),
+                |h| h.query_span,
             );
             prov
         } else {
@@ -1538,7 +1538,7 @@ impl<S: VaultStorage> VaultService<S> {
             &mut hits,
             cap,
             locked_exact,
-            |h| (h.query_span, h.member_count),
+            |h| h.query_span,
         );
 
         let best_members =

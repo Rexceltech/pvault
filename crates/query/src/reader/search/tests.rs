@@ -2726,37 +2726,51 @@ fn finalize_multidomain_recalls_shallow_accessory_domain_despite_full_length_ort
     use super::dp_refine::{
         HitRankingOrder, MMSEQS_SEARCH_DIFF, finalize_multidomain_homolog_hits,
     };
+    use pvault_core::search::HomologSearchPassMode;
     use pvault_core::types::Residue;
     use pvault_storage::backend::LocalMmapStorage;
 
     let query = vec![Residue::A; 400];
-    let mut hits = vec![
-        mk_synthetic_cluster_hit(1, 1, 400, query.len(), 100),
-        mk_synthetic_cluster_hit(2, 201, 400, query.len(), 5_000),
-    ];
+
+    // 1) TwoPassForced uses exact MMseqs2 filterresult --diff 1000 cluster units (weight = 1):
+    //    - 100 full-length clusters + 1,000 distinct [201..=400] clusters => [1..=200] has 100 < 1,000
+    //      clusters while [201..=400] has 1,100 >= 1,000 => triggers length-unconstrained sub-search.
+    let mut hits = Vec::with_capacity(1_100);
+    for cid in 1..=100u32 {
+        hits.push(mk_synthetic_cluster_hit(cid, 1, 400, query.len(), 50));
+    }
+    for cid in 1_001..=2_000u32 {
+        hits.push(mk_synthetic_cluster_hit(cid, 201, 400, query.len(), 1));
+    }
+    let forced_params = HomologSearchParams {
+        pass_mode: HomologSearchPassMode::TwoPassForced,
+        ..HomologSearchParams::default()
+    };
     let mut searched_segments: Vec<(usize, u16)> = Vec::new();
     finalize_multidomain_homolog_hits::<LocalMmapStorage, _>(
         None,
         &query,
-        &HomologSearchParams::default(),
+        &forced_params,
         (160, 800),
         HitRankingOrder::Standard,
         &mut hits,
         |sub_q, bounds| {
             searched_segments.push((sub_q.len(), bounds.0));
-            vec![mk_synthetic_cluster_hit(3, 20, 90, query.len(), 2_500)]
+            vec![mk_synthetic_cluster_hit(9_999, 20, 90, query.len(), 5)]
         },
     );
     assert_eq!(searched_segments, vec![(200, 20)]);
-    assert!(hits.iter().any(|h| h.cluster_id.get() == 3));
+    assert!(hits.iter().any(|h| h.cluster_id.get() == 9_999));
 
-    for members in [MMSEQS_SEARCH_DIFF + 1_000, 300] {
-        let mut uniform = vec![mk_synthetic_cluster_hit(10, 1, 400, query.len(), members)];
+    for n_clusters in [MMSEQS_SEARCH_DIFF + 50, 300] {
+        let mut uniform: Vec<_> = (1..=n_clusters)
+            .map(|cid| mk_synthetic_cluster_hit(cid, 1, 400, query.len(), 2))
+            .collect();
         let mut called = 0usize;
         finalize_multidomain_homolog_hits::<LocalMmapStorage, _>(
             None,
             &query,
-            &HomologSearchParams::default(),
+            &forced_params,
             (160, 800),
             HitRankingOrder::Standard,
             &mut uniform,
@@ -2767,9 +2781,97 @@ fn finalize_multidomain_recalls_shallow_accessory_domain_despite_full_length_ort
         );
         assert_eq!(
             called, 0,
-            "uniform single-domain query (members={members}) must incur zero sub-searches"
+            "uniform single-domain query (clusters={n_clusters}) must incur zero sub-searches"
         );
     }
+}
+
+#[test]
+fn finalize_multidomain_isolates_two_pass_adaptive_vep_from_cluster_unit_diff() {
+    use super::HomologSearchParams;
+    use super::dp_refine::{HitRankingOrder, finalize_multidomain_homolog_hits};
+    use pvault_core::search::HomologSearchPassMode;
+    use pvault_core::types::Residue;
+    use pvault_storage::backend::LocalMmapStorage;
+
+    let query = vec![Residue::A; 400];
+    let raw_heavy_hits = vec![
+        mk_synthetic_cluster_hit(1, 1, 400, query.len(), 100),
+        mk_synthetic_cluster_hit(2, 201, 400, query.len(), 5_000),
+    ];
+    let forced_params = HomologSearchParams {
+        pass_mode: HomologSearchPassMode::TwoPassForced,
+        ..HomologSearchParams::default()
+    };
+    let mut forced_heavy = raw_heavy_hits.clone();
+    let mut forced_called = 0usize;
+    finalize_multidomain_homolog_hits::<LocalMmapStorage, _>(
+        None,
+        &query,
+        &forced_params,
+        (160, 800),
+        HitRankingOrder::Standard,
+        &mut forced_heavy,
+        |_, _| {
+            forced_called += 1;
+            Vec::new()
+        },
+    );
+    assert_eq!(
+        forced_called, 0,
+        "TwoPassForced must use cluster-unit --diff 1000 (2 clusters < 1,000 must not fire)"
+    );
+
+    let adaptive_params = HomologSearchParams {
+        pass_mode: HomologSearchPassMode::TwoPassAdaptive,
+        ..HomologSearchParams::default()
+    };
+    let mut adaptive_heavy = raw_heavy_hits;
+    let mut adaptive_segments: Vec<(usize, u16)> = Vec::new();
+    finalize_multidomain_homolog_hits::<LocalMmapStorage, _>(
+        None,
+        &query,
+        &adaptive_params,
+        (160, 800),
+        HitRankingOrder::Standard,
+        &mut adaptive_heavy,
+        |sub_q, bounds| {
+            adaptive_segments.push((sub_q.len(), bounds.0));
+            Vec::new()
+        },
+    );
+    assert_eq!(
+        adaptive_segments,
+        vec![(200, 20)],
+        "TwoPassAdaptive must preserve strict legacy member-weighted VEP isolation"
+    );
+
+    // Frayed single-domain terminus (core=1,050 >= 1,000; N-term [1..=55] has 850 >= 1,050/2)
+    // must NOT fire a spurious min_len=20 sub-search under TwoPassForced.
+    let mut frayed = Vec::with_capacity(1_050);
+    for cid in 1..=850u32 {
+        frayed.push(mk_synthetic_cluster_hit(cid, 1, 400, query.len(), 2));
+    }
+    for cid in 851..=1_050u32 {
+        frayed.push(mk_synthetic_cluster_hit(cid, 56, 400, query.len(), 2));
+    }
+    let mut frayed_called = 0usize;
+    finalize_multidomain_homolog_hits::<LocalMmapStorage, _>(
+        None,
+        &query,
+        &forced_params,
+        (160, 800),
+        HitRankingOrder::Standard,
+        &mut frayed,
+        |_, _| {
+            frayed_called += 1;
+            Vec::new()
+        },
+    );
+    assert_eq!(
+        frayed_called, 0,
+        "Frayed single-domain terminus (850 >= max_depth/2) must not trigger spurious sub-search"
+    );
 }
 
 fn build_synthetic_pass3_vault(

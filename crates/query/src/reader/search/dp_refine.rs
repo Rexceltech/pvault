@@ -2810,32 +2810,69 @@ fn collect_deficit_segments(
     segments
 }
 
+/// Unit used by [`extract_undersampled_domain_segments`] to accumulate per-column search depth
+/// against [`MMSEQS_SEARCH_DIFF`] (`INV-SEARCH-CLUSTER-DIFF-7`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum SearchDiffUnit {
+    /// Exact `MMseqs2 filterresult --diff 1000`: 1 unit per distinct `UniRef30` cluster
+    /// (`TwoPassForced | ThreePassIterative`, `ColabFold` MSA synthesis).
+    ClusterCount = 1,
+    /// Legacy member-weighted depth preserved strictly for `SinglePassFast | TwoPassAdaptive`
+    /// so VEP, epistasis pooling, and construct audit remain 100% isolated.
+    MemberCount = 2,
+}
+
+#[inline]
+const fn search_diff_unit_for_mode(pass_mode: HomologSearchPassMode) -> SearchDiffUnit {
+    match pass_mode {
+        HomologSearchPassMode::TwoPassForced | HomologSearchPassMode::ThreePassIterative => {
+            SearchDiffUnit::ClusterCount
+        }
+        HomologSearchPassMode::SinglePassFast | HomologSearchPassMode::TwoPassAdaptive => {
+            SearchDiffUnit::MemberCount
+        }
+    }
+}
+
 fn extract_undersampled_domain_segments(
     query_len: usize,
     hits: &[TransitiveClusterHit],
     default_min_centroid_len: u16,
+    diff_unit: SearchDiffUnit,
 ) -> Vec<(usize, usize)> {
-    let mut col_member_depth = vec![0u32; query_len];
+    let mut col_depth = vec![0u32; query_len];
     for hit in hits {
         let s0 = usize::from(hit.query_span.start_1based() - 1).min(query_len);
         let e0 = usize::from(hit.query_span.end_1based()).min(query_len);
-        let weight = hit.member_count.max(1);
-        for slot in &mut col_member_depth[s0..e0] {
+        let weight = match diff_unit {
+            SearchDiffUnit::ClusterCount => 1u32,
+            SearchDiffUnit::MemberCount => hit.member_count.max(1),
+        };
+        for slot in &mut col_depth[s0..e0] {
             *slot = slot.saturating_add(weight);
         }
     }
-    let max_col_depth = col_member_depth.iter().copied().max().unwrap_or(0);
+    let max_col_depth = col_depth.iter().copied().max().unwrap_or(0);
     // When at least one domain is deep (`>= MMSEQS_SEARCH_DIFF`) and the full-length search's
     // native `40%` centroid length floor (`default_min_centroid_len > 20`) excluded shorter
-    // standalone domains, recall contiguous `< MMSEQS_SEARCH_DIFF` segments strictly shorter than
-    // `query_len`. Otherwise fall back strictly to zero-covered (`depth < 1`) chimera segments.
+    // standalone domains, recall contiguous deficit segments strictly shorter than `query_len`.
+    // Under cluster-unit `--diff 1000`, cap the deficit ceiling at `min(MMSEQS_SEARCH_DIFF,
+    // max_col_depth / 2)` (matching `has_column_depth_imbalance`) so normal 10-40% terminal
+    // fraying on single-domain families (e.g. `8RUC_A` `rbcL`) never fires spurious `min_len=20`
+    // sub-searches while genuine multi-domain accessory regions (`BRAF` `RBD`/`CRD`, `EGFR`
+    // `L1..CR2`) still trigger at full `MMSEQS_SEARCH_DIFF = 1,000`.
     let (threshold, max_seg_len) =
         if max_col_depth >= MMSEQS_SEARCH_DIFF && default_min_centroid_len > 20 {
-            (MMSEQS_SEARCH_DIFF, query_len.saturating_sub(1))
+            let t = match diff_unit {
+                SearchDiffUnit::ClusterCount => MMSEQS_SEARCH_DIFF.min(max_col_depth / 2).max(1),
+                SearchDiffUnit::MemberCount => MMSEQS_SEARCH_DIFF,
+            };
+            (t, query_len.saturating_sub(1))
         } else {
             (1u32, query_len)
         };
-    collect_deficit_segments(&col_member_depth, threshold, max_seg_len)
+    collect_deficit_segments(&col_depth, threshold, max_seg_len)
 }
 
 struct AdaptiveHostStageState<'a> {
@@ -3142,7 +3179,12 @@ where
     if hits.is_empty() || full_len < 60 {
         return modified_by_sub_search;
     }
-    let undersampled = extract_undersampled_domain_segments(full_len, hits, default_bounds.0);
+    let undersampled = extract_undersampled_domain_segments(
+        full_len,
+        hits,
+        default_bounds.0,
+        search_diff_unit_for_mode(params.pass_mode),
+    );
     if undersampled.is_empty() {
         partition_domain_leaders_first(hits);
         return modified_by_sub_search;

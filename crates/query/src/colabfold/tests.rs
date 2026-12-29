@@ -1739,7 +1739,7 @@ fn test_e59_msa_parity_default_and_column_balanced_multidomain_truncation() {
             150,
         ));
     }
-    select_column_balanced_by_span(200, &mut items, 6, 1, |it| (it.1, it.2));
+    select_column_balanced_by_span(200, &mut items, 6, 1, |it| it.1);
     assert_eq!(items.len(), 6);
     assert_eq!(items[0].0, "EXACT_ANCHOR");
     let dom_b_kept = items.iter().filter(|it| it.0 == "DOM_B").count();
@@ -2499,9 +2499,9 @@ fn test_multidomain_canonical_diff_retains_standalone_kinase_under_1800_full_len
         .iter()
         .filter(|&&idx| spans[idx].domain_group == Some(1))
         .count();
-    assert!(
-        kept_kinase >= 1_500,
-        "Standalone Kinase cluster rows must survive post-decode when full-length depth (1,800) < MMSEQS_MSA_DIFF (3,000), got {kept_kinase}"
+    assert_eq!(
+        kept_kinase, 1_200,
+        "Smooth 5-band --diff 3000 must admit exact Band-3 deficit (3,000 - 1,800 = 1,200) standalone Kinase rows, got {kept_kinase}"
     );
 }
 
@@ -3729,4 +3729,562 @@ fn test_multidomain_front_load_terminates_cleanly_with_tier3_only_residual_defic
         spans.len(),
         "Output must be an exact bijection"
     );
+}
+
+#[test]
+fn test_5band_diff_recovers_braf_kinase_after_post_prune_and_cross_band() {
+    use super::ClonePruneCeiling;
+    use super::projection::{WithinClusterPruneStats, select_stratified_and_front_loaded_indices};
+    use crate::reader::A3mChunkSlab;
+    use pvault_core::search::QscHalfBitsPerColX10;
+    use pvault_core::types::ConstructSpan1;
+
+    let q_len = 766usize;
+    let alphabet = b"ACDEFGHIKLMNPQRSTVWY";
+    let query: Vec<u8> = (0..q_len).map(|i| alphabet[(i * 7 + 3) % 20]).collect();
+    let full_span = ConstructSpan1::from_raw_1based(1, 766).expect("full");
+    let kin_span = ConstructSpan1::from_raw_1based(457, 717).expect("kin");
+
+    let mut chunk = A3mChunkSlab::default();
+    let mut spans = Vec::with_capacity(3_900);
+    for i in 0..3_200u32 {
+        let mut s = query.clone();
+        for p in (0..q_len).step_by(8) {
+            let h = (u64::from(i).wrapping_mul(0x517C_C1B7_2722_0A95))
+                ^ ((p as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            s[p] = alphabet[usize::try_from((h ^ (h >> 17)) % 20).unwrap_or(0)];
+        }
+        spans.push(build_test_scored_projected_row(
+            &query,
+            &mut chunk,
+            1 + i,
+            &format!("FL_B4_{i}"),
+            &s,
+            Some(full_span),
+            Some(0),
+        ));
+    }
+    for i in 0..600u32 {
+        let mut s = vec![b'-'; q_len];
+        s[456..717].copy_from_slice(&query[456..717]);
+        for (off, slot) in s[456..717].iter_mut().enumerate() {
+            if off % 3 != 0 {
+                let h = (u64::from(i + 1).wrapping_mul(0x94D0_49BB_1331_11EB))
+                    ^ ((off as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9));
+                *slot = alphabet[usize::try_from((h ^ (h >> 17)) % 20).unwrap_or(0)];
+            }
+        }
+        let mut row = build_test_scored_projected_row(
+            &query,
+            &mut chunk,
+            10_000 + i,
+            &format!("KIN_B1_{i}"),
+            &s,
+            Some(kin_span),
+            Some(1),
+        );
+        row.qid = 34;
+        row.qsc_mmseqs = QscHalfBitsPerColX10::from_half_bits_x10(20);
+        row.qsc_gapped = QscHalfBitsPerColX10::from_half_bits_x10(20);
+        spans.push(row);
+    }
+    for i in 0..100u32 {
+        let mut s = vec![b'-'; q_len];
+        s[456..717].copy_from_slice(&query[456..717]);
+        for p in (456..717).step_by(9) {
+            let h = (u64::from(i + 77).wrapping_mul(0x2545_F491_4F6C_DD1D))
+                ^ ((p as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            s[p] = alphabet[usize::try_from((h ^ (h >> 17)) % 20).unwrap_or(0)];
+        }
+        spans.push(build_test_scored_projected_row(
+            &query,
+            &mut chunk,
+            20_000 + i,
+            &format!("KIN_B4_{i}"),
+            &s,
+            Some(kin_span),
+            Some(2),
+        ));
+    }
+
+    let bufs = [chunk.buf];
+    let kept = select_stratified_and_front_loaded_indices(
+        q_len,
+        &mut spans,
+        &bufs,
+        32_768,
+        WithinClusterPruneStats::default(),
+        ClonePruneCeiling::Default90Within95Bucket,
+    );
+    let kept_b1_kin = kept
+        .iter()
+        .filter(|&&idx| spans[idx].domain_group == Some(1))
+        .count();
+    let kept_b4_kin = kept
+        .iter()
+        .filter(|&&idx| spans[idx].domain_group == Some(2))
+        .count();
+    assert!(
+        kept_b1_kin >= 500,
+        "Band 1 standalone Kinase must survive when Band 4 full-length depth >= 3,000, got {kept_b1_kin}"
+    );
+    assert_eq!(
+        kept_b4_kin, 0,
+        "Band 4 short fragments must be suppressed when Band 4 full-length depth >= 3,000, got {kept_b4_kin}"
+    );
+}
+
+#[test]
+fn test_bomb1_repcap_512_prunes_clones_past_256() {
+    use super::ClonePruneCeiling;
+    use super::projection::filter_and_stratify_projected_rows_with_ceiling;
+
+    let q_len = 120usize;
+    let alphabet = b"ACDEFGHIKLMNPQRSTVWY";
+    let query: Vec<u8> = (0..q_len).map(|i| alphabet[(i * 7 + 1) % 20]).collect();
+    let mut rows = Vec::with_capacity(1_100);
+    // 400 mutually diverse lineages (< 85% pairwise ID) + 30 clones (> 98% ID) of lineage #350
+    // (strictly past the retired 256 rep cap!). All >= 1,000 rows trigger within-cluster 90% prune.
+    let mut lineage_350 = Vec::new();
+    for i in 0..400u32 {
+        let mut s = query.clone();
+        for p in (0..q_len).step_by(3) {
+            let h = (u64::from(i).wrapping_mul(0x517C_C1B7_2722_0A95))
+                ^ ((p as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            s[p] = alphabet[usize::try_from((h ^ (h >> 17)) % 20).unwrap_or(0)];
+        }
+        if i == 350 {
+            lineage_350.clone_from(&s);
+        }
+        rows.push(ExportedA3mRow {
+            seq_id: SeqId::new(1 + i),
+            header: format!(">LIN_{i}"),
+            a3m_ascii: s,
+        });
+    }
+    for k in 0..30u32 {
+        let mut s = lineage_350.clone();
+        let pos = (k as usize) % q_len;
+        s[pos] = alphabet[(pos + 3) % 20];
+        rows.push(ExportedA3mRow {
+            seq_id: SeqId::new(1_000 + k),
+            header: format!(">CLONE350_{k}"),
+            a3m_ascii: s,
+        });
+    }
+    let kept = filter_and_stratify_projected_rows_with_ceiling(
+        &query,
+        &rows,
+        2_000,
+        ClonePruneCeiling::Default90Within95Bucket,
+    );
+    let leaked_clones = kept
+        .iter()
+        .filter(|r| r.header.starts_with(">CLONE350_"))
+        .count();
+    assert_eq!(
+        leaked_clones, 0,
+        "MAX_BUCKET_PRUNE_REPS=512 must prune 99%-ID clones attached to lineage #350 past old cap 256"
+    );
+}
+
+#[test]
+fn test_bomb2_five_band_waterfill_protects_divergent_domains_at_colabfold_and_mcp_caps() {
+    use super::ColabFoldFilterMode;
+    use super::projection::compute_column_balanced_quotas_with_id_for_test;
+    use pvault_core::types::ConstructSpan1;
+
+    let full766 = ConstructSpan1::from_raw_1based(1, 766).expect("full");
+    let kin = ConstructSpan1::from_raw_1based(457, 717).expect("kin");
+    let barcode = ConstructSpan1::from_raw_1based(480, 560).expect("barcode");
+
+    // 1) ColabFold scale (decode_budget = 65,536, diff_cap_band = 6,000):
+    //    80,000 Band-4 full-length clones MUST NOT starve Band-1 standalone Kinase, while Band-4
+    //    barcodes still receive 0 decode quota.
+    let q_cf = compute_column_balanced_quotas_with_id_for_test(
+        766,
+        &[
+            (100, 90, Some(full766), 80_000),
+            (34, 30, Some(kin), 10_000),
+            (11, 90, Some(barcode), 500),
+        ],
+        65_536,
+        ColabFoldFilterMode::Filtered,
+    );
+    assert_eq!(
+        q_cf[1], 6_000,
+        "ColabFold Pass-2 must give Band-1 Kinase 6,000 quota"
+    );
+    assert_eq!(
+        q_cf[2], 0,
+        "ColabFold Pass-2 must give Band-4 barcode 0 quota"
+    );
+    assert_eq!(
+        q_cf[0],
+        65_536 - 6_000,
+        "Pass-3a must return remaining surplus to full-length"
+    );
+
+    // 2) MCP scale (decode_budget = 2,048, diff_cap_band = 409):
+    //    Band-3 + Band-4 full-length clones MUST NOT exhaust decode_budget in Pass 1 and starve
+    //    Band-1 standalone Kinase on MCP!
+    let q_mcp = compute_column_balanced_quotas_with_id_for_test(
+        766,
+        &[
+            (100, 90, Some(full766), 5_000),
+            (100, 75, Some(full766), 5_000),
+            (34, 30, Some(kin), 500),
+            (11, 90, Some(barcode), 500),
+        ],
+        2_048,
+        ColabFoldFilterMode::Filtered,
+    );
+    assert!(
+        (409..=426).contains(&q_mcp[2]),
+        "MCP Pass-2 must give Band-1 Kinase per-band cap (~409, <= 1 step overshoot), got {}",
+        q_mcp[2]
+    );
+    assert_eq!(
+        q_mcp[3], 0,
+        "MCP Pass-2 must still give Band-4 barcode 0 quota"
+    );
+    assert_eq!(q_mcp[0] + q_mcp[1] + q_mcp[2], 2_048);
+}
+
+#[test]
+fn test_bomb4_sparse_barcodes_never_trigger_qsc() {
+    use super::ClonePruneCeiling;
+    use super::projection::{WithinClusterPruneStats, select_stratified_and_front_loaded_indices};
+    use crate::reader::A3mChunkSlab;
+    use pvault_core::search::QscHalfBitsPerColX10;
+    use pvault_core::types::ConstructSpan1;
+
+    let q_len = 500usize;
+    let alphabet = b"ACDEFGHIKLMNPQRSTVWY";
+    let mut query: Vec<u8> = (0..q_len).map(|i| alphabet[(i * 7 + 3) % 20]).collect();
+    query[0..300].fill(b'D');
+    let full_span = ConstructSpan1::from_raw_1based(1, 500).expect("full");
+    let bc_span = ConstructSpan1::from_raw_1based(320, 381).expect("bc 62aa = 12%");
+
+    let mut chunk = A3mChunkSlab::default();
+    let mut spans = Vec::new();
+    for i in 0..30u32 {
+        let mut s = query.clone();
+        s[(i as usize) % 200] = b'E';
+        let mut r = build_test_scored_projected_row(
+            &query,
+            &mut chunk,
+            1 + i,
+            &format!("SP_FL_{i}"),
+            &s,
+            Some(full_span),
+            Some(0),
+        );
+        if i < 5 {
+            r.qsc_mmseqs = QscHalfBitsPerColX10::from_half_bits_x10(-5);
+            r.qsc_gapped = QscHalfBitsPerColX10::from_half_bits_x10(-5);
+        }
+        spans.push(r);
+    }
+    for i in 0..150u32 {
+        let mut s = vec![b'-'; q_len];
+        s[319..381].copy_from_slice(&query[319..381]);
+        s[319 + ((i as usize) % 62)] = alphabet[(i as usize) % 20];
+        spans.push(build_test_scored_projected_row(
+            &query,
+            &mut chunk,
+            1_000 + i,
+            &format!("SP_BC_{i}"),
+            &s,
+            Some(bc_span),
+            Some(1),
+        ));
+    }
+    let bufs = [chunk.buf];
+    let kept = select_stratified_and_front_loaded_indices(
+        q_len,
+        &mut spans,
+        &bufs,
+        1_000,
+        WithinClusterPruneStats::default(),
+        ClonePruneCeiling::Disabled,
+    );
+    assert_eq!(
+        kept.len(),
+        30,
+        "Rejected barcodes must not trigger --filter-min-enable 100 on 30 sparse full-length rows"
+    );
+}
+
+#[test]
+fn test_bomb4_joint_qsc_transition_prevents_phantom_shadow() {
+    use super::ClonePruneCeiling;
+    use super::projection::{
+        MemberQscFilterPolicy, WithinClusterPruneStats, select_stratified_and_front_loaded_indices,
+    };
+    use crate::reader::A3mChunkSlab;
+    use pvault_core::types::ConstructSpan1;
+
+    let q_len = 500usize;
+    let alphabet = b"ACDEFGHIKLMNPQRSTVWY";
+    let mut query: Vec<u8> = (0..q_len).map(|i| alphabet[(i * 7 + 3) % 20]).collect();
+    query[0..300].fill(b'D');
+    let full_span = ConstructSpan1::from_raw_1based(1, 500).expect("full");
+    let span_a = ConstructSpan1::from_raw_1based(1, 300).expect("domA");
+    let dom_b_span = ConstructSpan1::from_raw_1based(301, 500).expect("domB");
+
+    let mut chunk = A3mChunkSlab::default();
+    let mut spans = Vec::new();
+    for i in 0..40u32 {
+        let mut s = vec![b'-'; q_len];
+        s[0..300].copy_from_slice(&query[0..300]);
+        s[(i as usize) % 280] = b'E';
+        spans.push(build_test_scored_projected_row(
+            &query,
+            &mut chunk,
+            1 + i,
+            &format!("GOOD_FL_{i}"),
+            &s,
+            Some(span_a),
+            Some(0),
+        ));
+    }
+    for i in 0..10u32 {
+        let mut s = vec![b'W'; q_len];
+        s[300..500].copy_from_slice(&query[300..500]);
+        s[i as usize] = b'C';
+        spans.push(build_test_scored_projected_row(
+            &query,
+            &mut chunk,
+            500 + i,
+            &format!("DECOY_FL_{i}"),
+            &s,
+            Some(full_span),
+            Some(0),
+        ));
+    }
+    for i in 0..80u32 {
+        let mut s = vec![b'-'; q_len];
+        s[300..500].copy_from_slice(&query[300..500]);
+        s[300 + ((i as usize) % 190)] = alphabet[(i as usize + 4) % 20];
+        spans.push(build_test_scored_projected_row(
+            &query,
+            &mut chunk,
+            2_000 + i,
+            &format!("GOOD_DOMB_{i}"),
+            &s,
+            Some(dom_b_span),
+            Some(1),
+        ));
+    }
+    let bufs = [chunk.buf];
+    let kept = select_stratified_and_front_loaded_indices(
+        q_len,
+        &mut spans,
+        &bufs,
+        1_000,
+        WithinClusterPruneStats::default(),
+        ClonePruneCeiling::Disabled,
+    );
+    let kept_good_dom_b = kept
+        .iter()
+        .filter(|&&idx| spans[idx].domain_group == Some(1))
+        .count();
+    let kept_decoys = kept
+        .iter()
+        .filter(|&&idx| {
+            !MemberQscFilterPolicy::UNPAIRED_DEFAULT
+                .passes(spans[idx].qsc_mmseqs, spans[idx].qsc_gapped)
+        })
+        .count();
+    assert_eq!(
+        kept_good_dom_b, 80,
+        "qsc-failing full-length decoys must NOT phantom-shadow valid Domain B rows during <100->=100 transition"
+    );
+    assert_eq!(
+        kept_decoys, 0,
+        "Joint qsc gate must reject all 10 negative-qsc full-length decoys"
+    );
+}
+
+#[test]
+fn test_bomb5_banded_subsumption_resists_cross_band_starvation() {
+    use super::ClonePruneCeiling;
+    use super::projection::{WithinClusterPruneStats, select_stratified_and_front_loaded_indices};
+    use crate::reader::A3mChunkSlab;
+    use pvault_core::search::QscHalfBitsPerColX10;
+    use pvault_core::types::ConstructSpan1;
+
+    let q_len = 480usize;
+    let alphabet = b"ACDEFGHIKLMNPQRSTVWY";
+    let query: Vec<u8> = (0..q_len).map(|i| alphabet[(i * 11 + 5) % 20]).collect();
+    let full_span = ConstructSpan1::from_raw_1based(1, 480).expect("full");
+    let bc_span = ConstructSpan1::from_raw_1based(150, 211).expect("bc");
+    let mut chunk = A3mChunkSlab::default();
+    let mut spans = Vec::with_capacity(1_245);
+    for i in 0..1_200u32 {
+        let mut s = query.clone();
+        for (p, slot) in s.iter_mut().enumerate() {
+            if p % 3 != 0 {
+                let h = (u64::from(i + 1).wrapping_mul(0x517C_C1B7_2722_0A95))
+                    ^ ((p as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+                *slot = alphabet[usize::try_from((h ^ (h >> 17)) % 20).unwrap_or(0)];
+            }
+        }
+        let mut r = build_test_scored_projected_row(
+            &query,
+            &mut chunk,
+            1 + i,
+            &format!("BACT_{i}"),
+            &s,
+            Some(full_span),
+            Some(0),
+        );
+        r.qid = 32;
+        r.qsc_mmseqs = QscHalfBitsPerColX10::from_half_bits_x10(20);
+        r.qsc_gapped = QscHalfBitsPerColX10::from_half_bits_x10(20);
+        spans.push(r);
+    }
+    for i in 0..15u32 {
+        let mut s = query.clone();
+        s[475..480].fill(b'-');
+        s[(i as usize) * 5] = alphabet[(i as usize + 2) % 20];
+        spans.push(build_test_scored_projected_row(
+            &query,
+            &mut chunk,
+            5_000 + i,
+            &format!("PLANT_{i}"),
+            &s,
+            Some(full_span),
+            Some(0),
+        ));
+    }
+    for i in 0..30u32 {
+        let mut s = vec![b'-'; q_len];
+        s[149..211].copy_from_slice(&query[149..211]);
+        s[149 + ((i as usize) % 60)] = alphabet[(i as usize + 7) % 20];
+        spans.push(build_test_scored_projected_row(
+            &query,
+            &mut chunk,
+            9_000 + i,
+            &format!("PLANT_BC_{i}"),
+            &s,
+            Some(bc_span),
+            Some(1),
+        ));
+    }
+    let bufs = [chunk.buf];
+    let kept = select_stratified_and_front_loaded_indices(
+        q_len,
+        &mut spans,
+        &bufs,
+        10_000,
+        WithinClusterPruneStats::default(),
+        ClonePruneCeiling::Disabled,
+    );
+    assert_eq!(
+        kept.iter()
+            .filter(|&&idx| spans[idx].domain_group == Some(1))
+            .count(),
+        0,
+        "1,200 Band-1 bacterial homologs must NOT starve Band-4 plant subsumption reps"
+    );
+}
+
+#[test]
+fn test_bomb5_banded_subsumption_handles_heterogeneous_cross_band_domains() {
+    use super::ClonePruneCeiling;
+    use super::projection::{WithinClusterPruneStats, select_stratified_and_front_loaded_indices};
+    use crate::reader::A3mChunkSlab;
+    use pvault_core::types::ConstructSpan1;
+
+    let q_len = 500usize;
+    let alphabet = b"ACDEFGHIKLMNPQRSTVWY";
+    let query: Vec<u8> = (0..q_len).map(|i| alphabet[(i * 7 + 3) % 20]).collect();
+    let full = ConstructSpan1::from_raw_1based(1, 500).expect("full");
+    let domb = ConstructSpan1::from_raw_1based(401, 500).expect("domb");
+    let mut chunk = A3mChunkSlab::default();
+    let mut spans = Vec::new();
+    for i in 0..20u32 {
+        let mut s = query.clone();
+        for (p, slot) in s.iter_mut().enumerate().take(400) {
+            if p % 7 != 0 {
+                *slot = alphabet[(p + (i as usize) + 5) % 20];
+            }
+        }
+        let mut r = build_test_scored_projected_row(
+            &query,
+            &mut chunk,
+            1 + i,
+            &format!("HET_FL_{i}"),
+            &s,
+            Some(full),
+            Some(0),
+        );
+        r.qid = 31;
+        spans.push(r);
+    }
+    for i in 0..15u32 {
+        let mut s = vec![b'-'; q_len];
+        s[400..500].copy_from_slice(&query[400..500]);
+        s[400 + ((i as usize) % 90)] = alphabet[(i as usize + 1) % 20];
+        spans.push(build_test_scored_projected_row(
+            &query,
+            &mut chunk,
+            500 + i,
+            &format!("HET_FRAG_{i}"),
+            &s,
+            Some(domb),
+            Some(1),
+        ));
+    }
+    let bufs = [chunk.buf];
+    let kept = select_stratified_and_front_loaded_indices(
+        q_len,
+        &mut spans,
+        &bufs,
+        1_000,
+        WithinClusterPruneStats::default(),
+        ClonePruneCeiling::Disabled,
+    );
+    assert_eq!(
+        kept.iter()
+            .filter(|&&idx| spans[idx].domain_group == Some(1))
+            .count(),
+        0,
+        "Outward cross-band probing must shadow-prune Band-4 fragments identical to Band-1 full-length homologs"
+    );
+}
+
+#[test]
+fn test_bomb3_select_column_balanced_by_span_fastpath_and_small_cap_balance() {
+    use crate::reader::search::select_column_balanced_by_span;
+    use pvault_core::types::ConstructSpan1;
+
+    // 1) Single-domain O(N + L) fast path: exact rank order preserved for max_items = 50.
+    let full = ConstructSpan1::from_raw_1based(1, 500).expect("full");
+    let mut single: Vec<(usize, ConstructSpan1)> = (0..300).map(|i| (i, full)).collect();
+    select_column_balanced_by_span(500, &mut single, 50, 0, |it| it.1);
+    let ids: Vec<usize> = single.into_iter().map(|it| it.0).collect();
+    assert_eq!(ids, (0..50).collect::<Vec<_>>());
+
+    // 2) Multi-domain cluster-unit water-fill across caps 4, 50, and 2,000: minor Domain B survives.
+    let dom_a = ConstructSpan1::from_raw_1based(1, 250).expect("domA");
+    let dom_b = ConstructSpan1::from_raw_1based(251, 500).expect("domB");
+    for (n_a, n_b, cap, min_b) in [
+        (10usize, 2usize, 4usize, 2usize),
+        (150, 15, 50, 15),
+        (2_500, 300, 2_000, 300),
+    ] {
+        let mut items: Vec<(bool, ConstructSpan1)> = Vec::with_capacity(n_a + n_b);
+        items.extend((0..n_a).map(|_| (false, dom_a)));
+        items.extend((0..n_b).map(|_| (true, dom_b)));
+        select_column_balanced_by_span(500, &mut items, cap, 0, |it| it.1);
+        assert_eq!(items.len(), cap);
+        let kept_b = items.iter().filter(|it| it.0).count();
+        assert!(
+            kept_b >= min_b,
+            "cap={cap}: expected >= {min_b} minor Domain B clusters under weight=1 water-fill, got {kept_b}"
+        );
+    }
 }

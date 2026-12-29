@@ -2373,10 +2373,10 @@ fn build_rm198_multidom_ssot_vault(
             sto,
             "# STOCKHOLM 1.0\n#=GF AC PF9800{i}.1\n#=GF ID Dom1Fam{i}\n"
         );
-        // 600 members per D1 cluster so 2 D1 clusters saturate `MMSEQS_SEARCH_DIFF` (1000),
-        // causing `select_column_balanced_clusters` to preserve the uncovered D2 domain under
-        // `max_clusters = 4` where naive `.truncate(4)` drops D2 entirely.
-        for m in 0..600u32 {
+        // 2 members per D1 cluster (6 D1 clusters vs 1 D2 cluster): cluster-unit progressive
+        // water-filling (`INV-SEARCH-CLUSTER-DIFF-7`) preserves the uncovered D2 domain under
+        // `max_clusters = 4` without requiring inflated `member_count = 600` fixtures.
+        for m in 0..2u32 {
             let _ = write!(
                 sto,
                 "#=GS D1_{i}_{m}/1-30 DE TaxID={tax}\nD1_{i}_{m}/1-30 {dom1_str}\n",

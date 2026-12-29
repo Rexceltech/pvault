@@ -642,7 +642,7 @@ fn merge_federated_homolog_dtos(
         &mut deduped,
         cap,
         exact_prefix_len,
-        |h| (h.query_span, h.member_count),
+        |h| h.query_span,
     );
 
     HomologSearchDto {
