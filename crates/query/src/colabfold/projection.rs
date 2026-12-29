@@ -1417,22 +1417,18 @@ fn partition_decoded_rows_for_floor(
             full.push(idx);
             continue;
         }
-        let eligible_sub = if let Some(row_span) = r.aligned_query_span {
+        let eligible_sub = r.aligned_query_span.is_some_and(|row_span| {
             let s0 = usize::from(row_span.start_1based() - 1).min(query_len);
             let e0 = usize::from(row_span.end_1based()).min(query_len);
             let span_len = e0.saturating_sub(s0);
-            if r.non_gap_cols >= 20 && span_len >= 20 {
-                if r.domain_group.is_some() {
+            r.non_gap_cols >= 20
+                && span_len >= 20
+                && if r.domain_group.is_some() {
                     r.domain_cov >= 50
                 } else {
                     usize::from(r.non_gap_cols) * 2 >= span_len
                 }
-            } else {
-                false
-            }
-        } else {
-            false
-        };
+        });
         if eligible_sub {
             sub.push(idx);
         } else {
